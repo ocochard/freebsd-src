@@ -37,6 +37,12 @@ ah6_noff 3 177
 asconf_add4 1 68
 asconf_add4_sz 232 171
 asconf_add6 1 69
+asconf_del4 1 102
+asconf_del4_sz 1 101
+asconf_del6 1 102
+asconf_setp4 1 101
+asconf_setp4_sz 1 102
+asconf_setp6 1 102
 bpffilt_absw 0 64
 bpffilt_indb 0 63
 bpffilt_ld0 0 64

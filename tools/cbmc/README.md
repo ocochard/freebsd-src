@@ -1549,9 +1549,22 @@ parameters: the address read stays within the buffer.  The mutant
 `asconf_add4_sz`, dropping the `param_length ==
 sizeof(struct sctp_ipv4addr_param)` check on a short (12-byte) parameter, is
 caught by an out-of-bounds read of the buffer.  `PTYPE`/`APLEN` select the
-parameter per job.  No bug found.  (This is one representative of the ASCONF
-add/delete/set-primary trio; the copy that fills the buffer is
-`sctp_m_getptr`, proven above.)
+parameter per job.  No bug found.
+
+Harness `sctp/asconf_delset.c`, for `sctp_process_asconf_delete_ip()` and
+`sctp_process_asconf_set_primary()`, same file: the other two of the ASCONF
+add/delete/set-primary trio.  Each has the same validate-and-read-address
+core as add-IP -- the same three size checks guarding the `sctp_ipv4addr_param`
+/ `sctp_ipv6addr_param` cast read -- with a different act-on-it tail
+(`sctp_del_remote_addr`, `sctp_set_primary_addr`, `sctp_cmpaddr`, the notify),
+stubbed via `--replace-calls`; the address is pinned to a plain unicast value
+so the flow reaches the stubbed tail rather than the error-response or
+`nat_friendly` zero-address path.  Proven for both handlers, IPv4 and IPv6:
+the address read stays within the `APLEN`-byte parameter.  The mutants
+`asconf_del4_sz` and `asconf_setp4_sz`, each dropping the
+`param_length == sizeof(struct sctp_ipv4addr_param)` check on a short
+(12-byte) parameter, are caught by an out-of-bounds read.  No bug found.  The
+copy that fills these buffers is `sctp_m_getptr`, proven below.
 
 Harness `sctp/m_getptr.c`, for `sctp_m_getptr()`, `sys/netinet/sctputil.c`:
 fetch `len` bytes at offset `off` of an mbuf chain, returning an in-place

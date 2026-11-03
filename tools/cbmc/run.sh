@@ -161,6 +161,12 @@ replace_asconf_addip="sctp_add_remote_addr:cbmc_add_remote_addr
 	sctp_ulp_notify:cbmc_ulp_notify
 	sctp_timer_start:cbmc_timer_start
 	sctp_send_hb:cbmc_send_hb"
+# delete-ip / set-primary: same parse core, different act-on-it tail.
+replace_asconf_delset="sctp_del_remote_addr:cbmc_del_remote_addr
+	sctp_set_primary_addr:cbmc_set_primary_addr
+	sctp_cmpaddr:cbmc_cmpaddr
+	sctp_asconf_error_response:cbmc_asconf_error_response
+	sctp_ulp_notify:cbmc_ulp_notify"
 cbmc_mmap_len="--no-signed-overflow-check"
 cbmc_mlock_len="--no-signed-overflow-check"
 replace_sack="tcp_record_dsack:cbmc_tcp_record_dsack"
@@ -2565,6 +2571,30 @@ if want sctp; then
 	mutant asconf_add4_sz "$ha" "$s3" proof_asconf_addip \
 	    "-DINET -DINET6 -DPTYPE=SCTP_IPV4_ADDRESS -DAPLEN=12" "$aa" \
 	    '/case SCTP_IPV4_ADDRESS:/,/break;/s/if (param_length != sizeof(struct sctp_ipv4addr_param))/if (0)/'
+
+	# sctp_process_asconf_delete_ip() and sctp_process_asconf_set_primary(),
+	# same file: the same validate-and-read-address core as add-IP, with a
+	# different (stubbed) tail.  The address read must stay within the
+	# APLEN-byte parameter.
+	hd="$here/sctp/asconf_delset.c"
+	ad="proof_asconf_delip.0:17,proof_asconf_setprim.0:17,asconf_param.0:29,asconf_param.1:17,cbmc_memmove.0:17"
+	proof asconf_del4 "$hd" "$s3" proof_asconf_delip \
+	    "-DINET -DINET6 -DPTYPE=SCTP_IPV4_ADDRESS -DAPLEN=16" "$ad"
+	proof asconf_del6 "$hd" "$s3" proof_asconf_delip \
+	    "-DINET -DINET6 -DPTYPE=SCTP_IPV6_ADDRESS -DAPLEN=28" "$ad"
+	proof asconf_setp4 "$hd" "$s3" proof_asconf_setprim \
+	    "-DINET -DINET6 -DPTYPE=SCTP_IPV4_ADDRESS -DAPLEN=16" "$ad"
+	proof asconf_setp6 "$hd" "$s3" proof_asconf_setprim \
+	    "-DINET -DINET6 -DPTYPE=SCTP_IPV6_ADDRESS -DAPLEN=28" "$ad"
+	# The param_length == sizeof(address param) check is load-bearing in each:
+	# APLEN=12 keeps param_length + asconf-hdr == aparam_length but lets the
+	# fixed ipv4addr cast read run past the 12-byte buffer when the check goes.
+	mutant asconf_del4_sz "$hd" "$s3" proof_asconf_delip \
+	    "-DINET -DINET6 -DPTYPE=SCTP_IPV4_ADDRESS -DAPLEN=12" "$ad" \
+	    '/^sctp_process_asconf_delete_ip(/,/^}/{ /case SCTP_IPV4_ADDRESS:/,/break;/s/if (param_length != sizeof(struct sctp_ipv4addr_param))/if (0)/; }'
+	mutant asconf_setp4_sz "$hd" "$s3" proof_asconf_setprim \
+	    "-DINET -DINET6 -DPTYPE=SCTP_IPV4_ADDRESS -DAPLEN=12" "$ad" \
+	    '/^sctp_process_asconf_set_primary(/,/^}/{ /case SCTP_IPV4_ADDRESS:/,/break;/s/if (param_length != sizeof(struct sctp_ipv4addr_param))/if (0)/; }'
 fi
 
 if want bpf; then
