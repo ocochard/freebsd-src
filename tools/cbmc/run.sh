@@ -165,6 +165,10 @@ replace_asconf_addip="sctp_add_remote_addr:cbmc_add_remote_addr
 replace_poll="kern_poll_kfds:cbmc_poll_kfds
 	pollout:cbmc_pollout
 	mallocarray:cbmc_mallocarray"
+replace_select="selscan:cbmc_selscan
+	seltdwait:cbmc_seltdwait
+	seltdinit:cbmc_seltdinit
+	seltdclear:cbmc_seltdclear"
 replace_asconf_delset="sctp_del_remote_addr:cbmc_del_remote_addr
 	sctp_set_primary_addr:cbmc_set_primary_addr
 	sctp_cmpaddr:cbmc_cmpaddr
@@ -1024,6 +1028,19 @@ if want poll; then
 	# Copy one pollfd too many: the copy-in runs past the buffer.
 	mutant poll_copylen "$h" "$s" proof_poll "-DMAXNFDS=40" "" \
 	    's/error = copyin(ufds, kfds, nfds \* sizeof(\*kfds));/error = copyin(ufds, kfds, (nfds + 1) * sizeof(*kfds));/'
+
+	# select(2): the fd_set copy-in, twin of poll.  nd is symbolic across the
+	# stack/malloc threshold; native (64) and compat (32) ABI widths.
+	hsel="$here/poll/select.c"
+	proof select_copyin "$hsel" "$s" proof_select "-DMAXND=400" ""
+	proof select_copyin32 "$hsel" "$s" proof_select "-DMAXND=400 -DABI_NFDBITS=32" ""
+	# Force the stack buffer: large fd_sets overrun s_selbits.
+	mutant select_stackovf "$hsel" "$s" proof_select "-DMAXND=400" "" \
+	    's/if (nbufbytes <= sizeof s_selbits)/if (1)/'
+	# Copy the kernel width (plus slop) instead of the user ABI width: the
+	# per-set copy-in runs past its region.
+	mutant select_copylen "$hsel" "$s" proof_select "-DMAXND=400" "" \
+	    '/error = copyin(name, ibits\[x\], ncpubytes);/s/ncpubytes/ncpbytes + 8/'
 fi
 
 if want unp; then

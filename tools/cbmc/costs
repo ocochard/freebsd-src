@@ -537,9 +537,9 @@ pager_trim 46 1448
 pager_ufs_4096 43 1445
 pager_ufs_8192 44 1446
 pager_valid 37 1374
-poll_copyin 1 100
-poll_copylen 1 101
-poll_stackovf 1 101
+poll_copyin 1 101
+poll_copylen 1 100
+poll_stackovf 1 100
 reass_append 1 67
 reass_appendlen 1 67
 reass_bucketcount 10 424
@@ -598,6 +598,10 @@ sbctl_small 2 65
 sbctl_wrap 2 65
 sbreserve 1 66
 sbreserve_cap 0 65
+select_copyin 5 240
+select_copyin32 5 256
+select_copylen 5 255
+select_stackovf 4 211
 sendfile_busy_double 1458 40745
 sendfile_busy_iodone 1558 40671
 sendfile_busy_skip 1529 39806

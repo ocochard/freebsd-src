@@ -493,6 +493,18 @@ mutants are caught: `poll_stackovf` (always using the stack buffer, so an
 `nfds` past 32 overruns it) and `poll_copylen` (copying one pollfd too many).
 No bug found.
 
+Harness `poll/select.c`, for `kern_select()`, same file: the twin for the
+select(2) fd_set copy-in.  The in/out/except sets are copied into the
+256-byte stack buffer `s_selbits` or a `malloc()` buffer; each set's copy
+length (`ncpubytes`, the caller's ABI width) must stay within the `ncpbytes`
+the kernel laid out for it.  `nd` is symbolic across the threshold, and the
+jobs cover the native (64-bit) and compat (32-bit) ABI widths; the select
+work is stubbed and the buffer `malloc` goes through the harness hook.
+Proven: each copy-in and copy-out stays within the chosen buffer.  Mutants
+`select_stackovf` (forcing the stack buffer) and `select_copylen` (copying
+the kernel width instead of the user ABI width) are caught by an
+out-of-bounds access.  No bug found.
+
 ## Unix socket SCM_RIGHTS: what is proven
 
 Harness `unp/unp.c`, for `unp_internalize()` and `unp_externalize()`,
