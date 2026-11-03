@@ -537,6 +537,9 @@ pager_trim 46 1448
 pager_ufs_4096 43 1445
 pager_ufs_8192 44 1446
 pager_valid 37 1374
+poll_copyin 1 100
+poll_copylen 1 101
+poll_stackovf 1 101
 reass_append 1 67
 reass_appendlen 1 67
 reass_bucketcount 10 424

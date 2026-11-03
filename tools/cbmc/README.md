@@ -476,6 +476,23 @@ table shared by process leaders (`p_fdtol`), capabilities' seqc, AUDIT.
 goto-cc cannot evaluate the `_Static_assert()`s on constant arrays in
 the file: they are compiled out.
 
+## poll(2): what is proven
+
+Harness `poll/poll.c`, for `kern_poll()`, `sys/kern/sys_generic.c`: the
+poll(2) argument copy-in.  `nfds` pollfd structs are copied from userland
+into a 32-entry stack buffer (`stackfds[32]`), or a `mallocarray()` buffer
+when there are more; the buffer choice and the copy length must keep that
+copy in bounds.  `nfds` is symbolic, bounded to straddle the stack/heap
+threshold; `copyin`/`copyout` are modelled as bounds-checked endpoint writes
+(the first and last byte of the range, O(1)), so an over-long copy into the
+stack buffer is an out-of-bounds write CBMC catches without a per-byte loop.
+The poll work (`kern_poll_kfds`) and the write-back (`pollout`) are stubbed
+via `--replace-calls`; `mallocarray()` gives a buffer of the requested size.
+Proven: the copy-in of `nfds` structs stays within the chosen buffer.  Two
+mutants are caught: `poll_stackovf` (always using the stack buffer, so an
+`nfds` past 32 overruns it) and `poll_copylen` (copying one pollfd too many).
+No bug found.
+
 ## Unix socket SCM_RIGHTS: what is proven
 
 Harness `unp/unp.c`, for `unp_internalize()` and `unp_externalize()`,

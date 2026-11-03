@@ -162,6 +162,9 @@ replace_asconf_addip="sctp_add_remote_addr:cbmc_add_remote_addr
 	sctp_timer_start:cbmc_timer_start
 	sctp_send_hb:cbmc_send_hb"
 # delete-ip / set-primary: same parse core, different act-on-it tail.
+replace_poll="kern_poll_kfds:cbmc_poll_kfds
+	pollout:cbmc_pollout
+	mallocarray:cbmc_mallocarray"
 replace_asconf_delset="sctp_del_remote_addr:cbmc_del_remote_addr
 	sctp_set_primary_addr:cbmc_set_primary_addr
 	sctp_cmpaddr:cbmc_cmpaddr
@@ -1002,6 +1005,25 @@ if want close; then
 	    '/^close_range_flags(/,/^}/s/if (fde->fde_file != NULL)/if (1)/'
 	mutant close_setclamp "$h" "$s" proof_close_range "$dc" "$uc" \
 	    '/^close_range_flags(/,/^}/s/for (; fd <= highfd; fd++) {/for (; fd < highfd; fd++) {/'
+fi
+
+if want poll; then
+	# kern_poll(), sys/kern/sys_generic.c: the poll(2) argument copy-in.
+	# nfds pollfd structs are copied from userland into a 32-entry stack
+	# buffer, or a mallocarray() when there are more.  nfds is symbolic,
+	# bounded to straddle the threshold; copyin/copyout are modelled as
+	# bounds-checked endpoint writes (first and last byte, O(1)), so an
+	# over-long copy into the stack buffer is an out-of-bounds write.  The
+	# poll work and the write-back are stubbed.  No bug found.
+	h="$here/poll/poll.c"
+	s="$top/sys/kern/sys_generic.c"
+	proof poll_copyin "$h" "$s" proof_poll "-DMAXNFDS=40" ""
+	# Always use the stack buffer: an nfds past 32 overruns stackfds[32].
+	mutant poll_stackovf "$h" "$s" proof_poll "-DMAXNFDS=40" "" \
+	    '/kfds = mallocarray(nfds, sizeof(\*kfds), M_TEMP, M_WAITOK);/s/.*/\t\tkfds = stackfds;/'
+	# Copy one pollfd too many: the copy-in runs past the buffer.
+	mutant poll_copylen "$h" "$s" proof_poll "-DMAXNFDS=40" "" \
+	    's/error = copyin(ufds, kfds, nfds \* sizeof(\*kfds));/error = copyin(ufds, kfds, (nfds + 1) * sizeof(*kfds));/'
 fi
 
 if want unp; then
