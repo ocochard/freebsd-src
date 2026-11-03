@@ -2625,6 +2625,36 @@ if want sctp; then
 	mutant asconf_setp4_sz "$hd" "$s3" proof_asconf_setprim \
 	    "-DINET -DINET6 -DPTYPE=SCTP_IPV4_ADDRESS -DAPLEN=12" "$ad" \
 	    '/^sctp_process_asconf_set_primary(/,/^}/{ /case SCTP_IPV4_ADDRESS:/,/break;/s/if (param_length != sizeof(struct sctp_ipv4addr_param))/if (0)/; }'
+
+	# sctp_validate_init_auth_params(), sys/netinet/sctp_auth.c: walk the
+	# parameters of a peer's INIT/INIT-ACK, before any association, and check
+	# the AUTH-related ones.  One parameter of type PTYPE and length PLEN
+	# (constant per job) in a LEN-byte packet, content free; sctp_m_getptr and
+	# sctp_get_next_param are the proven byte-copy.  No access outside the
+	# packet or the stack buffers, the walk returns 0/-1/-2, and a RANDOM of
+	# the wrong length is rejected.  The over-long-parameter case of the
+	# `plen > sizeof(buffer)` guards is out of reach (a 260/512-byte copy; see
+	# the README); the mutant below bites the one explicit length check.
+	sa2="$top/sys/netinet/sctp_auth.c"
+	hia="$here/sctp/init_auth.c"
+	uia="proof_init_auth.0:37,sctp_m_getptr.0:37,sctp_validate_init_auth_params.0:37,sctp_validate_init_auth_params.1:37,sctp_validate_init_auth_params.2:37,sctp_verify_hmac_param.0:37"
+	for spec in "ce4 SCTP_SUPPORTED_CHUNK_EXT 4 4" "ce8 SCTP_SUPPORTED_CHUNK_EXT 8 8" \
+	    "rnd36 SCTP_RANDOM 36 36" "rnd8 SCTP_RANDOM 8 8" \
+	    "hm8 SCTP_HMAC_LIST 8 8" "cl8 SCTP_CHUNK_LIST 8 8"; do
+		set -- $spec
+		proof init_auth_$1 "$hia" "$sa2" proof_init_auth \
+		    "-DINET -DINET6 -DPTYPE=$2 -DPLEN=$3 -DLEN=$4" "$uia"
+	done
+	# A RANDOM parameter of the wrong length must be refused; inverting the
+	# check accepts it, caught by the wrong-length-rejected property.
+	mutant init_random_len "$hia" "$sa2" proof_init_auth \
+	    "-DINET -DINET6 -DPTYPE=SCTP_RANDOM -DPLEN=8 -DLEN=8" "$uia" \
+	    's/if (plen != (sizeof(struct sctp_auth_random) +/if (plen == (sizeof(struct sctp_auth_random) +/'
+	# The per-parameter advance is load-bearing: not advancing offset loops on
+	# the same parameter forever (caught by the unwinding assertion).
+	mutant init_advance "$hia" "$sa2" proof_init_auth \
+	    "-DINET -DINET6 -DPTYPE=SCTP_SUPPORTED_CHUNK_EXT -DPLEN=8 -DLEN=8" "$uia" \
+	    '/^sctp_validate_init_auth_params(/,/^}/{ s/offset += SCTP_SIZE32(plen);/offset += 0;/; }'
 fi
 
 if want bpf; then

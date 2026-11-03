@@ -1170,6 +1170,32 @@ The mutant `icmp6_notify_uaf` puts the read back after the pullup and is
 caught by the deallocated-object read at `icmp6.c` `nxt = rth->ip6r_nxt`.
 Report: [reports/ip6.md](reports/ip6.md).
 
+## sctp_validate_init_auth_params(): what is proven
+
+Harness `sctp/init_auth.c`, for `sctp_validate_init_auth_params()`,
+`sys/netinet/sctp_auth.c`: the walk of an INIT / INIT-ACK chunk's parameters
+that checks the AUTH-related ones (RANDOM, HMAC list, chunk list, supported
+extensions).  This runs before any association exists, so the parameters are
+an unauthenticated peer's.  One parameter of type `PTYPE` and length `PLEN`
+(both constant per job) sits in a `LEN`-byte packet, its content free;
+`sctp_m_getptr`/`sctp_get_next_param` are the proven byte-copy, modelled as
+the copy-into-the-caller-buffer case the length guards protect.  Proven: no
+access outside the packet or the fixed stack buffers, the walk returns 0, -1
+or -2, and a RANDOM parameter of the wrong length is rejected.  The jobs
+sweep the four parameter types with the empty, one-entry and correct lengths.
+Two mutants are caught: `init_random_len` (accepting a wrong-length RANDOM,
+caught by the wrong-length-rejected property) and `init_advance` (not
+advancing past a parameter, caught by the resulting infinite loop).  No bug
+found.
+
+Not covered: the over-long-parameter case of the `plen > sizeof(buffer)`
+guards.  Those guards keep `sctp_m_getptr` from copying a parameter past a
+260- or 512-byte stack buffer; a mutant removing one needs a parameter that
+long, and the resulting ~260-byte symbolic copy plus the per-byte walk is
+beyond CBMC here (no verdict in 28 minutes).  The proofs confirm the walk is
+memory-safe for the parameter lengths they cover; the large-copy overflow is
+left to review.
+
 ## ip6_nexthdr(): what is proven
 
 Harness `ip6/nexthdr.c`, for `ip6_nexthdr()`, `sys/netinet6/ip6_input.c`:

@@ -167,6 +167,14 @@ icmp_log 0 100
 icmp_mask_len 0 100
 icmp_minlen 0 100
 icmp_tstamp_len 0 100
+init_advance 75 1170
+init_auth_ce4 33 1307
+init_auth_ce8 52 1456
+init_auth_cl8 33 1493
+init_auth_hm8 50 1528
+init_auth_rnd36 36 2186
+init_auth_rnd8 34 1491
+init_random_len 53 1541
 ip6_fragment_exact 1 74
 ip6_fragment_last 2 82
 ip6_fragment_rem 1 80
