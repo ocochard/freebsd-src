@@ -88,6 +88,9 @@ replace_ip_fragment="m_copym:cbmc_m_copym
 replace_ip6_fragment="m_copym:cbmc_m_copym
 	m_dup_pkthdr:cbmc_m_dup_pkthdr
 	m_cat:cbmc_m_cat"
+cbmc_ah_massage="--object-bits 10"
+replace_ah_massage="malloc:ah_malloc
+	free:ah_free"
 replace_icmp_input="icmp_reflect:cbmc_icmp_reflect
 	icmp_verify_redirect_gateway:cbmc_icmp_verify_redirect_gateway
 	badport_bandlim:cbmc_badport_bandlim
@@ -251,7 +254,7 @@ for f in $(sed -n 's/^#include "\(opt_[a-z0-9_]*\.h\)"/\1/p' \
     "$top/sys/netinet6/ip6_output.c" "$top/sys/netinet6/icmp6.c" \
     "$top/sys/netinet6/frag6.c" "$top/sys/netinet/ip_reass.c" \
     "$top/sys/netinet6/ip6_input.c" "$top/sys/netinet6/dest6.c" \
-    "$top/sys/netinet/ip_icmp.c"); do
+    "$top/sys/netinet/ip_icmp.c" "$top/sys/netipsec/xform_ah.c"); do
 	: >"$work/inc/$f"
 done
 
@@ -2133,6 +2136,50 @@ if want ip6; then
 	# The first fragment's ip6asfrag leaked on reassembly.
 	mutant frag6_afleak "$hf6" "$sf6" proof_frag6 "$df6 -DGEO=1" "$uf6" \
 	    '/offset = ip6af->ip6af_offset - sizeof(struct ip6_frag);/,/if ((u_int)plen/s/free(ip6af, M_FRAG6);/;/'
+fi
+
+if want ipsec; then
+	# ah_massage_headers(), sys/netipsec/xform_ah.c: zero the mutable fields
+	# of a received packet's IPv4 header and options, or IPv6 header and
+	# extension headers, before AH computes the ICV (RFC 4302 3.3.3.1):
+	# before authentication, so on anyone's bytes.  The packet one mbuf of
+	# exactly skip + 24 bytes (the AH header and ICV); no IPv4 option
+	# validated before (net.inet.ip.process_options=0); IPv6 with the
+	# headers in the mbuf, or copied to a malloc()ed buffer (ALLOC).  No
+	# access outside the packet or the copy, the mbuf freed exactly on an
+	# error, and for IPv4 the mutable fields and options zeroed, the
+	# immutable options kept.  The IPv4 jobs take 2 to 5 minutes (a bcopy
+	# of up to 255 bytes at a free offset).
+	ha="$here/ipsec/ah_massage.c"
+	sa="$top/sys/netipsec/xform_ah.c"
+	da="-DINET -DINET6 -DIPSEC"
+	ua4() { echo "proof_ah4.0:$(($1 + 1)),proof_ah4.1:$(($1 + 1)),proof_ah4.2:$(($1 + 1)),ah_massage_headers.0:$(($1 + 1)),cbmc_memmove.0:256"; }
+	ua6() { echo "ah_massage_headers.1:$(($1 - 39)),ah_massage_headers.2:$(($1 - 39)),m_copydata.0:$(($1 + 1)),m_copyback.0:$(($1 + 1)),cbmc_memmove.0:256"; }
+	for l in 24 28; do
+		proof ah4_$l "$ha" "$sa" proof_ah4 "$da -DSKIP=$l" "$(ua4 $l)"
+	done
+	for l in 48 56; do
+		proof ah6_$l "$ha" "$sa" proof_ah6 "$da -DSKIP=$l" "$(ua6 $l)"
+		proof ah6_alloc_$l "$ha" "$sa" proof_ah6 "$da -DSKIP=$l -DALLOC" "$(ua6 $l)"
+	done
+	# The fix: an IPv4 option running past the header zeroed past it.
+	mutant ah4_overrun "$ha" "$sa" proof_ah4 "$da -DSKIP=24" "$(ua4 24)" \
+	    '/An option must not run past the header/,/m_freem/s/off + ptr\[off + 1\] > skip) {/0) {/'
+	# The fix: an IPv6 option's length byte read past the header.
+	mutant ah6_lenbyte "$ha" "$sa" proof_ah6 "$da -DSKIP=48 -DALLOC" "$(ua6 48)" \
+	    's/					if (count + 1 >= noff)/					if (0)/'
+	# An extension header longer than the headers walked.
+	mutant ah6_noff "$ha" "$sa" proof_ah6 "$da -DSKIP=48 -DALLOC" "$(ua6 48)" \
+	    's/if (noff > skip - sizeof(struct ip6_hdr))/if (0)/'
+	# The TTL left in the ICV.
+	mutant ah4_ttl "$ha" "$sa" proof_ah4 "$da -DSKIP=24" "$(ua4 24)" \
+	    's/		ip->ip_ttl = 0;/		;/'
+	# A mutable IPv4 option left in the ICV.
+	mutant ah4_zero "$ha" "$sa" proof_ah4 "$da -DSKIP=24" "$(ua4 24)" \
+	    's/				bcopy(ipseczeroes, ptr + off, count);/				;/'
+	# Router Alert, immutable, zeroed.
+	mutant ah4_immutable "$ha" "$sa" proof_ah4 "$da -DSKIP=24" "$(ua4 24)" \
+	    's/			case 0x94:	\/\* Router alert \*\//			case 0x194:/'
 fi
 
 if want reass; then

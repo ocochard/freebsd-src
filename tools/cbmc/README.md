@@ -11,6 +11,92 @@ them against the kernel's own source for every input within the bounds.
     ONLY=nocache tools/cbmc/run.sh   # the jobs whose name matches
     tools/cbmc/run.sh ktls           # one harness: sendfile, ktls, accept, kevent, close, unp, tcp
 
+## Why this, for a kernel developer
+
+CBMC compiles a C function to a logical formula and asks a solver whether,
+for *every* input within stated bounds, any assertion can fail or any
+memory-safety rule (out-of-bounds access, use-after-free, a failed
+`KASSERT`) can be broken.  On kernel code those inputs are what a syscall
+caller or a network peer controls, so "every input" means every argument
+or packet an attacker could send, up to the bound -- checked exhaustively,
+not sampled.  Where a fuzzer has to reach a path by luck and a review can
+miss one offset, a proof within its bounds cannot.
+
+That fits the parts of the kernel most worth worrying about: the
+peer- and caller-controlled parsers and copy routines -- option walks,
+reassembly queues, `copyin`/`copyout`, length arithmetic -- where the
+properties that matter ("no read past the buffer", "every object freed
+once", "the count is kept") are exactly what CBMC checks.  Error and
+resource-exhaustion paths that are painful to hit in a test (a `malloc`
+that fails, an `m_pullup` that relocates the chain) are just
+nondeterministic choices here, so they are all covered at once.
+
+What makes these proofs worth trusting, and not just another paper:
+
+- The harness `#include`s the real `.c`.  The code checked is the
+  kernel's own source, not a transcription of it.
+- The specification is the manual page, the RFC, or the callers'
+  contract, cited in each harness -- not invented to match the code.
+- Every property is guarded by a **mutant**: a copy of the source with one
+  line changed to put back exactly the mistake the property forbids (a
+  bounds check deleted, a `<=` made `<`, a free removed).  The suite
+  compiles each mutant and *requires* the proof to fail on it.  If a mutant
+  passes, the proof was not really constraining that line -- a vacuous or
+  mis-aimed proof -- and the suite reports it.  A proof is only as good as
+  the mutants that fail against it; this is the check most CBMC write-ups
+  skip.  (It is mutation testing, borrowed to keep the proofs honest rather
+  than to score a test suite.)
+
+The method has found, and this branch has fixed, real bugs in shipping
+syscalls and input paths -- so far 17 committed fixes across some 25
+syscalls and subsystems (73 harnesses, ~190 proofs, ~460 mutants).  A few:
+
+- a shared-memory object truncated during `sendfile(2)` was sent as zeros
+  ([20c3302e9d29](https://github.com/ocochard/freebsd-src/commit/20c3302e9d29));
+- `ktls_reset_receive_tag()` tested interface-capability bit numbers as
+  masks, so IPv6 RX TLS never re-got its tag (upstream 32a981471c01);
+- `icmp6_notify_error()` read a routing header through an mbuf a second
+  `m_pullup()` had already freed -- a remote use-after-free
+  ([a07f0cadcfc4](https://github.com/ocochard/freebsd-src/commit/a07f0cadcfc4));
+- with `log_redirect` set, `icmp_input()` read the quoted header past a
+  short ICMP redirect
+  ([2679c48d4cbd](https://github.com/ocochard/freebsd-src/commit/2679c48d4cbd));
+- AH header massaging zeroed an IPv4 option past the mbuf before checking
+  its length (this series; KASAN then panicked at the exact byte CBMC
+  flagged, `ah_massage_headers`).
+
+Each fix carries an ATF regression test where one is possible, or, when it
+needs hardware, its mutant is the regression check.  The open questions
+the proofs raised but did not settle are in `reports/`.
+
+What it does **not** do, stated plainly so the proofs are not read for more
+than they are:
+
+- It is **bounded**.  Loops are unwound to a stated count and input sizes
+  are fixed per job; a bug that needs a larger structure than the bound is
+  out of scope.  The bounds are chosen to cover the boundary cases (0, 1,
+  exact fit, one past, maximum) and are written next to each job.
+- A **model can be wrong**.  An external function modelled incorrectly can
+  hide a real bug or invent a false one.  The mutants and the manual page
+  guard against this but do not remove the risk; `model/kern.h` is as much
+  a part of the review as the harness.
+- It checks the **C semantics** of the source as `goto-cc` compiles it:
+  not the assembly, not concurrency (each harness is single-threaded, with
+  locks modelled as no-ops), not timing.
+- It **complements** review, tests and fuzzing; it does not replace them.
+
+Try it in ten minutes, on the AH bug above:
+
+    pkg install cbmc
+    cd tools/cbmc
+    ONLY='ah4_24|ah4_overrun' ./run.sh ipsec
+
+`proof ah4_24` verifies the fixed `ah_massage_headers()`; `mutant
+ah4_overrun` is that fix deleted, and CBMC rediscovers the out-of-bounds
+write on the real `sys/netipsec/xform_ah.c`.  Then read a harness and its
+header comment (`ipsec/ah_massage.c` is a short one), the matching section
+below, and its report in `reports/`.
+
 ## sendfile(2): fixes
 
 Each fix comes with a regression test in
@@ -1539,6 +1625,40 @@ so both branches are covered.  Proven: the copy-in fits whichever buffer the
 size branch chose.  The mutant `setgroups_small`, forcing the on-stack array
 for a set larger than `CRED_SMALLGROUPS_NB`, is caught by a write past it.
 No bug found.
+
+## AH header massaging: two fixes
+
+Harness `ipsec/ah_massage.c`, for `ah_massage_headers()`,
+`sys/netipsec/xform_ah.c`: on input, AH zeroes the IP header fields and the
+IPv4 options or IPv6 extension-header options that may change in transit
+before computing the ICV (RFC 4302 3.3.3.1).  It runs before the ICV is
+checked, on the bytes of anyone who sends to the SPI.  The packet is one
+mbuf whose bytes are an object of exactly skip + 24 bytes (the AH header
+and ICV `ah_input()` checked are there), every header byte free, none
+validated before (as with `net.inet.ip.process_options=0`); skip is 24 or
+28 for IPv4, 48 or 56 for IPv6, the IPv6 headers in the mbuf or, with
+`ALLOC`, copied to a `malloc()`ed buffer of their size.  Proven, on the
+fixed source:
+
+- no access outside the packet or the copy.
+- the mbuf freed exactly when an error is returned.
+- for IPv4, on success, TTL, checksum and fragment fields zero, every
+  option RFC 4302 A1 calls mutable zeroed, every immutable one (Security,
+  Extended and Commercial Security, Router Alert, SDP) kept.
+
+Six mutants (`ah4_*`, `ah6_*`) are caught.  The IPv4 jobs take 2 to 5
+minutes: a `bcopy()` of up to 255 zero bytes at a free offset.  IPv6
+option zeroing is not checked, only its bounds.
+
+| # | Bug | Fix | Status |
+|---|---|---|---|
+| 1 | an IPv4 option whose length runs past the header is zeroed past it before the length is checked | [fe43d6aeeaba](https://github.com/ocochard/freebsd-src/commit/fe43d6aeeaba) | ready |
+| 2 | an IPv6 option's length byte is read one past the `malloc()`ed header copy | [fc020a85fb63](https://github.com/ocochard/freebsd-src/commit/fc020a85fb63) | ready |
+
+The IPv4 walk takes the options to be validated by `ip_dooptions()`, which
+`process_options=0` turns off: then up to 255 bytes of zeros are written
+from within the IP header, past the mbuf's storage for a packet in a plain
+mbuf.  Report: [reports/ipsec.md](reports/ipsec.md).
 
 ## How it works
 
