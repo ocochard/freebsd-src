@@ -488,6 +488,15 @@ msplit_geo1 1 88
 msplit_geo2 1 89
 msplit_mlen 1 88
 msplit_remain 1 88
+nexthdr_advance 0 100
+nexthdr_ah 0 100
+nexthdr_fit 0 100
+nexthdr_frag 0 100
+nexthdr_frag_first 0 100
+nexthdr_hbh 0 100
+nexthdr_hbh_short 0 100
+nexthdr_ipv6 0 100
+nexthdr_none 0 100
 packauth_32 1 68
 packauth_bits 1 69
 packauth_few 1 68

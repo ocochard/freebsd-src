@@ -1170,6 +1170,25 @@ The mutant `icmp6_notify_uaf` puts the read back after the pullup and is
 caught by the deallocated-object read at `icmp6.c` `nxt = rth->ip6r_nxt`.
 Report: [reports/ip6.md](reports/ip6.md).
 
+## ip6_nexthdr(): what is proven
+
+Harness `ip6/nexthdr.c`, for `ip6_nexthdr()`, `sys/netinet6/ip6_input.c`:
+read the extension or upper-layer header at an offset, report its Next
+Header and return the offset just past it -- the skipper every IPv6
+header-chain walk relies on.  The packet is one mbuf of exactly `LEN`
+bytes, every byte free, so each `m_copydata` is bounds-checked; `PROTO`,
+`OFF` and `LEN` are constant per job (fragment, AH, Hop-by-Hop fitting and
+one byte short, encapsulated IPv6, and a terminal proto).  Proven: no read
+outside the packet; the function returns -1 exactly when the fixed header
+for the proto does not fit at the offset (or, for a fragment, it is not the
+first fragment); and on success the returned offset is the offset plus that
+header's size, the option/AH advance taken from the length byte as the code
+does.  Three mutants (`nexthdr_fit`, dropping the fit check, caught by an
+out-of-bounds read; `nexthdr_advance`, a wrong shift, caught by the wrong
+returned offset; `nexthdr_frag_first`, dropping the non-first-fragment
+check) are caught.  Hop-by-Hop stands for the Routing and Destination
+cases, one shared switch arm.  No bug found.
+
 ## IPv6 option headers: what is proven
 
 Harness `ip6/hopopts.c`, for `ip6_process_hopopts()` and

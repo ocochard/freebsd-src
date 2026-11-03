@@ -1981,6 +1981,36 @@ if want ip6; then
 	slow mutant icmp6_notify_uaf "$hn6" "$sn6" proof_notify_error "$dn6" "$un6" \
 	    '/^			eoff += rthlen;$/s/eoff += rthlen;/eoff += rthlen; nxt = rth->ip6r_nxt;/'
 
+	# ip6_nexthdr(), sys/netinet6/ip6_input.c: read the extension or
+	# upper-layer header at an offset and return the offset past it, the
+	# skipper every IPv6 header-chain walk relies on.  The packet is one mbuf
+	# of exactly LEN bytes, so each m_copydata is bounds-checked; PROTO, OFF
+	# and LEN are constant per job.  No read past the packet; -1 exactly when
+	# the fixed header does not fit (or a fragment is not the first); on
+	# success the returned offset is past the header.  HOPOPTS stands for the
+	# ROUTING and DSTOPTS cases too (one shared switch arm).  No bug found.
+	hx="$here/ip6/nexthdr.c"
+	sx="$top/sys/netinet6/ip6_input.c"
+	dx="-DINET -DINET6 -DIP6STAT_ADD(n,v)= -DIP6STAT_INC(n)="
+	ux="proof_nexthdr.0:61,m_copydata.0:41,cbmc_memmove.0:49"
+	proof nexthdr_hbh "$hx" "$sx" proof_nexthdr "$dx -DPROTO=IPPROTO_HOPOPTS -DLEN=48 -DOFF=40" "$ux"
+	proof nexthdr_hbh_short "$hx" "$sx" proof_nexthdr "$dx -DPROTO=IPPROTO_HOPOPTS -DLEN=41 -DOFF=40" "$ux"
+	proof nexthdr_frag "$hx" "$sx" proof_nexthdr "$dx -DPROTO=IPPROTO_FRAGMENT -DLEN=48 -DOFF=40" "$ux"
+	proof nexthdr_ah "$hx" "$sx" proof_nexthdr "$dx -DPROTO=IPPROTO_AH -DLEN=48 -DOFF=40" "$ux"
+	proof nexthdr_ipv6 "$hx" "$sx" proof_nexthdr "$dx -DPROTO=IPPROTO_IPV6 -DLEN=60 -DOFF=40" "$ux"
+	proof nexthdr_none "$hx" "$sx" proof_nexthdr "$dx -DPROTO=IPPROTO_NONE -DLEN=48 -DOFF=40" "$ux"
+	# Drop the option-header fit check: a header that does not fit is read
+	# past the packet (LEN 41 < OFF 40 + 2).
+	mutant nexthdr_fit "$hx" "$sx" proof_nexthdr "$dx -DPROTO=IPPROTO_HOPOPTS -DLEN=41 -DOFF=40" "$ux" \
+	    '/^ip6_nexthdr(/,/^}/{ /case IPPROTO_HOPOPTS:/,/off += (ip6e.ip6e_len + 1)/s/if (m->m_pkthdr.len < off + sizeof(ip6e))/if (0)/; }'
+	# Advance by the wrong shift: the returned offset no longer passes the
+	# header.
+	mutant nexthdr_advance "$hx" "$sx" proof_nexthdr "$dx -DPROTO=IPPROTO_HOPOPTS -DLEN=48 -DOFF=40" "$ux" \
+	    '/^ip6_nexthdr(/,/^}/{ /case IPPROTO_HOPOPTS:/,/off += (ip6e.ip6e_len + 1)/s/off += (ip6e.ip6e_len + 1) << 3;/off += (ip6e.ip6e_len + 1) << 2;/; }'
+	# Drop the non-first-fragment check: a non-first fragment is accepted.
+	mutant nexthdr_frag_first "$hx" "$sx" proof_nexthdr "$dx -DPROTO=IPPROTO_FRAGMENT -DLEN=48 -DOFF=40" "$ux" \
+	    '/^ip6_nexthdr(/,/^}/{ s/if (fh.ip6f_offlg & IP6F_OFF_MASK)/if (0)/; }'
+
 	# ip6_process_hopopts() and ip6_unknown_opt(), sys/netinet6/ip6_input.c,
 	# and dest6_input(), sys/netinet6/dest6.c: the option walks of the
 	# Hop-by-Hop and Destination Options headers a peer sends (RFC 8200
