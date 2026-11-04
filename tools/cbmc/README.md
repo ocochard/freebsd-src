@@ -49,7 +49,7 @@ What makes these proofs worth trusting, and not just another paper:
 
 The method has found, and this branch has fixed, real bugs in shipping
 syscalls and input paths -- so far 17 committed fixes across some 25
-syscalls and subsystems (73 harnesses, ~190 proofs, ~460 mutants).  A few:
+syscalls and subsystems (74 harnesses, ~190 proofs, ~470 mutants).  A few:
 
 - a shared-memory object truncated during `sendfile(2)` was sent as zeros
   ([20c3302e9d29](https://github.com/ocochard/freebsd-src/commit/20c3302e9d29));
@@ -585,6 +585,32 @@ Proven: each copy-in and copy-out stays within the chosen buffer.  Mutants
 `select_stackovf` (forcing the stack buffer) and `select_copylen` (copying
 the kernel width instead of the user ABI width) are caught by an
 out-of-bounds access.  No bug found.
+
+## ioctl(2): what is proven
+
+Harness `ioctl/ioctl.c`, for `sys_ioctl()`, `sys/kern/sys_generic.c`: the
+ioctl(2) argument copy-in every handler relies on.  The request encodes a
+direction (in, out, void) and an argument size (`<sys/ioccom.h>`);
+`sys_ioctl()` refuses an inconsistent encoding with `ENOTTY`, then gives the
+handler a 128-byte stack buffer or a `malloc()` buffer, copied in from the
+user or zeroed, and copies it out after a successful out request.  The
+request is symbolic over all 32 bits, so every size up to `IOCPARM_MASK`
+and every direction combination is covered.  `copyin`, `copyout` and
+`bzero` are endpoint models that record the range they were given (O(1) at
+any size); `kern_ioctl()` is replaced by a model of the handler that checks
+what it receives.  Proven, natively and with the COMPAT_43/4/5 rules
+GENERIC builds (`-DCOMPAT_FREEBSD5`): the handler is called only for a
+request with a direction, void requests of size 0 or `sizeof(int)`, in and
+out requests of size > 0 (but the compat size-0 in request, whose argument
+is then the user's pointer value); the buffer holds the request's size and
+is copied in whole (in) or zeroed whole (out only, so no stale kernel stack
+reaches the handler or the user); an int argument holds the user's value;
+a successful out argument is copied out whole from the handler's buffer;
+the `malloc()` buffer, and only it, is freed.  Eleven mutants, one per
+property, are caught (`run.sh ioctl`, 27 s).  The `size > IOCPARM_MAX` test
+is redundant (`IOCPARM_LEN()` is at most `IOCPARM_MASK`, one less), so it
+has no mutant.  Not covered: the handlers themselves (`fo_ioctl` and the
+`kern_ioctl()` FIO* cases).  No bug found.
 
 ## Unix socket SCM_RIGHTS: what is proven
 

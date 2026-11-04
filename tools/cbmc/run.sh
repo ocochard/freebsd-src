@@ -166,6 +166,9 @@ replace_poll="kern_poll_kfds:cbmc_poll_kfds
 	pollout:cbmc_pollout
 	mallocarray:cbmc_mallocarray"
 replace_extattr_get="kern_extattr_get_fd:cbmc_extattr_get_fd"
+# sys_ioctl(): the handler checks what it is given; bzero records its range.
+replace_ioctl="kern_ioctl:cbmc_kern_ioctl
+	cbmc_memset:cbmc_ioc_memset"
 replace_semop="sem_find_prison:cbmc_sem_find_prison"
 replace_copy_file_range="fget_read:cbmc_fget_read
 	fget_write:cbmc_fget_write
@@ -1055,6 +1058,53 @@ if want poll; then
 	# per-set copy-in runs past its region.
 	mutant select_copylen "$hsel" "$s" proof_select "-DMAXND=400" "" \
 	    '/error = copyin(name, ibits\[x\], ncpubytes);/s/ncpubytes/ncpbytes + 8/'
+fi
+
+if want ioctl; then
+	# sys_ioctl(), sys/kern/sys_generic.c: the ioctl(2) argument copy-in.
+	# The request (symbolic, all 32 bits) encodes a direction and a size;
+	# the handler, modelled, checks it gets a buffer of that size, copied in
+	# or zeroed whole, and the copy-out and free after it.  Native and
+	# COMPAT_43/4/5 (GENERIC) rules.  No bug found.  The size > IOCPARM_MAX
+	# test is redundant (IOCPARM_LEN() is at most IOCPARM_MASK): no mutant.
+	h="$here/ioctl/ioctl.c"
+	s="$top/sys/kern/sys_generic.c"
+	c="-DCOMPAT_FREEBSD5"
+	proof ioctl_copyin "$h" "$s" proof_ioctl "" ""
+	proof ioctl_copyin_compat "$h" "$s" proof_ioctl "$c" ""
+	# Raise the stack-buffer threshold: 129..136 bytes overrun smalldata.
+	mutant ioctl_small "$h" "$s" proof_ioctl "" "" \
+	    '/^sys_ioctl(/,/data = smalldata;/s/if (size > SYS_IOCTL_SMALL_SIZE)/if (size > SYS_IOCTL_SMALL_SIZE + 8)/'
+	# No bzero: an out-only argument carries stale kernel stack.
+	mutant ioctl_zero "$h" "$s" proof_ioctl "" "" \
+	    '/^sys_ioctl(/,/^}/s/bzero(data, size);/;/'
+	# Copy in one byte too many.
+	mutant ioctl_copylen "$h" "$s" proof_ioctl "" "" \
+	    '/^sys_ioctl(/,/^}/s/error = copyin(uap->data, data, (u_int)size);/error = copyin(uap->data, data, (u_int)size + 1);/'
+	# Keep the int's size: the int argument is overwritten by a copy-in.
+	mutant ioctl_voidsz "$h" "$s" proof_ioctl "" "" \
+	    '/^sys_ioctl(/,/^}/s/			size = 0;/			;/'
+	# Free whenever there is a size: the stack buffer is freed.
+	mutant ioctl_free "$h" "$s" proof_ioctl "" "" \
+	    '/^sys_ioctl(/,/^}/{/^out:/,/^}/s/if (size > SYS_IOCTL_SMALL_SIZE)/if (size > 0)/;}'
+	# No copy-out: the user never gets an out argument.
+	mutant ioctl_copyout "$h" "$s" proof_ioctl "" "" \
+	    '/^sys_ioctl(/,/^}/s/if (error == 0 \&\& (com \& IOC_OUT))/if (0)/'
+	# Accept a void request of any size.
+	mutant ioctl_voidlen "$h" "$s" proof_ioctl "" "" \
+	    '/^sys_ioctl(/,/^}/s/size > 0 \&\& size != sizeof(int))/0)/'
+	# Accept a request without a direction: an uninitialised buffer.
+	mutant ioctl_nodir "$h" "$s" proof_ioctl "" "" \
+	    '/^sys_ioctl(/,/^}/s/((com \& (IOC_VOID  | IOC_IN | IOC_OUT)) == 0) ||/0 ||/'
+	# Accept an in or out request of size 0.
+	mutant ioctl_inout0 "$h" "$s" proof_ioctl "" "" \
+	    '/^sys_ioctl(/,/^}/s/((com \& (IOC_IN | IOC_OUT)) \&\& size == 0) ||/0 ||/'
+	# COMPAT: accept an out request of size 0.
+	mutant ioctl_out0_compat "$h" "$s" proof_ioctl "$c" "" \
+	    '/^sys_ioctl(/,/^}/s/((com \& IOC_OUT) \&\& size == 0) ||/0 ||/'
+	# COMPAT: a size-0 in request no longer gets the pointer value.
+	mutant ioctl_in0_compat "$h" "$s" proof_ioctl "$c" "" \
+	    '/^sys_ioctl(/,/^}/s/data = (void \*)&uap->data;/data = smalldata;/'
 fi
 
 if want vfs; then
