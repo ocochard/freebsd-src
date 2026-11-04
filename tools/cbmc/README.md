@@ -2007,11 +2007,22 @@ property:
     }
 
 `a[1]`, a member at offset 0, and `s[i].node[0]` written directly are all
-handled correctly.  The likely cause is the dereference rewrite of
-diffblue/cbmc#8128 (`try_add_offset_to_indices()`).  Harnesses index
-(`s[i].node[k]`) and never pass such a pointer; the uuid harness met it.
-Mutants guard each property, but a lost write in kernel code that has no
-mutant would go unseen.
+handled correctly.  The cause is `get_subexpression_at_offset()`
+(`src/util/pointer_offset_size.cpp`, unchanged on develop; reported as
+[diffblue/cbmc#9391](https://github.com/diffblue/cbmc/issues/9391)): for an offset
+`C + x` it takes the subexpression at the constant `C` (`s[0].node[0]`)
+and, being an index 0, recurses into that inner array with `x`, assuming
+`x` stays inside it.  The array and struct branches both do so, and the
+`K * i + x` branch makes the same assumption one level down: a byte offset
+`i * 8 + j * 4` into `uint32_t a[2][2]` becomes `a[i][j]`, past the row
+for `j >= 2`.  The first is wrong even for a typed, in-bounds access; the
+second only for a byte offset (`char *` arithmetic) that crosses a row or
+member.  The patch proposed upstream fixes the first (try the outer element
+`K * i` before the member at `C`) and records the second as KNOWNBUG tests:
+fixing it costs the typed-index fast path that multi-dimensional code
+relies on.
+Harnesses index (`s[i].node[k]`) and never pass such a pointer; the uuid
+harness met it.
 
 ## How it works
 

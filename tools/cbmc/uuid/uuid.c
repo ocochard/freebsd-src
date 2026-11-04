@@ -172,7 +172,7 @@ state_setup(void)
  * The node of s[i], byte k, against uuid_ether[0].  Indexed, never through
  * a pointer to s[i].node: cbmc 6.11 resolves such a pointer, at offset 0
  * and a symbolic i, into s[0].node[i * sizeof(*s)], which reads an
- * unconstrained byte and loses a write (as in diffblue/cbmc#8128).
+ * unconstrained byte and loses a write (diffblue/cbmc#9391).
  */
 static int
 node_is_ether(const struct uuid *s, size_t i)
