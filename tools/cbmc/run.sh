@@ -167,6 +167,15 @@ replace_poll="kern_poll_kfds:cbmc_poll_kfds
 	mallocarray:cbmc_mallocarray"
 replace_extattr_get="kern_extattr_get_fd:cbmc_extattr_get_fd"
 replace_semop="sem_find_prison:cbmc_sem_find_prison"
+replace_copy_file_range="fget_read:cbmc_fget_read
+	fget_write:cbmc_fget_write
+	foffset_lock_pair:cbmc_foffset_lock_pair
+	rangelock_wlock:cbmc_rangelock_wlock
+	rangelock_tryrlock:cbmc_rangelock_tryrlock
+	rangelock_rlock:cbmc_rangelock_rlock
+	rangelock_unlock:cbmc_rangelock_unlock
+	rangelock_may_recurse:cbmc_rangelock_may_recurse
+	vn_copy_file_range:cbmc_vn_copy_file_range"
 replace_select="selscan:cbmc_selscan
 	seltdwait:cbmc_seltdwait
 	seltdinit:cbmc_seltdinit
@@ -176,6 +185,7 @@ replace_asconf_delset="sctp_del_remote_addr:cbmc_del_remote_addr
 	sctp_cmpaddr:cbmc_cmpaddr
 	sctp_asconf_error_response:cbmc_asconf_error_response
 	sctp_ulp_notify:cbmc_ulp_notify"
+cbmc_copy_file_range="--no-signed-overflow-check"
 cbmc_mmap_len="--no-signed-overflow-check"
 cbmc_mlock_len="--no-signed-overflow-check"
 replace_sack="tcp_record_dsack:cbmc_tcp_record_dsack"
@@ -271,7 +281,7 @@ for f in $(sed -n 's/^#include "\(opt_[a-z0-9_]*\.h\)"/\1/p' \
     "$top/sys/netinet6/ip6_input.c" "$top/sys/netinet6/dest6.c" \
     "$top/sys/netinet/ip_icmp.c" "$top/sys/netipsec/xform_ah.c" \
     "$top/sys/kern/vfs_subr.c" "$top/sys/kern/vfs_extattr.c" \
-    "$top/sys/kern/sysv_sem.c"); do
+    "$top/sys/kern/sysv_sem.c" "$top/sys/kern/vfs_syscalls.c"); do
 	: >"$work/inc/$f"
 done
 
@@ -1075,6 +1085,23 @@ if want vfs; then
 	# Pass a length past the buffer to copyinstr: the name copy-in overruns it.
 	mutant extattr_get_namelen "$he" "$se" proof_extattr_get "" "" \
 	    '/^sys_extattr_get_fd(/,/^}/s/copyinstr(uap->attrname, attrname, sizeof(attrname), NULL)/copyinstr(uap->attrname, attrname, sizeof(attrname) + 64, NULL)/'
+
+	# kern_copy_file_range(), sys/kern/vfs_syscalls.c: the offset/length
+	# validation of copy_file_range(2).  For the same-file case it range-locks
+	# [inoff, inoff + len) and [outoff, outoff + len); inoff/outoff/len are
+	# symbolic, the files share one vnode, the VFS tail is stubbed and the
+	# range-lock stub asserts its range is well formed.  Proven: the len <=
+	# SSIZE_MAX clamp and the non-negative offset checks keep inoff + len and
+	# outoff + len from overflowing the unsigned 64-bit lock range (OFF_MAX +
+	# SSIZE_MAX still fits).  Mutants dropping either check are caught by a
+	# wrapped (end < start) lock range.  No bug found.
+	hc="$here/vfs/copy_file_range.c"
+	sc="$top/sys/kern/vfs_syscalls.c"
+	proof copy_file_range "$hc" "$sc" proof_cfr "" ""
+	mutant cfr_ssize_clamp "$hc" "$sc" proof_cfr "" "" \
+	    's/if (len > SSIZE_MAX)/if (0)/'
+	mutant cfr_negoff "$hc" "$sc" proof_cfr "" "" \
+	    '/Make sure that the ranges we check and lock below are valid/,/rangelock_may_recurse/s/if (inoff < 0 || outoff < 0)/if (0)/'
 fi
 
 if want semop; then

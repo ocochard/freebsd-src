@@ -526,6 +526,25 @@ guard) is caught by an out-of-bounds write.  `vfs_subr.c` defines
 only.  No bug found.  (`kern_getdirentries()` itself is VFS dispatch, and
 the per-entry copy it relies on is `uiomove`, proven above.)
 
+## copy_file_range(2): what is proven
+
+Harness `vfs/copy_file_range.c`, for `kern_copy_file_range()`,
+`sys/kern/vfs_syscalls.c`: the offset/length validation.  When the source
+and destination are the same file it rejects overlapping ranges and
+range-locks `[inoff, inoff + len)` and `[outoff, outoff + len)`; `inoff` and
+`outoff` come from the caller (up to `OFF_MAX`) and `len` is clamped to
+`SSIZE_MAX`.  `inoff`/`outoff`/`len` are symbolic, the files resolve to one
+shared vnode (so the same-file path runs), the VFS tail (`fget`, the offset
+locking, the range lock, `vn_copy_file_range`) is stubbed, and the
+range-lock stub asserts its range is well formed.  Proven: the
+`len <= SSIZE_MAX` clamp together with the non-negative offset checks keep
+`inoff + len` and `outoff + len` from overflowing the unsigned 64-bit lock
+range -- `OFF_MAX + SSIZE_MAX` is `2^64 - 2`, which still fits.  The mutants
+`cfr_ssize_clamp` (dropping the clamp) and `cfr_negoff` (dropping the
+non-negative checks) are each caught by a wrapped (end < start) lock range.
+This is the same offset-overflow class as the sendfile `nbytes > OFF_MAX`
+fix (sendfile report #1); here the checks prevent it.  No bug found.
+
 Harness `vfs/extattr_get.c`, for `sys_extattr_get_fd()`, same file as the
 other extattr entries (`sys/kern/vfs_extattr.c`): the extattr_get_fd(2)
 attribute-name copy-in.  `copyinstr()` fills a fixed

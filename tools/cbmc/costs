@@ -58,6 +58,8 @@ bpfval_len3 0 64
 bpfval_len4 0 64
 bpfval_mem 0 64
 bpfval_ret 0 64
+cfr_negoff 1 103
+cfr_ssize_clamp 1 103
 close 15 559
 close_advlock 13 514
 close_caps 12 577
@@ -78,6 +80,7 @@ close_setopen 119 2359
 close_skip 109 2314
 close_slot 8 554
 close_unlock 12 560
+copy_file_range 1 102
 copyiniov_0 0 66
 copyiniov_1024 0 66
 copyiniov_1025 0 66
