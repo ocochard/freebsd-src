@@ -105,6 +105,8 @@ exec_args_3 1 69
 exec_args_charge 1 70
 exec_args_e2big 1 70
 exec_args_endp 1 70
+extattr_get_name 0 100
+extattr_get_namelen 0 100
 frag6_afleak 3 151
 frag6_atomic_len 3 111
 frag6_bucketcount 3 150

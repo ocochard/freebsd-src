@@ -495,6 +495,18 @@ guard) is caught by an out-of-bounds write.  `vfs_subr.c` defines
 only.  No bug found.  (`kern_getdirentries()` itself is VFS dispatch, and
 the per-entry copy it relies on is `uiomove`, proven above.)
 
+Harness `vfs/extattr_get.c`, for `sys_extattr_get_fd()`, same file as the
+other extattr entries (`sys/kern/vfs_extattr.c`): the extattr_get_fd(2)
+attribute-name copy-in.  `copyinstr()` fills a fixed
+`attrname[EXTATTR_MAXNAMELEN + 1]` stack buffer bounded by
+`sizeof(attrname)`; the harness proves the length passed matches the
+buffer, so the name copy-in cannot overrun it.  `copyinstr` is modelled as
+a bounds-checked endpoint write; the attribute fetch
+(`kern_extattr_get_fd`, the VFS/VOP tail) is stubbed, and the data copy-out
+is in `VOP_GETEXTATTR`, out of scope.  The mutant `extattr_get_namelen`
+(passing a length past the buffer) is caught by an out-of-bounds write.
+No bug found.
+
 ## poll(2): what is proven
 
 Harness `poll/poll.c`, for `kern_poll()`, `sys/kern/sys_generic.c`: the

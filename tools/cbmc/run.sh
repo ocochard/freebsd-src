@@ -165,6 +165,7 @@ replace_asconf_addip="sctp_add_remote_addr:cbmc_add_remote_addr
 replace_poll="kern_poll_kfds:cbmc_poll_kfds
 	pollout:cbmc_pollout
 	mallocarray:cbmc_mallocarray"
+replace_extattr_get="kern_extattr_get_fd:cbmc_extattr_get_fd"
 replace_select="selscan:cbmc_selscan
 	seltdwait:cbmc_seltdwait
 	seltdinit:cbmc_seltdinit
@@ -268,7 +269,7 @@ for f in $(sed -n 's/^#include "\(opt_[a-z0-9_]*\.h\)"/\1/p' \
     "$top/sys/netinet6/frag6.c" "$top/sys/netinet/ip_reass.c" \
     "$top/sys/netinet6/ip6_input.c" "$top/sys/netinet6/dest6.c" \
     "$top/sys/netinet/ip_icmp.c" "$top/sys/netipsec/xform_ah.c" \
-    "$top/sys/kern/vfs_subr.c"); do
+    "$top/sys/kern/vfs_subr.c" "$top/sys/kern/vfs_extattr.c"); do
 	: >"$work/inc/$f"
 done
 
@@ -1060,6 +1061,18 @@ if want vfs; then
 	# Drop the length guard: a dirent longer than resid overruns the buffer.
 	mutant read_dirent_reclen "$h" "$s" proof_read_dirent "$d" "" \
 	    '/^vfs_read_dirent(/,/^}/s/if (dp->d_reclen > ap->a_uio->uio_resid)/if (0)/'
+
+	# sys_extattr_get_fd(), sys/kern/vfs_extattr.c: the attribute-name copy-in.
+	# copyinstr() fills a fixed attrname[EXTATTR_MAXNAMELEN + 1] buffer bounded
+	# by sizeof(attrname); modelled as a bounds-checked endpoint write, so a
+	# length past the buffer is an out-of-bounds write.  The fetch tail is
+	# stubbed; the data copy-out is in VOP_GETEXTATTR, out of scope.  No bug.
+	he="$here/vfs/extattr_get.c"
+	se="$top/sys/kern/vfs_extattr.c"
+	proof extattr_get_name "$he" "$se" proof_extattr_get "" ""
+	# Pass a length past the buffer to copyinstr: the name copy-in overruns it.
+	mutant extattr_get_namelen "$he" "$se" proof_extattr_get "" "" \
+	    '/^sys_extattr_get_fd(/,/^}/s/copyinstr(uap->attrname, attrname, sizeof(attrname), NULL)/copyinstr(uap->attrname, attrname, sizeof(attrname) + 64, NULL)/'
 fi
 
 if want unp; then
