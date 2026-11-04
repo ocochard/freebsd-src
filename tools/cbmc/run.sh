@@ -267,7 +267,8 @@ for f in $(sed -n 's/^#include "\(opt_[a-z0-9_]*\.h\)"/\1/p' \
     "$top/sys/netinet6/ip6_output.c" "$top/sys/netinet6/icmp6.c" \
     "$top/sys/netinet6/frag6.c" "$top/sys/netinet/ip_reass.c" \
     "$top/sys/netinet6/ip6_input.c" "$top/sys/netinet6/dest6.c" \
-    "$top/sys/netinet/ip_icmp.c" "$top/sys/netipsec/xform_ah.c"); do
+    "$top/sys/netinet/ip_icmp.c" "$top/sys/netipsec/xform_ah.c" \
+    "$top/sys/kern/vfs_subr.c"); do
 	: >"$work/inc/$f"
 done
 
@@ -1041,6 +1042,24 @@ if want poll; then
 	# per-set copy-in runs past its region.
 	mutant select_copylen "$hsel" "$s" proof_select "-DMAXND=400" "" \
 	    '/error = copyin(name, ibits\[x\], ncpubytes);/s/ncpubytes/ncpbytes + 8/'
+fi
+
+if want vfs; then
+	# vfs_read_dirent(), sys/kern/vfs_subr.c: the generic dirent emitter
+	# every VOP_READDIR uses, behind getdirentries(2).  It copies a dirent of
+	# d_reclen bytes into the user uio only after d_reclen fits the remaining
+	# resid; d_reclen is on-disk data, so that guard keeps the read within the
+	# user buffer.  d_reclen is symbolic across resid; uiomove is modelled as
+	# a bounds-checked endpoint copy; the cookie path is not taken.  No bug.
+	# vfs_subr.c defines assert_vop_locked(), which kern.h also models: the
+	# -D below drops the kern.h one for this harness (other harnesses keep it).
+	h="$here/vfs/read_dirent.c"
+	s="$top/sys/kern/vfs_subr.c"
+	d="-DRESID=64 -DCBMC_SOURCE_DEFINES_VOP_ASSERTS"
+	proof read_dirent "$h" "$s" proof_read_dirent "$d" ""
+	# Drop the length guard: a dirent longer than resid overruns the buffer.
+	mutant read_dirent_reclen "$h" "$s" proof_read_dirent "$d" "" \
+	    '/^vfs_read_dirent(/,/^}/s/if (dp->d_reclen > ap->a_uio->uio_resid)/if (0)/'
 fi
 
 if want unp; then

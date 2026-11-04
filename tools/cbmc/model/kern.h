@@ -421,7 +421,9 @@ int VOP_INOTIFY_APV(const struct vop_vector *vop, struct vop_inotify_args *a)
 {
 	return (0);
 }
+#ifndef CBMC_SOURCE_DEFINES_VOP_ASSERTS
 void assert_vop_locked(struct vnode *vp, const char *str) { }
+#endif
 int pause_sbt(const char *wmesg, sbintime_t sbt, sbintime_t pr, int flags)
 {
 	return (0);

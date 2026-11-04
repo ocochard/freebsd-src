@@ -476,6 +476,25 @@ table shared by process leaders (`p_fdtol`), capabilities' seqc, AUDIT.
 goto-cc cannot evaluate the `_Static_assert()`s on constant arrays in
 the file: they are compiled out.
 
+## getdirentries(2): the dirent emit bound
+
+Harness `vfs/read_dirent.c`, for `vfs_read_dirent()`, `sys/kern/vfs_subr.c`:
+the generic dirent emitter that every filesystem's `VOP_READDIR` calls to
+copy one directory entry into the caller's `uio` -- the shared bound on the
+getdirentries(2) read path.  It `uiomove`s `d_reclen` bytes into the user
+buffer, but only after `d_reclen > uio_resid` is refused with
+`ENAMETOOLONG`; `d_reclen` comes from the on-disk directory, so that one
+guard is what keeps a readdir within the user buffer.  The uio is one user
+iovec of `RESID` bytes, `d_reclen` symbolic across it; `uiomove` is modelled
+as a bounds-checked endpoint copy (O(1)), the cookie path not taken.
+Proven: the emit copies into the user buffer only when the entry fits, so no
+write lands past it.  The mutant `read_dirent_reclen` (dropping the length
+guard) is caught by an out-of-bounds write.  `vfs_subr.c` defines
+`assert_vop_locked()`, which `kern.h` also models; the harness `-D`
+`CBMC_SOURCE_DEFINES_VOP_ASSERTS` drops the `kern.h` one for this harness
+only.  No bug found.  (`kern_getdirentries()` itself is VFS dispatch, and
+the per-entry copy it relies on is `uiomove`, proven above.)
+
 ## poll(2): what is proven
 
 Harness `poll/poll.c`, for `kern_poll()`, `sys/kern/sys_generic.c`: the
