@@ -606,6 +606,9 @@ select_copyin 5 240
 select_copyin32 5 256
 select_copylen 5 255
 select_stackovf 4 211
+semop_copyin 1 101
+semop_copylen 1 101
+semop_stackovf 1 101
 sendfile_busy_double 1458 40745
 sendfile_busy_iodone 1558 40671
 sendfile_busy_skip 1529 39806

@@ -166,6 +166,7 @@ replace_poll="kern_poll_kfds:cbmc_poll_kfds
 	pollout:cbmc_pollout
 	mallocarray:cbmc_mallocarray"
 replace_extattr_get="kern_extattr_get_fd:cbmc_extattr_get_fd"
+replace_semop="sem_find_prison:cbmc_sem_find_prison"
 replace_select="selscan:cbmc_selscan
 	seltdwait:cbmc_seltdwait
 	seltdinit:cbmc_seltdinit
@@ -269,7 +270,8 @@ for f in $(sed -n 's/^#include "\(opt_[a-z0-9_]*\.h\)"/\1/p' \
     "$top/sys/netinet6/frag6.c" "$top/sys/netinet/ip_reass.c" \
     "$top/sys/netinet6/ip6_input.c" "$top/sys/netinet6/dest6.c" \
     "$top/sys/netinet/ip_icmp.c" "$top/sys/netipsec/xform_ah.c" \
-    "$top/sys/kern/vfs_subr.c" "$top/sys/kern/vfs_extattr.c"); do
+    "$top/sys/kern/vfs_subr.c" "$top/sys/kern/vfs_extattr.c" \
+    "$top/sys/kern/sysv_sem.c"); do
 	: >"$work/inc/$f"
 done
 
@@ -1073,6 +1075,25 @@ if want vfs; then
 	# Pass a length past the buffer to copyinstr: the name copy-in overruns it.
 	mutant extattr_get_namelen "$he" "$se" proof_extattr_get "" "" \
 	    '/^sys_extattr_get_fd(/,/^}/s/copyinstr(uap->attrname, attrname, sizeof(attrname), NULL)/copyinstr(uap->attrname, attrname, sizeof(attrname) + 64, NULL)/'
+fi
+
+if want semop; then
+	# kern_semop(), sys/kern/sysv_sem.c: the semop(2) operation-vector
+	# copy-in.  nsops sembuf structs are copied into an 8-entry stack buffer
+	# (small_sops), or a malloc() when there are more (<= seminfo.semopm).
+	# nsops is symbolic across the threshold; copyin is modelled as a
+	# bounds-checked endpoint write; the semaphore work after the copy-in is
+	# reached only as far as the EINVAL return (the semid is left
+	# unallocated).  No bug found.
+	h="$here/ipc/semop.c"
+	s="$top/sys/kern/sysv_sem.c"
+	proof semop_copyin "$h" "$s" proof_semop "-DMAXNSOPS=12" ""
+	# Always use the stack buffer: an nsops past 8 overruns small_sops.
+	mutant semop_stackovf "$h" "$s" proof_semop "-DMAXNSOPS=12" "" \
+	    's/if (nsops <= SMALL_SOPS)/if (1)/'
+	# Copy one sembuf too many: the copy-in runs past the buffer.
+	mutant semop_copylen "$h" "$s" proof_semop "-DMAXNSOPS=12" "" \
+	    's/copyin(usops, sops, nsops \* sizeof(sops\[0\]))/copyin(usops, sops, (nsops + 1) * sizeof(sops[0]))/'
 fi
 
 if want unp; then

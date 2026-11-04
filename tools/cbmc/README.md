@@ -83,6 +83,21 @@ than they are:
 - It checks the **C semantics** of the source as `goto-cc` compiles it:
   not the assembly, not concurrency (each harness is single-threaded, with
   locks modelled as no-ops), not timing.
+- It proves a property of **one function over its inputs**, not a
+  **protocol state machine** across packets and connections.  It answers
+  "is this function memory-safe for all inputs in bounds?", not "can this
+  connection ever reach a bad state?".  A bug that needs a particular
+  *sequence* -- several packets, a cached handshake, a state transition the
+  code did not expect -- is out of reach: to even set it up you would have
+  to model the whole connection state and drive it, which is both the wrong
+  shape (the defect is a wrong transition, not a read past a buffer) and far
+  too large.  For example, a known crash in the RACK TCP stack is triggered
+  by a TCP Fast Open client that, holding a cached cookie, receives a
+  pure-SYN (no ACK) segment in SYN_SENT: a two-connection, stateful
+  sequence through a 25,000-line stack.  CBMC cannot find or prove the
+  absence of that class.  That is the domain of a stateful kernel fuzzer
+  (syzkaller) with the sanitizers (KASAN/KMSAN) catching the violation; CBMC
+  and the fuzzer are complementary, not substitutes.
 - It **complements** review, tests and fuzzing; it does not replace them.
 
 Try it in ten minutes, on the AH bug above:
@@ -475,6 +490,22 @@ returned whatever the closes return.  No bug found.  Not covered: a
 table shared by process leaders (`p_fdtol`), capabilities' seqc, AUDIT.
 goto-cc cannot evaluate the `_Static_assert()`s on constant arrays in
 the file: they are compiled out.
+
+## semop(2): what is proven
+
+Harness `ipc/semop.c`, for `kern_semop()`, `sys/kern/sysv_sem.c`: the
+semop(2) operation-vector copy-in, in the shape of poll(2).  `nsops` sembuf
+structs are copied from userland into an 8-entry stack buffer (`small_sops`)
+or a `malloc()` buffer when there are more (up to `seminfo.semopm`); the
+buffer choice and the count must keep the copy in bounds.  `nsops` is
+symbolic, straddling the threshold; `copyin` is modelled as a bounds-checked
+endpoint write.  The semaphore work after the copy-in is reached only far
+enough to return `EINVAL` (the semid is left unallocated), so the proof is
+the copy-in bound; `sem_find_prison` is stubbed and the (symbolic-size)
+`malloc` goes through the harness hook.  Proven: the copy-in stays within
+the chosen buffer.  Mutants `semop_stackovf` (always using the stack buffer)
+and `semop_copylen` (copying one sembuf too many) are caught by an
+out-of-bounds write.  No bug found.
 
 ## getdirentries(2): the dirent emit bound
 
