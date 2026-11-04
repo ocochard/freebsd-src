@@ -177,6 +177,10 @@ replace_affinity="cpuset_which:cbmc_cpuset_which
 	kern_cpuset_setaffinity:cbmc_kern_cpuset_setaffinity"
 restrict_affinity="user_cpuset_getaffinity.function_pointer_call.1/ucopyout
 	user_cpuset_setaffinity.function_pointer_call.1/ucopyin"
+# uuidgen(2): the clock, any 60-bit time.
+replace_uuid="uuid_time:cbmc_uuid_time"
+replace_uuid_sys="$replace_uuid
+	kern_uuidgen:cbmc_kern_uuidgen"
 # kenv(2): the read permission, the variable lookup and its release.
 replace_kenv="kenv_read_allowed:cbmc_kenv_read_allowed
 	kern_getenv:cbmc_kern_getenv
@@ -308,7 +312,8 @@ for f in $(sed -n 's/^#include "\(opt_[a-z0-9_]*\.h\)"/\1/p' \
     "$top/sys/netinet/ip_icmp.c" "$top/sys/netipsec/xform_ah.c" \
     "$top/sys/kern/vfs_subr.c" "$top/sys/kern/vfs_extattr.c" \
     "$top/sys/kern/sysv_sem.c" "$top/sys/kern/vfs_syscalls.c" \
-    "$top/sys/kern/kern_cpuset.c" "$top/sys/kern/kern_environment.c"); do
+    "$top/sys/kern/kern_cpuset.c" "$top/sys/kern/kern_environment.c" \
+    "$top/sys/kern/kern_uuid.c"); do
 	: >"$work/inc/$f"
 done
 
@@ -1296,6 +1301,59 @@ if want kenv; then
 	# The name copy-in one byte past name[].
 	mutant kenv_get_name "$h" "$s" proof_kenv_get "" "$u" \
 	    "${kg}s/error = copyinstr(uap->name, name, KENV_MNAMELEN + 1, NULL);/error = copyinstr(uap->name, name, KENV_MNAMELEN + 2, NULL);/"
+fi
+
+if want uuid; then
+	# sys_uuidgen() and kern_uuidgen(), sys/kern/kern_uuid.c: uuidgen(2).
+	# Two calls of up to 3 UUIDs each from any generator state, the clock
+	# any 60-bit time (backwards included) but 0, the "none yet" sentinel;
+	# the syscall over any count, with the generator modelled.  No bug.
+	h="$here/uuid/uuid.c"
+	hs="$here/uuid/uuid_sys.c"
+	s="$top/sys/kern/kern_uuid.c"
+	u="kern_uuidgen.0:4,state_setup.0:4,node_is_ether.0:7,uuid_eq.0:7"
+	u="$u,uuid_node.0:4,uuid_node.1:4"
+	g='/^kern_uuidgen(/,/^}/'
+	n='/^uuid_node(/,/^}/'
+	y='/^sys_uuidgen(/,/^}/'
+	proof uuidgen_two "$h" "$s" proof_uuidgen_two "" "$u"
+	proof uuidgen_sys "$hs" "$s" proof_uuidgen_sys "" "$u"
+	# uuidgen(2): without a MAC address "a random multicast address is
+	# generated for each invocation", forcing "a new random clock
+	# sequence"; since ef1f916971dc the random node is made once.  Asked.
+	question uuidgen_node "$h" "$s" proof_uuidgen_two "-DNODE_QUESTION" "$u"
+	# A clock that did not advance keeps the sequence: a repeat.
+	mutant uuid_seqbump "$h" "$s" proof_uuidgen_two "" "$u" \
+	    "${g}s/uuid.seq = (uuid_last.seq + 1) \& 0x3fff;/uuid.seq = uuid_last.seq;/"
+	# A clock equal to the last timestamp is taken as advanced.
+	mutant uuid_ge "$h" "$s" proof_uuidgen_two "" "$u" \
+	    "${g}s/else if (uuid_last.time.ll >= time)/else if (uuid_last.time.ll > time)/"
+	# Remember the first timestamp of the set, not the last.
+	mutant uuid_last "$h" "$s" proof_uuidgen_two "" "$u" \
+	    "${g}s/uuid_last.time.ll = (time + count - 1)/uuid_last.time.ll = (time)/"
+	mutant uuid_version "$h" "$s" proof_uuidgen_two "" "$u" \
+	    "${g}s/| (1 << 12);/| (2 << 12);/"
+	mutant uuid_variant "$h" "$s" proof_uuidgen_two "" "$u" \
+	    "${g}s/htobe16(uuid.seq | 0x8000)/htobe16(uuid.seq | 0xc000)/"
+	# Skip a timestamp between UUIDs: the set is not dense.
+	mutant uuid_dense "$h" "$s" proof_uuidgen_two "" "$u" \
+	    "${g}s/		time++;/		time += 2;/"
+	# A random node without the multicast bit (RFC 4122 4.5).
+	mutant uuid_mcast "$h" "$s" proof_uuidgen_two "" "$u" \
+	    "${n}s/\*((uint8_t\*)uuid_ether\[0\].node) |= 0x01;/;/"
+	mutant uuid_node "$h" "$s" proof_uuidgen_two "" "$u" \
+	    "${n}s/		node\[i\] = uuid_ether\[0\].node\[i\];/		node[i] = 0;/"
+	# Accept a count of 0 or less, or past the limit.
+	mutant uuid_count_lo "$hs" "$s" proof_uuidgen_sys "" "$u" \
+	    "${y}s/if (uap->count < 1 ||/if (0 ||/"
+	mutant uuid_count_hi "$hs" "$s" proof_uuidgen_sys "" "$u" \
+	    "${y}s/|| uap->count > UUIDGEN_BATCH_MAX)/|| 0)/"
+	# Copy out one UUID short.
+	mutant uuid_copylen "$hs" "$s" proof_uuidgen_sys "" "$u" \
+	    "${y}s/error = copyout(store, uap->store, count \* sizeof(struct uuid));/error = copyout(store, uap->store, (count - 1) * sizeof(struct uuid));/"
+	# A buffer one UUID short.
+	mutant uuid_malloc "$hs" "$s" proof_uuidgen_sys "" "$u" \
+	    "${y}s/store = malloc(count \* sizeof(struct uuid)/store = malloc((count - 1) * sizeof(struct uuid)/"
 fi
 
 if want vfs; then

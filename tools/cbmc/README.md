@@ -49,7 +49,7 @@ What makes these proofs worth trusting, and not just another paper:
 
 The method has found, and this branch has fixed, real bugs in shipping
 syscalls and input paths -- so far 17 committed fixes across some 25
-syscalls and subsystems (77 harnesses, ~200 proofs, ~500 mutants).  A few:
+syscalls and subsystems (79 harnesses, ~200 proofs, ~510 mutants).  A few:
 
 - a shared-memory object truncated during `sendfile(2)` was sent as zeros
   ([20c3302e9d29](https://github.com/ocochard/freebsd-src/commit/20c3302e9d29));
@@ -711,6 +711,37 @@ compares a `size_t` with an `int`, so a negative `len` becomes huge, and the
 whole value (`strlen + 1` bytes) is copied out.  That is the user's own
 memory, checked by `copyout()`, so it is no kernel bug, but such a `len` is
 not refused.
+
+## uuidgen(2): what is proven
+
+Harnesses `uuid/uuid.c` and `uuid/uuid_sys.c`, for `kern_uuidgen()` and
+`sys_uuidgen()`, `sys/kern/kern_uuid.c`.  Two `kern_uuidgen()` calls of up
+to 3 UUIDs each run from any generator state (`uuid_last`, and
+`uuid_ether[0]` empty, random or a MAC address), with the clock
+(`uuid_time()`, modelled) any 60-bit time that does not wrap within a call,
+going backwards included, but 0.  Proven, against uuidgen(2) and RFC 4122
+4.1-4.2 and 4.5: each UUID is version 1, variant 10b, with the node of
+`uuid_ether[0]`, a multicast one when it is random; the UUIDs of one call
+have consecutive timestamps (the man page's "dense" set); no UUID of the
+second call equals one of the first, whatever the clock did between them.
+`sys_uuidgen()`, with `kern_uuidgen()` modelled (its 2048-iteration loop ran
+out of memory at 45 GB): a count below 1 or above 2048 is `EINVAL`;
+otherwise a buffer of exactly `count` UUIDs is filled, all copied out, and
+freed.  Twelve mutants are caught (`run.sh uuid`, seconds).  No bug.
+
+The clock is never 0: `uuid_last.time.ll == 0` doubles as "nothing
+generated yet", so a call at time 0 for one UUID leaves it 0, and the next
+call draws a new random clock sequence, which may repeat the first UUID.
+CBMC found that trace.  Time 0 is 1582-10-15 00:00:00 exactly (or the
+60-bit wrap, in the year 5236), so it is an assumption, not a bug.  Not
+covered: more than two calls; with a clock that keeps going back, the
+14-bit sequence wraps after 16384 calls.
+
+Open question (`run.sh` question `uuidgen_node`): uuidgen(2) says that
+without a MAC address "a random multicast address is generated for each
+invocation of the system call", which "will also force a new random clock
+sequence".  Since ef1f916971dc (2013) `uuid_node()` makes the random node
+once and keeps it, so later calls take the time-based sequence.
 
 ## Unix socket SCM_RIGHTS: what is proven
 
@@ -1953,6 +1984,34 @@ The IPv4 walk takes the options to be validated by `ip_dooptions()`, which
 `process_options=0` turns off: then up to 255 bytes of zeros are written
 from within the IP header, past the mbuf's storage for a packet in a plain
 mbuf.  Report: [reports/ipsec.md](reports/ipsec.md).
+
+## A CBMC soundness bug to work around
+
+CBMC 6.11.0 resolves a pointer to an array member of an array element at a
+symbolic index wrongly, when the member is not at offset 0 of its struct.
+`p = s[i].node; p[0]` is read and written as `s[0].node[i * sizeof(*s)]`,
+an index past that member.  The read gives an unconstrained value, which
+causes only spurious failures.  The write is lost, which can prove a false
+property:
+
+    struct u { uint64_t t; uint8_t node[8]; };
+    unsigned long nondet_ulong(void);
+    int main(void) {
+    	struct u s[2]; unsigned long i = nondet_ulong();
+    	__CPROVER_assume(i < 2);
+    	s[0].node[0] = 0; s[1].node[0] = 0;
+    	uint8_t *a = s[i].node;
+    	a[0] = 5;
+    	__CPROVER_assert(s[1].node[0] != 5, "write_lost");  /* SUCCESS */
+    	return 0;
+    }
+
+`a[1]`, a member at offset 0, and `s[i].node[0]` written directly are all
+handled correctly.  The likely cause is the dereference rewrite of
+diffblue/cbmc#8128 (`try_add_offset_to_indices()`).  Harnesses index
+(`s[i].node[k]`) and never pass such a pointer; the uuid harness met it.
+Mutants guard each property, but a lost write in kernel code that has no
+mutant would go unseen.
 
 ## How it works
 
