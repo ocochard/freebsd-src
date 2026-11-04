@@ -49,7 +49,7 @@ What makes these proofs worth trusting, and not just another paper:
 
 The method has found, and this branch has fixed, real bugs in shipping
 syscalls and input paths -- so far 17 committed fixes across some 25
-syscalls and subsystems (74 harnesses, ~190 proofs, ~470 mutants).  A few:
+syscalls and subsystems (75 harnesses, ~190 proofs, ~480 mutants).  A few:
 
 - a shared-memory object truncated during `sendfile(2)` was sent as zeros
   ([20c3302e9d29](https://github.com/ocochard/freebsd-src/commit/20c3302e9d29));
@@ -611,6 +611,33 @@ property, are caught (`run.sh ioctl`, 27 s).  The `size > IOCPARM_MAX` test
 is redundant (`IOCPARM_LEN()` is at most `IOCPARM_MASK`, one less), so it
 has no mutant.  Not covered: the handlers themselves (`fo_ioctl` and the
 `kern_ioctl()` FIO* cases).  No bug found.
+
+## cpuset_getaffinity(2) and cpuset_setaffinity(2): what is proven
+
+Harness `cpuset/affinity.c`, for `user_cpuset_getaffinity()` and
+`user_cpuset_setaffinity()`, `sys/kern/kern_cpuset.c`: how a user mask of
+any size (`cpusetsize`) meets the kernel's `cpuset_t` (128 bytes on amd64).
+`cpusetsize` is symbolic from 0 to 9 bytes past `sizeof(cpuset_t)`, and the
+user buffer is an object of exactly that size with symbolic contents, so a
+user access past it is a fault (`subyte`/`fubyte` return -1 there).  The
+copy callbacks are the harness's, byte by byte.  getaffinity runs the real
+`kern_cpuset_getaffinity()` at `CPU_LEVEL_WHICH` (or an invalid level) on a
+`CPU_WHICH_CPUSET` set of symbolic mask and a `CPU_WHICH_DOMAIN` of symbolic
+id, with `cpuset_which()`, `cpuset_rel()` and the capability check
+modelled; the ROOT and CPUSET levels walk the set tree and are not run.
+setaffinity's `kern_cpuset_setaffinity()` is replaced by a model checking
+the mask it gets.  Proven, against cpuset_getaffinity(2): getaffinity fails
+with `ERANGE` exactly when a CPU of the mask lies past the user's buffer;
+on success the user's `cpusetsize` bytes are the mask, then zeros;
+setaffinity "tolerates masks of any size", refuses a set byte past the
+kernel's mask with `EINVAL` before any work, and otherwise hands the kernel
+the user's bytes, then zeros; neither faults on a valid buffer, writes or
+reads past it, and the kernel mask buffer is freed.  Ten mutants are caught
+(`run.sh cpuset`, 5.5 min; getaffinity takes 95 s and 9 GB, the symbolic
+1024-bit mask through `CPU_FLS()`).  Not covered: the man page's `EINVAL`
+for a set bit of a CPU that does not exist inside `cpuset_t`; that check
+is `CPU_SUBSET()` against the root set in `cpuset_modify()`, past the
+model.  No bug found.
 
 ## Unix socket SCM_RIGHTS: what is proven
 

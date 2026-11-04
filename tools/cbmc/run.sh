@@ -169,6 +169,14 @@ replace_extattr_get="kern_extattr_get_fd:cbmc_extattr_get_fd"
 # sys_ioctl(): the handler checks what it is given; bzero records its range.
 replace_ioctl="kern_ioctl:cbmc_kern_ioctl
 	cbmc_memset:cbmc_ioc_memset"
+# cpuset_getaffinity/setaffinity: the set lookup and the set work stubbed;
+# the copy callbacks are the harness's.
+replace_affinity="cpuset_which:cbmc_cpuset_which
+	cpuset_rel:cbmc_cpuset_rel
+	cpuset_check_capabilities:cbmc_cpuset_check_capabilities
+	kern_cpuset_setaffinity:cbmc_kern_cpuset_setaffinity"
+restrict_affinity="user_cpuset_getaffinity.function_pointer_call.1/ucopyout
+	user_cpuset_setaffinity.function_pointer_call.1/ucopyin"
 replace_semop="sem_find_prison:cbmc_sem_find_prison"
 replace_copy_file_range="fget_read:cbmc_fget_read
 	fget_write:cbmc_fget_write
@@ -256,15 +264,19 @@ fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/kern-cbmc.XXXXXX")
 trap 'rm -rf "$work"' EXIT INT TERM
 
-# The generated headers a kernel build has: vnode_if*.h, and an empty
-# opt_*.h for each option header the sources include, so every option is
-# off.  The machine/ and x86/ links are what the kernel build makes.
+# The generated headers a kernel build has: vnode_if*.h, device_if.h and
+# bus_if.h, and an empty opt_*.h for each option header the sources
+# include, so every option is off.  The machine/ and x86/ links are what the kernel build makes.
 mkdir -p "$work/inc"
 (
 	cd "$work/inc"
 	for f in -h -p -q; do
 		awk -f "$top/sys/tools/vnode_if.awk" \
 		    "$top/sys/kern/vnode_if.src" $f
+	done
+	for f in device_if bus_if; do
+		awk -f "$top/sys/tools/makeobjops.awk" \
+		    "$top/sys/kern/$f.m" -h
 	done
 	ln -s "$top/sys/amd64/include" machine
 	ln -s "$top/sys/x86/include" x86
@@ -284,7 +296,8 @@ for f in $(sed -n 's/^#include "\(opt_[a-z0-9_]*\.h\)"/\1/p' \
     "$top/sys/netinet6/ip6_input.c" "$top/sys/netinet6/dest6.c" \
     "$top/sys/netinet/ip_icmp.c" "$top/sys/netipsec/xform_ah.c" \
     "$top/sys/kern/vfs_subr.c" "$top/sys/kern/vfs_extattr.c" \
-    "$top/sys/kern/sysv_sem.c" "$top/sys/kern/vfs_syscalls.c"); do
+    "$top/sys/kern/sysv_sem.c" "$top/sys/kern/vfs_syscalls.c" \
+    "$top/sys/kern/kern_cpuset.c"); do
 	: >"$work/inc/$f"
 done
 
@@ -1105,6 +1118,54 @@ if want ioctl; then
 	# COMPAT: a size-0 in request no longer gets the pointer value.
 	mutant ioctl_in0_compat "$h" "$s" proof_ioctl "$c" "" \
 	    '/^sys_ioctl(/,/^}/s/data = (void \*)&uap->data;/data = smalldata;/'
+fi
+
+if want cpuset; then
+	# user_cpuset_getaffinity() and user_cpuset_setaffinity(),
+	# sys/kern/kern_cpuset.c: the size handling of cpuset_getaffinity(2) and
+	# cpuset_setaffinity(2).  cpusetsize is symbolic from 0 to 9 bytes past
+	# sizeof(cpuset_t), the user buffer exactly that size.  getaffinity runs
+	# the real kern_cpuset_getaffinity() (CPU_WHICH_CPUSET and _DOMAIN, set
+	# lookup modelled); setaffinity's set work is a model checking the mask
+	# it gets.  No bug found.
+	h="$here/cpuset/affinity.c"
+	s="$top/sys/kern/kern_cpuset.c"
+	u="ucopyout.0:129,ucopyin.0:129,user_cpuset_getaffinity.0:10"
+	u="$u,user_cpuset_setaffinity.0:10,kern_cpuset_getaffinity.3:17"
+	u="$u,proof_getaffinity.0:9,proof_getaffinity.1:129"
+	u="$u,proof_setaffinity.0:10,ubuf_setup.0:138"
+	proof getaffinity "$h" "$s" proof_getaffinity "" "$u"
+	proof setaffinity "$h" "$s" proof_setaffinity "" "$u"
+	# No ERANGE: CPUs past a short buffer are silently dropped.
+	mutant getaff_range "$h" "$s" proof_getaffinity "" "$u" \
+	    '/^kern_cpuset_getaffinity(/,/^}/s/if (cpusetsize < howmany(CPU_FLS(mask), NBBY))/if (0)/'
+	# Round the bytes needed down: the top CPU's byte is dropped.
+	mutant getaff_floor "$h" "$s" proof_getaffinity "" "$u" \
+	    '/^kern_cpuset_getaffinity(/,/^}/s/howmany(CPU_FLS(mask), NBBY)/(CPU_FLS(mask) \/ NBBY)/'
+	# ERANGE for a buffer that is just large enough.
+	mutant getaff_erange "$h" "$s" proof_getaffinity "" "$u" \
+	    '/^kern_cpuset_getaffinity(/,/^}/s/if (cpusetsize < howmany(CPU_FLS(mask), NBBY))/if (cpusetsize <= howmany(CPU_FLS(mask), NBBY))/'
+	# Copy out the whole kernel mask: past a short user buffer.
+	mutant getaff_size "$h" "$s" proof_getaffinity "" "$u" \
+	    '/^user_cpuset_getaffinity(/,/^}/s/size = min(cpusetsize, sizeof(cpuset_t));/size = sizeof(cpuset_t);/'
+	# No zero fill: the tail of a large buffer keeps the user's bytes.
+	mutant getaff_zero "$h" "$s" proof_getaffinity "" "$u" \
+	    '/^user_cpuset_getaffinity(/,/^}/s/if (cpusetsize > size) {/if (0) {/'
+	# Zero one byte past the buffer: a valid buffer faults.
+	mutant getaff_end "$h" "$s" proof_getaffinity "" "$u" \
+	    '/^user_cpuset_getaffinity(/,/^}/s/end += cpusetsize;/end += cpusetsize + 1;/'
+	# Accept set bytes past the kernel's mask.
+	mutant setaff_high "$h" "$s" proof_setaffinity "" "$u" \
+	    '/^user_cpuset_setaffinity(/,/^}/s/if (val != 0) {/if (0) {/'
+	# Copy in the user's whole size: past the kernel mask.
+	mutant setaff_size "$h" "$s" proof_setaffinity "" "$u" \
+	    '/^user_cpuset_setaffinity(/,/^}/s/size = min(cpusetsize, sizeof(cpuset_t));/size = cpusetsize;/'
+	# Skip the first byte past the kernel's mask in the check.
+	mutant setaff_start "$h" "$s" proof_setaffinity "" "$u" \
+	    '/^user_cpuset_setaffinity(/,/^}/s/cp += sizeof(cpuset_t);/cp += sizeof(cpuset_t) + 1;/'
+	# No M_ZERO: a short user mask leaves kernel junk past it.
+	mutant setaff_zero "$h" "$s" proof_setaffinity "" "$u" \
+	    '/^user_cpuset_setaffinity(/,/^}/s/M_WAITOK | M_ZERO/M_WAITOK/'
 fi
 
 if want vfs; then
