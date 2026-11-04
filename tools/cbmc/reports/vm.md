@@ -40,6 +40,17 @@ equivalent `round_page` wrap with an explicit `if (len > size) return
 **Reachable:** `sys_mlock()` passes `uap->addr` and `uap->len` straight to
 `kern_mlock()` unclamped.
 
+**Sibling syscalls, checked by inspection -- `kern_mlock()` is the outlier:**
+the other address-range syscalls in `vm_mmap.c` reject the `addr + len` wrap
+correctly.  `kern_munmap()` and `kern_madvise()` validate with the shared
+`vm_map_range_valid(map, start, end)`, which guards `if (end < start) return
+(false)` and the map bounds.  `kern_mprotect()`, `kern_minherit()` and
+`kern_msync()` round the *size* and then guard `if (addr + size < addr)
+return (EINVAL)`.  Only `kern_mlock()` hand-rolls the check against the
+rounded `end` and so misses the `addr == 0` case.  The fix is to use the
+same pattern as the siblings (the `vm_map_range_valid` guard, or the
+`kern_mmap` rounded-length check).
+
 **Found by:** the property "the range reaching `vm_map_wire()` covers the
 request", which fails for this input while the memory-safety property
 (ordered, page-aligned range) holds (`tools/cbmc/mmap/mlock_len.c`).

@@ -22,8 +22,11 @@ Branch `cbmc` (re-check the latest hash before filing; it moves on rebase).
    `kern_mmap()` catches the equivalent wrap with `if (len > size) return
    (ENOMEM)`; `kern_mlock()` has no such check.  Reachable: `sys_mlock()`
    passes `uap->addr`/`uap->len` unclamped.
-   **Question:** add the `kern_mmap`-style rounded-length check to
-   `kern_mlock()`?
+   The sibling range syscalls handle the wrap correctly: munmap/madvise use
+   `vm_map_range_valid()` (`end < start` guard), mprotect/minherit/msync
+   guard `addr + size < addr`.  `kern_mlock()` is the lone outlier.
+   **Question:** add the `kern_mmap`-style rounded-length check (or the
+   `vm_map_range_valid` guard the siblings use) to `kern_mlock()`?
    Report: `reports/vm.md` #2.  Harness: `tools/cbmc/mmap/mlock_len.c`
    (`mlock_len`, mutant `mlock_wrap`).  To: markj@ / kib@.
 
