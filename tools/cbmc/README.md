@@ -49,7 +49,7 @@ What makes these proofs worth trusting, and not just another paper:
 
 The method has found, and this branch has fixed, real bugs in shipping
 syscalls and input paths -- so far 17 committed fixes across some 25
-syscalls and subsystems (76 harnesses, ~200 proofs, ~490 mutants).  A few:
+syscalls and subsystems (77 harnesses, ~200 proofs, ~500 mutants).  A few:
 
 - a shared-memory object truncated during `sendfile(2)` was sent as zeros
   ([20c3302e9d29](https://github.com/ocochard/freebsd-src/commit/20c3302e9d29));
@@ -681,6 +681,36 @@ says.  The sentence was copied in 2018 from cpuset_getaffinity(2), where it
 was already wrong (`kern_cpuset_setaffinity()` returned `ERANGE` for a short
 set until f35093f8d6d8 made it tolerant).  Also undocumented there:
 `DOMAINSET_POLICY_INTERLEAVE`, which setdomain accepts (domainset(9) has it).
+
+## kenv(2): what is proven
+
+Harness `kenv/kenv.c`, for `sys_kenv()` and `kenv_dump()`,
+`sys/kern/kern_environment.c`: the `KENV_DUMP` and `KENV_GET` copy-out to a
+user buffer of `len` bytes.  The dynamic environment is 3 strings of up to 3
+symbolic characters; `len` is any `int`, the user buffer `len` bytes (or a
+real buffer for a `len <= 0`, which nothing may be written to).  `copyout`
+copies byte by byte and records its arguments; `kenv_read_allowed()` may
+refuse; `kern_getenv()` returns a symbolic value or NULL.  Proven:
+`KENV_DUMP` gives the user the first `min(len, needed)` bytes of the
+NUL-separated environment, never more than `len`, nothing for a NULL value
+or a `len <= 0`; the kernel buffer stays within it and within the clamp;
+the call returns the size needed when the environment does not all fit, 0
+when it does; `KENV_GET` copies and returns `min(strlen(value) + 1, len)`
+bytes for a `len >= 0`, and releases the value; the name copy-in stays in
+its buffer; every buffer is freed.  Ten mutants are caught (`run.sh kenv`,
+under a minute).  No bug.
+
+Open question (`run.sh` question `kenv_dump_return`): RETURN VALUES says
+`KENV_DUMP` returns "the number of bytes copied into value", but
+`kenv_dump()` returns 0 when everything fits and the size needed when it
+does not (`td->td_retval[0] = ((done == needed) ? 0 : needed)`).
+kenv(1)'s `kdumpenv()` relies on that (it retries while the return exceeds
+its buffer), and 06afcd9d10d8 (2004) chose it, so the page is the likely
+side to fix.  Not covered: a negative `len` for `KENV_GET`.  `len > uap->len`
+compares a `size_t` with an `int`, so a negative `len` becomes huge, and the
+whole value (`strlen + 1` bytes) is copied out.  That is the user's own
+memory, checked by `copyout()`, so it is no kernel bug, but such a `len` is
+not refused.
 
 ## Unix socket SCM_RIGHTS: what is proven
 

@@ -177,6 +177,10 @@ replace_affinity="cpuset_which:cbmc_cpuset_which
 	kern_cpuset_setaffinity:cbmc_kern_cpuset_setaffinity"
 restrict_affinity="user_cpuset_getaffinity.function_pointer_call.1/ucopyout
 	user_cpuset_setaffinity.function_pointer_call.1/ucopyin"
+# kenv(2): the read permission, the variable lookup and its release.
+replace_kenv="kenv_read_allowed:cbmc_kenv_read_allowed
+	kern_getenv:cbmc_kern_getenv
+	freeenv:cbmc_freeenv"
 # cpuset_getdomain/setdomain, on affinity.c's models: the set update and
 # the VM domain scan stubbed too.
 replace_domain="$replace_affinity
@@ -304,7 +308,7 @@ for f in $(sed -n 's/^#include "\(opt_[a-z0-9_]*\.h\)"/\1/p' \
     "$top/sys/netinet/ip_icmp.c" "$top/sys/netipsec/xform_ah.c" \
     "$top/sys/kern/vfs_subr.c" "$top/sys/kern/vfs_extattr.c" \
     "$top/sys/kern/sysv_sem.c" "$top/sys/kern/vfs_syscalls.c" \
-    "$top/sys/kern/kern_cpuset.c"); do
+    "$top/sys/kern/kern_cpuset.c" "$top/sys/kern/kern_environment.c"); do
 	: >"$work/inc/$f"
 done
 
@@ -1243,6 +1247,55 @@ if want cpuset; then
 	# PREFER without the all-domains fallback.
 	mutant setdom_fallback "$hd" "$s" proof_setdomain "$d" "$ud" \
 	    "${p}s/DOMAINSET_COPY(\&all_domains, \&domain->ds_mask);/;/"
+fi
+
+if want kenv; then
+	# sys_kenv(), sys/kern/kern_environment.c: the KENV_DUMP and KENV_GET
+	# copy-out to a user buffer of len bytes.  The dynamic environment is 3
+	# strings of up to 3 symbolic characters; len is any int.  No bug.
+	h="$here/kenv/kenv.c"
+	s="$top/sys/kern/kern_environment.c"
+	u="kenv_dump.1:4,env_setup.0:5,env_setup.1:5,env_setup.2:4"
+	u="$u,cbmc_kern_getenv.0:5,cbmc_copyout.0:13,cbmc_memmove.0:5"
+	u="$u,cbmc_strlen.0:5"
+	kd='/^kenv_dump(/,/^}/'
+	kg='/^sys_kenv(/,/^}/'
+	proof kenv_dump "$h" "$s" proof_kenv_dump "" "$u"
+	proof kenv_get "$h" "$s" proof_kenv_get "" "$u"
+	# kenv(2) RETURN VALUES: KENV_DUMP returns "the number of bytes copied";
+	# the code returns 0 when all fit and the size needed when not, which
+	# kenv(1) relies on (06afcd9d10d8).  Asked; fails until settled.
+	question kenv_dump_return "$h" "$s" proof_kenv_dump \
+	    "-DDUMP_RETURN_QUESTION" "$u"
+	# No clamp: a large len sizes the kernel buffer.
+	mutant kenv_dump_clamp "$h" "$s" proof_kenv_dump "" "$u" \
+	    "${kd}s/if (buflen > KENV_SIZE \* (KENV_MNAMELEN + kenv_mvallen + 2))/if (0)/"
+	# Copy whole strings: past the buffer.
+	mutant kenv_dump_min "$h" "$s" proof_kenv_dump "" "$u" \
+	    "${kd}s/len = min(len, buflen - done);/;/"
+	# The size needed is not counted.
+	mutant kenv_dump_needed "$h" "$s" proof_kenv_dump "" "$u" \
+	    "${kd}s/needed += len;/;/"
+	# Return the bytes copied (what RETURN VALUES says).
+	mutant kenv_dump_ret "$h" "$s" proof_kenv_dump "" "$u" \
+	    "${kd}s/td->td_retval\[0\] = ((done == needed) ? 0 : needed);/td->td_retval[0] = done;/"
+	# A len <= 0 becomes the clamp: written past the user's len.
+	mutant kenv_dump_lenpos "$h" "$s" proof_kenv_dump "" "$u" \
+	    "${kd}s/if (len > 0 \&\& value != NULL)/if (value != NULL)/"
+	# Each string overwrites the last byte of the one before.
+	mutant kenv_dump_done "$h" "$s" proof_kenv_dump "" "$u" \
+	    "${kd}s/done += len;/done += len - 1;/"
+	# No clamp to len: past the user's buffer.
+	mutant kenv_get_clamp "$h" "$s" proof_kenv_get "" "$u" \
+	    "${kg}s/if (len > uap->len)/if (0)/"
+	mutant kenv_get_ret "$h" "$s" proof_kenv_get "" "$u" \
+	    "${kg}s/td->td_retval\[0\] = len;/td->td_retval[0] = 0;/"
+	# The value is never released.
+	mutant kenv_get_free "$h" "$s" proof_kenv_get "" "$u" \
+	    "${kg}s/freeenv(value);/;/"
+	# The name copy-in one byte past name[].
+	mutant kenv_get_name "$h" "$s" proof_kenv_get "" "$u" \
+	    "${kg}s/error = copyinstr(uap->name, name, KENV_MNAMELEN + 1, NULL);/error = copyinstr(uap->name, name, KENV_MNAMELEN + 2, NULL);/"
 fi
 
 if want vfs; then
