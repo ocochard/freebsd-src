@@ -80,6 +80,13 @@ than they are:
   hide a real bug or invent a false one.  The mutants and the manual page
   guard against this but do not remove the risk; `model/kern.h` is as much
   a part of the review as the harness.
+- It builds **with every kernel option off** (empty `opt_*.h`, no
+  `opt_global.h`) but those a job defines: no `SMP`, so `MAXCPU` is 1 and
+  `cpuset_t` one word, no `NUMA`, no `VIMAGE`.  Of the code proven, only
+  the cpuset harnesses depend on it, and their jobs define `SMP`; KTLS keeps
+  one worker thread on purpose (so its NUMA queue choice in
+  `ktls_get_cpu()` is not run), and the other `NUMA` blocks only store a
+  domain id.
 - It checks the **C semantics** of the source as `goto-cc` compiles it:
   not the assembly, not concurrency (each harness is single-threaded, with
   locks modelled as no-ops), not timing.
