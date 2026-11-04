@@ -177,6 +177,13 @@ replace_affinity="cpuset_which:cbmc_cpuset_which
 	kern_cpuset_setaffinity:cbmc_kern_cpuset_setaffinity"
 restrict_affinity="user_cpuset_getaffinity.function_pointer_call.1/ucopyout
 	user_cpuset_setaffinity.function_pointer_call.1/ucopyin"
+# cpuset_getdomain/setdomain, on affinity.c's models: the set update and
+# the VM domain scan stubbed too.
+replace_domain="$replace_affinity
+	domainset_empty_vm:cbmc_domainset_empty_vm
+	cpuset_modify_domain:cbmc_cpuset_modify_domain"
+restrict_domain="kern_cpuset_getdomain.function_pointer_call.1/ucopyout
+	kern_cpuset_setdomain.function_pointer_call.1/ucopyin"
 replace_semop="sem_find_prison:cbmc_sem_find_prison"
 replace_copy_file_range="fget_read:cbmc_fget_read
 	fget_write:cbmc_fget_write
@@ -1127,45 +1134,115 @@ if want cpuset; then
 	# sizeof(cpuset_t), the user buffer exactly that size.  getaffinity runs
 	# the real kern_cpuset_getaffinity() (CPU_WHICH_CPUSET and _DOMAIN, set
 	# lookup modelled); setaffinity's set work is a model checking the mask
-	# it gets.  No bug found.
+	# it gets.  SMP, else MAXCPU is 1 and cpuset_t one word; MAXCPU=128
+	# (two words) where GENERIC has 1024 (16 words): the same code, 12 s
+	# instead of the 1024-bit mask's minutes.  No bug found.
 	h="$here/cpuset/affinity.c"
 	s="$top/sys/kern/kern_cpuset.c"
-	u="ucopyout.0:129,ucopyin.0:129,user_cpuset_getaffinity.0:10"
-	u="$u,user_cpuset_setaffinity.0:10,kern_cpuset_getaffinity.3:17"
-	u="$u,proof_getaffinity.0:9,proof_getaffinity.1:129"
-	u="$u,proof_setaffinity.0:10,ubuf_setup.0:138"
-	proof getaffinity "$h" "$s" proof_getaffinity "" "$u"
-	proof setaffinity "$h" "$s" proof_setaffinity "" "$u"
+	d="-DSMP -DMAXCPU=128"
+	u="ucopyout.0:17,ucopyin.0:17,user_cpuset_getaffinity.0:10"
+	u="$u,user_cpuset_setaffinity.0:10,kern_cpuset_getaffinity.3:3"
+	u="$u,proof_getaffinity.0:9,proof_getaffinity.1:17"
+	u="$u,proof_setaffinity.0:10,ubuf_setup.0:26"
+	proof getaffinity "$h" "$s" proof_getaffinity "$d" "$u"
+	proof setaffinity "$h" "$s" proof_setaffinity "$d" "$u"
+	# GENERIC's MAXCPU (1024, a 128-byte cpuset_t): 15 min, 10G for get.
+	ug="ucopyout.0:129,ucopyin.0:129,user_cpuset_getaffinity.0:10"
+	ug="$ug,user_cpuset_setaffinity.0:10,kern_cpuset_getaffinity.3:17"
+	ug="$ug,proof_getaffinity.0:9,proof_getaffinity.1:129"
+	ug="$ug,proof_setaffinity.0:10,ubuf_setup.0:138"
+	slow proof getaffinity_generic "$h" "$s" proof_getaffinity "-DSMP" "$ug"
+	proof setaffinity_generic "$h" "$s" proof_setaffinity "-DSMP" "$ug"
 	# No ERANGE: CPUs past a short buffer are silently dropped.
-	mutant getaff_range "$h" "$s" proof_getaffinity "" "$u" \
+	mutant getaff_range "$h" "$s" proof_getaffinity "$d" "$u" \
 	    '/^kern_cpuset_getaffinity(/,/^}/s/if (cpusetsize < howmany(CPU_FLS(mask), NBBY))/if (0)/'
 	# Round the bytes needed down: the top CPU's byte is dropped.
-	mutant getaff_floor "$h" "$s" proof_getaffinity "" "$u" \
+	mutant getaff_floor "$h" "$s" proof_getaffinity "$d" "$u" \
 	    '/^kern_cpuset_getaffinity(/,/^}/s/howmany(CPU_FLS(mask), NBBY)/(CPU_FLS(mask) \/ NBBY)/'
 	# ERANGE for a buffer that is just large enough.
-	mutant getaff_erange "$h" "$s" proof_getaffinity "" "$u" \
+	mutant getaff_erange "$h" "$s" proof_getaffinity "$d" "$u" \
 	    '/^kern_cpuset_getaffinity(/,/^}/s/if (cpusetsize < howmany(CPU_FLS(mask), NBBY))/if (cpusetsize <= howmany(CPU_FLS(mask), NBBY))/'
 	# Copy out the whole kernel mask: past a short user buffer.
-	mutant getaff_size "$h" "$s" proof_getaffinity "" "$u" \
+	mutant getaff_size "$h" "$s" proof_getaffinity "$d" "$u" \
 	    '/^user_cpuset_getaffinity(/,/^}/s/size = min(cpusetsize, sizeof(cpuset_t));/size = sizeof(cpuset_t);/'
 	# No zero fill: the tail of a large buffer keeps the user's bytes.
-	mutant getaff_zero "$h" "$s" proof_getaffinity "" "$u" \
+	mutant getaff_zero "$h" "$s" proof_getaffinity "$d" "$u" \
 	    '/^user_cpuset_getaffinity(/,/^}/s/if (cpusetsize > size) {/if (0) {/'
 	# Zero one byte past the buffer: a valid buffer faults.
-	mutant getaff_end "$h" "$s" proof_getaffinity "" "$u" \
+	mutant getaff_end "$h" "$s" proof_getaffinity "$d" "$u" \
 	    '/^user_cpuset_getaffinity(/,/^}/s/end += cpusetsize;/end += cpusetsize + 1;/'
 	# Accept set bytes past the kernel's mask.
-	mutant setaff_high "$h" "$s" proof_setaffinity "" "$u" \
+	mutant setaff_high "$h" "$s" proof_setaffinity "$d" "$u" \
 	    '/^user_cpuset_setaffinity(/,/^}/s/if (val != 0) {/if (0) {/'
 	# Copy in the user's whole size: past the kernel mask.
-	mutant setaff_size "$h" "$s" proof_setaffinity "" "$u" \
+	mutant setaff_size "$h" "$s" proof_setaffinity "$d" "$u" \
 	    '/^user_cpuset_setaffinity(/,/^}/s/size = min(cpusetsize, sizeof(cpuset_t));/size = cpusetsize;/'
 	# Skip the first byte past the kernel's mask in the check.
-	mutant setaff_start "$h" "$s" proof_setaffinity "" "$u" \
+	mutant setaff_start "$h" "$s" proof_setaffinity "$d" "$u" \
 	    '/^user_cpuset_setaffinity(/,/^}/s/cp += sizeof(cpuset_t);/cp += sizeof(cpuset_t) + 1;/'
 	# No M_ZERO: a short user mask leaves kernel junk past it.
-	mutant setaff_zero "$h" "$s" proof_setaffinity "" "$u" \
+	mutant setaff_zero "$h" "$s" proof_setaffinity "$d" "$u" \
 	    '/^user_cpuset_setaffinity(/,/^}/s/M_WAITOK | M_ZERO/M_WAITOK/'
+
+	# kern_cpuset_getdomain() and kern_cpuset_setdomain(), same file, on
+	# affinity.c's models: the domainsetsize range (ERANGE), the mask and
+	# policy copy-out, and domainset_populate()'s checks of the user's mask
+	# and policy.  domainsetsize is symbolic to 8 bytes past the largest
+	# accepted (32).  No bug found; one question.
+	hd="$here/cpuset/domain.c"
+	ud="ucopyout.0:33,ucopyin.0:33,ubuf_setup.0:41,dsize_setup.0:9"
+	ud="$ud,domainset_populate.0:26,proof_setdomain.0:33"
+	ud="$ud,proof_setdomain.1:33,proof_setdomain.2:33,proof_setdomain.3:33"
+	g='/^kern_cpuset_getdomain(/,/^}/'
+	t='/^kern_cpuset_setdomain(/,/^}/'
+	p='/^domainset_populate(/,/^}/'
+	proof getdomain "$hd" "$s" proof_getdomain "$d" "$ud"
+	proof setdomain "$hd" "$s" proof_setdomain "$d" "$ud"
+	# cpuset_getdomain(2): setdomain "tolerate[s] small sets with no
+	# restrictions" (DESCRIPTION), yet a size below sizeof(domainset_t) is
+	# ERANGE, as ERRORS says.  The sentence came from the old
+	# cpuset_getaffinity(2), already wrong there.  Asked; fails until settled.
+	question setdomain_small "$hd" "$s" proof_setdomain \
+	    "$d -DSMALL_SET_QUESTION" "$ud"
+	# Accept a size below the kernel mask, or above the maximum.
+	mutant getdom_range_lo "$hd" "$s" proof_getdomain "$d" "$ud" \
+	    "${g}s/if (domainsetsize < sizeof(domainset_t) ||/if (0 ||/"
+	mutant getdom_range_hi "$hd" "$s" proof_getdomain "$d" "$ud" \
+	    "${g}s/    domainsetsize > DOMAINSET_MAXSIZE \/ NBBY)/    0)/"
+	# Report a PREFER set as its whole fallback mask.
+	mutant getdom_prefer "$hd" "$s" proof_getdomain "$d" "$ud" \
+	    "${g}s/if (outset.ds_policy == DOMAINSET_POLICY_PREFER) {/if (0) {/"
+	# No M_ZERO: the tail past the mask is kernel junk.
+	mutant getdom_zero "$hd" "$s" proof_getdomain "$d" "$ud" \
+	    "${g}s/M_WAITOK | M_ZERO/M_WAITOK/"
+	# The policy is not copied out.
+	mutant getdom_policy "$hd" "$s" proof_getdomain "$d" "$ud" \
+	    "${g}s/if (suword32(policyp, outset.ds_policy) != 0)/if (0)/"
+	# Copy out only the kernel mask: the tail keeps the user's bytes.
+	mutant getdom_copylen "$hd" "$s" proof_getdomain "$d" "$ud" \
+	    "${g}s/error = cb->cpuset_copyout(mask, maskp, domainsetsize);/error = cb->cpuset_copyout(mask, maskp, sizeof(domainset_t));/"
+	mutant setdom_range_lo "$hd" "$s" proof_setdomain "$d" "$ud" \
+	    "${t}s/if (domainsetsize < sizeof(domainset_t) ||/if (0 ||/"
+	mutant setdom_range_hi "$hd" "$s" proof_setdomain "$d" "$ud" \
+	    "${t}s/    domainsetsize > DOMAINSET_MAXSIZE \/ NBBY)/    0)/"
+	# Accept the policy one past the last.
+	mutant setdom_policy "$hd" "$s" proof_setdomain "$d" "$ud" \
+	    "${p}s/policy > DOMAINSET_POLICY_MAX) {/policy > DOMAINSET_POLICY_MAX + 1) {/"
+	# Accept set bytes past the kernel's mask.
+	mutant setdom_high "$hd" "$s" proof_setdomain "$d" "$ud" \
+	    "${p}s/if (\*cp++ != 0) {/if (*cp++ != 0 \&\& 0) {/"
+	# Accept an empty mask.
+	mutant setdom_empty "$hd" "$s" proof_setdomain "$d" "$ud" \
+	    "${p}s/if (DOMAINSET_EMPTY(mask)) {/if (0) {/"
+	# Accept a domain that does not exist.
+	mutant setdom_subset "$hd" "$s" proof_setdomain "$d" "$ud" \
+	    "${p}s/if (!DOMAINSET_SUBSET(\&all_domains, \&domain->ds_mask)) {/if (0) {/"
+	# PREFER with several domains.
+	mutant setdom_prefer1 "$hd" "$s" proof_setdomain "$d" "$ud" \
+	    "${p}s/if (DOMAINSET_COUNT(\&domain->ds_mask) != 1) {/if (0) {/"
+	# PREFER without the all-domains fallback.
+	mutant setdom_fallback "$hd" "$s" proof_setdomain "$d" "$ud" \
+	    "${p}s/DOMAINSET_COPY(\&all_domains, \&domain->ds_mask);/;/"
 fi
 
 if want vfs; then

@@ -49,7 +49,7 @@ What makes these proofs worth trusting, and not just another paper:
 
 The method has found, and this branch has fixed, real bugs in shipping
 syscalls and input paths -- so far 17 committed fixes across some 25
-syscalls and subsystems (75 harnesses, ~190 proofs, ~480 mutants).  A few:
+syscalls and subsystems (76 harnesses, ~200 proofs, ~490 mutants).  A few:
 
 - a shared-memory object truncated during `sendfile(2)` was sent as zeros
   ([20c3302e9d29](https://github.com/ocochard/freebsd-src/commit/20c3302e9d29));
@@ -616,11 +616,11 @@ has no mutant.  Not covered: the handlers themselves (`fo_ioctl` and the
 
 Harness `cpuset/affinity.c`, for `user_cpuset_getaffinity()` and
 `user_cpuset_setaffinity()`, `sys/kern/kern_cpuset.c`: how a user mask of
-any size (`cpusetsize`) meets the kernel's `cpuset_t` (128 bytes on amd64).
-`cpusetsize` is symbolic from 0 to 9 bytes past `sizeof(cpuset_t)`, and the
-user buffer is an object of exactly that size with symbolic contents, so a
-user access past it is a fault (`subyte`/`fubyte` return -1 there).  The
-copy callbacks are the harness's, byte by byte.  getaffinity runs the real
+any size (`cpusetsize`) meets the kernel's `cpuset_t`.  `cpusetsize` is
+symbolic from 0 to 9 bytes past `sizeof(cpuset_t)`, and the user buffer is
+an object of exactly that size with symbolic contents, so a user access
+past it is a fault (`subyte`/`fubyte` return -1 there).  The copy callbacks
+are the harness's, byte by byte.  getaffinity runs the real
 `kern_cpuset_getaffinity()` at `CPU_LEVEL_WHICH` (or an invalid level) on a
 `CPU_WHICH_CPUSET` set of symbolic mask and a `CPU_WHICH_DOMAIN` of symbolic
 id, with `cpuset_which()`, `cpuset_rel()` and the capability check
@@ -632,12 +632,48 @@ on success the user's `cpusetsize` bytes are the mask, then zeros;
 setaffinity "tolerates masks of any size", refuses a set byte past the
 kernel's mask with `EINVAL` before any work, and otherwise hands the kernel
 the user's bytes, then zeros; neither faults on a valid buffer, writes or
-reads past it, and the kernel mask buffer is freed.  Ten mutants are caught
-(`run.sh cpuset`, 5.5 min; getaffinity takes 95 s and 9 GB, the symbolic
-1024-bit mask through `CPU_FLS()`).  Not covered: the man page's `EINVAL`
+reads past it, and the kernel mask buffer is freed.  Ten mutants are caught.
+
+The jobs define `SMP`: without it `MAXCPU` is 1 and `cpuset_t` a single
+word, which leaves the multi-word `CPU_FLS()` untested.  They run with
+`MAXCPU=128` (two words, 12 s); GENERIC's 1024 (16 words) is the same code
+and proves too, setaffinity in seconds, getaffinity in 15 min and 10 GB
+(`SLOW=1`, `getaffinity_generic`).  Not covered: the man page's `EINVAL`
 for a set bit of a CPU that does not exist inside `cpuset_t`; that check
 is `CPU_SUBSET()` against the root set in `cpuset_modify()`, past the
 model.  No bug found.
+
+## cpuset_getdomain(2) and cpuset_setdomain(2): what is proven
+
+Harness `cpuset/domain.c`, for `kern_cpuset_getdomain()` and
+`kern_cpuset_setdomain()`, same file, on `affinity.c`'s models: the
+`domainsetsize` range, the mask and policy copy-out, and
+`domainset_populate()`'s checks of the user's mask and policy.
+`domainsetsize` is symbolic from 0 to 8 bytes past the largest accepted
+(`DOMAINSET_MAXSIZE / NBBY`, 32); `domainset_t` is 8 bytes (`MAXMEMDOM` 8).
+getdomain reads a set whose domain set has a symbolic mask and policy (a
+PREFER one with its preferred domain in range, as the kernel builds them).
+setdomain runs the real `domainset_populate()` against a symbolic
+`all_domains`; `cpuset_modify_domain()` is a model checking the domain it
+gets, and `domainset_empty_vm()` finds no empty VM domain.  Proven: both
+fail with `ERANGE` exactly for a size "preposterously large or smaller than
+the kernel set size" (ERRORS); getdomain's user bytes are the domain mask
+(a PREFER set reported as its preferred domain alone), then zeros, and the
+policy is the set's; setdomain refuses with `EINVAL` an invalid policy, a
+set byte past the kernel's mask, a domain not in `all_domains`, or a
+PREFER mask of more than one domain, with `EDEADLK` an empty mask, and
+otherwise updates the set with the user's mask and policy (PREFER: that
+one domain preferred, all domains as fallback); the kernel mask is freed.
+Fourteen mutants are caught (`run.sh cpuset`, with affinity, 75 s).  No bug.
+
+Open question (`run.sh` question `setdomain_small`): the DESCRIPTION of
+cpuset_getdomain(2) says calls to `cpuset_setdomain` "tolerate small sets
+with no restrictions", but `kern_cpuset_setdomain()` returns `ERANGE` for a
+`domainsetsize` below `sizeof(domainset_t)`, as the page's own ERRORS
+says.  The sentence was copied in 2018 from cpuset_getaffinity(2), where it
+was already wrong (`kern_cpuset_setaffinity()` returned `ERANGE` for a short
+set until f35093f8d6d8 made it tolerant).  Also undocumented there:
+`DOMAINSET_POLICY_INTERLEAVE`, which setdomain accepts (domainset(9) has it).
 
 ## Unix socket SCM_RIGHTS: what is proven
 

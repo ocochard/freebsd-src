@@ -81,14 +81,26 @@ cpuset_t nondet_cpuset_t(void);
 #ifndef EXTRA
 #define	EXTRA	9
 #endif
+/* The longest copy to or from the kernel mask, the largest user buffer. */
+#ifndef KMAX
+#define	KMAX	sizeof(cpuset_t)
+#endif
+#ifndef UMAX
+#define	UMAX	(sizeof(cpuset_t) + EXTRA)
+#endif
 
 static int g_allocs;
 static void *g_kmask;
 
+/* The size of the kernel mask the code allocates. */
+#ifndef MASK_SIZE_OK
+#define	MASK_SIZE_OK(size)	((size) == sizeof(cpuset_t))
+#endif
+
 static void *
 aff_malloc(size_t size, struct malloc_type *type, int flags)
 {
-	__CPROVER_assert(size == sizeof(cpuset_t), "only a kernel mask");
+	__CPROVER_assert(MASK_SIZE_OK(size), "only a kernel mask");
 	g_allocs++;
 	g_kmask = __CPROVER_allocate(size, (flags & M_ZERO) != 0);
 	return (g_kmask);
@@ -107,7 +119,7 @@ aff_free(void *addr, struct malloc_type *type)
 /* The user's buffer, cpusetsize bytes, and a copy of what it held. */
 static uint8_t *g_ubuf;
 static size_t g_usize;
-static uint8_t g_uorig[sizeof(cpuset_t) + EXTRA];
+static uint8_t g_uorig[UMAX];
 
 static int
 ucopyin(const void *uaddr, void *kaddr, size_t len)
@@ -116,7 +128,7 @@ ucopyin(const void *uaddr, void *kaddr, size_t len)
 	uint8_t *d = kaddr;
 	size_t i;
 
-	__CPROVER_assert(len <= sizeof(cpuset_t), "copyin within the mask");
+	__CPROVER_assert(len <= KMAX, "copyin within the mask");
 	for (i = 0; i < len; i++)
 		d[i] = s[i];
 	return (0);
@@ -129,7 +141,7 @@ ucopyout(const void *kaddr, void *uaddr, size_t len)
 	uint8_t *d = uaddr;
 	size_t i;
 
-	__CPROVER_assert(len <= sizeof(cpuset_t), "copyout within the mask");
+	__CPROVER_assert(len <= KMAX, "copyout within the mask");
 	for (i = 0; i < len; i++)
 		d[i] = s[i];
 	return (0);
@@ -227,7 +239,7 @@ ubuf_setup(void)
 	size_t i;
 
 	g_usize = nondet_size_t();
-	__CPROVER_assume(g_usize <= sizeof(cpuset_t) + EXTRA);
+	__CPROVER_assume(g_usize <= UMAX);
 	g_ubuf = __CPROVER_allocate(g_usize, 0);
 	for (i = 0; i < sizeof(g_uorig); i++)
 		g_uorig[i] = i < g_usize ? g_ubuf[i] : 0;
