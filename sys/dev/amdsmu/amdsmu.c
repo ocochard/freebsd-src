@@ -295,6 +295,9 @@ amdsmu_suspend(device_t dev, enum power_stype stype)
 {
 	if (stype != POWER_STYPE_SUSPEND_TO_IDLE)
 		return;
+	/* Restart the SMU log so the metrics cover only this suspend. */
+	amdsmu_cmd(dev, SMU_MSG_LOG_RESET, 0, NULL);
+	amdsmu_cmd(dev, SMU_MSG_LOG_START, 0, NULL);
 	/*
 	 * XXX It seems that Cezanne needs a special workaround here for
 	 * firmware versions < 64.53.  See amd_pmc_verify_czn_rtc() in Linux.
@@ -306,12 +309,31 @@ amdsmu_suspend(device_t dev, enum power_stype stype)
 static void
 amdsmu_resume(device_t dev, enum power_stype stype)
 {
+	struct amdsmu_softc *sc = device_get_softc(dev);
+	struct amdsmu_metrics *m = &sc->metrics;
+	uint64_t entering, resuming, s0i3, drips;
+	uint32_t hints;
+
 	if (stype != POWER_STYPE_SUSPEND_TO_IDLE)
 		return;
 	if (amdsmu_cmd(dev, SMU_MSG_SLEEP_HINT, false, NULL) != 0)
 		device_printf(dev, "failed to hint to SMU to exit sleep");
-	/* Update metrics after resume. */
-	amdsmu_dump_metrics(dev);
+	/*
+	 * Update metrics after resume.  The log reset in amdsmu_suspend()
+	 * also cleared the totals, so add the previous ones back.
+	 */
+	hints = m->hint_count;
+	entering = m->total_time_entering_s0i3;
+	resuming = m->total_time_resuming;
+	s0i3 = m->total_time_in_s0i3;
+	drips = m->total_time_in_sw_drips;
+	if (amdsmu_dump_metrics(dev) == 0) {
+		m->hint_count += hints;
+		m->total_time_entering_s0i3 += entering;
+		m->total_time_resuming += resuming;
+		m->total_time_in_s0i3 += s0i3;
+		m->total_time_in_sw_drips += drips;
+	}
 	amdsmu_fetch_idlemask(dev);
 }
 
