@@ -366,6 +366,7 @@ amdsmu_resume_check(device_t dev, enum power_stype stype)
 	switch (sc->product->amdsmu_deviceid) {
 	case PCI_DEVICEID_AMD_PHOENIX_ROOT:
 	case PCI_DEVICEID_AMD_KRACKAN_POINT_ROOT:
+	case PCI_DEVICEID_AMD_STRIX_HALO_ROOT:
 		break;
 	default:
 		device_printf(dev, "only limited diagnostic information "

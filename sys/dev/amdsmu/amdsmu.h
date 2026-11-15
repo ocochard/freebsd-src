@@ -148,6 +148,8 @@ static const struct amdsmu_diagnostics {
 	 * this IP block.
 	 */
 	{ "USB4_0", true, NULL, NULL, NULL },
+	/* On Strix Halo, the SMU reports garbage for this IP block. */
+	{ "USB4_1", true, NULL, NULL, NULL },
 };
 
 struct amdsmu_softc {
