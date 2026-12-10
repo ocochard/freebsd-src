@@ -11,42 +11,163 @@
 
 ## Quick Summary
 
-The FreeBSD buffer cache is the kernel layer between the VFS (Virtual File System) and the block I/O ([bio](#glossary)) provider layer. It holds disk blocks in kernel memory so that a second read of the same block does not require a new disk transfer, and it batches modified blocks so that writes can be coalesced and issued asynchronously. The central data structure is `struct buf`, declared in `sys/sys/buf.h`; it describes one cached block: where it sits in the file, the kernel virtual address of its data, its I/O [state](../netpfil/pf/README.md#glossary), and how it is backed by VM pages.
+Every file on disk is a sequence of fixed-size blocks, and every read or write
+that a filesystem performs is ultimately a request for one or more of those
+blocks. FreeBSD's block I/O subsystem exists to answer those requests without
+touching the disk when it can help it. The central object is `struct buf`, a
+descriptor that names one block on one device, records whether the block's
+contents are currently held in memory, whether those contents have been
+modified but not yet written, and where in memory the data lives. A block that
+has been read and is still resident is a *cached* block; a subsequent read of
+the same block is satisfied by copying memory instead of issuing an I/O. That
+single idea — remember recently touched disk blocks in RAM — is the buffer
+cache, and it is the reason that re-reading a directory you just listed costs
+microseconds rather than milliseconds.
 
-The buffer cache is not an independent pool of raw bytes. It is directly coupled to the VM subsystem: each `struct buf` is backed by one or more `vm_page` structures owned by the `vm_object` attached to its `bufobj`, and the data pointer `b_data` is a kernel virtual address mapped into those pages. A [`read(2)`](../../lib/libsys/read.2) that pulls data from disk fills a `vm_page`, and a later [`mmap(2)`](../../lib/libsys/mmap.2) of the same file region sees the same bytes with no copy. The buffer cache is therefore the block-oriented view of the same physical pages the VM system manages as page-oriented units.
+The subsystem is implemented almost entirely in `sys/kern/vfs_bio.c`, with its
+interfaces in `sys/sys/buf.h` and `sys/sys/bufobj.h`. Above it sit the
+filesystems (FFS — the Fast File System, FreeBSD's traditional on-disk layout — the NFS, or Network File System, client, and others) and the [vnode](#glossary) layer — a *vnode* is the kernel's in-memory
+descriptor for an open file or directory, and its lock serialises changes to
+that file's cache [state](../netpfil/pf/README.md#glossary); below it sits
+the `bio` layer and [GEOM](../geom/README.md#glossary), the device-graph framework in `sys/geom/`. A
+filesystem that wants block 12345 of a device does not talk to a disk driver.
+It calls `getblk()` to obtain a `struct buf` for that block, fills or reads the
+data, and then hands the buffer to `bwrite()`, `bawrite()`, or `bdwrite()`
+depending on how impatient it is. `vfs_bio.c` translates that request into one
+or more `struct bio` requests and passes them down through `bdata2bio()` to the
+[bio](#glossary) [provider](../geom/README.md#glossary) registered in `bioops`, which on a typical system is GEOM;
+completion returns the other way, through `biofinish()`.
 
-Modified buffers form the writeback path. When a file system changes a cached block it marks the buffer dirty and the buffer is placed on a dirty queue. A dedicated kernel [thread](../kern/README_process.md#glossary), `buf_daemon()` in `sys/kern/vfs_bio.c`, periodically walks the dirty queues and issues write I/O for dirty buffers, clearing the `dirty` bits in the underlying `vm_page`s. The `bufspace_daemon()` thread throttles writers when too many dirty bytes accumulate, and the `vfs.write_behind` sysctl shapes how aggressively the clustering code issues write I/O.
+Two mechanisms deserve naming up front, because they are the parts of this
+subsystem that look arbitrary until you know the problem they solve. The first
+is **write-behind**: when a filesystem modifies a block it usually calls
+`bdwrite()`, which marks the buffer dirty and returns immediately instead of
+waiting for the disk. The application's `write()` returns fast, but the data
+now exists only in memory, so something else must eventually push it to disk
+before the machine loses power. That something is the `bufdaemon` kernel
+[thread](../kern/README_process.md#glossary), started from `vfs_bio.c` and described in [`buf(9)`](../../share/man/man9/buf.9), which flushes dirty
+buffers when counts or memory pressure exceed tunable thresholds. The second is
+**clustering**: issuing one large I/O for a run of consecutive blocks is much
+cheaper than issuing many small ones, because the per-request overhead and the
+device's rotational or flash-translation latency are amortized. `sys/kern/vfs_cluster.c`
+builds runs of adjacent dirty buffers (`cluster_wbuild()`, reached through the write-behind entry point `cluster_wbuild_wb()`) or predicts which
+adjacent blocks will be wanted next (`cluster_rbuild()`) so that a single
+larger transfer covers them.
 
-Read and write clustering, in `sys/kern/vfs_cluster.c`, turns a stream of small block requests into fewer, larger sequential transfers. When a file system asks for block N, the [cluster](../sys/README_mbuf.md#glossary) code also issues I/O for the adjacent blocks (ahead for reads, behind for writes), spreading the seek cost across several logical blocks. The tunables `vfs.read_max`, `vfs.read_min`, and `vfs.write_behind` control how much coalescing happens.
+Finally, the buffer cache does not stand apart from the virtual-memory system —
+it is built *on top of* it. A `B_VMIO` buffer does not own a private copy of
+the block's data; it borrows `struct vm_page` objects from a `vm_object` and
+records them in the `b_pages[]` array at the end of `struct buf`. This is what
+textbooks call a unified buffer cache: the page cache used for `read()`/`write()`
+and the block cache used by the filesystem are the same physical pages, so a
+block is never stored twice. The cost of that unification is a set of intricate
+interactions between buffer state and page state — page write-protection,
+[copy-on-write](../kern/README_process.md#glossary), page-out — which the Deep Dive and Advanced Notes sections
+unpack.
 
 ## Glossary
 
-- **bufobj** — The object that `struct buf` instances hang from; it replaced the old direct vnode-to-buffer link so non-vnode consumers (e.g. GEOM RAID (redundant array of independent/inexpensive disks) classes) can use the buffer cache.
-- **pctrie** — A Patricia trie used by `struct bufv` to find a buffer by block number within a bufobj in O(1) average time.
-- **bufstate** — The bitmask held in a buffer's flags field that records its current I/O state (for example `B_INVAL`, `B_DELWRI`, `B_CLUSTER`, `B_PAGING`).
-- **DEV_BSIZE** — The device block size (usually 512 bytes); the granularity at which a `vm_page`'s `valid` and `dirty` bitmasks are set and cleared.
-- **write-behind** — The clustering policy that issues write I/O for blocks *after* the one currently being written, so the disk head is already moving the right way when the next block is needed.
-- **bufdomain** — A per-CPU (or per-NUMA-domain) set of dirty and clean buffer queues that partitions the global dirty list to cut lock contention on multi-socket machines.
-- **bio** — The block I/O request descriptor (`struct bio` in `sys/sys/bio.h`) handed to the GEOM provider layer; it carries the device, offset, byte count, and completion callback.
-- **bufspace** — Global accounting of dirty buffer bytes; `bufspace_daemon()` sleeps writers once the dirty count passes a threshold so dirty data cannot grow without bound.
-- **UMA** — Universal Memory Allocator, FreeBSD's kernel memory allocator framework.
+**bio** — The kernel's request descriptor for a block I/O operation, defined in
+`sys/sys/bio.h`; where `struct buf` is a cache entry, a `bio` is the message
+actually sent down to a device.
+
+**bufdaemon** — The kernel thread implemented by `buf_daemon()` in
+`sys/kern/vfs_bio.c` that sleeps until dirty-buffer counts or bufspace
+thresholds are exceeded and then flushes dirty buffers to disk.
+
+**bufobj** — "Buffer object," the per-device (or per-vnode) handle that buffers
+hang from, defined in `sys/sys/bufobj.h`; it owns the clean and dirty buffer
+lists and the vtable of buffer operations.
+
+**bufdomain** — A group of buffer queues plus the accounting counters that
+govern how much cache memory that group may consume; `struct bufdomain` is
+defined in `sys/kern/vfs_bio.c` and lets the cache be partitioned across NUMA
+(non-uniform memory access: machines whose CPUs reach locally attached RAM
+faster than RAM attached to another CPU) nodes.
+
+**KVA** — Kernel virtual address space: the address range the kernel maps its
+data into, as distinct from physical RAM. Buffer cache pressure is often KVA
+pressure, not RAM pressure.
+
+**lock order** — A total ordering assigned to every lock in the kernel, which a
+thread may only acquire locks in, so that deadlock is impossible by
+construction. Chosen over deadlock detection or recovery because the kernel
+cannot afford to detect a cycle at run time or to undo work after one forms.
+
+**vnode** — The kernel's in-memory descriptor for an open file or directory;
+its lock serialises changes to that file's cached state.
+
+**VMIO** — "VM I/O," the flag `B_VMIO` marking a buffer whose data lives in
+`vm_page` objects attached to a `vm_object` rather than in a private malloc'd
+region.
+
 ## Architecture
 
-The buffer cache lives mainly in `sys/kern/vfs_bio.c`, with clustering in `sys/kern/vfs_cluster.c`. The data structures are declared in `sys/sys/buf.h` and `sys/sys/bufobj.h`; the provider-facing request is `struct bio` in `sys/sys/bio.h`.
+### Where the buffer cache sits
 
-### The bufobj indirection
+The block I/O subsystem is a layer between the filesystem and the device. The
+file header comment in `sys/kern/vfs_bio.c` states the file's purpose directly:
+"this file contains a new buffer I/O scheme implementing a coherent VM object
+and buffer cache scheme." It is the single largest implementation of the
+subsystem; `sys/kern/vfs_cluster.c` holds the clustering logic, and
+`sys/sys/buf.h`, `sys/sys/bufobj.h`, and `sys/sys/bio.h` hold the interfaces.
 
-Buffers used to be linked directly to vnodes. The `bufobj` abstraction (Poul-Henning Kamp, 2004) decoupled the buffer cache from the vnode because non-vnode code needed to use it too. The architectural note in `sys/sys/bufobj.h` states the reason plainly:
+Block numbers in `struct buf` are counted in units of `DEV_BSIZE`, the device's
+fundamental sector size — usually 512 bytes — which is the granularity at which
+the device addresses its own media.
 
-> "This used to be vnodes, but we need non-vnode code to be able to use the buffer cache as well, specifically geom classes like raid3 and raid5."
-
-Every vnode still embeds a `struct bufobj`, but a GEOM class can create its own `bufobj` without a vnode. The `bufobj` owns the VM object (`bo_object`), the clean and dirty buffer lists (`bo_clean`, `bo_dirty`), and a pointer to the `buf_ops` vtable that implements the consumer's I/O strategy. This is why the cache can serve both a UFS file and a RAID mirror through the same code.
-
-### The buf_ops vtable
-
-`struct buf_ops` in `sys/sys/bufobj.h` is the dispatch table that lets a consumer plug in its own I/O behavior:
+Three interface headers divide the work. `sys/sys/buf.h` defines `struct buf`
+and the cache API. `sys/sys/bufobj.h` defines the object that buffers hang from
+and the operations on it. `sys/sys/bio.h` defines `struct bio`, the request
+format handed to the device layer. The relationship is documented in the
+architectural comment at the top of `sys/sys/bufobj.h`, which explains why the
+layer exists at all:
 
 ```c
+/*
+ * Architectural notes:
+ *
+ * bufobj is a new object which is what buffers hang from in the buffer
+ * cache.
+ *
+ * This used to be vnodes, but we need non-vnode code to be able
+ * to use the buffer cache as well, specifically geom classes like
+ * raid3 and raid5.
+ *
+ * All vnodes will contain a bufobj initially, but down the road we may
+ * want to only allocate bufobjs when they are needed.  There could be a
+ * large number of vnodes in the system which wouldn't need a bufobj during
+ * their lifetime.
+ */
+```
+
+That comment is the whole reason `struct bufobj` exists rather than the cache
+being keyed on vnodes. A RAID3 or RAID5 GEOM [class](../geom/README.md#glossary) has no vnode — it is a
+synthetic device assembled from several real ones — yet it still needs to cache
+blocks. By putting the cache lists on a `bufobj` and embedding a `bufobj` in
+every vnode, the cache becomes usable by both file-backed and synthetic devices,
+and the result is what the literature calls a *unified buffer cache*: the page
+cache used by `read()`/`write()` and the block cache used by the filesystem are
+the same physical memory, so a disk block is stored once rather than twice.
+
+### The bufobj and its operations
+
+`sys/sys/bufobj.h` defines the per-object buffer collection, and the
+operations table immediately above it:
+
+```c
+/* A Buffer list & trie */
+struct bufv {
+	struct buflists	bv_hd;		/* Sorted blocklist */
+	struct pctrie	bv_root;	/* Buf trie */
+	int		bv_cnt;		/* Number of buffers */
+};
+
+typedef void b_strategy_t(struct bufobj *, struct buf *);
+typedef int b_write_t(struct buf *);
+typedef int b_sync_t(struct bufobj *, int waitfor);
+typedef void b_bdflush_t(struct bufobj *, struct buf *);
+
 struct buf_ops {
 	const char	*bop_name;
 	b_write_t	*bop_write;
@@ -56,10 +177,30 @@ struct buf_ops {
 };
 ```
 
-The default implementation, `buf_ops_bio` in `sys/kern/vfs_bio.c`, wires up the generic VFS paths:
+`struct bufv` is a list *and* a trie holding the same buffers. The list gives
+cheap ordered traversal — needed when flushing a run of dirty blocks in
+block-number order — while the `pctrie` gives O(log n) lookup by block number,
+which is what `getblk()` uses to answer "is this block already cached?" A
+`pctrie` is a *patricia trie*: a compressed [radix tree](README.md#glossary) keyed on integers, which
+gives O(log n) worst-case lookup with no per-[node](../netgraph/README.md#glossary) balancing, so it is cheaper to
+maintain than a red-black tree when the key is a block number and the tree is
+rebuilt constantly. A list alone would make that lookup linear in the number of
+cached blocks for the device, which for a busy filesystem is tens of thousands
+of entries.
+
+The dispatch macros in the same header turn the vtable into a call:
 
 ```c
-struct buf_ops buf_ops_bio = {
+#define BO_STRATEGY(bo, bp)	((bo)->bo_ops->bop_strategy((bo), (bp)))
+#define BO_SYNC(bo, w)		((bo)->bo_ops->bop_sync((bo), (w)))
+#define BO_WRITE(bo, bp)	((bo)->bo_ops->bop_write((bp)))
+#define BO_BDFLUSH(bo, bp)	((bo)->bo_ops->bop_bdflush((bo), (bp)))
+```
+
+and `sys/kern/vfs_bio.c` installs the real implementations:
+
+```c
+struct	buf_ops buf_ops_bio = {
 	.bop_name	=	"buf_ops_bio",
 	.bop_write	=	bufwrite,
 	.bop_strategy	=	bufstrategy,
@@ -68,7 +209,100 @@ struct buf_ops buf_ops_bio = {
 };
 ```
 
-Consumers that need to intercept I/O (UFS soft dependencies do) install hooks through the `bioops` global in `sys/sys/buf.h`. Note that this `struct bio_ops` is a different, smaller table from the `struct buf_ops` consumer vtable above: it holds only the soft-dependency hooks and is used exclusively by the UFS soft-dependency code, so the two tables are not in conflict.
+So `bufwrite()`, `bufstrategy()`, `bufsync()`, and `bufbdflush()` are not
+merely internal helpers — they are the default [backend](../kern/README_kdb.md#glossary) of the buffer-object
+vtable, and a filesystem can supply its own `struct buf_ops` if it wants
+different semantics.
+
+### bufdomains and bufqueues: partitioning the cache
+
+Quoted structs in this chapter use `TAILQ_HEAD`, `TAILQ_ENTRY`, and `TAILQ`
+freely: `TAILQ` is FreeBSD's *intrusive tail queue* — the entry is embedded in
+the structure being linked rather than allocated separately, so linking costs no
+allocation and the entry can be removed in O(1) given a pointer to it.
+
+A single global free list and a single dirty list would serialize every
+`getblk()` and every `bq_insert()` on one mutex. FreeBSD avoids that by
+partitioning the cache into *bufdomains*, each of which owns its own set of
+*bufqueues*. `sys/kern/vfs_bio.c` defines the queue as a cache-line-aligned
+lock plus list:
+
+```c
+struct bufqueue {
+	struct mtx_padalign	bq_lock;
+	TAILQ_HEAD(, buf)	bq_queue;
+	uint8_t			bq_index;
+	uint16_t		bq_subqueue;
+	int			bq_len;
+} __aligned(CACHE_LINE_SIZE);
+
+#define	BQ_LOCKPTR(bq)		(&(bq)->bq_lock)
+#define	BQ_LOCK(bq)		mtx_lock(BQ_LOCKPTR((bq)))
+#define	BQ_UNLOCK(bq)		mtx_unlock(BQ_LOCKPTR((bq)))
+#define	BQ_ASSERT_LOCKED(bq)	mtx_assert(BQ_LOCKPTR((bq)), MA_OWNED)
+```
+
+and the [domain](../kern/README_socket.md#glossary) as a set of queue pointers plus all the accounting counters:
+
+```c
+struct bufdomain {
+	struct bufqueue	*bd_subq;
+	struct bufqueue bd_dirtyq;
+	struct bufqueue	*bd_cleanq;
+	struct mtx_padalign bd_run_lock;
+	/* Constants */
+	long		bd_maxbufspace;
+	long		bd_hibufspace;
+	long 		bd_lobufspace;
+	long		bd_bufspacethresh;
+	int		bd_hifreebuffers;
+	int		bd_lofreebuffers;
+	int		bd_hidirtybuffers;
+	int		bd_lodirtybuffers;
+	int		bd_dirtybufthresh;
+	int		bd_lim;
+	/* atomics */
+	int		bd_wanted;
+	bool		bd_shutdown;
+	int __aligned(CACHE_LINE_SIZE)	bd_numdirtybuffers;
+	int __aligned(CACHE_LINE_SIZE)	bd_running;
+	long __aligned(CACHE_LINE_SIZE) bd_bufspace;
+	int __aligned(CACHE_LINE_SIZE)	bd_freebuffers;
+} __aligned(CACHE_LINE_SIZE);
+```
+
+The cache memory a domain accounts for is called *bufspace*, tracked per
+domain in `bd_bufspace` and bounded by the `vfs.maxbufspace` and
+`vfs.hibufspace` sysctls.
+
+Two design decisions here are worth pausing on. First, the counters that change
+on every buffer allocation and free — `bd_numdirtybuffers`, `bd_running`,
+`bd_bufspace`, `bd_freebuffers` — are each padded onto their own cache line.
+These are the hottest words in the subsystem; without the padding, two
+unrelated counters modified by different CPUs would share a cache line and
+invalidate each other's copies on every update. Second, the thresholds are
+per-domain fields rather than globals, which is what allows the cache to be
+sized and flushed independently per NUMA node. The domain of a buffer is
+recorded in `b_domain` and looked up by the static helper `[bufdomain](#glossary)(struct
+buf *)` declared in `vfs_bio.c`.
+
+### From buf to bio
+
+When the cache decides to issue I/O, it does not talk to a driver. It builds a
+`struct bio` and hands it to a registered provider. The type and the object
+are both declared in `sys/sys/buf.h`, which writes them as a single
+statement:
+
+```c
+extern struct bio_ops {
+	void	(*io_start)(struct buf *);
+	void	(*io_complete)(struct buf *);
+	void	(*io_deallocate)(struct buf *);
+	int	(*io_countdeps)(struct buf *, int);
+} bioops;
+```
+
+Read that as two declarations at once, and it is easier to read split apart:
 
 ```c
 struct bio_ops {
@@ -81,30 +315,63 @@ struct bio_ops {
 extern struct bio_ops bioops;
 ```
 
-### The VM page relationship
+`struct bio_ops` is the type — the four provider hooks — and `bioops` is the one
+instance of it. `sys/sys/buf.h` is the header that holds both the type and the
+`extern` declaration; the storage for the instance itself lives on the
+buffer-cache side, and it is there that a provider is installed. Everywhere else
+in the kernel, `struct bio_ops` names the [hook](../netgraph/README.md#glossary) table and `bioops` names the
+object, and the two are not interchangeable.
 
-A `struct buf` does not own its data pages. `b_data` is a kernel virtual address mapped into the `vm_page`s of the `bufobj`'s `vm_object`. The [`buf(9)`](../../share/man/man9/buf.9) man page is explicit that "the underlying pages are mapped directly from the buffer cache" and that "no data copying occurs in the scheme proper." Because `b_data` maps whole pages, it is page-aligned rather than block-aligned: for a buffer whose logical offset is `b_iooffset`, the start of the requested block is `b_data` offset by the in-page position. The VM page carries per-`DEV_BSIZE` `valid` and `dirty` bitmasks; the buffer cache sets and clears these in groups matching the device block size, which is how a 512-byte write dirties only one of the eight 512-byte slots in a 4 KiB page.
-
-### Per-domain queueing
-
-Dirty buffers cannot all sit on one global list: a single lock would serialize every writer on a busy box. `sys/kern/vfs_bio.c` therefore partitions the dirty list into per-domain queues. Each `struct bufdomain` owns a dirty queue and points at a clean queue, and each queue is a `struct bufqueue` guarded by its own mutex:
+The `buf` → `bio` translation is done by `bdata2bio()`, declared in
+`sys/sys/buf.h` and defined in `sys/kern/vfs_bio.c`; completion comes back up
+through `biofinish()` and `biodone()`. `sys/sys/bio.h` defines the request
+verbs and flags:
 
 ```c
-struct bufqueue {
-	struct mtx_padalign	bq_lock;
-	TAILQ_HEAD(, buf)	bq_queue;
-	uint8_t			bq_index;
-	uint16_t		bq_subqueue;
-	int			bq_len;
-} __aligned(CACHE_LINE_SIZE);
+/* bio_cmd */
+#define BIO_READ	0x01	/* Read I/O data */
+#define BIO_WRITE	0x02	/* Write I/O data */
+#define BIO_DELETE	0x03	/* TRIM or free blocks, i.e. mark as unused */
+#define BIO_GETATTR	0x04	/* Get GEOM attributes of object */
+#define BIO_FLUSH	0x05	/* Commit outstanding I/O now */
 ```
 
-The `__aligned(CACHE_LINE_SIZE)` keeps the lock on its own cache line so that one CPU taking the lock does not invalidate the line for a neighbor. `buf_daemon()` drains the dirty queues; `bufspace_daemon()` enforces the global dirty-byte budget.
+On a normal FreeBSD system the provider is GEOM, entered through
+`g_io_request()` in `sys/geom/geom_io.c`, which queues bios on a
+`struct g_bioq` and schedules them down the device graph. GEOM classes such as
+`sys/geom/stripe`, `sys/geom/mirror`, and `sys/geom/raid3` are themselves
+consumers and providers, so a single logical block write may traverse several
+classes before reaching a disk.
+
+### The bufdaemon
+
+The write-behind side of the subsystem is a kernel thread. `vfs_bio.c`
+forward-declares it as `static void buf_daemon(void);` and exports the process
+pointer for use by other subsystems:
+
+```c
+/* Used below and for softdep flushing threads in ufs/ffs/ffs_softdep.c */
+struct proc *bufdaemonproc;
+```
+
+Two terms are worth fixing before going further. A **kthread** (kernel thread)
+is a schedulable kernel execution context that shares its creator's
+credentials; a **kproc** (kernel process) is a kernel thread that has been given
+its own `ucred` and resource limits, which is what makes it separately
+accountable and separately killable. `kproc.9` and `kthread.9` both use
+`buf_daemon` as their worked example of a kernel thread that must be suspendable
+at shutdown, which is why `buf_daemon_shutdown()` and `bufshutdown()` exist. The daemon's decisions are
+driven entirely by the per-domain thresholds in `struct bufdomain`, exposed as
+sysctls under `vfs.` — a `sysctl` is the kernel's runtime-readable and
+runtime-writable parameter interface, the mechanism by which a running system
+reports its internal counters and accepts tuning changes without a rebuild —
+and the Advanced Notes section lists them.
+
 ## Key Data Structures
 
-### struct buf
+### struct buf — the cache entry
 
-Declared in `sys/sys/buf.h`. The leading fields, quoted verbatim from the header:
+`sys/sys/buf.h` defines the central object. Quoted verbatim:
 
 ```c
 struct buf {
@@ -118,35 +385,242 @@ struct buf {
 	long		b_resid;
 	void	(*b_iodone)(struct buf *);
 	void	(*b_ckhashcalc)(struct buf *);
-	uint64_t	b_ckhash
-/* ... remaining fields in sys/sys/buf.h ... */
+	uint64_t	b_ckhash;	/* B_CKHASH requested check-hash */
+	daddr_t b_blkno;		/* Underlying physical block number. */
+	off_t	b_offset;		/* Offset into file. */
+	TAILQ_ENTRY(buf) b_bobufs;	/* (V) Buffer's associated vnode. */
+	uint32_t	b_vflags;	/* (V) BV_* flags */
+	uint8_t		b_qindex;	/* (Q) buffer queue index */
+	uint8_t		b_domain;	/* (Q) buf domain this resides in */
+	uint16_t	b_subqueue;	/* (Q) per-cpu q if any */
+	uint32_t	b_flags;	/* B_* flags. */
+	b_xflags_t b_xflags;		/* extra flags */
+	struct lock b_lock;		/* Buffer lock */
+	long	b_bufsize;		/* Allocated buffer size. */
+	int	b_runningbufspace;	/* when I/O is running, pipelining */
+	int	b_kvasize;		/* size of kva for buffer */
+	int	b_dirtyoff;		/* Offset in buffer of dirty region. */
+	int	b_dirtyend;		/* Offset of end of dirty region. */
+	caddr_t	b_kvabase;		/* base kva for buffer */
+	daddr_t b_lblkno;		/* Logical block number. */
+	struct	vnode *b_vp;		/* Device vnode. */
+	struct	ucred *b_rcred;		/* Read credentials reference. */
+	struct	ucred *b_wcred;		/* Write credentials reference. */
+	union {
+		TAILQ_ENTRY(buf) b_freelist; /* (Q) */
+		struct {
+			void	(*b_pgiodone)(void *, struct vm_page **,
+				    int, int);
+			int	b_pgbefore;
+			int	b_pgafter;
+		};
+	};
+	union	cluster_info {
+		TAILQ_HEAD(cluster_list_head, buf) cluster_head;
+		TAILQ_ENTRY(buf) cluster_entry;
+	} b_cluster;
+	int		b_npages;
+	struct	workhead b_dep;		/* (D) List of filesystem dependencies. */
+	void	*b_fsprivate1;
+	void	*b_fsprivate2;
+	void	*b_fsprivate3;
+
+#if defined(FULL_BUF_TRACKING)
+#define BUF_TRACKING_SIZE	32
+#define BUF_TRACKING_ENTRY(x)	((x) & (BUF_TRACKING_SIZE - 1))
+	const char	*b_io_tracking[BUF_TRACKING_SIZE];
+	uint32_t	b_io_tcnt;
+#elif defined(BUF_TRACKING)
+	const char	*b_io_tracking;
+#endif
+	struct	kexterr b_exterr;
+	struct	vm_page *b_pages[];
 };
 ```
 
-- `b_bufobj` — the owning `bufobj`; the buffer is found, queued, and freed through it.
-- `b_bcount` — the originally requested byte count; the header's own comment notes it "can serve as a bounds check against EOF."
-- `b_data` — kernel virtual address of the block data; page-aligned, mapped into the `vm_page`s.
-- `b_iocmd` / `b_ioflags` — the `BIO_*` command and flags copied into the `struct bio` when the request is dispatched.
-- `b_iooffset` — byte offset of this block within the file.
-- `b_resid` — bytes remaining in the in-flight I/O; normally 0 on completion.
-- `b_iodone` — completion callback invoked when the I/O finishes.
+The `(V)`, `(Q)`, and `(D)` annotations in the comments are the source's own
+locking tags: `(V)` fields are protected by the vnode lock, `(Q)` fields by the
+bufqueue lock, `(D)` fields by the `b_dep` work-list lock. Reading a `(Q)`
+field without holding the queue lock is a bug even though the field is a plain
+scalar.
 
-The header documents the buffer's state as a bitmask (the *[bufstate](#glossary)*) in a flags field, and the comment block explains that `b_dirtyoff`/`b_dirtyend` describe the piecemeal, unaligned dirty range. The verified state bits from `sys/sys/buf.h` are:
+Several fields repel a first reading, so here is why each exists.
+
+**`b_blkno` versus `b_lblkno`.** `b_blkno` is the block number on the *device*;
+`b_lblkno` is the block number within the *file*. They differ by the offset of
+the file's data on the device, and keeping both means the filesystem can find
+its own metadata by file block while the bio layer can still address the right
+device block. The two are not interchangeable as *cache keys*, and which one
+keys the `bufv` pctrie depends on what the buffer is attached to: for a
+vnode-backed `bufobj` the trie is keyed by `b_lblkno`, because that is the only
+number the vnode can be asked about — `cluster_wbuild()` below calls
+`gbincore(&vp->v_bufobj, start_lbn)` with a *logical* block number and advances
+`start_lbn` — while `b_blkno` records the device-side block that `bdata2bio()`
+later stamps into the bio. For a non-vnode `bufobj` (a GEOM class, which has no
+file offset) the two coincide, so the device block is the key.
+
+**The anonymous union with `b_freelist`.** A buffer is on exactly one list at a
+time — the free list, a bufqueue, or a [cluster](../sys/README_mbuf.md#glossary) chain — so three separate
+`TAILQ_ENTRY` fields would waste 24 bytes on every one of the thousands of
+buffers in the system. Overlapping them in a union is the standard kernel
+trick for "one object, several mutually exclusive memberships." The same
+motivation explains `b_cluster`, which is a second union: a buffer participating
+in a cluster write owns `cluster_entry`, while the *head* of a cluster chain
+uses `cluster_head`.
+
+**`b_pages[]` as a flexible array member.** This is the field that unifies the
+buffer cache with the VM system. A `B_VMIO` buffer does not carry a data area;
+it carries an array of pointers to `vm_page` objects, and `b_npages` says how
+many are valid. `b_data` then points into the kernel
+virtual address space — abbreviated [KVA](#glossary), and meaning the address range the
+kernel maps its data into, as distinct from physical RAM — mapped over those
+pages rather than into a private allocation. The consequence
+is that the data for a block exists exactly once in memory no matter how many
+subsystems are looking at it.
+
+**`b_dep`, a `struct workhead`.** Filesystems impose ordering constraints that
+the block layer knows nothing about — UFS (the Unix File System, the family FFS
+belongs to) soft dependencies, for instance, require that a data block reach
+disk before the indirect block that points at it, so that a crash cannot leave
+an on-disk pointer to a block that was never written.
+Rather than have the buffer cache understand each filesystem's rules, the
+cache carries an opaque work-list head that the filesystem can populate with
+dependencies to be satisfied before the buffer is written.
+
+**`b_exterr` and the `b_error` alias.** Immediately after the struct, `buf.h`
+defines:
 
 ```c
-#define B_INVAL  0x00002000	/* Does not contain valid info. */
-#define B_DELWRI 0x00000080	/* Delay I/O until buffer reused. */
-#define B_PAGING 0x04000000	/* volatile paging I/O -- bypass VMIO */
-#define B_CLUSTER 0x40000000	/* pagein op, so swap() can count it */
+#define b_object	b_bufobj->bo_object
+#define	b_error		b_exterr.error
 ```
 
-`B_INVAL` marks a buffer whose contents are not valid (it must be read before use); `B_DELWRI` defers a write until the buffer is reused or explicitly flushed, which is what lets the writeback daemon batch work; `B_CLUSTER` tags a clustered page-in so the swap accounting can count it; `B_PAGING` marks volatile paging I/O that bypasses the normal VM I/O path. A buffer in the read path and one in the write path are distinguished by their state bits and by which queue (clean vs. dirty) they occupy.
+`b_error` is a macro, not a field — the real storage is the `kexterr` structure
+at the end of the buffer, which carries an error *category* as well as the
+error number so that a failure can be attributed to a subsystem. `b_object`
+likewise is sugar for the `vm_object` embedded in the buffer's `bufobj`, which
+is how a [VMIO](#glossary) buffer finds the VM object it borrows pages from.
 
-### struct bufobj
+### The B_* flags — where buffer state actually lives
 
-Declared in `sys/sys/bufobj.h`, quoted verbatim:
+Historically this subsystem was described as having a `bufstate` field. In the
+source tree examined for this chapter there is **no `enum bufstate` and no
+`b_state` member**; neither name is defined anywhere in the tree.
+Buffer state is instead encoded in three separate flag words — `b_flags`,
+`b_xflags`, and `b_vflags` — plus the buffer's *queue membership* (free list,
+bufqueue, or cluster chain), plus whether I/O is in flight. If you are
+porting code or reading older material that speaks of "buffer state," translate
+it into these flags and list positions.
+
+The primary word is `b_flags`. `sys/sys/buf.h` defines:
 
 ```c
+#define	B_AGE		0x00000001	/* Move to age queue when I/O done. */
+#define	B_NEEDCOMMIT	0x00000002	/* Append-write in progress. */
+#define	B_ASYNC		0x00000004	/* Start I/O, do not wait. */
+#define	B_DIRECT	0x00000008	/* direct I/O flag (pls free vmio) */
+#define	B_DEFERRED	0x00000010	/* Skipped over for cleaning */
+#define	B_CACHE		0x00000020	/* Bread found us in the cache. */
+#define	B_VALIDSUSPWRT	0x00000040	/* Valid write during suspension. */
+#define	B_DELWRI	0x00000080	/* Delay I/O until buffer reused. */
+#define	B_CKHASH	0x00000100	/* checksum hash calculated on read */
+#define	B_DONE		0x00000200	/* I/O completed. */
+#define	B_EINTR		0x00000400	/* I/O was interrupted */
+#define	B_NOREUSE	0x00000800	/* Contents not reused once released. */
+#define	B_REUSE		0x00001000	/* Contents reused, second chance. */
+#define	B_INVAL		0x00002000	/* Does not contain valid info. */
+#define	B_BARRIER	0x00004000	/* Write this and all preceding first. */
+#define	B_NOCACHE	0x00008000	/* Do not cache block after use. */
+#define	B_MALLOC	0x00010000	/* malloced b_data */
+#define	B_CLUSTEROK	0x00020000	/* Pagein op, so swap() can count it. */
+#define	B_INVALONERR	0x00040000	/* Invalidate on write error. */
+#define	B_IOSTARTED	0x00080000	/* buf_start() called */
+#define	B_00100000	0x00100000	/* Available flag. */
+#define	B_MAXPHYS	0x00200000	/* nitems(b_pages[]) = atop(MAXPHYS). */
+#define	B_RELBUF	0x00400000	/* Release VMIO buffer. */
+#define	B_FS_FLAG1	0x00800000	/* Available flag for FS use. */
+#define	B_NOCOPY	0x01000000	/* Don't copy-on-write this buf. */
+#define	B_INFREECNT	0x02000000	/* buf is counted in numfreebufs */
+#define	B_PAGING	0x04000000	/* volatile paging I/O -- bypass VMIO */
+#define B_MANAGED	0x08000000	/* Managed by FS. */
+#define B_RAM		0x10000000	/* Read ahead mark (flag) */
+#define B_VMIO		0x20000000	/* VMIO flag */
+#define B_CLUSTER	0x40000000	/* pagein op, so swap() can count it */
+#define B_REMFREE	0x80000000	/* Delayed bremfree */
+```
+
+The source comments explain the non-obvious ones. On `B_CACHE`, the header
+states the invariant that `getblk()` must maintain:
+
+```
+ *	B_CACHE		This may only be set if the buffer is entirely valid.
+ *			The situation where B_DELWRI is set and B_CACHE is
+ *			clear MUST be committed to disk by getblk() so 
+ *			B_DELWRI can also be cleared.  See the comments for
+ *			getblk() in kern/vfs_bio.c.  If B_CACHE is clear,
+ *			the caller is expected to clear BIO_ERROR and B_INVAL,
+ *			set BIO_READ, and initiate an I/O.
+ *
+ *			The 'entire buffer' is defined to be the range from
+ *			0 through b_bcount.
+```
+
+That paragraph is the contract between `getblk()` and its callers, and it is
+the clearest statement in the tree of what a "dirty buffer awaiting writeback"
+is: `B_DELWRI` set, `B_CACHE` clear. On `B_PAGING` the header notes the flag
+"Indicates that bp is being used by the paging system or some paging system and
+that the bp is not linked into the b_vp's clean/dirty linked lists or ref
+counts. Buffer vp reassignments are illegal in this case." And on `B_VMIO`:
+
+```
+ *	B_VMIO		Indicates that the buffer is tied into an VM object.
+ *			The buffer's data is always PAGE_SIZE aligned even
+ *			if b_bufsize and b_bcount are not.  ( b_bufsize is 
+ *			always at least DEV_BSIZE aligned, though ).
+```
+
+The secondary words are:
+
+```c
+#define	BX_VNDIRTY	0x00000001	/* On vnode dirty list */
+#define	BX_VNCLEAN	0x00000002	/* On vnode clean list */
+#define	BX_CVTENXIO	0x00000004	/* Convert errors to ENXIO */
+#define	BX_BKGRDWRITE	0x00000010	/* Do writes in background */
+#define	BX_BKGRDMARKER	0x00000020	/* Mark buffer for splay tree */
+#define	BX_ALTDATA	0x00000040	/* Holds extended data */
+#define	BX_FSPRIV	0x00FF0000	/* Filesystem-specific flags mask */
+```
+
+```c
+#define	BV_SCANNED	0x00000001	/* VOP_FSYNC funcs mark written bufs */
+#define	BV_BKGRDINPROG	0x00000002	/* Background write in progress */
+#define	BV_BKGRDWAIT	0x00000004	/* Background write waiting */
+#define	BV_BKGRDERR	0x00000008	/* Error from background write */
+```
+
+`BX_VNDIRTY` and `BX_VNCLEAN` are the membership bits that let the flush code
+tell whether a buffer is already on the vnode's dirty list without walking it.
+`BX_FSPRIV` reserves the upper bits for filesystems, which is why you will find
+UFS-specific bits defined in UFS headers rather than in `buf.h`.
+
+Finally, `b_iocmd` and `b_ioflags` hold `BIO_*` values from `sys/sys/bio.h`,
+not `B_*` values — the header comments say so explicitly. `BIO_READ`/`BIO_WRITE`
+in `b_iocmd` describe the direction of the I/O; `BIO_ERROR`/`BIO_DONE` in
+`b_ioflags` describe its outcome. The two namespaces are easy to confuse
+because both start with `B`.
+
+### struct bufobj — the object buffers hang from
+
+`sys/sys/bufobj.h` gives the container, including the source's own locking
+notes:
+
+```c
+/*
+ * Locking notes:
+ * 'S' is sync_mtx
+ * 'v' is the vnode lock which embeds the bufobj.
+ * '-' Constant and unchanging after initialization.
+ */
 struct bufobj {
 	struct rwlock	bo_lock;	/* Lock which protects "i" things */
 	struct buf_ops	*bo_ops;	/* - Buffer operations */
@@ -162,22 +636,374 @@ struct bufobj {
 };
 ```
 
-The locking notes in the header use `S` for `sync_mtx`, `v` for the embedding vnode lock, and `-` for fields fixed after init. `bo_clean` and `bo_dirty` are each a `struct bufv` — a sorted block list plus a `pctrie` for fast lookup:
+The clean/dirty split is the load-bearing part. `bo_clean` and `bo_dirty` are
+two `struct bufv` instances — each a list plus a pctrie — so the flush [path](../cam/README.md#glossary) can
+walk only dirty buffers, and `getblk()` can look up a block in whichever tree
+matches its state. `bo_domain` records which bufdomain the clean queue for this
+object prefers, which is how a buffer allocated for a device on one NUMA node
+ends up on that node's queue. `bo_numoutput` counts writes in progress, which
+is what tells the flush code whether it is safe to release the last reference
+to a buffer.
+
+## Deep Dive
+
+### The API surface: seven calls that cover most of the cache
+
+Everything a filesystem does with the cache goes through a handful of entry
+points, all declared in `sys/sys/buf.h` and documented in [`buf(9)`](../../share/man/man9/buf.9). The
+distinction between them is *how long the caller is willing to wait*:
+
+| Call | Meaning |
+|---|---|
+| `getblk()` | Find or allocate a buffer for a block; returns it locked. |
+| `bread()` | `getblk()` + synchronous read; returns only when data is valid. |
+| `breada()` | Read one block now, queue read-aheads for the rest. |
+| `bwrite()` | Write the block, **wait** for the I/O to complete. |
+| `bawrite()` | Write the block, **do not wait** (asynchronous). |
+| `bdwrite()` | Mark the buffer dirty and return; **delay the write** until the buffer is reused or the daemon runs. |
+| `brelse()` | Release a buffer you are finished with, returning it to the free list. |
+
+`bwrite()` is not a function body in `vfs_bio.c` — it is a `static __inline`
+wrapper in `sys/sys/buf.h` that asserts the buffer is attached to a buffer
+object and dispatches through the vtable:
 
 ```c
-/* A Buffer list & trie */
-struct bufv {
-	struct buflists	bv_hd;		/* Sorted blocklist */
-	struct pctrie	bv_root;	/* Buf trie */
-	int		bv_cnt;		/* Number of buffers */
+static __inline int
+bwrite(struct buf *bp)
+{
+
+	KASSERT(bp->b_bufobj != NULL, ("bwrite: no bufobj bp=%p", bp));
+	KASSERT(bp->b_bufobj->bo_ops != NULL, ("bwrite: no bo_ops bp=%p", bp));
+	KASSERT(bp->b_bufobj->bo_ops->bop_write != NULL,
+	    ("bwrite: no bop_write bp=%p", bp));
+	return (BO_WRITE(bp->b_bufobj, bp));
+}
+```
+
+`BO_WRITE` expands to `((bo)->bo_ops->bop_write((bp)))`, and the default
+`bop_write` installed in `vfs_bio.c` is `bufwrite`. So the call chain for a
+synchronous block write is:
+
+```
+filesystem  ->  bwrite()  [sys/sys/buf.h, inline]
+            ->  BO_WRITE()  [sys/sys/bufobj.h]
+            ->  bufwrite()  [sys/kern/vfs_bio.c]
+            ->  bdata2bio()  [sys/kern/vfs_bio.c]
+            ->  bioops.io_start()  ->  g_io_request()  [sys/geom/geom_io.c]
+```
+
+and completion returns the other way through `biofinish()` → `biodone()` →
+the buffer's `b_iodone` callback → `bwait()`/`biowait()` waking the sleeper.
+
+### Tracing a write: the three flavours
+
+The most instructive thing about this subsystem is the difference between the
+three write calls, because the difference is entirely about *who waits* and
+*when the data reaches the platter*.
+
+**`bwrite()` — write-through, blocking.** The caller has the buffer locked and
+cannot release it until the I/O is done. This is the right choice for
+metadata whose correctness the caller depends on immediately, and for anything
+on the crash-consistency path. Internally the buffer's `b_flags` gets `B_ASYNC`
+cleared, the buffer is put on the dirty queue's I/O path, and the caller
+sleeps on the buffer lock until `biodone()` releases it.
+
+**`bawrite()` — asynchronous, but the data is committed.** The I/O is started
+and the caller returns without waiting. The buffer is still accounted for:
+`b_runningbufspace` and the domain's `bd_running` counter grow, which is what
+`bufspace_reserve()` and `bufspace_release()` track. This is why a program
+doing a burst of `write()` calls followed by `fsync()` can outrun the storage
+device — the buffers are in flight, and the running-space counters are the
+back-pressure mechanism.
+
+**`bdwrite()` — write-behind, the interesting case.** The buffer is marked
+`B_DELWRI` and placed on the dirty queue. No I/O is issued at all. The
+application's `write()` returns as soon as the memory is dirty. This is the
+single largest source of write throughput in the system, and it is also the
+source of the "I lost my data" question: between `bdwrite()` and the eventual
+flush, the data exists only in RAM.
+
+Two consequences of deferral are visible in the flag definitions. First, a
+buffer sitting on the dirty queue with `B_DELWRI` set and `B_CACHE` clear is
+*not* safe to hand back to a reader expecting current contents — which is why
+the `B_CACHE` comment in `buf.h` insists that `getblk()` must force such a
+buffer to disk before returning it:
+
+```
+ *			The situation where B_DELWRI is set and B_CACHE is
+ *			clear MUST be committed to disk by getblk() so 
+ *			B_DELWRI can also be cleared.  See the comments for
+ *			getblk() in kern/vfs_bio.c.
+```
+
+Second, deferral creates an opportunity for clustering. A fully dirty buffer
+that neighbours other fully dirty buffers can be merged into one large I/O
+later. The flag that marks this opportunity is `B_CLUSTEROK`, whose definition in
+`buf.h` is terse and speaks to the bit's paging origins rather than to its
+clustering use:
+
+```c
+#define	B_CLUSTEROK	0x00020000	/* Pagein op, so swap() can count it. */
+```
+
+Treat that comment as history, not as the whole story: in the write path the bit
+marks a buffer as eligible to be picked up by the clustering code. What the
+clustering code actually enforces is visible in `cluster_wbuild()` below — the
+buffer must have `B_DELWRI` set and must not have `B_INVAL` set — and it is that
+test, not the comment, that decides eligibility.
+
+The buffer's `b_cluster` union is where the cluster chain lives: `cluster_entry`
+links a buffer into a run, and `cluster_head` is the head of the chain.
+`sys/kern/vfs_cluster.c` walks these with `cluster_wbuild()` to build a
+multi-block write. `cluster_wbuild_wb()` is the write-behind entry point: it is
+what a filesystem's delayed-write path calls, and it adds only the
+`write_behind` policy switch before falling through into `cluster_wbuild()`,
+which is where the dirty-buffer eligibility test actually lives. Here is the top
+of `cluster_wbuild()`, which is where
+that eligibility test is actually enforced — a buffer is skipped unless it is
+dirty and not invalid, and the run is walked forward a logical block at a time:
+
+```c
+int
+cluster_wbuild(struct vnode *vp, long size, daddr_t start_lbn, int len,
+    int gbflags)
+{
+	struct buf *bp, *tbp;
+	struct bufobj *bo;
+	int i, j;
+	int totalwritten = 0;
+	int dbsize = btodb(size);
+
+	if (!unmapped_buf_allowed)
+		gbflags &= ~GB_UNMAPPED;
+
+	bo = &vp->v_bufobj;
+	while (len > 0) {
+		/*
+		 * If the buffer is not delayed-write (i.e. dirty), or it
+		 * is delayed-write but either locked or inval, it cannot
+		 * partake in the clustered write.
+		 */
+		BO_LOCK(bo);
+		if ((tbp = gbincore(&vp->v_bufobj, start_lbn)) == NULL ||
+		    (tbp->b_vflags & BV_BKGRDINPROG)) {
+			BO_UNLOCK(bo);
+			++start_lbn;
+			--len;
+			continue;
+		}
+		if (BUF_LOCK(tbp,
+		    LK_EXCLUSIVE | LK_NOWAIT | LK_INTERLOCK, BO_LOCKPTR(bo))) {
+			++start_lbn;
+			--len;
+			continue;
+		}
+		if ((tbp->b_flags & (B_INVAL | B_DELWRI)) != B_DELWRI) {
+			BUF_UNLOCK(tbp);
+			++start_lbn;
+			--len;
+			continue;
+		}
+		bremfree(tbp);
+		tbp->b_flags &= ~B_DONE;
+```
+
+Three things in that excerpt are worth naming. The `GB_UNMAPPED` flag asks the
+cluster builder to accept a buffer whose data pages are not yet mapped into
+kernel virtual address space, and `unmapped_buf_allowed` is the switch that
+says whether this caller may do that; when it is off, the flag is cleared from
+`gbflags` and only buffers with a usable mapping join the run. And `btodb()` is the "bytes to device
+blocks" conversion — the device addresses its media in `DEV_BSIZE` units, so a
+byte count has to be divided down before it can be used as a block count, and
+`dbsize` is the result. And the buffer lock is taken with `LK_INTERLOCK` against
+the [bufobj](#glossary) lock already held, rather than from a clean state — that is the lock-order rule of
+this subsystem in miniature, and it is why the bufqueue and bufobj locks are
+acquired in the order the Advanced Notes describe. Buffers that pass the test are
+appended to the run's chain on the cluster head buffer through
+`b_cluster.cluster_head` / `b_cluster.cluster_entry`, and the same file's
+`cluster_collectbufs()` is what records the members of a finished run into a
+`struct cluster_save` so that per-buffer accounting can be restored afterwards.
+`cluster_wbuild_wb()` sits directly above it and adds only the `write_behind`
+policy switch — `0` disables write-behind, `1` is the normal case, `2` backs the
+cluster off by one block — before calling into `cluster_wbuild()`. The switch
+exists because how much of a run to commit *now* is a caller's decision, not the
+clustering code's. `0` is for a caller that must not start any write-behind I/O
+at all; `1` commits the whole run it walked. `2` deliberately leaves the final
+block of the run out of this transfer, which is what a caller that expects the
+run to grow wants: the trailing block stays available to absorb the next
+extension, so the whole span can eventually go down as one larger I/O instead of
+being written twice. `struct cluster_save` in `sys/sys/buf.h` records what a clustered I/O
+covered, so that the caller can restore per-buffer accounting afterwards:
+
+```c
+/*
+ * This structure describes a clustered I/O. 
+ */
+struct cluster_save {
+	long	bs_bcount;		/* Saved b_bcount. */
+	long	bs_bufsize;		/* Saved b_bufsize. */
+	int	bs_nchildren;		/* Number of associated buffers. */
+	struct buf **bs_children;	/* List of associated buffers. */
 };
 ```
 
-The trie is what lets `bufobj` answer "do I already have a buffer for block 4096?" without scanning the list; the sorted list is what lets the cluster code find the neighboring blocks.
+### The bufdaemon: when deferred writes become real
 
-### struct bio
+The `bufdaemon` thread is `buf_daemon()` in `sys/kern/vfs_bio.c`, forward-declared
+as `static void buf_daemon(void);`. Its job is bounded on both ends: it must
+flush often enough that dirty data does not accumulate without limit, and rarely
+enough that it does not destroy the batching that made `bdwrite()` worthwhile
+in the first place. The thresholds live in `struct bufdomain` and are exposed
+as sysctls under `vfs.`. From the `SYSCTL_*` declarations in `vfs_bio.c`:
 
-The provider-facing request, declared in `sys/sys/bio.h`, quoted verbatim (leading fields):
+```c
+static int lodirtybuffers;
+SYSCTL_PROC(_vfs, OID_AUTO, lodirtybuffers,
+    CTLTYPE_INT|CTLFLAG_MPSAFE|CTLFLAG_RW, &lodirtybuffers,
+    __offsetof(struct bufdomain, bd_lodirtybuffers), sysctl_bufdomain_int, "I",
+    "How many buffers we want to have free before bufdaemon can sleep");
+static int hidirtybuffers;
+SYSCTL_PROC(_vfs, OID_AUTO, hidirtybuffers,
+    CTLTYPE_INT|CTLFLAG_MPSAFE|CTLFLAG_RW, &hidirtybuffers,
+    __offsetof(struct bufdomain, bd_hidirtybuffers), sysctl_bufdomain_int, "I",
+    "When the number of dirty buffers is considered severe");
+int dirtybufthresh;
+SYSCTL_PROC(_vfs, OID_AUTO, dirtybufthresh,
+    CTLTYPE_INT|CTLFLAG_MPSAFE|CTLFLAG_RW, &dirtybufthresh,
+    __offsetof(struct bufdomain, bd_dirtybufthresh), sysctl_bufdomain_int, "I",
+    "Number of bdwrite to bawrite conversions to clear dirty buffers");
+```
+
+Note the `__offsetof(struct bufdomain, ...)` argument on each. These sysctls do
+not point at global variables; they point at a field *within* a bufdomain, and
+the handler `sysctl_bufdomain_int` (or `sysctl_bufdomain_long` for the bufspace
+ones) applies the read or write to the domain being addressed. That is how the
+same [sysctl](../kern/README_cred.md#glossary) name can be read and set per NUMA node.
+
+The daemon's work is done by two static helpers declared in `vfs_bio.c`:
+
+```c
+static int buf_flush(struct vnode *vp, struct bufdomain *, int);
+static int flushbufqueues(struct vnode *, struct bufdomain *, int, int);
+```
+
+`flushbufqueues()` drains the domain's dirty queue; `buf_flush()` handles the
+per-vnode case, walking the vnode's dirty buffers. `buf_dirty_count_severe()`
+reports whether the dirty count has crossed `bd_hidirtybuffers`, and when it
+has, `bdwrite()` callers start being converted to `bawrite()` — the
+`dirtybufthresh` sysctl is the dirty-buffer count at which that conversion
+becomes worth doing (its help text, "Number of bdwrite to bawrite conversions
+to clear dirty buffers," describes the dirty count that triggers them, not a
+cap on how many may happen), and
+`dirtybufferflushes` counts the conversions that were forced. There is a parallel mechanism for the bufspace side:
+`bufspace_wait()` makes a thread that is about to allocate buffers help the
+daemon flush if the domain is over `bd_bufspacethresh`, and
+`bufspace_daemon_wakeup()` pokes the daemon when the thresholds are crossed.
+
+### Buffer locking: why `BUF_KERNPROC` exists
+
+Each buffer has its own `struct lock b_lock`, and the header provides a family
+of wrappers. `BUF_LOCK` and `BUF_UNLOCK` are thin over the lock manager, but
+`BUF_UNLOCK` carries an assertion that catches a specific class of bug:
+
+```c
+#define	BUF_UNLOCK(bp) do {						\
+	KASSERT(((bp)->b_flags & B_REMFREE) == 0 || BUF_LOCKRECURSED(bp), \
+	    ("BUF_UNLOCK %p while B_REMFREE is still set.", (bp));	\
+									\
+	BUF_UNLOCK_RAW((bp));						\
+} while (0)
+```
+
+The subtle part is ownership transfer across asynchronous I/O. When a thread
+starts an async write and returns, it can no longer own the buffer lock — the
+I/O may complete on another CPU at any moment and the completion path must be
+able to release the lock. `buf.h` explains the mechanism:
+
+```c
+/*
+ * When initiating asynchronous I/O, change ownership of the lock to the
+ * kernel. Once done, the lock may legally released by biodone. The
+ * original owning process can no longer acquire it recursively, but must
+ * wait until the I/O is completed and the lock has been freed by biodone.
+ */
+#define	BUF_KERNPROC(bp)						\
+	_lockmgr_disown(&(bp)->b_lock, LOCK_FILE, LOCK_LINE)
+```
+
+So the protocol for an async write is: acquire the buffer lock, set up the I/O,
+call `BUF_KERNPROC()` to disown the lock, then release it. `biodone()` on the
+completion path is then permitted to free it. `BUF_DISOWNED()` queries the
+state, and `BUF_LOCKFREE()` destroys the lock. Getting this sequence wrong is
+one of the classic ways to produce a use-after-free or a lock-order inversion
+in a filesystem that adds new buffer-cache users.
+
+### The VM connection: `B_VMIO` buffers and `b_pages[]`
+
+The unified buffer cache is implemented by a small number of functions whose
+names are visible in the forward declarations at the top of `vfs_bio.c`:
+
+```c
+static void vm_hold_free_pages(struct buf *bp, int newbsize);
+static void vm_hold_load_pages(struct buf *bp, vm_offset_t from,
+		vm_offset_t to);
+static void vfs_page_set_valid(struct buf *bp, vm_ooffset_t off, vm_page_t m);
+static void vfs_page_set_validclean(struct buf *bp, vm_ooffset_t off,
+		vm_page_t m);
+static void vfs_clean_pages_dirty_buf(struct buf *bp);
+static void vfs_setdirty_range(struct buf *bp);
+static void vfs_vmio_invalidate(struct buf *bp);
+static void vfs_vmio_truncate(struct buf *bp, int npages);
+static void vfs_vmio_extend(struct buf *bp, int npages, int size);
+```
+
+The naming encodes the design. `vm_hold_free_pages()` releases the pages a
+buffer was holding back to the VM system; `vm_hold_load_pages()` acquires a
+new set for a buffer whose size changed. `vfs_vmio_extend()` and
+`vfs_vmio_truncate()` grow and shrink the `b_pages[]` array as a buffer is
+refilled or trimmed. `vfs_page_set_valid()` and `vfs_page_set_validclean()`
+mark individual pages as containing current data, at byte-granular offsets —
+which is the mechanism behind the "byte-granular valid range" that [`buf(9)`](../../share/man/man9/buf.9)
+describes and that the NFS (Network File System) client relies on.
+
+The reason a buffer needs to *borrow* pages rather than own them is that the
+same physical page may simultaneously be (a) the cached contents of a disk
+block, (b) mapped into a process's address space by an `mmap()` of the file,
+and (c) a candidate for page-out. If the buffer owned its own copy, `mmap()`
+would have to copy on every [access](../fs/nfs/README.md#glossary). Instead the buffer holds pointers, and the
+`vm_object` — reachable as `b_object`, the macro for `b_bufobj->bo_object` —
+owns the pages and arbitrates.
+
+Not every buffer can borrow pages this way. A VMIO buffer needs a `vm_object`
+to borrow from and a size that maps onto whole pages, so a caller with no
+`vm_object` at all — and the paging path, which `B_PAGING` explicitly marks as
+bypassing VMIO — gets a plain allocation instead: `B_MALLOC` marks a buffer
+whose `b_data` points at a malloc'd region rather than at a KVA mapping over
+`b_pages[]`. The cost of that path is that the unification is lost. The block's
+data now exists in a private allocation that no `mmap()` can share and no
+`vm_object` can reclaim, and if the same block is also cached through the VM
+system it is stored twice, with a copy paid on every access. That is why the
+malloc'd path is accounted separately under `vfs.bufmallocspace` /
+`vfs.maxmallocbufspace` and kept small: it is a fallback for callers that have
+nowhere else to put a block, not a second caching strategy.
+
+That ownership split creates the copy-on-write problem. If the buffer cache
+hands out a pointer to a page and a caller writes through it, the page's
+contents diverge from what is on disk, and the VM system's assumption that a
+clean page matches its backing store is violated. The flag `B_NOCOPY`
+("Don't copy-on-write this buf") marks the case where the caller has already
+arranged for a private copy, and `bufobj_wref()`/`bufobj_wrefl()`/`bufobj_wwait()`
+in `vfs_bio.c` are the reference-counting protocol that lets multiple
+subsystems hold a write reference to the same buffer without stepping on each
+other. `bufobj_wdrop()` drops one.
+
+### Down to the bio layer
+
+Once the cache has decided to issue I/O, the buffer is converted into one or
+more `struct bio` requests. `bdata2bio()` in `sys/kern/vfs_bio.c` does the
+conversion, copying the buffer's `b_iocmd` and `b_ioflags` into `bio_cmd` and
+`bio_flags` and filling in the device and offset. `sys/sys/bio.h` defines the
+structure; the leading fields are:
 
 ```c
 struct bio {
@@ -188,123 +1014,292 @@ struct bio {
 	struct cdev *bio_dev;		/* Device to do I/O on. */
 	struct disk *bio_disk;		/* Valid below geom_disk.c only */
 	off_t	bio_offset;		/* Offset into file. */
-	long	bio_bcount;		/* Valid
-/* ... remaining fields in sys/sys/bio.h ... */
-};
+	long	bio_bcount;		/* Valid bytes in buffer. */
 ```
 
-`bdata2bio()` in `sys/kern/vfs_bio.c` is the seam that converts a `struct buf` into a `struct bio` for dispatch into GEOM; `biodone()`/`biofinish()` are the provider-side completion path that eventually calls back into `bufdone()`.
-## Deep Dive
+The two "private use" fields are a deliberate layering device: a [consumer](../geom/README.md#glossary) such
+as GEOM may stash state in `bio_cflags`, and the provider below it may stash
+state in `bio_pflags`, without either side needing to know the other's
+internals. `BIO_ORDERED` in `bio_flags` expresses the ordering constraint that
+a journaling filesystem needs — the comment in `bio.h` says "This bio must be
+executed after all previous bios in the queue have been executed, and before
+any successive bios can be executed."
 
-### Reading a block: `breadn_flags()`
-
-A file system reads a block through `breadn_flags()` (and the convenience wrapper `breada()`), both in `sys/kern/vfs_bio.c`. The sequence is:
-
-1. **Look up or allocate.** `bufobj` is asked for a buffer at the requested block number. If the `pctrie` already has one, it is returned; otherwise `buf_alloc()`/`allocbuf()` create a new `struct buf` and back it with the `vm_object`'s pages.
-2. **Check validity.** If the buffer is not marked valid (it carries `B_INVAL`), the read must go to disk. `bufstrategy()` is invoked through `BO_STRATEGY()` to set up the I/O: it fills in `b_iocmd`, `b_ioflags`, `b_iooffset`, and `b_bcount`.
-3. **Dispatch.** `bdata2bio()` builds the `struct bio` and the request is handed to the GEOM provider. The buffer's state records that a read is in flight.
-4. **Wait or return.** A synchronous caller blocks in `bufwait()`/`bwait()` until the I/O completes; an async caller supplies a `b_iodone` callback.
-5. **Complete.** The provider finishes the `bio` (`biodone()`/`biofinish()`), which drives `bufdone()`: the `valid` bits in the backing `vm_page`s are set, the buffer's read state is cleared, and any waiter is woken.
-
-Because the data lands in `vm_page`s, a subsequent [`mmap(2)`](../../lib/libsys/mmap.2) of the same range needs no copy — the page is already resident and valid.
-
-### Writing a block and the dirty path
-
-A file system modifies a cached block in place (the `b_data` mapping). It then marks the buffer dirty with `bdirty()`/`bdirtyadd()`, which sets the corresponding `dirty` bits in the `vm_page` and moves the buffer onto the owning `bufobj`'s `bo_dirty` list (and the per-domain dirty queue). The write is not issued immediately; the buffer is left in a delayed-write state (`B_DELWRI`) so the daemon can batch it.
-
-`bufwrite()` (the `bop_write` entry) forces a particular buffer out now, while `bufbdflush()` (the `bop_bdflush` entry) is the opportunistic path used when a clean buffer is about to be recycled: if the buffer being freed is dirty, `bufbdflush()` writes it first so its pages can be reused.
-
-### The writeback daemon: `buf_daemon()`
-
-`buf_daemon()` in `sys/kern/vfs_bio.c` is the kernel thread that performs background writeback. Its loop:
-
-1. Sleeps on a condition variable until woken by `bdirtywakeup()` (a new dirty buffer), by `bufspace_daemon_wakeup()`, or by a timer.
-2. Walks the per-domain dirty queues, picking buffers that are safe to write (no pending dependencies, not in a conflicting I/O state).
-3. For each, issues the write via the `buf_ops` strategy path, decrementing the dirty-byte accounting with `bdirtysub()` and `bufspace_release()` as each completes.
-4. On completion, `bufdone()` clears the `dirty` bits in the `vm_page`s and moves the buffer back to the clean list.
-
-`bufsync()` (the `bop_sync` entry) is the synchronous counterpart: it flushes every dirty buffer on a `bufobj` (or all of them for [`sync(2)`](../../lib/libsys/sync.2)), waiting for each write to finish. `buf_flush()` is the lower-level helper that walks a `bufobj`'s dirty list and writes out the buffers.
-
-### Buffer space accounting: `bufspace_daemon()`
-
-Unbounded dirty data is a crash risk: if the machine dies, every dirty byte is lost. `bufspace_daemon()` enforces a budget. Writers call `bufspace_reserve()` before dirtying a buffer; if the running dirty count is near the severe threshold (`buf_dirty_count_severe()`), the writer sleeps until `bufspace_daemon()` has written some buffers back and the count falls. This is the back-pressure that keeps the dirty set bounded under a write-heavy workload, independent of how fast the disk can actually drain it.
-
-### Clustering: `sys/kern/vfs_cluster.c`
-
-Clustering amortizes seeks. On a read, `cluster_read()` calls `cluster_rbuild()` to assemble a run of contiguous blocks around the requested one and issues a single larger I/O; `cluster_collectbufs()` gathers the per-block buffers and `cluster_callback()` is the completion handler that finishes each member buffer. On a write, `cluster_write()` uses `cluster_wbuild()` / `cluster_wbuild_wb()` to build the run, honoring the [write-behind](#glossary) policy.
-
-The behavior is tunable at run time. From `sys/kern/vfs_cluster.c`:
+`sys/geom/geom_io.c` is where the bios go. It maintains two queues, one for
+requests travelling down the device graph and one for completions travelling
+back up:
 
 ```c
-static int write_behind = 1;
-SYSCTL_INT(_vfs, OID_AUTO, write_behind, CTLFLAG_RW, &write_behind, 0,
-    "Cluster write-behind; 0: disable, 1: enable, 2: backed off");
-
-static int read_max = 64;
-SYSCTL_INT(_vfs, OID_AUTO, read_max, CTLFLAG_RW, &read_max, 0,
-    "Cluster read-ahead max block count");
-
-static int read_min = 1;
-SYSCTL_INT(_vfs, OID_AUTO, read_min, CTLFLAG_RW, &read_min, 0,
-    "Cluster read-ahead min block count");
+static struct g_bioq g_bio_run_down;
+static struct g_bioq g_bio_run_up;
 ```
 
-`vfs.read_max` caps the number of blocks a single clustered read may span (default 64); `vfs.read_min` is the minimum run before read-ahead is worthwhile; `vfs.write_behind` selects the write policy. The cluster working buffer is a separate allocation, declared in the same file:
+and it paces itself with a `static volatile u_int __read_mostly pace;` whose
+comment explains the trade-off: "Pace is a hint that we've had some trouble
+recently allocating bios, so we should back off trying to send I/O down the
+stack a bit to let the problem resolve. When pacing, we also turn off direct
+dispatch to also reduce memory pressure from I/Os there, at the expxense of
+some added latency while the memory pressures exist." Bios themselves come from
+a [UMA zone](../sys/README_mbuf.md#glossary) (`static uma_zone_t __read_mostly
+biozone;`) — [UMA](../sys/README_mbuf.md#glossary) is the Uniform Memory Allocator, FreeBSD's fixed-size-object
+allocator, which keeps one [zone](README.md#glossary) per object size so that allocation and free are
+both O(1) — because bio allocation is on the hot path of every block I/O in the
+system.
 
-```c
-static MALLOC_DEFINE(M_SEGMENT, "cl_savebuf", "cluster_save buffer");
-```
+Entry to GEOM is `g_io_request()`, declared in `sys/geom/geom.h` and defined in
+`sys/geom/geom_io.c`. From there a bio descends through whatever classes the
+device graph contains — `stripe`, `mirror`, `raid3`, `graid`, `label`, `part`
+— each of which is both a consumer and a provider, until it reaches a disk
+class that issues it to a real driver.
 
-### Buffer lifecycle helpers
-
-The allocation and reclamation side is also in `sys/kern/vfs_bio.c`. `bufinit()` sets up the global queues and daemons at boot. `bufkva_alloc()`/`bufkva_free()`/`bufkva_reclaim()` manage the kernel virtual address space (KVA) used to map `vm_page`s into `b_data`; `bufkva_reclaim()` returns that KVA when a buffer's pages are no longer needed. `brelse()` drops a reference and, if the buffer is no longer wanted and is clean, recycles it via `buf_recycle()`/`bremfree()`; `buf_release()` and `buf_deallocate()` tear a buffer down. `buf_track()`/`buf_free()` manage the buffer's tracking metadata. Together these keep the cache from leaking KVA or `vm_page` references as buffers churn.
 ## Flow / Diagram
+
+The diagram below follows one block write from a filesystem call down to a
+disk, and shows the write-behind branch that returns before the I/O is issued.
 
 ```mermaid
 flowchart TD
-  subgraph VFSGroup ["VFS / File System"]
-    FS[File system op] --> BR[breadn_flags / bwrite]
+  FS["Filesystem (FFS, NFS client, ...)"]
+  VFS["VFS layer: vnode, VOP_WRITE"]
+
+  subgraph CacheGroup ["Buffer cache - sys/kern/vfs_bio.c"]
+    GETBLK["getblk() / bread()<br/>lookup by b_lblkno in bufv pctrie"]
+    BUF["struct buf<br/>b_flags: B_CACHE B_DELWRI B_VMIO<br/>b_pages[] borrowed from vm_object"]
+    CLEANQ["bo_clean bufv<br/>(clean list + pctrie)"]
+    DIRTYQ["bo_dirty bufv<br/>(dirty list + pctrie)"]
+    BQ["bufqueues: bq_lock + bq_queue<br/>per bufdomain - free buffers<br/>available for reuse (b_freelist)"]
+    DAEMON["buf_daemon()<br/>flushes when bd_numdirtybuffers<br/>or bd_bufspace crosses threshold"]
+    CLUSTER["sys/kern/vfs_cluster.c<br/>cluster_wbuild() / cluster_rbuild()"]
   end
-  subgraph BCG ["Buffer Cache (sys/kern/vfs_bio.c)"]
-    BR --> BO[bufobj lookup / pctrie]
-    BO --> BA[buf_alloc / allocbuf]
-    BA --> ST[bufstrategy / BO_STRATEGY]
-    ST --> BD[bdata2bio]
-    CL[cluster_read / cluster_write] --> ST
+
+  subgraph VMGroup ["Virtual memory"]
+    VOBJ["vm_object (b_object = b_bufobj->bo_object)"]
+    PAGES["struct vm_page array in b_pages[]"]
+    PAGEOUT["pagedaemon / page-out"]
   end
-  subgraph BIOG ["bio / GEOM provider"]
-    BD --> BIO[struct bio dispatch]
-    BIO --> GD[GEOM class -> disk]
-    GD --> BFD[biodone / biofinish]
+
+  subgraph BioGroup ["bio + GEOM layer"]
+    BDATA["bdata2bio()"]
+    BIODONE["biofinish() / biodone()"]
+    BIOOPS["bioops.io_start (struct bio_ops)"]
+    GREQ["g_io_request() - sys/geom/geom_io.c"]
+    GQ["g_bio_run_down / g_bio_run_up<br/>struct g_bioq, pace throttling"]
+    GCLASS["GEOM classes: stripe, mirror,<br/>raid3, label, part"]
+    DISK["disk class -> device driver"]
   end
-  BFD --> BDONE[bufdone]
-  BDONE --> VM[set/clear vm_page valid + dirty bits]
-  subgraph WBG ["Writeback"]
-    DIRTY[dirty buffer on bo_dirty] --> DAEMON[buf_daemon]
-    DAEMON --> ST
-    BSPACE[bufspace_daemon] -. throttle .-> DIRTY
-  end
-  VM --> CLEAN[buffer returns to bo_clean]
+
+  FS --> VFS
+  VFS --> GETBLK
+  GETBLK --> BUF
+  BUF -->|"B_VMIO: borrow pages"| PAGES
+  PAGES --> VOBJ
+  VOBJ --> PAGEOUT
+
+  BUF -->|"clean, stays cached"| CLEANQ
+  BUF -->|"bdwrite(): B_DELWRI, no I/O"| DIRTYQ
+  BUF -->|"brelse(): back to the free list"| BQ
+  BQ -->|"getblk(): reuse a free buffer"| BUF
+  DIRTYQ -->|"cluster_wbuild(): merge adjacent"| CLUSTER
+  DAEMON -->|"flush"| DIRTYQ
+
+  DIRTYQ -->|"bufwrite() / bawrite()"| BDATA
+  CLUSTER --> BDATA
+  BDATA --> BIOOPS
+  BIOOPS --> GREQ
+  GREQ --> GQ
+  GQ --> GCLASS
+  GCLASS --> DISK
+  DISK -->|"interrupt / completion"| BIODONE
+  BIODONE --> BUF
 ```
 
-The read path (top) and the writeback path (bottom) converge on the same `bufstrategy()` dispatch, which is why a synchronous write and a daemon-driven writeback hit the identical provider code.
+The two loops in this diagram are the ones worth internalising. The inner loop
+is `getblk()` → `struct buf` → `brelse()`: a block that is read twice in quick
+succession touches the cache twice and the disk once. The outer loop is
+`bdwrite()` → dirty queue → `buf_daemon()` → flush: a block that is written
+returns to the application immediately and reaches the disk later, in whatever
+batch the daemon and the clustering code can assemble.
+
 ## Advanced Notes
 
-### Locking and the field-protection scheme
+### Reading the cache's state from sysctl
 
-`sys/sys/buf.h` documents that every `struct buf` field is protected by the buffer lock *except* those marked `V` (owning `bufobj` lock), `Q` (buf queue lock), or `D` (a dependency implementation's lock). The same convention appears in `sys/sys/bufobj.h` for `bo_*` fields. When adding a field, you must pick the right class: a field read by the queue walker belongs under the queue lock, a field that describes the buffer's place in the file belongs under the `bufobj` lock, and a field only the soft-dependency code touches belongs under the dependency lock. Getting this wrong is the most common source of buffer-cache lock-ordering bugs, and the [witness](../kern/README_locking.md#glossary) (FreeBSD's lock-ordering and lock-contention debugger) facility will flag the resulting inversion.
+The buffer cache exposes its accounting through sysctls under `vfs.`, declared
+in `sys/kern/vfs_bio.c`. The read-only ones are the fastest way to tell whether
+a performance problem is cache pressure or device pressure:
 
-### Debugging with DTrace and KDB
+| Sysctl | What it reports |
+|---|---|
+| `vfs.numdirtybuffers` | Buffers currently dirty (unwritten changes). |
+| `vfs.numfreebuffers` | Buffers on the free list. |
+| `vfs.bufspace` | Cache memory consumed by buffers. |
+| `vfs.runningbufspace` | Space used by I/O in progress. |
+| `vfs.maxbufspace` | Ceiling on `bufspace`. |
+| `vfs.bufmallocspace` / `vfs.maxmallocbufspace` | Malloc'd (non-VMIO) buffer memory. |
+| `vfs.buffreekvacnt` | Times the KVA mapping was freed from a buffer. |
+| `vfs.bufdefragcnt` | Times buffer allocation had to be retried to defragment. |
+| `vfs.dirtybufferflushes` | `bdwrite`→`bawrite` conversions forced to limit dirty buffers. |
+| `vfs.altbufferflushes` | `fsync` flushes forced to limit dirty buffers. |
+| `vfs.recursiveflushes` | Flushes skipped because they would recurse. |
+| `vfs.bufkvaspace` | KVA space currently held by buffers. |
 
-The buffer cache is instrumented with SDT probes and `ktr` trace points (the `#include <sys/ktr.h>` in `sys/kern/vfs_bio.c` is there for exactly this). A DTrace script can fire on the `vfs-bio` provider to watch `bread`/`bwrite`/`bufdone` and correlate a slow [`read(2)`](../../lib/libsys/read.2) with a specific `buf` and its `b_iooffset`. In [KDB](../kern/README_kdb.md#glossary) (the kernel debugger), the buffer cache is inspectable through the `vnode`/`buf` [DDB](../kern/README_kdb.md#glossary) commands: listing a `bufobj`'s `bo_dirty` list shows exactly which blocks are pending writeback and their state bits, which is the fastest way to confirm whether a "stuck" write is waiting on the disk or on a dependency. `bufspace_wait()` sleeping is visible as a writer parked on the [bufspace](#glossary) condition variable — a strong signal that the disk cannot keep up with the dirty rate.
+The writable thresholds are the tuning surface. `lodirtybuffers` and
+`hidirtybuffers` bound the daemon's working range; `dirtybufthresh` is the
+dirty-buffer count at which `bdwrite()` calls start being converted to
+`bawrite()`; `hibufspace`,
+`lobufspace`, `bufspacethresh`, `maxbufspace`, `lorunningspace`, and
+`hirunningspace` do the same job on the memory side. Because these are declared
+with `__offsetof(struct bufdomain, ...)`, each one addresses a per-domain field
+through `sysctl_bufdomain_int` or `sysctl_bufdomain_long` rather than a global.
 
-### Performance and pitfalls
+The counters that matter most when diagnosing write stalls are
+`dirtybufferflushes` and `altbufferflushes`. A steadily rising
+`dirtybufferflushes` means the daemon is losing the race: applications are
+dirtying buffers faster than the daemon can flush them, so `bdwrite()` is being
+upgraded to a synchronous-ish `bawrite()` behind the filesystem's back.
+`recursiveflushes` rising means the flush path is being re-entered, which
+usually points at a filesystem calling back into the cache while a flush is
+already in progress.
 
-- **Write-behind tuning.** `vfs.write_behind=2` ("backed off") reduces the look-behind window when the disk is already saturated; leaving it at `1` on a slow device can queue more in-flight writes than the device can drain, inflating latency. Watch `buf_dirty_count_severe()`-driven throttling as the symptom.
-- **`b_data` alignment.** Because `b_data` is page-aligned, code that assumes it points at the start of the block will read `b_iooffset & PAGE_MASK` bytes of the wrong data. The [`buf(9)`](../../share/man/man9/buf.9) man page calls this out explicitly; the fix is to advance `b_data` by the in-page offset before treating it as the block start.
-- **Recycling a dirty buffer.** Freeing a buffer that still has `B_DELWRI` set without going through `bufbdflush()` loses the write. The reclamation path (`buf_recycle()`/`bremfree()`) is built to flush-or-discard correctly; bypassing it is a data-loss bug.
-- **KVA pressure.** `b_data` mappings consume kernel virtual address space; under heavy churn `bufkva_reclaim()` must run or the system runs out of KVA. A leak in the track/free path (`buf_track()`/`buf_free()`) shows up as steadily growing KVA use with no matching disk activity.
-- **Theory connection.** Standard operating-system textbooks (Tanenbaum & Bos; Silberschatz, Galvin & Gagne) describe the buffer cache as the layer that minimizes disk transfers by coalescing and caching, and contrast write-back with write-through policies. FreeBSD's design matches the write-back model: dirty data is held in RAM (`vm_page` `dirty` bits) and flushed by `buf_daemon()`, which is why an unclean shutdown loses recent writes. The `bufobj`/`buf_ops` split is the concrete realization of the textbook "VFS has a lower interface to concrete file systems" idea — the same cache serves UFS, NFS, and GEOM through one vtable.
+### bufdefragcnt and buffreekvacnt: two counters that explain odd latency
+
+`buffreekvacnt` counts "Number of times we have freed the KVA space from some
+buffer" and `bufdefragcnt` counts "Number of times we have had to repeat buffer
+allocation to defragment." KVA here means *kernel virtual address space* — the
+address range the kernel maps its data into, as distinct from physical RAM — and
+the distinction matters, because a machine can be short of one while comfortable
+on the other. Both exist because a VMIO buffer needs a *contiguous*
+kernel virtual address range spanning all of its pages — the `b_kvabase` and
+`b_kvasize` fields record it. When a buffer grows (`vfs_vmio_extend()`) or when
+the KVA space is reclaimed (`bufkva_reclaim()`, `bufkva_free()`), a contiguous
+range may no longer be available. The allocator then frees the mapping and
+retries. On a system under KVA pressure you will see these counters climb and
+buffer allocation take measurably longer, with no obvious cause from the
+application's point of view.
+
+### Tracking buffer I/O without a probe
+
+`struct buf` carries optional tracking storage compiled in only when
+`BUF_TRACKING` or `FULL_BUF_TRACKING` is defined:
+
+```c
+#if defined(FULL_BUF_TRACKING)
+#define BUF_TRACKING_SIZE	32
+#define BUF_TRACKING_ENTRY(x)	((x) & (BUF_TRACKING_SIZE - 1))
+	const char	*b_io_tracking[BUF_TRACKING_SIZE];
+	uint32_t	b_io_tcnt;
+#elif defined(BUF_TRACKING)
+	const char	*b_io_tracking;
+#endif
+```
+
+With `BUF_TRACKING` the buffer remembers one string; with `FULL_BUF_TRACKING`
+it remembers up to 32, indexed by a hash of the caller's identity, and
+`b_io_tcnt` says how many are in use. Both modes exist because the cost of the
+wide mode is not free: 32 pointers plus a counter go into *every* `struct buf`
+in the system, which on a machine holding tens of thousands of buffers is real
+memory spent on a diagnostic that most kernels never read. So the single-string
+mode is the cheap default — enough to name the one path that last touched a
+buffer — and the 32-entry mode is for a debugging build where several call
+paths overlap on the same buffer and the single slot would only record whichever
+got there last. The corresponding entry points are
+`buf_track()` and `biotrack_buf()` in `sys/kern/vfs_bio.c`. This is a
+diagnostic build option, not a production one — the point is that when you need
+to know *which filesystem code path* issued a particular write, the answer is
+recorded in the buffer itself rather than reconstructed after the fact. It is
+also the coverage this chapter takes up deliberately: the buffer cache is traced
+through `BUF_TRACKING` rather than through SDT probes (stability debugging
+traces, the mechanism DTrace uses to place static probes in the kernel), so
+there is no [probe](../kern/README_driver.md#glossary) here to name, and this section describes the mechanism that
+actually exists.
+
+### Lock order and the deadlock traps
+
+A *[lock order](#glossary)* is a total ordering assigned to every lock in the kernel, which a
+thread may only acquire locks in, so that deadlock is impossible by construction:
+if every thread takes its locks in the same global sequence, no cycle can ever
+form. The kernel chooses that over deadlock detection or recovery because a cycle
+can only be detected after the threads have already blocked, and recovery would
+mean undoing work that is half-committed to on-disk structures — an
+unaffordable cost in a path whose whole job is writing metadata. The price is
+that the ordering has to be documented and obeyed by hand, which is why a
+lock-order inversion is a real bug class rather than a theoretical one.
+
+Three locks are involved in the ordinary path, and the order matters: the
+vnode lock, the `bufobj` rwlock (`bo_lock`), and the bufqueue mutex (`bq_lock`).
+The source documents the bufobj's own tagging in `sys/sys/bufobj.h` — `'S'` for
+`sync_mtx`, `'v'` for the enclosing vnode lock, `'-'` for fields fixed at
+initialization — and `vfs_bio.c` provides `BD_LOCK`, `BQ_LOCK`, and `BUF_LOCK`
+with matching assertions (`BD_ASSERT_LOCKED`, `BQ_ASSERT_LOCKED`,
+`BUF_ASSERT_LOCKED`). Under `INVARIANTS` the assertions are live; in a
+production kernel they compile to nothing, so a lock-order violation is silent
+until it deadlocks.
+
+Three specific traps recur:
+
+**Releasing a buffer while I/O is in flight.** `bo_numoutput` counts writes in
+progress. `bremfree()` and `bremfreef()` remove a buffer from a queue, and
+`B_REMFREE` marks a *delayed* removal. The `BUF_UNLOCK` assertion quoted in the
+Deep Dive exists precisely because unlocking a buffer that still has
+`B_REMFREE` set means someone else may still be walking a queue containing it.
+
+**Sleeping on the buffer lock across an async start.** Covered by `BUF_KERNPROC`
+above: if you start asynchronous I/O and keep ownership of `b_lock`, the
+completion path cannot release it and you deadlock or corrupt the lock manager's
+state.
+
+**Recursive flush.** Flushing a buffer can require writing metadata, which can
+require flushing another buffer, which can require the first one again. The
+`recursiveflushes` counter exists because the code detects and skips these
+rather than descending forever. `bufsync()` and `bufbdflush()` are the entry
+points where a filesystem asks for a synchronous flush, and `bufwait()` /
+`bwait()` / `biowait()` are where a caller waits for a specific buffer.
+
+### Textbook theory versus this implementation
+
+Standard OS texts present the buffer cache as a bounded-buffer problem: a
+producer (the application) writes into fixed-size kernel buffers, a consumer
+(the disk) drains them, and the producer must block when the buffer pool is
+exhausted. FreeBSD implements that shape but adds two things the textbook
+treatment usually omits.
+
+The first is *hysteresis*. A single threshold — "flush when dirty count exceeds
+N" — would cause the daemon to oscillate: flush down to N, immediately accept
+new dirty buffers, flush again. The `lodirtybuffers`/`hidirtybuffers` pair and
+the `lobufspace`/`hibufspace` pair give the daemon a band to work in, so one
+pass of flushing does useful work before the daemon goes back to sleep.
+`lodirtybuffers` is described in `vfs_bio.c` as "How many buffers we want to
+have free before [bufdaemon](#glossary) can sleep," which is exactly a lower bound on the
+daemon's next wakeup.
+
+The second is *cooperative flushing*. Rather than having the daemon do all the
+work alone, `bufspace_wait()` makes any thread that is about to consume cache
+memory help flush if the domain is over `bd_bufspacethresh`. The effect is that
+the workload throttles itself instead of stalling on a single background
+thread. This is the buffer-cache analogue of what the VM system does with its
+own page-out thresholds, and it is why `bufspace_reserve()`,
+`bufspace_release()`, and `bufspace_adjust()` exist as a public API rather than
+being internal to the daemon.
+
+The clustering side maps onto the same idea on the read side: `cluster_rbuild()`
+predicts which adjacent blocks will be wanted and `breada()` fetches them
+speculatively, which is the read-ahead the textbook calls "sequential prefetch."
+The `B_RAM` flag ("Read ahead mark (flag)") marks a buffer that exists because
+of such a prediction rather than an explicit request, and `B_NOREUSE`
+("Contents not reused once released") tells `brelse()` that a speculative buffer
+should not get a second chance if it is never touched — a small but real
+protection against read-ahead polluting the cache.
+
+### What to read next in the source
+
+`sys/kern/vfs_bio.c` is large enough to reward targeted reading rather than
+sequential reading. The structure and flag definitions, forward declarations,
+and sysctls occupy the first few hundred lines, above the implementation, and
+are the highest-value part of the file to start in.
+`sys/kern/vfs_cluster.c` is short and self-contained. In `sys/sys/buf.h` the
+`struct buf` and `B_*` / `BX_*` / `BV_*` flag definitions occupy the first few
+hundred lines, above the inline API and the lock macros. For the device side,
+`sys/geom/geom_io.c` is the shortest path from a bio to a driver.
 
 ## See Also
 - [Virtual Memory Subsystem — vm_page, UMA, and Pagers](README.md)
@@ -312,11 +1307,41 @@ The buffer cache is instrumented with SDT probes and `ktr` trace points (the `#i
 - [GEOM — Storage Framework](../geom/README.md)
 - [UFS — FreeBSD's Native Filesystem](../ufs/README.md)
 
+**Source files to read next**
 
+- [`sys/kern/vfs_bio.c`](../kern/vfs_bio.c) — the whole subsystem; start at the top of the file for
+  the structures, forward declarations, and sysctls.
+- [`sys/kern/vfs_cluster.c`](../kern/vfs_cluster.c) — `cluster_read()`, `cluster_write()`,
+  `cluster_wbuild()`, `cluster_rbuild()`, `cluster_wbuild_wb()`.
+- [`sys/sys/buf.h`](../sys/buf.h) — `struct buf`, the `B_*` / `BX_*` / `BV_*` flag
+  words, the lock macros, and the inline API.
+- [`sys/sys/bufobj.h`](../sys/bufobj.h) — `struct bufobj`, `struct bufv`, `struct buf_ops`,
+  and the architectural comment explaining why the layer exists.
+- [`sys/sys/bio.h`](../sys/bio.h) — `struct bio`, `BIO_READ`/`BIO_WRITE`/`BIO_DELETE`,
+  `BIO_FLUSH`, `BIO_ORDERED`, and the bio completion interface.
+- [`sys/geom/geom_io.c`](../geom/geom_io.c) — `g_io_request()` and the `g_bio_run_down` /
+  `g_bio_run_up` queues that carry bios through the device graph.
 
-- Source: [`sys/kern/vfs_bio.c`](../kern/vfs_bio.c) (cache core, daemons, bufspace), [`sys/kern/vfs_cluster.c`](../kern/vfs_cluster.c) (clustering), [`sys/sys/buf.h`](../sys/buf.h) (`struct buf`, bufstate), [`sys/sys/bufobj.h`](../sys/bufobj.h) (`bufobj`, `bufv`, `buf_ops`), [`sys/sys/bio.h`](../sys/bio.h) (`struct bio`).
-- Man pages: [`buf(9)`](../../share/man/man9/buf.9), `bio(9)`, [`vnode(9)`](../../share/man/man9/vnode.9), [`sync(2)`](../../lib/libsys/sync.2).
+**Related chapters**
+
+- The VM system and `vm_object`: how pages are allocated, how the
+  page-out daemon reclaims them, and how `B_VMIO` buffers borrow them.
+- The vnode layer: how `struct vnode` embeds a `bufobj` and how a
+  filesystem write reaches the cache.
+- GEOM and the device graph: how a bio descends through classes and
+  reaches a driver.
+- Kernel locking: [`lock(9)`](../../share/man/man9/lock.9), the lock manager, and lock-order validation.
+
+**Man pages**
+
+- [`buf(9)`](../../share/man/man9/buf.9) — the kernel buffer I/O scheme, including the VM buffer
+  abstraction and the byte-granular valid/dirty ranges used by NFS.
+- [`kproc(9)`](../../share/man/man9/kproc.9) and [`kthread(9)`](../../share/man/man9/kthread.9) — kernel thread structure; both use
+  `buf_daemon` as the worked example.
+- `g_up(4)`, `g_down(4)`, and [`geom(4)`](../../share/man/man4/geom.4) — the GEOM classes that sit
+  below the bio provider.
+- [`sysctl(8)`](../../sbin/sysctl/sysctl.8) — the `vfs.` buffer-cache tunables listed in Advanced Notes.
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-09-04 13:58 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10788-e107984bc`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-06 21:49 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b13007-8f50b1db9`). AI-generated content — verify against source before relying on it._

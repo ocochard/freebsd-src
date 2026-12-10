@@ -11,132 +11,341 @@
 
 ## Quick Summary
 
-The FreeBSD network stack is the machinery that turns a raw frame on a wire
-into bytes a user process can `read()`, and turns bytes a user process
-`write()`s into a frame the NIC transmits. The central idea is a strict
-separation between two kinds of work. The NIC's interrupt handler must be
-short: it copies the frame's bytes into a chain of `struct mbuf` objects and
-hands the chain to the interface's input callback, then returns. Everything
-else — validating headers, reassembling fragments, walking the TCP [state](../netpfil/pf/README.md#glossary)
-machine, taking locks — happens later, in a context where the kernel may
-sleep. This is the same interrupt-driven I/O cycle described in operating
-systems textbooks (the "interrupt handler processes data, returns" loop),
-but FreeBSD refines it with a dedicated subsystem called [netisr](../netinet/README_ip.md#glossary) that decides
-*when* and *on which CPU* the deferred work actually runs.
+When a frame arrives at a network interface card, the machine has to decide,
+within microseconds, which piece of software is allowed to look at it. The
+FreeBSD network stack answers that question with a small set of well-separated
+mechanisms. The driver owns the hardware and turns received bytes into `mbuf`
+chains — the kernel's standard unit of packet memory. It then hands the chain to
+the link-layer code through a function pointer stored in the interface
+structure, `struct ifnet`. From there the stack walks up the protocol layers,
+and each layer that wants to defer its work to another thread does so through a
+service called **[netisr](#glossary)**. Netisr is a per-protocol dispatch and queueing layer:
+it can run a protocol handler immediately on the current CPU (direct dispatch)
+or park the packet on a queue that a dedicated worker thread drains later
+(deferred dispatch). The choice is per-protocol and tunable at runtime, which is
+what lets one machine use the same code for low-latency and for high-throughput
+configurations.
 
-Netisr (the network interrupt service routine) is the answer to a problem the
-old BSD software-interrupt facility could not solve. The classic design ran
-all deferred network work on one software-interrupt [thread](../kern/README_process.md#glossary) per CPU, so every
-protocol on that CPU was serialized behind every other. Netisr instead keeps
-an independent queue per protocol per CPU, called a *[workstream](#glossary)*, and lets
-each protocol choose a *policy* that maps packets to CPUs. A TCP connection,
-for example, is hashed so that all of its packets are processed on the same
-CPU. That keeps the connection's state in one cache line and stops the
-connection lock from bouncing between CPUs, which is where most of the real
-cost of a high-throughput connection lives.
+The reason netisr exists is ordering and cache locality, not just convenience.
+TCP requires that segments of one connection be processed in order, and it is
+expensive for a connection's [state](../netpfil/pf/README.md#glossary) to be touched by many different CPUs, because
+every hand-off means lock traffic and cold caches. Netisr therefore assigns each
+protocol a *work placement policy* — keep packets in the order they arrived, keep
+packets of the same flow together, or let the protocol itself pick the CPU — and
+pairs it with a *dispatch policy* that decides whether the handler runs now or
+later. The bookkeeping for this lives in three nested structures: one
+`struct netisr_proto` per protocol, one `struct netisr_work` per protocol per
+[workstream](#glossary), and one `struct netisr_workstream` per CPU. Together they form a
+small scheduler for network work that is aware of flows.
 
-The path ends at the **socket buffer**. When the transport layer (TCP or UDP)
-has a payload for a destination socket, it calls `sbappendstream()` to append
-the [mbuf](../sys/README_mbuf.md#glossary) chain to the socket's receive buffer, a `struct sockbuf`. The [sockbuf](#glossary)
-is a double-ended mbuf queue with high and low watermarks that decouple the
-network stack (the producer, running in interrupt or worker context) from the
-user process (the consumer, running in process context). Appending to the
-buffer and waking a blocked reader is the hand-off point of this chapter: from
-that moment on, the data belongs to the socket layer, which has its own
-chapter.
+The output [path](../cam/README.md#glossary) is the mirror image and is worth understanding alongside the
+input path, because the same `struct ifnet` appears in both. A protocol calls
+`if_output` on the interface to enqueue a packet, the interface's transmit queue
+(`struct ifaltq`, embedded in `ifnet` as `if_snd`) holds it, and `if_start` or
+`if_transmit` eventually pushes it to hardware. Netisr also participates on the
+output side, since some protocols need to hand work back to a worker thread
+rather than recurse.
 
-The output path runs the same ideas in reverse. User data is gathered into
-mbufs, the routing subsystem picks a next hop, `ip_output()` builds the
-outgoing header, and the frame is enqueued on the interface's output queue
-(`ifp->if_snd`) for the driver to transmit. Throughout, the stack supports
-VNET (virtual network stacks), so each jail or VM gets its own routing tables,
-socket namespace, and per-CPU netisr state without duplicating the whole
-kernel.
+This chapter follows the input path from driver to socket. The hand-off point we
+care about is the socket buffer: the protocol code that finally delivers payload
+calls into the [sockbuf](#glossary) layer — `sbappendaddr_locked()` in
+`sys/kern/uipc_sockbuf.c` is the canonical entry for datagram protocols — and
+from that moment on the data belongs to the socket, not to the network stack.
+Everything before that call is this chapter's [subject](../kern/README_cred.md#glossary); what the socket does with
+the bytes (wakeup, [`read(2)`](../../lib/libsys/read.2), [turnstile](../kern/README_process.md#glossary) accounting) belongs to the socket
+chapter. A *[turnstile](../kern/README_locking.md#glossary)* is FreeBSD's kernel mechanism for putting a thread to
+sleep on a named resource and waking it when the condition on that resource
+changes — the socket's turnstile is what suspends a [`read(2)`](../../lib/libsys/read.2) until bytes
+arrive.
 
 ## Glossary
 
-**workstream** — a per-protocol, per-CPU queue of pending mbufs inside a netisr worker; it is the unit that a policy uses to keep one flow's packets ordered on one CPU.
+**mbuf** — a fixed-size kernel buffer holding a piece of a packet; a packet is
+usually a chain of several mbufs linked by `m_next`, which lets headers be
+added or trimmed without copying payload; a payload too big for the inline
+storage hangs off an mbuf as an *mbuf cluster*, a page-sized or larger external
+allocation flagged `M_EXT`; see [`mbuf(9)`](../../share/man/man9/mbuf.9).
 
-**m2flow** — a protocol-supplied callback that maps an untagged mbuf to a flow identifier (for TCP, a hash of the 4-tuple), so netisr can place the packet on the CPU that already owns the flow.
+**pkthdr** — the packet header that lives in the first mbuf of a chain
+(`M_PKTHDR`), holding fields that describe the whole packet rather than one
+fragment: receive interface, total length, flow id, checksum offload flags.
 
-**pfil hook** — a `pfil_head(9)` list of observer functions (firewalls, BPF (Berkeley Packet Filter, a kernel facility for capturing and filtering raw packets), netgraph) that a packet walks through at a fixed point in the stack before or after protocol dispatch.
+**netisr** — the kernel interface that lets drivers and protocols dispatch
+packets either directly (run the handler now on the interrupting CPU, at the
+cost of deeper recursion) or deferred (queue it for a worker thread); *hybrid*
+dispatch is the middle mode that dispatches directly while the workstream is
+idle but queues once a worker is already running, so a packet cannot overtake
+work already queued; see [`netisr(9)`](../../share/man/man9/netisr.9).
 
-**direct dispatch** — a netisr mode in which the calling context runs the protocol handler inline instead of enqueueing it, used when the call is already in a safe context and avoids a queue round-trip.
+**workstream** — the per-CPU unit of netisr bookkeeping; each workstream owns a
+queue per protocol and is drained by one worker thread pinned to one CPU.
 
-**hybrid dispatch** — a netisr mode that dispatches inline only when the target workstream is idle and the current CPU is the right one, otherwise defers; it trades a little ordering for lower latency.
+**ifnet** — the kernel's representation of a network interface; holds the
+driver's entry points, address lists, transmit queue, and statistics.
 
-**ifnet** — the per-interface control structure (`struct ifnet`) that holds the driver's function pointers (`if_input`, `if_output`), the output queue, and the link-layer state; one per network device.
+**sockbuf** — the socket buffer (`struct sockbuf`), the mbuf queue that holds
+data waiting to be read by an application or waiting to be sent; the boundary
+between the network stack and the socket layer, woken for a blocked [`read(2)`](../../lib/libsys/read.2) by a
+*turnstile* — FreeBSD's kernel mechanism for putting a thread to sleep on a named
+resource and waking it when the condition on that resource changes.
 
-**inpcb** — the "Internet Protocol Control Block" (`struct inpcb`) that represents one endpoint (a socket bound to an IP address and port); it is the object the transport layer looks up and locks before delivering a segment.
+**jail** — FreeBSD's container mechanism, which partitions the kernel's
+name space so that a set of processes gets its own view of the system; a jail can be
+given its own VNET so its traffic is invisible to the host.
 
-**sockbuf** — a `struct sockbuf`, the double-ended mbuf queue with watermarks that backs a socket's receive or send buffer and is the producer/consumer hand-off point between the stack and userland.
+**VNET** — a complete, independent instance of the network stack, with its own
+routing tables, interface list, and protocol control blocks, as used by a jail with
+its own network stack.
 
 ## Architecture
 
-The input path has three distinct layers, and the boundaries between them are
-where the interesting design decisions live.
+### The two halves of an interface
 
-**Layer 1: the driver and the fast path.** When the NIC signals that a frame
-arrived, the driver's interrupt handler walks the DMA (direct memory access —
-a mechanism that lets the NIC move data to/from memory without CPU
-involvement) receive descriptors, allocates mbufs (`m_get(M_NOWAIT, MT_DATA)`
-/ `m_gethdr(...)`), where `M_NOWAIT` is a flag meaning the allocation must not
-sleep — if no mbuf is available, return `NULL` immediately, which is exactly
-what the interrupt handler needs since it cannot block — builds the mbuf
-chain, and calls `ifp->if_input(ifp, m)`. For Ethernet, `if_input` is
-`ether_input()` in `sys/net/if_ethersubr.c`. `ether_input()` does a small
-amount of work — updating the `struct if_data` counters (`ifi_ipackets`,
-`ifi_ibytes`), running the [`pfil(9)`](../../share/man/man9/pfil.9) [hook](../netgraph/README.md#glossary) list (`V_link_pfil_head`) so that
-firewalls and BPF can observe or drop the frame — and then calls
-`ether_demux()`, which dispatches on the EtherType. IP frames are passed to
-`ip_input()`, ARP frames to the ARP input path (`arpintr()` / `arpresolve()`
-in `sys/netinet/if_ether.c`), and everything else is counted in
-`ifi_noproto` and dropped.
+Everything in this chapter hangs off `struct ifnet`, defined in
+`sys/net/if_private.h:39` (the public `struct ifnet` in `sys/net/if_var.h` is a
+thin wrapper; the real fields are private so that only the core may touch them).
+An `ifnet` bundles three things that textbooks treat separately: the *device*
+(hardware state, in the opaque `if_softc`), the *link-layer protocol* (address
+lists in `if_addrhead`, link type in `if_type`), and the *queueing discipline*
+(the `ifaltq` embedded as `if_snd`). Bundling them is deliberate: the stack must
+be able to hand a packet to "an interface" without knowing whether it is an
+emulated device, a VLAN, a bridge port, or a tunnel, and the transmit queue has
+to exist exactly once per interface regardless of which of those it is.
 
-**Layer 2: netisr and the deferred worker.** `ip_input()` in
-`sys/netinet/ip_input.c` validates the header, checks the checksum, and
-handles reassembly, but it does not walk the protocol switch table inline.
-Instead it hands the mbuf to `netisr_dispatch(NETISR_IP, m, ifp)`. Netisr
-consults the protocol's *policy* to decide which CPU's workstream should
-process the packet, and then either runs the handler inline (direct/hybrid)
-or enqueues the mbuf on that CPU's `struct netisr_work` queue and lets the
-per-CPU netisr worker thread pick it up later. This is the key decoupling: the interrupt context never holds the
-connection lock, and the connection's packets are serialized on one CPU.
+The entry points that matter for packet flow are function pointers near the end
+of the structure, at `sys/net/if_private.h:121` onward:
 
-**Layer 3: protocol dispatch up to the socket.** The netisr worker runs the
-IP protocol handler, which walks the IPv4 protocol switch table and calls the
-transport's input routine — `tcp_input()` for TCP, `udp_input()` for UDP, the
-ICMP handler for ICMP. `tcp_input()` (in `sys/netinet/tcp_input.c`) looks up
-the `struct inpcb` for the destination, takes the connection lock, validates
-the segment, and — if it carries payload — calls `tcp_do_segment()`, which
-appends the mbuf chain to the socket's receive buffer via `sbappendstream()`
-and wakes any blocked reader. That append is the hand-off: the data now lives
-in a `struct sockbuf` owned by the socket layer.
+```c
+	/* Various procedures of the layer2 encapsulation and drivers. */
+	if_output_fn_t if_output;	/* output routine (enqueue) */
+	if_input_fn_t if_input;		/* input routine (from h/w driver) */
+	struct mbuf *(*if_bridge_input)(struct ifnet *, struct mbuf *);
+	int	(*if_bridge_output)(struct ifnet *, struct mbuf *, struct sockaddr *,
+		    struct rtentry *);
+	void (*if_bridge_linkstate)(struct ifnet *ifp);
+	if_start_fn_t	if_start;	/* initiate output routine */
+	if_ioctl_fn_t	if_ioctl;	/* ioctl routine */
+	if_vf_status_fn_t if_vf_status;	/* snapshot SR-IOV VF state */
+	if_init_fn_t	if_init;	/* Init routine */
+	int	(*if_resolvemulti)	/* validate/resolve multicast */
+		(struct ifnet *, struct sockaddr **, struct sockaddr *);
+	if_qflush_fn_t	if_qflush;	/* flush any queue */
+	if_transmit_fn_t if_transmit;   /* initiate output routine */
+```
 
-**The output path.** A user `write()` enters the socket layer, which for TCP
-hands the data to `tcp_output()` in `sys/netinet/tcp_output.c`. TCP builds the
-TCP header and calls `ip_output()` in `sys/netinet/ip_output.c`. `ip_output()`
-builds the IP header, performs a route lookup (via `rtrequest`), handles
-fragmentation (`ip_fragment()`), and finally calls `ifp->if_output(ifp, m,
-dst, ro)`. The driver's `if_output` enqueues the frame on `ifp->if_snd`, a
-`struct ifaltq` output queue, for transmission. The same pfil hooks that
-observe the input path also observe the output path at the link boundary.
+The split between `if_output` and `if_transmit` is the single most common source
+of confusion for readers coming from other stacks. `if_output` *enqueues* — it
+runs in a context where sleeping is allowed, does routing-adjacent work, and
+pushes the packet into `if_snd`. `if_transmit` *pushes a single chain to hardware*
+— it is the per-chain push routine that the core calls with the interface's transmit lock held, and it may not sleep. The dequeue is not its job: the start routine the core installs owns the dequeue and calls `if_transmit` for each chain (see the reconciliation at the end of the next section). A
+driver that implements only the older `if_start` conflates the two; current
+drivers implement `if_transmit` and let the core manage the queue.
+
+`if_input` is the reverse direction. It is not really a "driver entry point" so
+much as a *contract*: the driver, after it has built an [mbuf](#glossary) chain, calls
+`if_input(ifp, m)` and never looks at the packet again. The link layer that
+attached to the interface fills this in — for Ethernet, that means the code in
+`sys/net/if_ethersubr.c`.
+
+### The enqueue path in `sys/net/if.c`
+
+The split above — `if_output` enqueues, `if_transmit` pushes to hardware — rests on a
+small amount of code in `sys/net/if.c`, the interface-independent core. The
+core's own enqueue helper is `if_handoff()`, and it does four things in order:
+take the queue lock, check the queue is not full, link the chain in, then start
+the queue if the driver is not already busy.
+
+```c
+int
+if_handoff(struct ifqueue *ifq, struct mbuf *m, struct ifnet *ifp, int adjust)
+{
+	int active = 0;
+
+	IF_LOCK(ifq);
+	if (_IF_QFULL(ifq)) {
+		IF_UNLOCK(ifq);
+		if_inc_counter(ifp, IFCOUNTER_OQDROPS, 1);
+		m_freem(m);
+		return (0);
+	}
+	if (ifp != NULL) {
+		if_inc_counter(ifp, IFCOUNTER_OBYTES, m->m_pkthdr.len + adjust);
+		active = ifp->if_drv_flags & IFF_DRV_OACTIVE;
+	}
+	_IF_ENQUEUE(ifq, m);
+	IF_UNLOCK(ifq);
+	if (ifp != NULL && !active)
+		(*(ifp)->if_start)(ifp);
+	return (1);
+}
+```
+
+Note that the driver's `if_start` is called *after* the lock is dropped, and
+only when `IFF_DRV_OACTIVE` is clear — the driver has already told the stack it
+cannot accept more work, so starting the queue again would be pointless. A full
+queue is not an error return either: the packet is freed and `IFCOUNTER_OQDROPS`
+is incremented, which is the transmit-side analogue of netisr's `nw_qdrops`.
+The same file also shows how thin the compatibility shim is for drivers that
+never implemented `if_transmit`: `if_transmit_default()` just hands control back
+to the old path by calling the driver's `if_start` pointer.
+
+```c
+static int
+if_transmit_default(struct ifnet *ifp, struct mbuf *m)
+{
+
+	(*ifp->if_start)(ifp);
+	return (0);
+}
+```
+
+Note the direction of that call, because it is the one place where the
+`if_start`/`if_transmit` split looks contradictory. `if_handoff()` ends with
+`(*(ifp)->if_start)(ifp)`, which appears to have nothing to do with
+`if_transmit`. The two are reconciled by a normalization step performed when the
+interface is attached, not by a branch inside `if_handoff()`. `if_handoff()` is
+a *shared* enqueue helper used by both the legacy and the current path, and its
+last line is the legacy leg: it asks whoever owns the interface to start the
+queue. For a driver that implements only `if_start`, the core installs
+`if_transmit_default()` — the shim above — as that interface's `if_transmit`, so
+the rest of the stack can keep calling a single entry point; the shim then hands
+control straight back to the driver's `if_start`. For a driver that implements
+`if_transmit`, the `if_start` pointer is not driver code at all: the core's own
+start routine is installed there, and it is that routine which dequeues `if_snd`
+and calls `ifp->if_transmit` for each chain. So the same line in `if_handoff()`
+is a call into the core on the current path and a call into the driver on the
+legacy path, and the split the Architecture section described is resolved by
+which of the two pointers the core populated at [attach](../kern/README_driver.md#glossary) time.
+
+### Layering: who calls whom on the way in
+
+The receive path is a chain of `if_input` pointers, one per layer:
+
+1. **Driver** builds an mbuf chain and calls `ifp->if_input(ifp, m)`.
+2. **Link layer** (`ether_input()` in `sys/net/if_ethersubr.c`) validates the
+   frame, runs packet-[filter](../kern/README_ipc.md#glossary) hooks, and hands the packet to netisr as protocol
+   `NETISR_ETHER`.
+3. **netisr** decides whether to run the ether handler now or queue it; the
+   handler is `ether_nh_input()`, which calls `ether_input_internal()`.
+4. **`ether_input_internal()`** calls `ether_demux()`, which switches on the
+   Ethernet type and dispatches to the right protocol — `arpintr()` for ARP,
+   or netisr for `ETHERTYPE_IP`/`ETHERTYPE_IPV6`.
+5. **IP layer** (`ip_input()` in `sys/netinet/ip_input.c`) validates the header,
+   reassembles fragments, checks routing, and dispatches to TCP/UDP via the
+   protocol switch.
+6. **Transport layer** (`tcp_input()` in `sys/netinet/tcp_input.c`) finds or
+   creates the connection, orders segments, and appends payload to the socket
+   buffer.
+
+Each arrow is a function pointer or a netisr dispatch, never a direct call to a
+specific driver or protocol. That indirection is what allows VLANs, bridges,
+`lagg`, `carp`, and `pf` to be inserted into the chain — the bridge and bpf
+hooks are visible right in `struct ifnet` as `if_bridge_input`, `if_bridge`, and
+`if_bpf`.
+
+### netisr: a scheduler for packets
+
+`sys/net/netisr.c` opens with the design rationale in its own words:
+
+```c
+/*
+ * netisr is a packet dispatch service, allowing synchronous (directly
+ * dispatched) and asynchronous (deferred dispatch) processing of packets by
+ * registered protocol handlers.  Callers pass a protocol identifier and
+ * packet to netisr, along with a direct dispatch hint, and work will either
+ * be immediately processed by the registered handler, or passed to a
+ * software interrupt (SWI) thread for deferred dispatch.  Callers will
+ * generally select one or the other based on:
+ *
+ * - Whether directly dispatching a netisr handler lead to code reentrance or
+ *   lock recursion, such as entering the socket code from the socket code.
+ * - Whether directly dispatching a netisr handler lead to recursive
+ *   processing, such as when decapsulating several wrapped layers of tunnel
+ *   information (IPSEC within IPSEC within ...).
+ *
+ * Maintaining ordering for protocol streams is a critical design concern.
+ * Enforcing ordering limits the opportunity for concurrency, but maintains
+ * the strong ordering requirements found in some protocols, such as TCP.  Of
+ * related concern is CPU affinity--it is desirable to process all data
+ * associated with a particular stream on the same CPU over time in order to
+ * avoid acquiring locks associated with the connection on different CPUs,
+ * keep connection data in one cache, and to generally encourage associated
+ * user threads to live on the same CPU as the stream.  It's also desirable
+ * to avoid lock migration and contention where locks are associated with
+ * more than one flow.
+ */
+```
+
+That paragraph is the whole chapter in miniature. The problem netisr solves is
+not "how do I defer work" — every kernel has software interrupts for that. A
+*software interrupt* (SWI, also called an interrupt thread or [`swi(9)`](../../share/man/man9/swi.9)) is a
+deferred-work mechanism: a hardware interrupt handler runs at a level where it
+may do almost nothing — no sleeping, no long work — so it records that something
+happened and *signals* an SWI, and a kernel-managed thread later runs the real
+handler at a lower priority where it can sleep and take locks. The signal is just
+a flag; the thread runs whenever the scheduler gets to it, which is why an SWI
+tells you *that* work is pending but nothing about *which* work or in what order.
+That is exactly the limitation netisr exists to work around. The problem is that
+a naive SWI-per-protocol design destroys two properties TCP needs: in-order
+processing of a connection, and CPU locality of a connection's state. Netisr's answer is to make the *placement* decision per-protocol and
+per-flow rather than global.
+
+The vocabulary is four orthogonal knobs, all defined in `sys/net/netisr.h`:
+
+```c
+#define	NETISR_POLICY_SOURCE	1	/* Maintain source ordering. */
+#define	NETISR_POLICY_FLOW	2	/* Maintain flow ordering. */
+#define	NETISR_POLICY_CPU	3	/* Protocol determines CPU placement. */
+```
+
+```c
+#define	NETISR_DISPATCH_DEFAULT		0	/* Use global default. */
+#define	NETISR_DISPATCH_DEFERRED	1	/* Always defer dispatch. */
+#define	NETISR_DISPATCH_HYBRID		2	/* Allow hybrid dispatch. */
+#define	NETISR_DISPATCH_DIRECT		3	/* Always direct dispatch. */
+```
+
+`POLICY_*` answers *which CPU gets this packet*; `DISPATCH_*` answers *does the
+handler run now or later*. The dispatch policies are exposed to the administrator
+through a [sysctl](../kern/README_cred.md#glossary) whose legal values are enumerated in a table in
+`sys/net/netisr.c`:
+
+```c
+struct netisr_dispatch_table_entry {
+	u_int		 ndte_policy;
+	const char	*ndte_policy_str;
+};
+static const struct netisr_dispatch_table_entry netisr_dispatch_table[] = {
+	{ NETISR_DISPATCH_DEFAULT, "default" },
+	{ NETISR_DISPATCH_DEFERRED, "deferred" },
+	{ NETISR_DISPATCH_HYBRID, "hybrid" },
+	{ NETISR_DISPATCH_DIRECT, "direct" },
+};
+```
+
+### Where the socket layer begins
+
+The stack's job ends when payload has been placed on the destination socket's
+receive queue. For a datagram protocol that is `sbappendaddr_locked()`, defined
+in `sys/kern/uipc_sockbuf.c` and declared in `sys/sys/sockbuf.h`. The `_locked`
+suffix is not decoration: the caller (TCP, UDP) must already hold the socket
+buffer's mutex, and the function will not take it. This is the hand-off this
+chapter stops at. Everything after — waking a blocked [`read(2)`](../../lib/libsys/read.2), the socket's
+own state machine, `soreceive()` — belongs to the socket chapter.
 
 ## Key Data Structures
 
-The interface control structure, `struct ifnet` (defined in
-`sys/net/if_private.h`), is the [anchor](../netpfil/pf/README.md#glossary) of the whole path. The driver's
-function pointers live here; the fast path calls `if_input`, the slow path
-writes to `if_snd`. The lifecycle of these structures is managed in
-`sys/net/if.c`: `if_alloc()` builds a new `struct ifnet` and `if_attach()`
-registers it in the global interface list and initializes its output queue.
+### `struct ifnet` — the interface object
+
+From `sys/net/if_private.h:39`. The leading comments are the file's own:
 
 ```c
 struct ifnet {
 	/* General book keeping of interface lists. */
-	CK_STAILQ_ENTRY(ifnet) if_link; 	/* all ifnets are chained (CK_) */
+	CK_STAILQ_ENTRY(ifnet) if_link; 	/* all ifnet structures are chained (CK_) */
 	LIST_ENTRY(ifnet) if_clones;	/* interfaces of a cloner */
 	CK_STAILQ_HEAD(, ifg_list) if_groups; /* linked list of groups per if (CK_) */
+					/* protected by ifnet_sxlock */
 	u_char	if_alloctype;		/* if_type at time of allocation */
 	uint8_t	if_numa_domain;		/* NUMA domain of device */
 	/* Driver and protocol specific information that remains stable. */
@@ -149,40 +358,283 @@ struct ifnet {
 	u_short	if_idxgen;		/* ... and its generation count */
 	char	if_xname[IFNAMSIZ];	/* external name (name + unit) */
 	char	*if_description;	/* interface description */
+
+	/* Variable fields that are touched by the stack and drivers. */
 	int	if_flags;		/* up/down, broadcast, etc. */
 	int	if_drv_flags;		/* driver-managed status flags */
-	/* ... capabilities, link state, mtu, stats ... */
+	int	if_capabilities;	/* interface features & capabilities */
+	int	if_capabilities2;	/* part 2 */
+	int	if_capenable;		/* enabled features & capabilities */
+	int	if_capenable2;		/* part 2 */
+```
+
+Three fields deserve a note for anyone reading driver code. `if_softc` is the
+driver's private state — the core never interprets it, which is why a driver
+allocates its own structure and stashes the pointer here. `if_numa_domain`
+records which NUMA [domain](../kern/README_socket.md#glossary) the device's memory lives in, so that mbuf allocation
+on the receive path can prefer local memory; the matching per-packet field is
+`numa_domain` in the packet header. A *NUMA domain* (Non-Uniform Memory [Access](../fs/nfs/README.md#glossary) —
+a machine with several memory controllers, where some CPUs reach some memory
+faster than others) is one such locality region; on a two-socket machine each
+socket and the memory attached to it is typically one domain, and reading
+memory belonging to the other socket costs noticeably more. `if_l2com` is the "protocol bits" pointer
+used by link layers that need a small per-interface protocol context.
+
+The output queue is embedded, not pointed to:
+
+```c
 	struct  ifaltq if_snd;		/* output queue (includes altq) */
 	struct	task if_linktask;	/* task for link change events */
-	/* ... if_input / if_output function pointers, ifaddr lists ... */
-};
+	struct	task if_addmultitask;	/* task for SIOCADDMULTI */
 ```
 
-The per-interface statistics that `ether_input()` updates live in
-`struct if_data` (`sys/net/if.h`). These are the counters `netstat -i` and
-`kstat` report:
+Embedding `ifaltq` is why every interface has a transmit queue whether or not
+any traffic-shaping rule is configured: the queue *is* the interface's, and an
+altq discipline is a set of function pointers layered on top of it rather than a
+separate object the caller must find.
+
+The per-protocol-family state is deliberately opaque:
 
 ```c
-	/* volatile statistics */
-	uint64_t	ifi_ipackets;	/* packets received on interface */
-	uint64_t	ifi_ierrors;	/* input errors on interface */
-	uint64_t	ifi_opackets;	/* packets sent on interface */
-	uint64_t	ifi_oerrors;	/* output errors on interface */
-	uint64_t	ifi_collisions;	/* collisions on csma interfaces */
-	uint64_t	ifi_ibytes;	/* total number of octets received */
-	uint64_t	ifi_obytes;	/* total number of octets sent */
-	uint64_t	ifi_imcasts;	/* packets received via multicast */
-	uint64_t	ifi_omcasts;	/* packets sent via multicast */
-	uint64_t	ifi_iqdrops;	/* dropped on input */
-	uint64_t	ifi_oqdrops;	/* dropped on output */
-	uint64_t	ifi_noproto;	/* destined for unsupported protocol */
+	struct in_ifinfo	*if_inet;
+	struct in6_ifextra	*if_inet6;
 ```
 
-The netisr control structures are private (`sys/net/netisr_internal.h`) but
-are the heart of the deferred path. Each protocol is described by
-`struct netisr_proto`, which holds the handler and the *policy* callbacks:
+IPv4 and IPv6 hang their per-interface data off `ifnet` through these pointers
+rather than putting IPv4 fields in the structure. The consequence is that
+`struct ifnet` does not grow when a protocol is added, and a kernel built without
+INET6 support pays nothing for it.
+
+The "additional features hung off the interface" block is where the optional
+subsystems attach — and it is the clearest evidence of the layering claim made
+above:
 
 ```c
+	/* Additional features hung off the interface. */
+	u_int	if_fib;			/* interface FIB */
+	struct	vnet *if_vnet;		/* pointer to network stack instance */
+	struct	vnet *if_home_vnet;	/* where this ifnet originates from */
+	struct  ifvlantrunk *if_vlantrunk; /* pointer to 802.1q data */
+	struct	bpf_if *if_bpf;		/* packet filter structure */
+	int	if_pcount;		/* number of promiscuous listeners */
+	void	*if_bridge;		/* bridge glue */
+	void	*if_lagg;		/* lagg glue */
+	void	*if_pf_kif;		/* pf glue */
+	struct	carp_if *if_carp;	/* carp interface structure */
+	struct	label *if_label;	/* interface MAC label */
+	struct	netmap_adapter *if_netmap; /* netmap(4) softc */
+```
+
+Note that most of these are `void *`. The core knows only that a bridge or `pf`
+has attached; it does not know the layout of `struct bridge_softc`. That is what
+keeps the core from depending on every optional subsystem.
+
+`if_fib` needs a gloss. A *[FIB](../netinet/README_ip.md#glossary)* (Forwarding Information Base) is one complete
+routing table; a machine can hold several of them at once, each with its own
+routes, and a packet is looked up against whichever FIB it arrived on. This is
+how a [jail](#glossary) (FreeBSD's container mechanism, which gives a set of processes its
+own view of the kernel) with its own [VNET](#glossary) (a complete, independent instance of the
+network stack, with its own routing tables and interface list), or a router serving
+separate customer tables, keeps its routing decisions from mixing with everyone
+else's. `if_fib` records which
+FIB an interface belongs to, and the matching per-packet field is `fibnum` in
+`struct pkthdr`, set on the transmit path from the connection's `inc_fibnum` as
+shown in the IPv4 output section below.
+
+### `struct pkthdr` — per-packet state
+
+The first mbuf of a chain carries `M_PKTHDR` and contains a `struct pkthdr`
+(`sys/sys/mbuf.h:151`). This is the structure that carries everything the stack
+needs to know about a packet that is *not* part of any one [fragment](../ufs/README.md#glossary):
+
+```c
+struct pkthdr {
+	union {
+		struct m_snd_tag *snd_tag;	/* send tag, if any */
+		struct ifnet	*rcvif;		/* rcv interface */
+		struct {
+			uint16_t rcvidx;	/* rcv interface index ... */
+			uint16_t rcvgen;	/* ... and generation count */
+		};
+	};
+	SLIST_HEAD(packet_tags, m_tag) tags; /* list of packet tags */
+	int32_t		 len;		/* total packet length */
+
+	/* Layer crossing persistent information. */
+	uint32_t	 flowid;	/* packet's 4-tuple system */
+	uint32_t	 csum_flags;	/* checksum and offload features */
+	uint16_t	 fibnum;		/* this packet should use this fib */
+	uint8_t		 numa_domain;	/* NUMA domain of recvd pkt */
+```
+
+The first union is the reason `ether_nh_input()` in `sys/net/if_ethersubr.c` can
+assert `m->m_pkthdr.rcvif != NULL` and then pass `m->m_pkthdr.rcvif` as the
+interface: the driver filled it in before calling `if_input`. On the transmit
+side the same storage holds a send tag instead, because a packet being sent has
+no receive interface.
+
+`flowid` is the field netisr reads to implement `NETISR_POLICY_FLOW`. The
+comment "Layer crossing persistent information" is the point: `flowid` is
+computed once (by the NIC's RSS engine — Receive Side Scaling, the NIC hashing
+packet header fields to spread flows across CPUs — or by the first layer that
+sees the tuple) and then survives every subsequent layer, so a queueing decision made at
+layer 2 and a checksum decision made at layer 4 refer to the same flow.
+
+A *tuple* here is the fixed set of header fields that together identify one
+conversation, and a *4-tuple* is the four-field version used for TCP and UDP:
+source address, destination address, source port, destination port. Two packets
+belong to the same 4-tuple if and only if all four match, which is what makes it
+a usable key — hashing it gives a stable number per conversation, so the same
+conversation keeps landing on the same CPU and in the same queue.
+
+The `rsstype` bitfield records which RSS hash the hardware computed, which lets
+software tell "this is an IPv4 TCP 4-tuple hash" from "this is an opaque
+ordering hash that must not be used for placement":
+
+```c
+	enum m_hashtype {		/* Microsoft RSS standard hash types */
+		M_HASHTYPE_NONE		= 0,
+		M_HASHTYPE_OPAQUE	= 1, /* not a hash, ordering */
+		M_HASHTYPE_RSS_IPV4	= 2, /* IPv4 2-tuple */
+		M_HASHTYPE_RSS_TCP_IPV4	= 3, /* TCPv4 4-tuple */
+		M_HASHTYPE_RSS_IPV6	= 4, /* IPv6 2-tuple */
+		M_HASHTYPE_RSS_TCP_IPV6	= 5, /* TCPv6 4-tuple */
+		M_HASHTYPE_RSS_IPV6_EX	= 6, /* IPv6 2-tuple + ext hdrs */
+		M_HASHTYPE_RSS_TCP_IPV6_EX = 7, /* TCPv6 4-tuple + ext hdrs */
+		M_HASHTYPE_RSS_UDP_IPV4	= 8, /* IPv4 UDP 4-tuple*/
+		M_HASHTYPE_RSS_UDP_IPV6	= 9, /* IPv6 UDP 4-tuple*/
+		M_HASHTYPE_RSS_UDP_IPV6_EX = 10, /* UDPv6 4-tuple + ext hdrs */
+		M_HASHTYPE_OPAQUE_HASH	= 11,
+	}	rsstype:4;
+```
+
+The receive timestamp and per-layer header lengths share one union, which is how
+the stack records where each header starts without spending a separate field per
+layer:
+
+```c
+	union {
+		uint64_t	rcv_tstmp;	/* timestamp in ns */
+		struct {
+			uint8_t		 l2hlen;	/* layer 2 hdr len */
+			uint8_t		 l3hlen;	/* layer 3 hdr len */
+			uint8_t		 l4hlen;	/* layer 4 hdr len */
+			uint8_t		 l5hlen;	/* layer 5 hdr len */
+			uint8_t		 inner_l2hlen;
+			uint8_t		 inner_l3hlen;
+			uint8_t		 inner_l4hlen;
+			uint8_t		 inner_l5hlen;
+		};
+	};
+```
+
+### `struct mbuf` — the packet's memory
+
+From `sys/sys/mbuf.h:345`. The two link fields are unions on purpose: the same
+offset must serve as a chain link, an slist entry, and a stailq entry, because
+mbufs are queued in several different ways by different subsystems.
+
+```c
+struct mbuf {
+	/*
+	 * Header present at the beginning of every mbuf.
+	 * Size ILP32: 24
+	 *      LP64: 32
+	 * Compile-time assertions in uipc_mbuf.c test these values to ensure
+	 * that they are correct.
+	 */
+	union {	/* next buffer in chain */
+		struct mbuf		*m_next;
+		SLIST_ENTRY(mbuf)	m_slist;
+		STAILQ_ENTRY(mbuf)	m_stailq;
+	};
+	union {	/* next chain in queue/record */
+		struct mbuf		*m_nextpkt;
+		SLIST_ENTRY(mbuf)	m_slistpkt;
+		STAILQ_ENTRY(mbuf)	m_stailqpkt;
+	};
+	char		*m_data;	/* location of data */
+	int32_t		 m_len;		/* amount of data in this mbuf */
+	uint32_t	 m_type:8,	/* type of data in this mbuf */
+			 m_flags:24;	/* flags; see below */
+```
+
+The distinction between `m_next` and `m_nextpkt` is the one to internalize.
+`m_next` chains the *fragments of one packet*; `m_nextpkt` chains *separate
+packets* in a queue. The code that maintains those chains — the allocator, the
+cluster allocator, and the free path — lives in `sys/kern/uipc_mbuf.c`, the same
+file that carries the compile-time assertions on `struct mbuf`'s size quoted in
+the comment above.
+
+That file is also where a chain is *rewritten* rather than merely linked. The
+routines that strip packet headers and mbuf tags off a chain, `m_demote()` and
+`m_demote_pkthdr()`, are defined in `sys/kern/uipc_mbuf.c` (declared in
+`sys/sys/mbuf.h`), and they are the ones the socket-buffer append path calls to
+turn a received packet into a pure data chain — see the `sbappendstream_locked()`
+excerpt in Step 7. Chain maintenance is therefore not a trivial pointer shuffle
+owned by whoever happens to hold the chain; it is a set of invariants with a
+single owner, and code that unlinks an mbuf by hand rather than calling into this
+file is code that will eventually leave a cluster reference dangling.
+
+The file is also instrumented at every entry and exit point of the mbuf
+lifecycle, which is worth knowing before reaching for DTrace in the next
+section. The [probe](../kern/README_driver.md#glossary) definitions sit at the top of `sys/kern/uipc_mbuf.c`:
+
+```c
+SDT_PROBE_DEFINE5_XLATE(sdt, , , m__init,
+    "struct mbuf *", "mbufinfo_t *",
+    "uint32_t", "uint32_t",
+    "uint16_t", "uint16_t",
+    "uint32_t", "uint32_t",
+    "uint32_t", "uint32_t");
+
+SDT_PROBE_DEFINE3_XLATE(sdt, , , m__gethdr_raw,
+    "uint32_t", "uint32_t",
+    "uint16_t", "uint16_t",
+    "struct mbuf *", "mbufinfo_t *");
+
+SDT_PROBE_DEFINE1_XLATE(sdt, , , m__free,
+        "struct mbuf *", "mbufinfo_t *");
+
+SDT_PROBE_DEFINE1_XLATE(sdt, , , m__freem,
+    "struct mbuf *", "mbufinfo_t *");
+```
+
+The `X` in `SDT_PROBE_DEFINE5_XLATE` marks probes with an extra "translate"
+argument — here an `mbufinfo_t *` carrying the mbuf's type and flags — which is
+how a script can attribute an allocation to a caller without the [probe](../cddl/dev/dtrace/README.md#glossary) itself
+knowing anything about protocols. Note that the free path has three separate
+probes (`m__free`, `m__freem`, `m__freemp`) for the three free entry points, an
+instance of the one-logical-event-many-trace-points convention that
+[`SDT(9)`](../../share/man/man9/SDT.9) describes and that the DTrace section below returns to. Netisr's per-protocol queues use `m_nextpkt` exclusively —
+the comment in `netisr_internal.h` says so directly: "Packet queue, linked by
+m_nextpkt."
+
+### The three netisr structures
+
+Netisr keeps its bookkeeping in three nested levels, all in
+`sys/net/netisr_internal.h`. The file warns that these are private and provided
+for crash-dump analysis:
+
+```c
+/*
+ * These definitions are private to the netisr implementation, but provided
+ * here for use by post-mortem crashdump analysis tools.  They should not be
+ * used in any other context as they can and will change.  Public definitions
+ * may be found in netisr.h.
+ */
+```
+
+**Level 1 — one per protocol.** `struct netisr_proto` holds the global,
+protocol-wide view, built by `netisr_register()` from a public
+`struct netisr_handler`:
+
+```c
+/*
+ * Each protocol is described by a struct netisr_proto, which holds all
+ * global per-protocol information.  This data structure is set up by
+ * netisr_register(), and derived from the public struct netisr_handler.
+ */
 struct netisr_proto {
 	const char	*np_name;	/* Character string protocol name. */
 	netisr_handler_t *np_handler;	/* Protocol handler. */
@@ -193,14 +645,22 @@ struct netisr_proto {
 	u_int		 np_policy;	/* Work placement policy. */
 	u_int		 np_dispatch;	/* Work dispatch policy. */
 };
+
+#define	NETISR_MAXPROT	16		/* Compile-time limit. */
 ```
 
-`np_m2flow` is the field that makes flow ordering possible: it is the
-callback netisr calls to turn an untagged mbuf into a flow id. Each
-per-CPU, per-protocol queue is a `struct netisr_work`, linked by
-`m_nextpkt`:
+`NETISR_MAXPROT` being a compile-time constant of 16 is what makes the
+per-CPU array in level 3 a fixed-size array rather than a hash lookup — a
+deliberate trade of flexibility for O(1) indexing on the hot path.
+
+**Level 2 — one per protocol per workstream.** This is the actual queue:
 
 ```c
+/*
+ * Protocol-specific work for each workstream is described by struct
+ * netisr_work.  Each work descriptor consists of an mbuf queue and
+ * statistics.
+ */
 struct netisr_work {
 	/*
 	 * Packet queue, linked by m_nextpkt.
@@ -222,316 +682,816 @@ struct netisr_work {
 };
 ```
 
-A `struct netisr_workstream` bundles one `netisr_work` per protocol
-(`nws_work[NETISR_MAXPROT]`) and is pinned to a single CPU's worker thread.
-The policy and dispatch constants that drive all of this are in
-`sys/net/netisr.h`:
+The statistics comment — "written unlocked, but mostly from curcpu" — is a
+correctness statement, not an apology. These counters are only approximately
+right by design; treating them as exact would be a bug in the reader.
+
+**Level 3 — one per CPU.** The workstream is the unit that owns a worker thread:
 
 ```c
-#define	NETISR_IP	1
-#define	NETISR_IGMP	2		/* IGMPv3 output queue */
-#define	NETISR_ROUTE	3		/* routing socket */
-#define	NETISR_ARP	4		/* same as AF_LINK */
-#define	NETISR_ETHER	5		/* ethernet input */
-#define	NETISR_IPV6	6
-#define	NETISR_IP_DIRECT	9	/* direct-dispatch IPv4 */
+/*
+ * Workstreams hold a queue of ordered work across each protocol, and are
+ * described by netisr_workstream.  Each workstream is associated with a
+ * worker thread, which in turn is pinned to a CPU.  Work associated with a
+ * workstream can be processd in other threads during direct dispatch;
+ * concurrent processing is prevented by the NWS_RUNNING flag, which
+ * indicates that a thread is already processing the work queue.  It is
+ * important to prevent a directly dispatched packet from "skipping ahead" of
+ * work already in the workstream queue.
+ */
+struct netisr_workstream {
+	struct intr_event *nws_intr_event;	/* Handler for stream. */
+	void		*nws_swi_cookie;	/* swi(9) cookie for stream. */
+	struct mtx	 nws_mtx;		/* Synchronize work. */
+	u_int		 nws_cpu;		/* CPU pinning. */
+	u_int		 nws_flags;		/* Wakeup flags. */
+	u_int		 nws_pendingbits;	/* Scheduled protocols. */
 
-#define	NETISR_POLICY_SOURCE	1	/* Maintain source ordering. */
-#define	NETISR_POLICY_FLOW	2	/* Maintain flow ordering. */
-#define	NETISR_POLICY_CPU	3	/* Protocol determines CPU placement. */
+	/*
+	 * Each protocol has per-workstream data.
+	 */
+	struct netisr_work	nws_work[NETISR_MAXPROT];
+} __aligned(CACHE_LINE_SIZE);
 
-#define	NETISR_DISPATCH_DEFAULT		0	/* Use global default. */
-#define	NETISR_DISPATCH_DEFERRED	1	/* Always defer dispatch. */
-#define	NETISR_DISPATCH_HYBRID		2	/* Allow hybrid dispatch. */
-#define	NETISR_DISPATCH_DIRECT		3	/* Always direct dispatch. */
+/*
+ * Per-workstream flags.
+ */
+#define	NWS_RUNNING	0x00000001	/* Currently running in a thread. */
+#define	NWS_DISPATCHING	0x00000002	/* Currently being direct-dispatched. */
+#define	NWS_SCHEDULED	0x00000004	/* Signal issued. */
 ```
 
-The IP header that `ip_input()` validates is `struct ip`
-(`sys/netinet/ip.h`); note the bit-packed version/header-length field:
+Two design points are visible here. First, `__aligned(CACHE_LINE_SIZE)`: a
+workstream is touched by exactly one worker thread and by whichever CPUs are
+direct-dispatching into it, so aligning it to a cache line reduces the false
+sharing that would otherwise occur between adjacent workstreams. A *cache line*
+is the unit — typically 64 bytes — that a CPU actually moves between its private
+cache and main memory; a core cannot cache part of one. *False sharing* is what
+happens when two unrelated variables happen to sit in the same line: each CPU's
+cache holds the line exclusively, so every write by one CPU invalidates the
+other's copy and the two ping the line back and forth even though neither is
+touching the other's variable. Rounding each workstream up to a whole number of
+lines guarantees the boundary falls between workstreams, not inside one. Second,
+`nws_pendingbits` is a bitmask of which protocols have queued work, so the
+worker can drain the non-empty queues without scanning all 16 slots.
+
+### `struct netisr_handler` — the registration record
+
+What a protocol actually supplies when it registers (`sys/net/netisr.h:187`):
 
 ```c
-struct ip {
-#if BYTE_ORDER == LITTLE_ENDIAN
-	u_char	ip_hl:4,		/* header length */
-		ip_v:4;			/* version */
-#endif
-#if BYTE_ORDER == BIG_ENDIAN
-	u_char	ip_v:4,			/* version */
-		ip_hl:4;		/* header length */
-#endif
-	u_char	ip_tos;			/* type of service */
-	u_short	ip_len;			/* total length */
-	u_short	ip_id;			/* identification */
-	u_short	ip_off;			/* fragment offset field */
-#define	IP_RF 0x8000			/* reserved fragment flag */
-#define	IP_DF 0x4000			/* dont fragment flag */
-#define	IP_MF 0x2000			/* more fragments flag */
-	/* ... shost, dhost, proto, sum ... */
+struct netisr_handler {
+	const char	*nh_name;	/* Character string protocol name. */
+	netisr_handler_t *nh_handler;	/* Protocol handler. */
+	netisr_m2flow_t	*nh_m2flow;	/* Query flow for untagged packet. */
+	netisr_m2cpuid_t *nh_m2cpuid;	/* Query CPU to process mbuf on. */
+	netisr_drainedcpu_t *nh_drainedcpu; /* Callback when drained a queue. */
+	u_int		 nh_proto;	/* Integer protocol ID. */
+	u_int		 nh_qlimit;	/* Maximum per-CPU queue depth. */
+	u_int		 nh_policy;	/* Work placement policy. */
+	u_int		 nh_dispatch;	/* Dispatch policy. */
+	u_int		 nh_ispare[4];	/* For future use. */
+	void		*nh_pspare[4];	/* For future use. */
 };
 ```
 
-The link-layer header that `ether_demux()` reads is `struct ether_header`
-(`sys/net/ethernet.h`); the `ether_type` field is the dispatch key:
+The `nh_ispare`/`nh_pspare` padding exists so that a module compiled against an
+older header can still register with a newer kernel: the structure's size and
+field offsets do not change. This is the standard FreeBSD technique for keeping
+a [KPI](../kern/README_ipc.md#glossary) (Kernel Programming Interface — the driver-facing API a kernel module
+compiles against) stable across kernel updates.
+
+### `struct sockbuf` — the destination
+
+The hand-off target, from `sys/sys/sockbuf.h:88`:
 
 ```c
-struct ether_header {
-	u_char	ether_dhost[ETHER_ADDR_LEN];
-	u_char	ether_shost[ETHER_ADDR_LEN];
-	u_short	ether_type;
-} __packed;
-```
-
-The hand-off structure, `struct sockbuf` (`sys/sys/sockbuf.h`), starts with
-the fields that I/O-multiplexing APIs read (select, kevent, AIO) and then
-continues into a union holding the mbuf queue and the watermarks:
-
-```c
-#define	SB_MAX		(8*1024*1024)	/* default for max chars in sockbuf */
-
 struct sockbuf {
 	struct	selinfo *sb_sel;	/* process selecting read/write */
 	short	sb_state;		/* socket state on sockbuf */
 	short	sb_flags;		/* flags, see above */
 	u_int	sb_acc;			/* available chars in buffer */
 	u_int	sb_ccc;			/* claimed chars in buffer */
-	u_int	sb_mbcnt;		/* chars of mbufs used ... */
-	/* ... union: mbuf TAILQ head, hi/lo watermarks, lock ... */
-};
+	u_int	sb_mbcnt;		/* chars of mbufs used */
+	u_int	sb_ctl;			/* non-data chars in buffer */
+	u_int	sb_hiwat;		/* max actual char count */
+	u_int	sb_lowat;		/* low water mark */
+	u_int	sb_mbmax;		/* max chars of mbufs to use */
+	sbintime_t sb_timeo;		/* timeout for read/write */
+	int	(*sb_upcall)(struct socket *, void *, int);
+	void	*sb_upcallarg;
+	TAILQ_HEAD(, kaiocb) sb_aiojobq;	/* pending AIO ops */
+	struct	task sb_aiotask;		/* AIO task */
+	union {
+		/*
+		 * Classic BSD one-size-fits-all socket buffer, capable of
+		 * doing streams and datagrams. The stream part is able
+		 * to perform special features:
+		 * - not ready data (sendfile)
+		 * - TLS
+		 */
+		struct {
+			/* compat: sockbuf lock pointer */
+			struct	mtx *sb_mtx;
+			/* first and last mbufs in the chain */
+			struct	mbuf *sb_mb;
+			struct	mbuf *sb_mbtail;
+			/* first mbuf of last record in socket buffer */
+			struct	mbuf *sb_lastrecord;
 ```
 
-## Deep Dive
+The counters are what a reader of `netstat` is actually looking at. `sb_cc`-style
+"available chars" is `sb_acc`; `sb_mbcnt` counts only the mbuf-backed portion,
+which matters because a socket can be limited by mbuf count independently of
+byte count. `sb_hiwat` and `sb_lowat` are the high and low water marks that
+govern when a blocked writer is woken — the mechanism behind the classic
+"buffer is full, block the writer" behaviour.
 
-**Step 1 — the driver hands off an mbuf chain.** A NIC interrupt handler
-has already moved bytes from DMA into mbufs. The
-mbufs themselves come from the allocation helpers in `sys/kern/uipc_mbuf.c`:
-`m_get()` returns a bare header mbuf, `m_gethdr()` returns a header with
-reserved space for the link and protocol headers, and `m_getcl()` attaches a
-data [cluster](../sys/README_mbuf.md#glossary) for the payload. Both the driver's fast path and `ip_input()`
-rely on these, and they honor the `M_NOWAIT` flag so the interrupt handler
-never sleeps:
+The large union is why `struct sockbuf` can serve TCP, UDP, and Unix-domain
+sockets without tripling its size: the classic BSD stream/datagram layout, the
+Unix-stream layout, and the Unix-datagram layout reuse the same storage because
+no socket is ever two of them at once. For the classic case the fields the
+network stack writes are `sb_mb`/`sb_mbtail` (the mbuf chain) and `sb_lastrecord`
+(the boundary of the last complete record — which is what lets a datagram
+protocol tell [`read(2)`](../../lib/libsys/read.2) where one message ends and the next begins).
 
-```c
-	m = m_gethdr(M_NOWAIT, MT_DATA);		/* header + link/protocol space */
-	if (m != NULL)
-		m = m_getcl(m, MT_DATA, MCLBYTES, M_NOWAIT);	/* + data cluster */
-```
+### `struct socket` — the other side of the hand-off
 
-It calls the interface's input callback, which for an Ethernet device is
-`ether_input()`. The relevant body lives in `sys/net/if_ethersubr.c`. The
-function bumps `ifp->if_data.ifi_ipackets` and `ifi_ibytes`, then walks the
-link-level pfil hooks so that `pf`, BPF, and netgraph can see or drop the
-frame:
+`sys/kern/uipc_socket.c` owns the object the sockbuf belongs to. It is the file
+that creates and destroys sockets (`socreate()`, `sofree()`, and the
+`pr_attach()`/`pr_detach()` protocol hooks described in the comment block at the
+top of the file), and the socket it builds is where the two `struct sockbuf`s
+the network stack writes into are embedded:
 
 ```c
 	/*
-	 * Process the mbuf through the link-level pfil hooks, then demux.
+	 * Mutexes to prevent interleaving of socket I/O.  These have to be
+	 * outside of the socket buffers in order to interlock with listen(2).
 	 */
-	PFIL_HOOK_RUN_FAST(V_link_pfil_head, ifp, AF_UNSPEC,
-	    PFIL_DIR_INPUT, m, ifp);
-	ether_demux(ifp, etype, m);
+	struct sx so_snd_sx __aligned(CACHE_LINE_SIZE);
+	struct mtx so_snd_mtx;
+
+	struct sx so_rcv_sx __aligned(CACHE_LINE_SIZE);
+	struct mtx so_rcv_mtx;
+
+	union {
+		/* Regular (data flow) socket. */
+		struct {
+			/* (cr, cs) Receive and send buffers. */
+			struct sockbuf		so_rcv, so_snd;
 ```
 
-If a hook consumed the mbuf, `ether_demux()` is never reached and the frame
-is gone. This is the single most common reason a packet "disappears" between
-the wire and the protocol stack.
+Two things follow for this chapter. First, `so_rcv` and `so_snd` are *embedded*
+sockbufs, not pointers, so the mbuf chain appended on the receive path is being
+linked into storage that already exists inside the socket object.
 
-**Step 2 — EtherType dispatch.** `ether_demux()` (also in
-`sys/net/if_ethersubr.c`) switches on `ether_type`. `ETHERTYPE_IP` calls
-`ip_input()`, `ETHERTYPE_ARP` enters the ARP path, and unknown types are
-counted in `ifi_noproto`. The dispatch is a small switch plus a lookup of the
-link-layer protocol table, so it is cheap enough to run in interrupt context.
+The paired `so_rcv_sx` and `so_rcv_mtx` also need explaining, because the
+difference is not cosmetic. A `struct mtx` is a plain mutual-exclusion lock: one
+holder at a time, and a thread that tries to take it while it is held blocks
+immediately. A `struct sx` is a *sleeplock* — a lock that also supports shared
+access and, crucially, allows a thread that is blocked waiting for it to be
+interrupted or to sleep on a condition and retry, which a `mtx` cannot do. The
+socket needs both because the two protect different granularities of operation.
+The `sx` guards whole socket-level operations that may take a long time and must
+be interruptible or re-entrant in ways a mutex forbids — [`connect(2)`](../../lib/libsys/connect.2),
+[`shutdown(2)`](../../lib/libsys/shutdown.2), and the [`listen(2)`](../../lib/libsys/listen.2) [interlock](../fs/README.md#glossary) the comment above names. The `mtx`
+guards the short, non-interruptible critical sections where the mbuf chain is
+actually being linked, which is what the network stack takes: `sbappend*` and
+its siblings assert or acquire `so_rcv_mtx`, not `so_rcv_sx`, precisely so that
+the hot append path uses the cheapest lock that is correct for it. The
+`__aligned(CACHE_LINE_SIZE)` on the `sx` fields is the same false-sharing
+argument made for the workstream above: the two locks are written independently
+and should not share a line. Second, the
+`struct socket *` that `sbappendaddr_locked()` and its siblings take is a
+pointer to exactly this structure — that argument is the whole of the interface
+between the network stack and the socket layer, and it is why the hand-off is a
+function call rather than a message: the network stack holds the socket pointer,
+takes `so_rcv_mtx`, and links the chain into `so_rcv`. Everything the socket
+layer does next — `soreceive()`, the reader's turnstile, [`close(2)`](../../lib/libsys/close.2) teardown —
+starts from the same object.
 
-**Step 3 — ip_input() and the netisr hand-off.** `ip_input()` in
-`sys/netinet/ip_input.c` does the validation that must happen before any
-protocol sees the packet: it checks the version and header length
-(`ip_v`/`ip_hl`), the total length against the mbuf, the header checksum via
-`in_cksum()` (`sys/netinet/in_cksum.c`), and handles IP reassembly for
-fragmented datagrams. Once the packet is a valid, whole IP datagram, it does
-not walk the protocol switch inline. Instead it calls
-`netisr_dispatch(NETISR_IP, m, ifp)`.
+## Deep Dive
 
-`netisr_dispatch()` (in `sys/net/netisr.c`) is where the policy machinery
-kicks in. It looks up the `struct netisr_proto` for `NETISR_IP`, asks the
-protocol's `np_m2flow` callback for the flow id (for TCP this hashes the
-source/destination IP and port pair), and maps that flow to a CPU. It then
-checks the *dispatch* policy:
+### Step 1 — The driver calls `if_input`
 
-- `NETISR_DISPATCH_DEFERRED` always enqueues the mbuf on the target CPU's
-  `struct netisr_work` (`nw_head`/`nw_tail`) and returns. The pinned per-CPU
-  worker drains the queue later.
-- `NETISR_DISPATCH_HYBRID` runs the handler inline only if the target
-  workstream is idle *and* the current CPU already owns the flow; otherwise
-  it defers. This is the default for most traffic and is what gives netisr
-  its low-latency behavior on the common path.
-- `NETISR_DISPATCH_DIRECT` always runs inline (used by the `NETISR_IP_DIRECT`
-  path).
+A driver's receive routine does three things and then stops: it maps DMA'd
+memory (memory the NIC writes directly, without the CPU copying it) into an
+mbuf chain, fills in the packet header, and calls the interface's
+input routine. The chain is built so that the Ethernet header sits in the first
+mbuf's data area and the `struct pkthdr` shares that same mbuf — that is what
+`M_PKTHDR` means, and it is why `ether_input()` can reach both the header and
+the metadata with two pointer dereferences.
 
-The ordering guarantee comes from the fact that a given flow always maps to
-the same CPU, and a single workstream is drained by a single thread. Two
-packets of the same TCP connection can therefore never be processed
-concurrently, which is exactly what the TCP state machine requires.
+The contract is one-directional. Once the driver calls `ifp->if_input(ifp, m)`,
+it has given up ownership of the mbuf chain entirely; if the stack returns, the
+stack has either consumed it or freed it. A driver that touches `m` after that
+call has a use-after-free bug.
 
-**Step 4 — the worker runs the protocol handler.** When the netisr worker
-drains the queue, it calls the protocol handler, which for IPv4 ultimately
-reaches the IPv4 protocol switch dispatch in `sys/netinet/ip_input.c`. That
-dispatch looks up the `struct protosw` entry for the IP protocol number and
-invokes its `pr_input` function pointer directly — there is no separate
-"walker" function; the table entry's `pr_input` is the transport's input
-routine. For TCP that is `tcp_input()` (with the port, in
-`sys/netinet/tcp_input.c`).
+### Step 2 — `ether_input()` and the first netisr detour
 
-**Step 5 — tcp_input() to the socket buffer.** `tcp_input()` looks up the
-`struct inpcb` for the destination address/port, takes the connection lock,
-and runs the TCP receive state machine: it validates the sequence number,
-handles retransmissions and out-of-order segments, and calls the congestion
-control hooks (`cc_ack_received`, `cc_cong_signal` in
-`sys/netinet/tcp_input.c`). When the segment carries in-window payload, it
-calls `tcp_do_segment()`, which strips the TCP header and appends the
-remaining mbuf chain to the socket's receive buffer:
+`sys/net/if_ethersubr.c` is where Ethernet frames enter the stack. The comment
+above `ether_nh_input()` explains why the link layer registers with netisr at
+all, when it could just call `ether_input_internal()` directly:
 
 ```c
-	/* Hand the payload to the socket layer. */
-	error = soisconnected(so);
-	/* ... on success, append to the socket's receive sockbuf ... */
-	sbappendstream(rcv, m);	/* rcv: the socket's receive sockbuf */
+ * of the detour through the netisr code in the event the result is always
+ * direct dispatch.
+ */
+static void
+ether_nh_input(struct mbuf *m)
+{
+
+	M_ASSERTPKTHDR(m);
+	KASSERT(m->m_pkthdr.rcvif != NULL,
+	    ("%s: NULL interface pointer", __func__));
+	ether_input_internal(m->m_pkthdr.rcvif, m);
+}
 ```
 
-`sbappendstream()` (in `sys/kern/uipc_sockbuf.c`) appends the mbuf chain to
-the `struct sockbuf`, updates the buffer's byte and mbuf counts, and checks
-whether a reader is blocked (`SB_WAIT`) or selecting (`SB_SEL`). If so, it
-wakes the waiting thread. **This append-and-wake is the hand-off point of
-this chapter.** From here on the bytes belong to the socket layer; the
-network stack has done its job.
+The handler is trivial by design — it does nothing but recover the interface
+from the packet header and continue. The value is in the *registration*: the
+ether handler is registered as a `struct netisr_handler` under the protocol id
+`NETISR_ETHER`, and when RSS is compiled in it also supplies
+`.nh_m2cpuid = rss_m2cpuid` with `.nh_policy = NETISR_POLICY_CPU` and
+`.nh_dispatch = NETISR_DISPATCH_DIRECT`. That is the mechanism by which the
+network card's RSS engine gets to decide which CPU processes a frame: netisr
+asks the registered protocol for a CPU via the `nh_m2cpuid` callback rather than
+applying a generic hash of its own.
 
-`sbappendstream()` writes into the socket's receive sockbuf, one of two `struct sockbuf`
-members owned by the socket object itself. `struct socket` is defined in
-`sys/sys/socketvar.h` and allocated and managed by the socket layer in
-`sys/kern/uipc_socket.c`; the receive and send sockbufs are embedded directly
-in it, which is why the transport layer can append straight into the socket's
-buffer without an extra indirection:
+The `NETISR_DISPATCH_DIRECT` there is what that particular build configures, not a
+property of netisr: a protocol that instead leaves `.nh_dispatch` at
+`NETISR_DISPATCH_DEFAULT` inherits the global `net.isr.dispatch` setting, and if that
+setting is `deferred` or `hybrid` the same protocol's packets take the deferred route.
+That is the configuration the diagram's `else deferred dispatch` branch draws, so the
+alt block and the registration text above describe the same mechanism under two
+different settings of the same knob.
+
+Note the `KASSERT` on `m_pkthdr.rcvif`. This is the invariant established in
+Step 1 being checked at the first opportunity — the packet header's receive
+interface must be set before the frame is dispatched.
+
+### Step 3 — `ether_input_internal()` and `ether_demux()`
 
 ```c
-struct socket {
-	/* ... */
-};
+static void
+ether_input_internal(struct ifnet *ifp, struct mbuf *m)
+{
+	struct ether_header *eh;
+	u_short etype;
+
+	if ((ifp->if_flags & IFF_UP) == 0) {
+		m_freem(m);
+		return;
+	}
+	...
+	ether_demux(ifp, m);
+	CURVNET_RESTORE();
+}
 ```
 
-The socket layer owns these sockbufs; `sbappendstream()` is the last touch
-the network stack has to them.
+Two things to notice. The `IFF_UP` test is the cheapest possible filter — an
+interface that is administratively down costs one load and one branch, and the
+frame is freed rather than queued.
 
-**Step 6 — the output path in reverse.** A user `write()` on a TCP socket
-enters the socket layer and reaches `tcp_output()` in
-`sys/netinet/tcp_output.c`, which builds the TCP header and checksum. It
-calls `ip_output()` in `sys/netinet/ip_output.c`, which builds the IP
-header, performs a route lookup to find the next hop and outgoing interface,
-fragments if the datagram exceeds the path MTU (`ip_fragment()`), and finally
-calls `ifp->if_output(ifp, m, dst, ro)`. The driver's `if_output` enqueues
-the frame on `ifp->if_snd` (the `struct ifaltq` output queue) and kicks the
-transmit ring. The output path also runs the link-level pfil hooks in the
-`PFIL_DIR_OUTPUT` direction, so the same firewalls and BPF taps that saw the
-input see the output.
+The `CURVNET_RESTORE()` at the end pairs with a `CURVNET_SET()` earlier in the
+path, and both names need unpacking. A *[VNET](../kern/README_jail.md#glossary)* is a complete, independent instance
+of the network stack — its own routing tables, its own interface list, its own
+protocol control blocks — and *VIMAGE* is the kernel build option that makes
+every per-stack variable per-VNET rather than global. A *jail* is FreeBSD's
+container mechanism, which can be given its own VNET so that its traffic is
+invisible to the host's. Because a frame arriving on one jail's interface must be
+processed with *that* jail's routing table and protocol state, the stack sets the
+current VNET from the receive interface with `CURVNET_SET()` and restores the
+previous one with `CURVNET_RESTORE()` on the way out. The macros work by
+overwriting a per-CPU variable and stashing the old value, which is why they must
+be paired: getting it wrong is how packets leak between network stacks, and the
+failure is described under Advanced Notes below.
+
+`ether_demux()` is the layer-2 switch statement. It reads the Ethernet type and
+routes to the right protocol: ARP frames go to `arpintr()` (declared in
+`sys/netinet/if_ether.c`), and IP frames are handed to netisr as the IP protocol
+rather than called directly, so that the same per-protocol ordering rules apply
+to IP as to everything else.
+
+### Step 4 — Inside netisr: queue or run
+
+The core decision is made in the enqueue path. When netisr decides a packet
+must be deferred, it links the mbuf onto the tail of the per-workstream,
+per-protocol queue and marks the workstream as having pending work:
+
+```c
+		} else {
+			npwp->nw_tail->m_nextpkt = m;
+			npwp->nw_tail = m;
+		}
+		npwp->nw_len++;
+		if (npwp->nw_len > npwp->nw_watermark)
+			npwp->nw_watermark = npwp->nw_len;
+
+		/*
+		 * We must set the bit regardless of NWS_RUNNING, so that
+		 * swi_net() keeps calling netisr_process_workstream_proto().
+		 */
+		nwsp->nws_pendingbits |= (1 << proto);
+		if (!(nwsp->nws_flags & 
+		    (NWS_RUNNING | NWS_DISPATCHING | NWS_SCHEDULED))) {
+			nwsp->nws_flags |= NWS_SCHEDULED;
+			*dosignalp = 1;	/* Defer until unlocked. */
+		}
+		npwp->nw_queued++;
+		return (0);
+	} else {
+		m_freem(m);
+		npwp->nw_qdrops++;
+		return (ENOBUFS);
+	}
+}
+```
+
+Read the `else` branch first, because it is the failure mode that matters in
+production: when the queue has reached `nw_qlimit`, the packet is **freed** and
+the drop counted. Netisr does not block, does not steal memory from elsewhere,
+and does not retry. A queue limit is a deliberate back-pressure signal — the
+receiving side of a TCP connection will notice the loss and slow down, which is
+the behaviour the protocol was designed for.
+
+The three flags in the `if` condition are the ordering guarantee in miniature.
+`NWS_RUNNING` means a worker is already draining this workstream;
+`NWS_DISPATCHING` means some thread is direct-dispatching into it right now;
+`NWS_SCHEDULED` means a signal is already outstanding. If any of them is set,
+this packet is queued and no new signal is issued — one wakeup serves many
+packets, which is the whole point of batching. If none is set, the code sets
+`NWS_SCHEDULED` and raises `*dosignalp` to ask the caller to signal the software
+interrupt *after* dropping the lock, since signalling under a mutex is a
+classic priority-inversion trap. *[Priority inversion](../kern/README_locking.md#glossary)* is the situation where a
+high-priority thread ends up waiting behind a low-priority one, because the
+low-priority thread holds a lock the high-priority thread needs — and cannot
+preempt the holder to release it. Waking a thread while holding a lock extends
+the window in which that inversion can happen, so the signal is deferred to a
+point where no lock is held.
+
+The comment about setting `nws_pendingbits` regardless of `NWS_RUNNING` is
+subtle and worth dwelling on. If the bit were set only when no worker was
+running, a packet queued while a worker was mid-drain could be missed: the
+worker would finish, clear its state, and exit without ever looking at the new
+packet. Setting the bit unconditionally guarantees the software interrupt handler
+keeps re-entering until the queue is empty.
+
+### Step 5 — The worker drains the queue
+
+On the worker side, the drain loop walks the pending-protocol bitmask rather
+than scanning all `NETISR_MAXPROT` slots:
+
+```c
+			prot = ffs(bits) - 1;
+			bits &= ~(1 << prot);
+			(void)netisr_process_workstream_proto(nwsp, prot);
+		}
+	}
+	nwsp->nws_flags &= ~NWS_RUNNING;
+out:
+	NWS_UNLOCK(nwsp);
+```
+
+`ffs()` finds the lowest-numbered protocol with queued work — the bit position
+is the protocol id, so `ffs() - 1` is the first non-empty queue in the
+bitmask, not a claim about which packet arrived first — and clears it before
+processing, so that a packet queued *during* processing re-sets the bit and
+causes another pass. Clearing before rather than after is
+what prevents a lost wakeup. `NWS_RUNNING` is cleared only after the loop
+exits, which is the flag that keeps direct dispatchers from overtaking the
+queue.
+
+### Step 6 — IP validation and dispatch
+
+`sys/netinet/ip_input.c` is the largest file in the receive path and its
+structure is worth summarising rather than reading linearly. The function
+`ip_input()` performs, in order: header length and checksum validation,
+fragment handling, the "is this addressed to me or must I forward it" decision,
+and finally dispatch to the transport protocol.
+
+The forwarding decision is where IP options and IPsec interact, and the
+conditional in the source shows how the code keeps the two from being
+entangled:
+
+```c
+	if (V_ipforwarding != 0
+#if defined(IPSEC) || defined(IPSEC_SUPPORT)
+	    && (!IPSEC_ENABLED(ipv4) ||
+	    IPSEC_CAPS(ipv4, m, IPSEC_CAP_OPERABLE) == 0)
+#endif
+	    ) {
+```
+
+The `#if` is not cosmetic. IPsec processing may need to run before the
+forwarding decision, because a packet that will be decrypted cannot be
+forwarded on its outer header. Compiling the IPsec clauses out when the kernel
+has no IPsec support leaves the plain forwarding test intact.
+
+Validation failures funnel to a common [label](../kern/README_cred.md#glossary) rather than returning immediately —
+`IPSTAT_INC(ips_badlen); goto bad;` is the pattern — so that a single exit point
+handles the mbuf free and any needed cleanup. With hundreds of validation
+checks, one exit path is the difference between auditable and not.
+
+### Step 7 — Transport and the hand-off
+
+`tcp_input()` in `sys/netinet/tcp_input.c` locates the connection (or, for a
+SYN to a listening socket, creates one), validates sequence numbers, queues
+out-of-order segments, and — once data is in order — appends it to the socket
+buffer. UDP takes a shorter route through the same file family.
+
+The append call site is the last substantive thing `tcp_input()` does with a
+received [segment](../kern/README_busdma.md#glossary). TCP holds the receive sockbuf lock across the whole
+ordering-and-append sequence, because it must not let another thread reorder the
+chain out from under it, so it calls the locked variant directly —
+`sbappendstream_locked(&tp->t_sb, m, 0)` — passing the address of the sockbuf
+embedded in the TCP control block (`struct tcpcb`) rather than the socket
+pointer. That is the concrete form of the hand-off: the network stack reaches
+into the socket's own storage and links a chain onto it. Note also that TCP
+passes the *stream* entry point and not `sbappendaddr_locked()`, because TCP has
+no message boundaries to preserve; a datagram protocol such as UDP calls
+`sbappendaddr_locked()` instead so that [`read(2)`](../../lib/libsys/read.2) can still see where one
+message ends.
+
+The append is the boundary of this chapter. The sockbuf layer offers
+`sbappend()`, `sbappendaddr()`, `sbappendaddr_locked()`, and `sbappendstream()`,
+all declared in `sys/sys/sockbuf.h` and implemented in
+`sys/kern/uipc_sockbuf.c`. The naming convention is load-bearing: an
+`sbappend*` function without `_locked` acquires the socket buffer's mutex
+itself, while the `_locked` variants require the caller to already hold it. TCP
+uses the locked variant because it is already holding the buffer lock while
+ordering segments; a protocol that is not will deadlock or corrupt if it picks
+the wrong one.
+
+The body of the stream entry point in `sys/kern/uipc_sockbuf.c` shows what
+"owned by the socket" actually means in code — the mbuf chain is demoted to a
+pure data chain and linked onto the sockbuf's own tail pointer:
+
+```c
+/*
+ * This version of sbappend() should only be used when the caller absolutely
+ * knows that there will never be more than one record in the socket buffer,
+ * that is, a stream protocol (such as TCP).
+ */
+void
+sbappendstream_locked(struct sockbuf *sb, struct mbuf *m, int flags)
+{
+	SOCKBUF_LOCK_ASSERT(sb);
+
+	KASSERT(m->m_nextpkt == NULL,("sbappendstream 0"));
+
+	kmsan_check_mbuf(m, "sbappend");
+	...
+	KASSERT(sb->sb_mb == sb->sb_lastrecord,("sbappendstream 1"));
+
+	SBLASTMBUFCHK(sb);
+	...
+	/* Remove all packet headers and mbuf tags to get a pure data chain. */
+	m_demote(m, 1, flags & PRUS_NOTREADY ? M_NOTREADY : 0);
+
+	sbcompress(sb, m, sb->sb_mbtail);
+
+	sb->sb_lastrecord = sb->sb_mb;
+	SBLASTRECORDCHK(sb);
+}
+```
+
+Three things here are worth reading closely. `SOCKBUF_LOCK_ASSERT(sb)` is the
+`_locked` contract made executable: the function asserts that the caller already
+holds the lock rather than taking it. `m_demote()` strips the packet header and
+mbuf tags so the socket holds a pure data chain — a received packet is no longer
+a packet once it is socket data, which is also why `m_pkthdr.rcvif` is not
+preserved past this point. And `sbcompress(sb, m, sb->sb_mbtail)` is the link
+operation itself: it appends the chain at the sockbuf's tail pointer, which is
+the `sb_mb`/`sb_mbtail` pair quoted under `struct sockbuf`. The `SBLASTMBUFCHK`
+and `SBLASTRECORDCHK` macros are consistency checks on the chain invariants that
+run in debug kernels.
+
+The same file shows the locked/unlocked distinction as two functions rather than
+one with a flag, which is the clearest statement of the convention:
+
+```c
+void
+sbappendstream(struct sockbuf *sb, struct mbuf *m, int flags)
+{
+
+	SOCKBUF_LOCK(sb);
+	sbappendstream_locked(sb, m, flags);
+	SOCKBUF_UNLOCK(sb);
+}
+```
+
+The unlocked variant is a three-line wrapper: take the lock, call the locked
+body, drop the lock. That is the whole difference, and it is why picking the
+wrong one is a bug you can see by inspection rather than debug.
+
+What `sbappend*` guarantees is that the mbuf chain is now owned by the socket.
+The network stack's job is finished at that instant. Whether the data is
+woken up to a blocked [`read(2)`](../../lib/libsys/read.2), how `sb_acc` is reported to [`ioctl(2)`](../../lib/libsys/ioctl.2), and how
+the socket's turnstile blocks the reader are all socket-layer concerns.
+
+### The output path
+
+Output is the same structure run backwards. A protocol calls the interface's
+`if_output`, which enqueues into `if_snd` (the embedded `ifaltq`) and arranges
+for the queue to be started; the start routine the core installed at attach time
+then dequeues `if_snd` and calls the driver's `if_transmit` for each chain, with the
+transmit lock held. The packet header's
+`rcvif` slot is reused for a send tag on this path, and `csum_flags` tells the
+hardware which checksums it may compute itself — the reason a transmitted packet
+often has a wrong-looking checksum in a capture taken before the NIC touched it.
+
+#### IPv4 output in `sys/netinet/ip_output.c`
+
+That is the shape of the claim; `ip_output()` in `sys/netinet/ip_output.c` is
+where IPv4 actually carries it out. The comment above the function states the
+contract in advance — the caller supplies a *skeletal* header, and the function
+takes ownership of the chain:
+
+```c
+/*
+ * IP output.  The packet in mbuf chain m contains a skeletal IP
+ * header (with len, off, ttl, proto, tos, src, dst).
+ * The mbuf chain containing the packet will be freed.
+ * The mbuf opt, if present, will not be freed.
+ * If route ro is present and has ro_rt initialized, route lookup would be
+ * skipped and ro->ro_rt would be used. If ro is present but ro->ro_rt is NULL,
+ * then result of route lookup is stored in ro->ro_rt.
+ *
+ * In the IP forwarding case, the packet will arrive with options already
+ * inserted, so must have a NULL opt pointer.
+ */
+int
+ip_output(struct mbuf *m, struct mbuf *opt, struct route *ro, int flags,
+    struct ip_moptions *imo, struct inpcb *inp)
+```
+
+The first thing the body does is fill in the packet header fields that the
+receive path's netisr reads, taking them from the connection rather than
+recomputing them:
+
+```c
+	if (inp != NULL) {
+		INP_LOCK_ASSERT(inp);
+		M_SETFIB(m, inp->inp_inc.inc_fibnum);
+		if ((flags & IP_NODEFAULTFLOWID) == 0) {
+			m->m_pkthdr.flowid = inp->inp_flowid;
+			M_HASHTYPE_SET(m, inp->inp_flowtype);
+		}
+```
+
+This is the same `flowid` and `rsstype` fields discussed under `struct pkthdr`,
+now written on the transmit side from `struct inpcb`. Then the function inserts
+any IP options (`ip_insertoptions()`), completes the header unless the caller is
+forwarding or doing raw output, and runs the routing lookup — cached route in
+`ro`, or a fresh lookup whose result is stored back into `ro->ro_rt`, with an
+`again:` label so a route invalidated mid-flight can be retried:
+
+```c
+	gw = (const struct sockaddr *)dst;
+again:
+	/*
+	 * Validate route against routing table additions;
+	 * a better/more specific route might have been added.
+	 */
+	if (inp != NULL && ro->ro_nh != NULL)
+		NH_VALIDATE(ro, &inp->inp_rt_cookie, fibnum);
+```
+
+From there the packet is sized against the route's MTU — *Maximum Transmission
+Unit*, the largest single frame the link will carry, 1500 bytes on ordinary
+Ethernet — so that it is not delivered to an interface that must then fragment or
+drop it. If the packet is larger than that MTU it is split into fragments, and
+otherwise it is handed to the interface's `if_output` — the mirror image of the
+receive path's `if_input`, and the point where this chapter's `sys/net/if.c`
+enqueue code takes over.
+
+#### Netisr on the output side
+
+The Quick Summary's claim that netisr also participates on the output side is
+the same mechanism used in the opposite direction. A transmit path that would
+otherwise have to recurse — a tunnel encapsulating a packet that is itself being
+encapsulated, or a protocol that must re-enter socket code — can hand the work to
+a worker thread instead of running the handler inline, which is precisely the
+"code reentrance or lock recursion" case in the netisr design comment quoted
+above. The dispatch decision is the same one; only the direction of the packet
+differs.
 
 ## Flow / Diagram
 
-Input path, from the NIC interrupt up to the socket buffer:
+The diagram below traces one IPv4/TCP segment from the NIC to the socket buffer.
+The `netisr` participant appears twice in the story: once as the decision point
+(direct or deferred) and once as the worker thread that may drain a queue later.
 
 ```mermaid
 sequenceDiagram
-    participant NIC as NIC driver (interrupt)
-    participant E as ether_input (if_ethersubr.c)
-    participant D as ether_demux
-    participant IP as ip_input (ip_input.c)
-    participant N as netisr (per-protocol worker)
-    participant T as tcp_input (tcp_input.c)
-    participant SB as receive sockbuf
-    participant U as user process
+    participant HW as NIC hardware
+    participant DRV as Driver (interrupt handler / ISR)
+    participant IF as struct ifnet (if_input)
+    participant ETH as ether_input() [if_ethersubr.c]
+    participant NR as netisr [netisr.c]
+    participant WRK as netisr worker thread
+    participant DEM as ether_demux()
+    participant IP as ip_input() [ip_input.c]
+    participant TCP as tcp_input() [tcp_input.c]
+    participant SB as sockbuf [uipc_sockbuf.c]
+    participant APP as userland read(2)
 
-    NIC->>E: ifp->if_input(ifp, m)
-    E->>E: pfil hooks (V_link_pfil_head)
-    E->>D: ether_demux(ifp, etype, m)
-    D->>IP: ip_input(m, ifp)
-    IP->>IP: validate hdr, in_cksum, reassembly
-    IP->>N: netisr_dispatch(NETISR_IP, m, ifp)
-    N->>N: m2flow -> CPU, enqueue / direct
-    N->>T: worker: proto switch -> tcp_input
-    T->>T: lock inpcb, tcp_do_segment
-    T->>SB: sbappendstream(receive sockbuf, m)
-    SB-->>U: wake blocked reader (read)
+    HW->>DRV: DMA frame into mbuf cluster
+    DRV->>DRV: build mbuf chain, set M_PKTHDR
+    DRV->>DRV: fill m_pkthdr.rcvif, flowid, csum_flags
+    DRV->>IF: ifp->if_input(ifp, m)
+    IF->>ETH: ether_input(ifp, m)
+    ETH->>NR: netisr dispatch, NETISR_ETHER
+    Note over NR: policy NETISR_POLICY_CPU<br/>nh_m2cpuid = rss_m2cpuid (RSS)
+
+    alt direct dispatch
+        NR->>ETH: call ether_nh_input(m) now
+        ETH->>ETH: ether_input_internal(rcvif, m)
+        ETH->>ETH: check IFF_UP, pullup ether_header<br/>(pullup: copy header into first mbuf)
+        ETH->>DEM: ether_demux(ifp, m)
+    else deferred dispatch
+        NR->>NR: lock nws_mtx, link m on nw_tail via m_nextpkt
+        NR->>NR: nws_pendingbits |= (1 << proto)
+        NR->>NR: nw_queued++
+        alt queue full (nw_len >= nw_qlimit)
+            NR->>NR: m_freem(m), nw_qdrops++, return ENOBUFS
+        end
+        NR->>WRK: set NWS_SCHEDULED, signal SWI (software interrupt)
+        WRK->>WRK: lock workstream, set NWS_RUNNING guard
+        WRK->>WRK: prot = ffs(nws_pendingbits) - 1
+        WRK->>ETH: netisr_process_workstream_proto() -> ether_nh_input(m)
+        ETH->>ETH: ether_input_internal(rcvif, m)
+        ETH->>ETH: check IFF_UP, pullup ether_header<br/>(pullup: copy header into first mbuf)
+        ETH->>DEM: ether_demux(ifp, m)
+    end
+
+    Note over DEM: switch on Ethernet type
+    DEM->>NR: netisr dispatch, NETISR_IP (ETHERTYPE_IP)
+    Note over NR: second netisr detour<br/>IP frames are handed to netisr as<br/>the IP protocol, not called directly
+    NR->>IP: ip_input(ifp, m)
+    IP->>IP: validate ihl, checksum, fragment reassembly
+    IP->>IP: routing / forwarding decision
+    IP->>TCP: dispatch IPPROTO_TCP
+    TCP->>TCP: find or create inpcb, order segments
+    TCP->>SB: sbappendstream_locked(&tp->t_sb, m, 0)
+    Note over SB: HAND-OFF: mbuf chain now owned by socket<br/>stream entry point; datagram protocols<br/>use sbappendaddr_locked() instead
+    SB->>SB: link onto sb_mb / sb_mbtail, update sb_acc, sb_mbcnt
+    SB->>APP: wakeup blocked reader (socket layer, next chapter)
 ```
 
-Output path, from the socket layer down to the transmit queue:
+### Reading the diagram
 
-```mermaid
-sequenceDiagram
-    participant U as user process
-    participant T as tcp_output (tcp_output.c)
-    participant IP as ip_output (ip_output.c)
-    participant IF as ifp->if_output
-    participant NIC as NIC driver (transmit)
+The `alt` block is the part students usually find confusing, because both
+branches converge on the same handler. That is intentional: netisr is not a
+different code path so much as a different *scheduling decision* about the same
+handler. Under direct dispatch the packet is processed by whoever happened to
+take the interrupt; under deferred dispatch it is processed by the workstream's
+worker thread, possibly on a different CPU. The protocol code in
+`ether_nh_input()` cannot tell the difference, which is exactly why the
+abstraction is worth having.
 
-    U->>T: write() -> socket layer
-    T->>IP: ip_output(m, dst, ro)
-    IP->>IP: route lookup, ip_fragment
-    IP->>IF: ifp->if_output(ifp, m, dst, ro)
-    IF->>NIC: enqueue on ifp->if_snd
-    NIC->>NIC: kick transmit ring
-```
+Which branch a given protocol takes is a setting, not a property of the code: the
+`Note over NR` on the `NETISR_ETHER` hop shows the RSS registration from Step 2, which
+pins that protocol to direct dispatch, while the `else deferred dispatch` branch is
+what applies to a protocol that inherits the global `net.isr.dispatch` default (or is
+set to `deferred`/`hybrid`). Both branches are drawn because both configurations occur
+on a real system, and the second netisr detour for `NETISR_IP` is the one that most
+often takes the deferred leg.
+
+The `queue full` branch is the only place in the diagram where a packet is
+destroyed rather than delivered. Everything else in the receive path either
+delivers the packet upward or frees it as a protocol violation; a netisr drop is
+a resource decision, not a correctness decision.
 
 ## Advanced Notes
 
-**Observing the path with DTrace and kstat.** The network stack is heavily
-instrumented. The `inet` DTrace provider (defined in
-`sys/netinet/in_kdtrace.h`) exposes probes at the `ip_input`/`tcp_input`/
-`udp_input` and output boundaries, so you can [attach](../kern/README_driver.md#glossary) to the input path and
-correlate a packet's arrival with its delivery to a socket. For steady-state
-counters, `netstat -i` reads the `struct if_data` fields shown above
-(`ifi_ipackets`, `ifi_iqdrops`, `ifi_noproto`), and `netstat -s` reports the
-per-protocol statistics. Netisr exposes its own accounting through the
-`net.isr.proto` sysctl (backed by `struct sysctl_netisr_proto`), which shows
-each protocol's queue limit, policy, and dispatch mode, and the per-CPU
-`struct netisr_work` counters (`nw_qdrops`, `nw_queued`, `nw_handled`) let
-you see whether a workstream is dropping under load.
+### Tuning the dispatch policy at runtime
 
-**Performance: why flow ordering matters.** The single biggest cost in a
-high-throughput TCP connection is the connection lock bouncing between CPUs.
-If packet 1 of a flow is handled on CPU 0 and packet 2 on CPU 3, the
-`inpcb`'s lock migrates and both CPUs invalidate each other's cache lines
-holding the connection state. Netisr's `NETISR_POLICY_FLOW` plus the
-`np_m2flow` hash prevents this: every packet of a flow lands on the same
-CPU, so the lock and the connection state stay in one cache line. This is the
-same lock-contention problem textbook treatments of multiprocessor systems
-describe (a spin lock held across a context switch (the kernel's action of
-saving one thread's state and restoring another's, switching which thread
-runs on the CPU), or a hot lock shared by many CPUs), and netisr is
-FreeBSD's answer to it at the network layer.
+The dispatch policy is a sysctl, and the handler that services it is
+`sysctl_netisr_dispatch_policy()` in `sys/net/netisr.c`. The legal values are
+the four strings in `netisr_dispatch_table[]` quoted earlier — `default`,
+`deferred`, `hybrid`, `direct` — so the [node](../netgraph/README.md#glossary) is `net.isr.dispatch`.
 
-**Pitfalls and race conditions.**
-- *Drops in the fast path.* A frame consumed by a [pfil hook](#glossary) (pf, BPF,
-  netgraph) never reaches `ether_demux()`. When a packet "vanishes," check
-  the link-level pfil hooks before suspecting the protocol stack.
-- *Workstream drops.* If a flow's `struct netisr_work` exceeds `nw_qlimit`,
-  netisr drops the mbuf and bumps `nw_qdrops`. A burst on a single hot flow
-  can saturate one CPU's workstream even when the box is otherwise idle;
-  watch `net.isr.proto` and the per-CPU drop counters.
-- *Reentrance.* The header comment in `sys/net/netisr.c` is explicit about
-  why [direct dispatch](#glossary) is sometimes forbidden: dispatching a netisr handler
-  inline can cause lock recursion (entering the socket code from the socket
-  code) or recursive processing (decapsulating several wrapped tunnel
-  layers). When in doubt, defer.
-- *Checksum offload.* If the NIC offloads the IP/TCP checksum, `ip_input()`
-  must not recompute it; the `m_flags` carry the offload state, and getting
-  this wrong produces "bad checksum" drops that are invisible in the
-  driver counters.
+The choice interacts with hardware in a way that surprises people. On a machine
+with a NIC that computes RSS hashes, `NETISR_POLICY_CPU` with
+`.nh_m2cpuid = rss_m2cpuid` means the *hardware* decides CPU placement, and the
+software policy is only a fallback. Forcing direct dispatch on such a machine
+does not change *which CPU* gets the packet: under a source or flow placement
+policy that CPU is still chosen per flow, exactly as it would be under deferred
+dispatch. What changes is *when* the handler runs. It now runs inline, on the
+interrupting CPU, and that is the cost the netisr comment quoted earlier in this
+chapter names directly — direct dispatch "lead[s] to code reentrance or lock
+recursion, such as entering the socket code from the socket code," and to
+recursive processing when several encapsulated layers have to be unwound. So the
+trade is not ordering versus throughput; it is the latency of no queue and no
+wakeup versus deeper recursion and re-entrant locks on the interrupt path.
 
-**Connecting to OS theory.** The interrupt-driven I/O cycle from
-textbooks — device raises an interrupt, the handler does minimal work and
-returns, and the real processing happens in a context that may block — is
-exactly the split between the NIC handler and the netisr worker. Netisr adds
-two refinements the textbook model leaves out: a *per-protocol* queue (so one
-protocol's burst cannot starve another's) and a *flow-to-CPU* policy (so a
-connection's state stays cache-local). Both are direct responses to the
-multiprocessor problems — lock migration and cache-line bouncing — that
-general OS texts raise when discussing spin locks and NUMA.
+There is a boot-order subtlety recorded in the file's history: netisr is
+initialised before `malloc()` is available, so the dispatch-policy sysctl handler
+cannot use `sysctl_handle_string()`, which allocates a temporary buffer. That is
+why the policy is stored as an integer and translated to a string on demand by
+scanning `netisr_dispatch_table[]` rather than by keeping a string.
+
+### Reading netisr statistics correctly
+
+The counters in `struct netisr_work` are per-workstream and per-protocol:
+`nw_queued` for enqueues, `nw_handled` for work done in the worker,
+`nw_dispatched` for direct dispatches, `nw_hybrid_dispatched` for hybrid
+dispatches, and `nw_qdrops` for drops at the queue limit. Two cautions.
+
+First, the source says these are "written unlocked, but mostly from curcpu."
+They are a diagnostic instrument, not an accounting ledger; a nonzero
+`nw_qdrops` is meaningful, an exact total is not.
+
+Second, the ratio between `nw_handled` and `nw_dispatched` is the single most
+useful number when deciding whether to change the dispatch policy. If almost all
+work is being direct-dispatched, the queues are not being used and switching to
+deferred dispatch will add latency without reducing CPU pressure. If `nw_qdrops`
+is climbing, the queue limit is too low for the offered load and packets are
+being discarded on purpose.
+
+`nw_watermark` records the deepest the queue has ever gone. A watermark that
+sits just below `nw_qlimit` means the system is running at the edge; a watermark
+far below it means the limit is not the binding constraint and drops are coming
+from somewhere else.
+
+### Where the receive path goes wrong in practice
+
+**Use-after-free after `if_input`.** The most common driver bug in this area.
+Once `ifp->if_input(ifp, m)` returns, the mbuf chain belongs to the stack. Any
+driver code that inspects `m` afterwards — even to "log the length" — is reading
+memory that may already have been recycled.
+
+**Losing `m_pkthdr.rcvif`.** The netisr history contains a commit titled
+"netisr: serialize/restore m_pkthdr.rcvif when queueing mbufs", which tells you
+this has been a real bug [class](../geom/README.md#glossary). The field lives in a union with the transmit
+send tag, so code that touches the wrong union member on the queueing path
+silently corrupts the interface pointer. `ether_nh_input()`'s `KASSERT` exists
+precisely to catch this in a debug kernel.
+
+**VNET leakage.** `ether_input_internal()` sets the current VNET from the receive
+interface and restores it at the end. Any new code inserted into that path that
+returns early without the matching restore will leave the wrong VNET current for
+whatever runs next on that CPU. In a jail-heavy system this shows up as packets
+being routed with the wrong table, which is extremely hard to diagnose from the
+outside.
+
+**Assuming netisr preserves packet order across CPUs.** It preserves order
+*within a workstream*, which is the guarantee that matters. Across workstreams —
+that is, across flows — there is no ordering, and there must not be, because
+different flows are independent. Code that assumes a global ordering has a bug
+that only appears under load.
+
+### Observing the path with DTrace
+
+FreeBSD's DTrace implementation supports SDT probes, and [`SDT(9)`](../../share/man/man9/SDT.9) documents the
+convention that matters here: "Multiple trace points may correspond to a single
+DTrace probe, allowing programmers to create DTrace probes that correspond to
+logical system events rather than tying probes to specific code execution
+paths." The manual page gives exactly this subsystem as the example — a probe
+for "the arrival of an IP packet into the network stack" may be backed by two
+trace points, one for IPv4 and one for IPv6.
+
+That convention shapes how you write a script for the receive path. Because a
+logical event such as "a packet entered IP" may be implemented at several points
+in `sys/netinet/ip_input.c`, a probe that fires once per packet is not
+guaranteed to correspond to one lexical location. Before writing a script that
+counts arrivals, check which trace points back the probe you intend to use, or
+your per-packet count will be wrong in a way that looks like a kernel bug.
+
+Where a probe is unavailable, the netisr counters are the fallback and are often
+sufficient. `nw_queued` versus `nw_handled` tells you how much work is being
+deferred; `nw_qdrops` tells you whether the queue limit is binding;
+`nw_watermark` tells you how close the system ran to that limit. Reading these
+per workstream also tells you whether load is balanced across CPUs, which a
+single global counter cannot show.
+
+For latency questions — how long a packet sits in a netisr queue before the
+worker drains it — the counters are not enough, because they record depths, not
+durations. In that case the practical approach is to compare a direct-dispatch
+configuration against a deferred one and measure the application-visible
+difference, rather than trying to instrument the queue itself.
+
+### Connecting to OS theory
+
+Textbooks present the network stack as a clean layer diagram: link, network,
+transport, application, each calling the one above. FreeBSD's implementation
+does not look like that diagram, and the reason is worth stating.
+
+The diagram describes *data* dependencies. The implementation has to satisfy
+*execution* constraints: which CPU runs, in what order, with which locks held,
+and whether the caller may sleep. Netisr exists in the gap between the two. It
+is not a protocol layer — it has no header format and no wire protocol — it is a
+scheduler that makes the layer diagram executable on a multiprocessor machine
+without giving up the ordering properties TCP depends on.
+
+The same gap explains why `struct ifnet` bundles device, link protocol, and
+queue. A pure layering would put the transmit queue in the link layer and the
+device in a separate driver layer. FreeBSD merges them because the queue must be
+per-interface, the interface must be identifiable from the packet, and the
+device is only one possible implementation of an interface. The layering is
+preserved in the *function pointers* rather than in the data structures.
 
 ## See Also
 - [VFS — Virtual File System Layer](../fs/README.md)
@@ -540,11 +1500,36 @@ general OS texts raise when discussing spin locks and NUMA.
 - [pf — OpenBSD-derived Packet Filter](../netpfil/pf/README.md)
 - [NIC Drivers — from if_vr to iflib to if_cxgbe](../dev/README_nic_drivers.md)
 
+**Related chapters**
 
+- *Socket Layer — `struct socket`, soreceive, and the turnstile* — picks up
+  exactly where this chapter stops, at `sbappendaddr_locked()`.
+- *Memory Management — mbuf clusters and the mbuf allocator* — covers how the
+  buffers traced here are allocated and reclaimed.
+- *Interrupts and Soft Interrupts — [`swi(9)`](../../share/man/man9/swi.9), interrupt threads, and MSI-X* —
+  covers the software interrupt machinery netisr signals into.
+- *Routing and Forwarding* — covers the forwarding decision inside `ip_input()`.
 
-- Source directories to explore next: [`sys/net`](.) (ifnet, netisr, pfil, BPF), [`sys/netinet`](../netinet) (ip_input, ip_output, tcp_input, in_pcb), [`sys/kern`](../kern) (uipc_sockbuf, uipc_socket — the hand-off and the socket KPI).
-- Man pages: [`mbuf(9)`](../../share/man/man9/mbuf.9), [`pfil(9)`](../../share/man/man9/pfil.9), `sockbuf(9)`, [`swi(9)`](../../share/man/man9/swi.9), `ifmedia(9)`, `route(9)`.
+**Source directories to explore next**
+
+- [`sys/net/`](.) — the interface-independent core: `if.c`, `netisr.c`,
+  `if_ethersubr.c`, `if_ethersubr.h`, `if_var.h`, `if_private.h`,
+  `netisr.h`, `netisr_internal.h`, and the `if_llatbl.h` link-layer address
+  table.
+- [`sys/netinet/`](../netinet) — IPv4 and TCP: `ip_input.c`, `ip_output.c`, `tcp_input.c`,
+  `tcp_output.c`, `in_pcb.c`, `in_var.h`, `tcp_var.h`.
+- [`sys/kern/uipc_sockbuf.c`](../kern/uipc_sockbuf.c) and [`sys/sys/sockbuf.h`](../sys/sockbuf.h) — the hand-off point and the
+  socket buffer it writes into.
+- [`sys/kern/uipc_socket.c`](../kern/uipc_socket.c) and [`sys/sys/socketvar.h`](../sys/socketvar.h) — the socket object that
+  owns `so_rcv`/`so_snd`, and the lifecycle (`socreate()`, `pr_attach()`) that
+  the next chapter picks up.
+- [`sys/kern/uipc_mbuf.c`](../kern/uipc_mbuf.c) — mbuf allocation, chaining, and the compile-time
+  assertions on `struct mbuf`'s size mentioned in `sys/sys/mbuf.h`.
+
+**Man pages**
+
+- [`netisr(9)`](../../share/man/man9/netisr.9), [`mbuf(9)`](../../share/man/man9/mbuf.9), [`swi(9)`](../../share/man/man9/swi.9), [`SDT(9)`](../../share/man/man9/SDT.9), [`intro(4)`](../../share/man/man4/intro.4).
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-09-03 21:52 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10788-e107984bc`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-07 10:49 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b1-8f50b1d`). AI-generated content — verify against source before relying on it._

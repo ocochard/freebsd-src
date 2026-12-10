@@ -11,31 +11,176 @@
 
 ## Quick Summary
 
-A process can never be sure that another process, a device, or a timer will interrupt it at a convenient moment. The kernel's signal machinery turns that asynchrony into a well-defined contract: a signal is *posted* into a pending set, and it is *delivered* only when the [thread](README_process.md#glossary) next returns to userland at a safe boundary. This chapter follows that contract from the [`sigaction(2)`](../../lib/libsys/sigaction.2) disposition table through the posting path and the AST-based delivery path, and explains the small set of signals that the kernel refuses to let a program catch or block.
+A process is a poor unit of isolation but a useful unit of protection. Once you have
+several processes (or several threads inside one process) that share something — a
+memory [segment](README_busdma.md#glossary), a [pipe](../dev/usb/README.md#glossary), a file — they need a way to tell each other "something changed"
+and a way to hand each other data. FreeBSD provides three layers of machinery for this,
+and this chapter walks through all three in the kernel source.
 
-Event notification is the same problem in a different shape. The old [`select(2)`](../../lib/libsys/select.2)/[`poll(2)`](../../lib/libsys/poll.2) interface asks the kernel to scan a flat array of descriptors on every call, which does not scale once a server watches thousands of file descriptors. [`kqueue(2)`](../../lib/libsys/kqueue.2)/`kevent(2)` inverts the model: the kernel keeps a persistent list of *knotes* — one per watched object — and a single `kevent(2)` call returns only the knotes that actually changed. This is what lets a single-threaded event loop multiplex a large fd count without re-scanning everything.
+The first layer is **signals**: an asynchronous notification aimed at a single
+thread or process — one pending bit per signal for payload-free posts, plus an
+optional queue of `siginfo` records for posts that carry payload. Signals are the oldest of the three and the most
+interrupt-driven. A driver, a timer, another process, or the process itself can post a
+signal; the kernel records it in a pending set attached to the target thread or process
+and arranges for the target to notice on the way back out of the kernel. The handler
+does not run inside the kernel and does not run at an arbitrary point in the target's
+instruction stream — it runs in a small window where the kernel is about to return to
+userland, after the kernel has checked that the signal is neither blocked nor ignored.
+Some signals cannot be caught at all: `SIGKILL` and `SIGSTOP` terminate or stop the
+process no matter what the program asked for, because a program must not be able to
+disown its own destruction.
 
-Inter-process communication (IPC) in FreeBSD is a family of small, purpose-built objects rather than one general mechanism. Anonymous pipes and named FIFOs move byte streams; the System V shared-memory, message-queue, and semaphore trio and their POSIX counterparts (`shm_open(3)` for shared memory and the POSIX named semaphores) share [state](../netpfil/pf/README.md#glossary) across process boundaries; and `umtx(2)` is the kernel assist that makes userland pthread mutexes and condition variables fast when uncontended and correct when they are not. Each primitive solves a different problem, and choosing the right one is the main engineering decision this chapter is about.
+The second layer is **event notification**: `select()`, `poll()`, and `kqueue()`. All
+three answer the question "which of these file descriptors is ready?" but with very
+different cost profiles. `select()` and `poll()` require the caller to pass in the whole
+set of descriptors on every call, and the kernel must rescan them; `kqueue()` instead
+lets the caller register interest once, and the kernel keeps a per-object list of
+"kn"ote records that are pushed onto a queue only when the event actually happens.
+That inversion — from polling a list to being handed a list — is the whole reason a
+server with fifty thousand open connections can use one `kevent()` call per iteration
+instead of one `select()` call per iteration over a fifty-thousand-bit mask.
+
+The third layer is **IPC objects**: things two processes can both name and then share.
+Pipes and FIFOs are byte streams with a bounded kernel buffer. System V shared memory,
+message queues, and semaphores are the 1980s trio, addressed by integer keys and
+identified in kernel tables. POSIX shared memory (`shm_open()`, which `sys/kern/uipc_shm.c` implements on
+top of a `struct shmfd`) and named semaphores (a libc facility whose kernel object is a
+`struct ksem`, defined in `sys/sys/ksem.h` and managed by `sys/kern/uipc_sem.c`) are the later, named, permission-checked
+equivalents. The shared-memory one arrives as a file descriptor, so it joins the same
+descriptor [namespace](../dev/acpica/README.md#glossary) as every other file operation — `close()`, `fstat()`, `ftruncate()`,
+and descriptor passing all work on it — but it is *not* kqueue-filterable: its fileops
+table sets `fo_kqfilter = invfo_kqfilter`, and the notification story for shared memory is
+`ftruncate()` plus `mmap()` instead. The last piece is `umtx_op(2)`, whose kernel side is
+the `__umtx_op_*` helpers in `sys/kern/kern_umtx.c`: it is
+not an object you create, but a kernel service that gives userland thread libraries a
+place to park a thread when a userland mutex is already held. A pthread mutex is, in the
+uncontended case, a single atomic word in memory — atomic meaning that the
+read-modify-write is observed by every other thread as one indivisible step, never as a
+half-completed one — that userland can flip without entering the kernel at all; only
+when contention appears does the kernel get involved, and `umtx_op(2)` is that
+involvement.
+
+## Glossary
+
+**AST** — Asynchronous System Trap: the kernel's mechanism for running an action
+(like delivering a pending signal) on a thread at a safe point on the way back to
+userland, rather than at an arbitrary instruction.
+
+**Disposition** — what a process has said it wants to happen when a particular signal
+number arrives: ignore it, catch it with a handler, or take the default action. Stored
+per signal number in `ps_sigact[]` inside `struct sigacts` (`sys/sys/signalvar.h`).
+
+**Depth-1 queue** — a signal queue that can hold at most one instance of each signal
+number, so repeated posts collapse into a single pending bit. `sq_kill` in
+`struct sigqueue` is labelled "Legacy depth 1 queue" for exactly this reason.
+
+**Filter** — a named kind of event that a kqueue can watch (`EVFILT_READ`,
+`EVFILT_VNODE`, `EVFILT_PROC`, …), each implemented by a table of function pointers of
+type `struct filterops` in the file that owns the underlying object. A kqueue finds its
+own knotes through `kq_knlist` and `kq_knhash` in `struct kqueue`; `struct knlist` wraps
+a `klist` together with the lock/unlock function pointers needed to take the watched
+object's own lock.
+
+**Knote** — the kernel's per-event record (`struct knote`, `sys/sys/event.h`): one
+knote per (object, filter, kqueue) triple, holding a `struct kevent` and a pointer back
+to the object it watches. A knote is *in flux* when an event notification is activating
+it while a `kevent()` scan is also walking the queue; the `KN_SCAN` flag and the
+`KQ_FLUXWAIT` kqueue state keep the two from losing each other's work.
+
+**umtx key** — a kernel-side identity (`struct umtx_key`, `sys/sys/umtxvar.h`) for a
+word of userland memory, so that a mutex living in a shared mapping can be found and
+waited on by threads in different processes.
+
+**FIFO** — a named pipe: a pipe whose two endpoints live in the filesystem as a
+directory entry, so unrelated processes can find it by path rather than by inheriting a
+file descriptor.
+
+**KPI** — Kernel Programming Interface: the in-kernel functions and structures one
+subsystem exports for other subsystems to call, as opposed to a syscall, which is the
+entry point userland uses.
 
 ## Architecture
 
-The three subsystems live together in `sys/kern` because they all reduce to the same underlying question: *how does one thread wake, or notify, another?* Signals are handled in `sys/kern/kern_sig.c`, kqueue in `sys/kern/kern_event.c`, the legacy select/poll path in `sys/kern/sys_generic.c`, pipes and FIFOs in `sys/kern/sys_pipe.c`, the System V objects in `sys/kern/sysv_shm.c` (with `sysv_msg.c` and `sysv_sem.c` for the message queues and semaphores), the POSIX objects in `sys/kern/uipc_shm.c` and `sys/kern/uipc_sem.c`, and umtx in `sys/kern/kern_umtx.c`. Their kernel-side state is described by headers in `sys/sys`: `signalvar.h`, `event.h` and `eventvar.h`, `pipe.h`, `shm.h`, `ksem.h`, and `umtxvar.h`.
+The three subsystems are separate files but they [interlock](../fs/README.md#glossary) at three specific places, and
+those interlocks are the interesting part of the design.
 
-**Signals.** A process's signal dispositions and masks live in a shared `struct sigacts` (see `sys/sys/signalvar.h`), reached through the process structure. `sigacts` holds one entry per signal number: the handler, the mask to apply while the handler runs, and a set of bitmaps that record which signals are caught, ignored, interruptible, reset-once-caught, and so on. Posting a signal goes through `postsig()` (and the group variant `killpg1()`), which appends a `siginfo_t` to the thread's pending set (`td_siglist`) under the process lock and marks the thread to be woken. Delivery is deferred: when the thread is about to return to userland, the AST (asynchronous trap) path calls `issignal()` to decide whether anything is pending and unmasked, and `cursig()` to choose which one to run. The AST entry points are `ast_sig()` and `ast_sigsuspend()`. The kernel records signal-post and signal-catch transitions as ktrace events, which is what makes signal tracing practical.
+**Signal delivery lives in `sys/kern/kern_sig.c`.** The posting entry points are the
+[`kill(2)`](../../lib/libsys/kill.2), [`sigqueue(2)`](../../lib/libsys/sigqueue.2), and `tkill`-family syscalls plus every in-kernel caller that
+wants to notify a process. What they have in common is that they do not run the handler;
+they mutate pending [state](../netpfil/pf/README.md#glossary) and mark the thread as needing an [AST](#glossary) (asynchronous system
+trap — the kernel's mechanism for running an action at a safe point on the way back to
+userland). The delivery half is
+`issignal()`, which is called on the return-to-userland [path](../cam/README.md#glossary), and the setup half is
+`sendsig()`, which builds the userland stack frame the handler will run on. `ast_sig()`
+(`sys/kern/kern_sig.c`) is the AST [hook](../netgraph/README.md#glossary) itself, and `ast_sigsuspend()` handles the
+[`sigsuspend(2)`](../../lib/libsys/sigsuspend.2) case. The pending state is split across two places because POSIX
+dispositions are process-wide while signal masks are per-thread: `struct proc` carries
+`p_sigacts`, `p_sigqueue`, `p_ksi`, and `p_pendingcnt`, while `struct thread` carries
+`td_sigqueue`, `td_oldsigmask`, `td_sigstk`, and `td_xsig`.
 
-**kqueue.** A `struct kqueue` (in `sys/sys/eventvar.h`) owns a mutex, a reference count, a TAILQ of *pending* knotes (`kq_head`), and — the important part for scaling — a hash table (`kq_knhash`) of *all* registered knotes, so that a filter can find and update the right knote in O(1) without the consumer being involved. Each `struct knote` (in `sys/sys/event.h`) embeds a `struct kevent` (the data the user sees), a pointer to the object it watches (`kn_hook`), and an id (`kn_hookid`). The behavior of a knote is defined by a `struct filterops` table of function pointers — the [attach](README_driver.md#glossary), detach, note, and list operations — so that `EVFILT_READ`, `EVFILT_VNODE`, `EVFILT_PROC`, `EVFILT_SIGNAL`, `EVFILT_TIMER`, and the rest are just different filterops instances. When an event occurs, the filter's note routine marks the knote and enqueues it on `kq_head`; a `kqueue_task` on the `kqueue_ctx` taskqueue wakes the sleeping consumer.
+**Event notification lives in `sys/kern/kern_event.c`, with the per-object filters
+spread across the tree.** `struct kqueue` (`sys/sys/eventvar.h`) owns a tail queue of
+pending `struct knote` records and two lookup structures — `kq_knlist` for events whose
+identity is a file descriptor and `kq_knhash` for events whose identity is a pointer
+(vnodes — the kernel's handle on a filesystem object — processes, timers). The individual filters are not in `kern_event.c` at all;
+they are reached through `struct filterops` (`sys/sys/event.h`), a vtable with
+`f_attach`, `f_detach`, `f_event`, `f_touch`, `f_userdump`, and `f_copy`. That is how
+`EVFILT_VNODE` can be implemented by the VFS code and `EVFILT_PROC` by the process code
+without `kern_event.c` knowing either exists. (A *[vnode](../vm/README_bcache.md#glossary)* is the kernel's in-memory
+representation of a filesystem object — an open file, a directory, a device [node](../netgraph/README.md#glossary) —
+holding its metadata and lock, independent of which filesystem implemented it.) The [filter](#glossary) numbers are negative and
+declared in `sys/sys/event.h`: `EVFILT_READ` is -1 and commented "attached to struct
+file", `EVFILT_VNODE` is -4 "attached to vnodes", `EVFILT_PROC` is -5 and `EVFILT_SIGNAL`
+is -6 both "attached to struct proc", `EVFILT_TIMER` is -7, `EVFILT_USER` is -11,
+`EVFILT_SENDFILE` is -12.
 
-**select/poll.** The older path in `sys/kern/sys_generic.c` still exists for compatibility. It walks the caller's descriptor list, asking each file operation whether it is ready, and parks waiters on the file's `selinfo` structure; `doselwakeup()` is the wake-up side. Pipes carry a `selinfo` (`pipe_sel`) for exactly this reason. The design cannot grow with the fd count because the caller re-sends the whole set on every call.
+**The select/poll [backend](README_kdb.md#glossary) lives in `sys/kern/sys_generic.c`** and is a compatibility
+layer over the same [knote](#glossary) machinery rather than a parallel implementation. The bridge is
+`struct selinfo` (`sys/sys/selinfo.h`), which holds *both* a `si_tdlist` of sleeping
+threads for the select/poll path *and* a `si_note` knlist for the kqueue path. Objects
+that want to serve both APIs fill in one structure. The per-thread side is
+`struct seltd` and `struct selfd`, both defined in `sys/kern/sys_generic.c`; `doselwakeup()`
+is the wakeup helper.
 
-**Pipes and FIFOs.** `sys_pipe.c` implements a high-performance pipe that switches between a small kernel-buffered mode and a *direct write* mode. When a write is large enough (at or above `PIPE_MINDIRECT`), the writer pins its own pages and the reader copies straight out of them, avoiding a kernel copy; the pinned-page state is described by `struct pipemapping`. Named FIFOs are the same object with `PIPE_TYPE_NAMED` set, backed by a `fifoinfo` in `sys/fs/fifofs/fifo_vnops.c`.
+**IPC objects are one file per mechanism**: `sys/kern/sys_pipe.c` for anonymous pipes
+and (with the [FIFO](#glossary) filesystem) named pipes; `sys/kern/sysv_shm.c`, `sysv_msg.c`, and
+`sysv_sem.c` for the System V trio; `sys/kern/uipc_shm.c` for `shm_open()`-backed
+shared objects; `sys/kern/uipc_sem.c` for POSIX named semaphores; and
+`sys/kern/kern_umtx.c` for the userland-mutex assist. The file header of
+`sys/kern/uipc_shm.c` states its scope plainly: "Support for shared swap-backed
+anonymous memory objects via [shm_open(2)](../../lib/libsys/shm_open.2), shm_rename(2), and shm_unlink(2). While most
+of the implementation is here, vm_mmap.c contains mapping logic changes." An *anonymous*
+mapping is one whose pages have no file behind them — they are swap-backed rather than
+read back from a directory entry — which is what you want when two processes need to
+share memory but nobody wants a file left on disk. `shm_open()` exists to provide
+exactly that: a name processes can agree on, with a lifetime the kernel manages, and no
+filesystem entry to clean up.
 
-**IPC objects.** The System V shared-memory segment is described by `struct shmid_ds` (in `sys/sys/shm.h`) and managed in `sysv_shm.c`. The POSIX `shm_open(3)` object is different in kind: it is a swap-backed anonymous `vm_object` reached through a `struct shm_mapping` in `sys/kern/uipc_shm.c`, keyed by an FNV hash of the path in a global dictionary. POSIX named semaphores are `struct ksem` objects (in `sys/sys/ksem.h`) managed in `sys/kern/uipc_sem.c`, again keyed by a path hash in a dictionary. umtx (`sys/kern/kern_umtx.c`) is the kernel half of userland locking: it maps a userland address to a `struct umtx_key`, buckets waiters into per-key `umtx_q` entries, and stores those in hashed `umtxq_chain` structures so that a contending thread sleeps on a kernel wait queue instead of spinning.
+Two things this chapter deliberately does not cover. UNIX-[domain](README_socket.md#glossary) sockets — sockets that
+live in the filesystem namespace instead of on a network, so that two processes on one
+machine can talk over a socket interface, UNIX being the AT&T multiuser OS family whose
+interfaces POSIX standardizes — and the file-descriptor passing that goes
+with them ride the socket [KPI](#glossary) (the in-kernel function and structure interface the socket
+subsystem exports to other subsystems) and belong to the Socket Layer chapter. The
+sleepqueue and [turnstile](README_process.md#glossary) machinery that `msleep()` and condition variables are built on
+belongs to the Locking chapter; a [turnstile](README_locking.md#glossary) is the piece of that machinery that ranks
+waiters so a high-priority sleeper cuts ahead of low-priority ones, and a caller gets it
+by sleeping on a condition variable or priority [sleep queue](README_locking.md#glossary) rather than on a plain
+sleep queue when wake-up ordering matters. Here we only note *where* signal delivery and
+`EVFILT_PROC` hand off to it.
+
 
 ## Key Data Structures
 
-The signal disposition table is shared per process and is the single source of truth for what each signal does. From `sys/sys/signalvar.h`:
+### Signals: two pending sets, one disposition table
+
+POSIX draws a line that FreeBSD's data structures follow exactly: *dispositions* belong
+to the process, *masks* belong to the thread. The [disposition](#glossary) table is `struct sigacts`
+(`sys/sys/signalvar.h:51`), pointed at by `p_sigacts` in `struct proc` and shared by all
+threads of a process after `fork()`/`exec()` because it is reference-counted:
 
 ```c
+/* sys/sys/signalvar.h:51 */
 struct sigacts {
 	sig_t	ps_sigact[_SIG_MAXSIG];	/* Disposition of signals. */
 	sigset_t ps_catchmask[_SIG_MAXSIG];	/* Signals to be blocked. */
@@ -55,44 +200,221 @@ struct sigacts {
 };
 ```
 
-The comment above the struct in the header explains the design: the mapping between `sigacts` and `proc` is 1:1 *except* for `rfork()` processes that masquerade as threads, which share one structure across the group. The reference count and the mutex are deliberately last so that a `bcopy` in `sigacts_copy()` works. `ps_flag` carries the `PS_NOCLDWAIT`, `PS_NOCLDSTOP`, and `PS_CLDSIGIGN` bits.
+Note that `ps_sigact[]` and the set-valued fields say the same thing twice — once as an
+array indexed by signal number, once as a bitset. That duplication is deliberate: the
+array answers "what happens to signal 11?" in O(1), while the bitsets let the delivery
+path ask "are *any* catchable signals pending?" with a single word-wise AND against the
+thread's mask, instead of looping over 32+ entries. `ps_sigintr` is the set the kernel
+consults when a blocking syscall should return `EINTR` rather than wait; `ps_sigreset`
+holds the signals whose handler is reset to `SIG_DFL` on delivery — the set `SA_RESETHAND`
+populates; without it a caught handler stays installed; `ps_sigonstack` selects the
+alternate signal stack.
 
-A pending signal is a `siginfo_t` queued on the thread's pending-signal list (`td_siglist` in `struct thread`), together with a list link, a set of flags, and a back-pointer to the queue it sits on. Pending signals are held as a list of these on the thread; delivery consumes them one at a time.
-
-The kqueue object, from `sys/sys/eventvar.h`, shows the two-list design that makes it scale:
+Pending state is a `sigqueue_t` (`sys/sys/signalvar.h:245`), and it exists twice — one
+instance per thread and one per process:
 
 ```c
+/* sys/sys/signalvar.h:245 */
+typedef struct sigqueue {
+	sigset_t	sq_signals;	/* All pending signals. */
+	sigset_t	sq_kill;	/* Legacy depth 1 queue. */
+	sigset_t	sq_ptrace;	/* Depth 1 queue for ptrace(2). */
+	TAILQ_HEAD(, ksiginfo)	sq_list;/* Queued signal info. */
+	struct proc	*sq_proc;
+	int		sq_flags;
+} sigqueue_t;
+```
+
+`sq_signals` is the union of everything pending; `sq_kill` is the [depth-1 queue](#glossary) used for
+[`kill(2)`](../../lib/libsys/kill.2)-style signals that carry no payload, so a hundred `SIGWINCH` posts collapse to
+one bit; `sq_list` is a queue of `ksiginfo_t` records for signals that *do* carry
+payload ([`sigqueue(2)`](../../lib/libsys/sigqueue.2), `SEGV` with an address, `SIGCHLD` with status), because a
+depth-1 bit cannot tell you which of five children exited:
+
+```c
+/* sys/sys/signalvar.h:212 */
+typedef struct ksiginfo {
+	TAILQ_ENTRY(ksiginfo)	ksi_link;
+	siginfo_t		ksi_info;
+	int			ksi_flags;
+	struct sigqueue		*ksi_sigq;
+} ksiginfo_t;
+```
+
+The two owners are declared in `sys/sys/proc.h`. In `struct thread` (fields shown as
+they appear, with intervening members elided):
+
+```c
+	sigqueue_t	td_sigqueue;	/* (c) Sigs arrived, not delivered. */
+#define	td_siglist	td_sigqueue.sq_signals
+	int		td_flags;	/* (t) TDF_* flags. */
+	sigset_t	td_oldsigmask;	/* (k) Saved mask from pre sigpause. */
+	stack_t		td_sigstk;	/* (k) Stack ptr and on-stack flag. */
+	int		td_xsig;	/* (c) Signal for ptrace */
+```
+
+and in `struct proc`:
+
+```c
+	struct sigacts	*p_sigacts;	/* (x) Signal actions, state (CPU). */
+	struct ksiginfo *p_ksi;	/* Locked by parent proc lock */
+	sigqueue_t	p_sigqueue;	/* (c) Sigs not delivered to a td. */
+#define p_siglist	p_sigqueue.sq_signals
+	struct sigiolst	*p_sigiolst;	/* (c) List of sigio sources. */
+	int		p_sigparent;	/* (c) Signal to parent on exit. */
+	int		p_sig;		/* (n) For core dump/debugger XXX. */
+	int		p_pendingcnt;	/* (c) how many signals are pending */
+	int		p_pdeathsig;	/* (c) Signal from parent on exit. */
+```
+
+The `(c)`/`(t)`/`(x)` annotations in the comments are the kernel's own locking
+convention: which lock the field is covered by, and whether it is CPU-local. `p_ksi` is
+a single pre-allocated `ksiginfo` slot rather than a queue because `SIGCHLD` delivery
+from `wait4(2)` needs one record that survives until the waiter collects it.
+`p_pendingcnt` exists so a caller can ask "does this process have anything pending?"
+without walking two sigsets.
+
+### kqueue: one queue, one knote per interest, one vtable per filter
+
+```c
+/* sys/sys/eventvar.h:41 */
 struct kqueue {
 	struct		mtx kq_lock;
 	int		kq_refcnt;
 	TAILQ_ENTRY(kqueue)	kq_list;
 	TAILQ_HEAD(, knote)	kq_head;	/* list of pending event */
-	int		kq_count;		/* number of pending events */
+	int		kq_count;	/* number of pending events */
 	struct		selinfo kq_sel;
 	struct		sigio *kq_sigio;
 	struct		filedesc *kq_fdp;
 	int		kq_state;
-#define KQ_SEL		0x01
-#define KQ_SLEEP	0x02
-#define KQ_FLUXWAIT	0x04			/* waiting for a in flux kn */
-#define KQ_ASYNC	0x08
-#define KQ_CLOSING	0x10
-#define	KQ_TASKSCHED	0x20			/* task scheduled */
-#define	KQ_TASKDRAIN	0x40			/* waiting for task to drain */
-#define	KQ_CPONFORK	0x80
-	int		kq_knlistsize;		/* size of knlist */
-	struct		knote **kq_knlist;	/* list of knotes */
-	u_long		kq_knhashmask;		/* size of knhash */
-	struct		knote **kq_knhash;	/* hash table for knotes */
+	int		kq_knlistsize;	/* size of knlist */
+	struct		klist *kq_knlist;	/* list of knotes */
+	u_long		kq_knhashmask;	/* size of knhash */
+	struct		klist *kq_knhash;	/* hash table for knotes */
 	struct		task kq_task;
 	struct		ucred *kq_cred;
 	struct		kqueue *kq_forksrc;
 };
 ```
 
-`kq_head` holds only the knotes that are currently *ready*; `kq_knhash` holds *all* registered knotes so a filter can update one in O(1). The `kq_state` bits track whether the kqueue is in select mode (`KQ_SEL`), asleep (`KQ_SLEEP`), or waiting on an in-flux knote (`KQ_FLUXWAIT`). The constants `KQ_NEVENTS` (8) and `KQEXTENT` (256) bound how many events are copied per `kevent(2)` call and how fast the knote hash grows.
+`kq_head` is the queue `kevent()` drains. `kq_knlist` and `kq_knhash` are the *reverse*
+index: given an fd or a kernel object, find its knote quickly. Without them, adding the
+same event twice or removing one event would be a linear scan of every knote in the
+queue. `kq_state` carries the flags `KQ_SEL`, `KQ_SLEEP`, `KQ_FLUXWAIT`, `KQ_ASYNC`,
+`KQ_CLOSING`, `KQ_TASKSCHED`, `KQ_TASKDRAIN`, and `KQ_CPONFORK`. `kq_task` is the task structure that carries deferred work for the kqueue — the
+`KQ_TASKSCHED`/`KQ_TASKDRAIN` states above are how that work gets scheduled and drained
+rather than done inline in the notifier. The reason any deferral is needed is that a
+notifier often fires from a context that cannot safely do the work itself: it may be
+holding the watched object's lock, or running in a callback where sleeping or taking
+`kq_lock` would risk deadlock or recursion, so it marks the kqueue and lets a task run the
+activation later. `kq_forksrc` points at the parent kqueue when
+this one was created by `fork()`, so the child's copy can be traced back to what it was
+copied from — which matters because a kqueue cannot be inherited as a usable object: the
+child gets a fresh kqueue whose knotes must be rebuilt rather than shared, and the back
+pointer is how the kernel attributes the child's new state to the parent's. `kq_fdp` is the
+back-pointer to the `filedesc` that owns the kqueue descriptor, which is how closing the
+last reference tears the whole thing down; `struct filedesc` correspondingly carries
+`struct kqlist fd_kqlist` (`sys/sys/filedesc.h`) — "list of kqueues on this filedesc".
 
-The user-visible event, from `sys/sys/event.h`:
+The per-event record:
+
+```c
+/* sys/sys/event.h:302 */
+struct knote {
+	SLIST_ENTRY(knote)	kn_link;	/* for kq */
+	SLIST_ENTRY(knote)	kn_selnext;	/* for struct selinfo */
+	struct			knlist *kn_knlist;	/* f_attach populated */
+	TAILQ_ENTRY(knote)	kn_tqe;
+	struct			kqueue *kn_kq;	/* which queue we are on */
+	struct 			kevent kn_kevent;
+	void			*kn_hook;
+	int			kn_hookid;
+	int			kn_status;	/* protected by kq lock */
+#define KN_ACTIVE	0x01			/* event has been triggered */
+#define KN_QUEUED	0x02			/* event is on queue */
+#define KN_DISABLED	0x04			/* event is disabled */
+#define KN_DETACHED	0x08			/* knote is detached */
+#define KN_MARKER	0x20			/* ignore this knote */
+#define KN_KQUEUE	0x40			/* this knote belongs to a kq */
+#define	KN_SCAN		0x100			/* flux set in kqueue_scan() */
+#define KN_CPONFORK	(KN_ACTIVE | KN_DISABLED) /* state preserved by fork */
+	int			kn_influx;
+	unsigned int		kn_sfflags;	/* saved filter flags */
+	int64_t			kn_sdata;	/* saved data field */
+	union {
+		struct		file *p_fp;	/* file data pointer */
+		struct		proc *p_proc;	/* proc pointer */
+		struct		kaiocb *p_aio;	/* AIO job pointer */
+	} kn_ptr;
+	const struct		filterops *kn_fop;
+};
+```
+
+Three things to notice. First, `kn_link` and `kn_selnext` are two different list links —
+one knote can be on a kqueue's tail queue *and* on a `selinfo` list at the same time,
+which is what lets select and kqueue share one object. To tell them apart: `kn_tqe` is the
+`TAILQ_ENTRY` that chains the pending queue `kq_head` walks and `kevent()` drains, while
+`kn_link` is the `SLIST_ENTRY` used by the knlist/klist containers (`kq_knlist`,
+`kq_knhash`, and a watched object's own knlist) for the reverse index — the same knote
+sits on both, one for "report this event" and one for "find this event". Second, `kn_ptr` is a tagged
+union: the same knote type watches a `struct file`, a `struct proc`, or an AIO job
+depending on `kn_kevent.filter`, with `kn_fop` pointing at the matching `struct filterops`,
+so one allocator serves every filter. Third, `kn_influx` plus
+`KN_SCAN` handle the race between an event firing and a scan draining — the "in flux"
+state. `kn_hook` and `kn_hookid` are a private pair for filters that need to [attach](README_driver.md#glossary) their own
+per-object state (an AIO job, say) to a knote without adding a field to the shared
+struct; `kn_hookid` is the token that says which kind of hook is attached. `KN_MARKER` —
+"ignore this knote" — is a placeholder knote the scan path leaves in the queue to mark a
+position while it holds the lock, so a concurrent `EV_ADD` cannot slip in ahead of the
+scan. `KN_CPONFORK` names the subset of state that `fork()` preserves.
+
+The dispatch vtable, `sys/sys/event.h:282`:
+
+```c
+struct filterops {
+	int	f_isfd;		/* true if ident == filedescriptor */
+	int	(*f_attach)(struct knote *kn);
+	void	(*f_detach)(struct knote *kn);
+	int	(*f_event)(struct knote *kn, long hint);
+	void	(*f_touch)(struct knote *kn, struct kevent *kev, u_long type);
+	int	(*f_userdump)(struct proc *p, struct knote *kn,
+		    struct kinfo_knote *kin);
+	int	(*f_copy)(struct knote *kn, struct proc *p1);
+};
+```
+
+`f_isfd` is the switch that decides whether `ident` is a file descriptor (look it up in
+`kq_knlist`) or an opaque kernel pointer (look it up in `kq_knhash`) — the one field
+that makes both addressing schemes work through a single `kevent()` interface.
+`f_attach`/`f_detach` are where the filter takes the lock of the object it is watching
+and records it in `kn_knlist`; `f_event` is the hot path, called with a `hint` value
+that says what happened; `f_touch` is called by `kqueue_scan()` to re-evaluate whether
+the event is still true at scan time; `f_copy` exists because `fork()` must duplicate
+knotted state into the child.
+
+The container that lets a filter reach the watched object's own lock,
+`sys/sys/event.h:246`:
+
+```c
+struct knlist {
+	struct	klist	kl_list;
+	void    (*kl_lock)(void *);	/* lock function */
+	void    (*kl_unlock)(void *);
+	void	(*kl_assert_lock)(void *, int);
+	void	*kl_lockarg;		/* argument passed to lock functions */
+	int	kl_autodestroy;
+};
+```
+
+This indirection exists because a kqueue must activate a knote while holding the lock of
+whatever the knote watches — the lock of a watched [vnode](README_syscall.md#glossary), the kernel's handle on a
+filesystem object, or a process lock — but `kern_event.c` cannot
+name those types. Function pointers in `struct knlist` let the VFS or the process code
+supply "lock this vnode" and "unlock this vnode" without `kern_event.c` including their
+headers.
+
+The userland-visible shape is `struct kevent` (`sys/sys/event.h:84`):
 
 ```c
 struct kevent {
@@ -106,11 +428,63 @@ struct kevent {
 };
 ```
 
-A `struct knote` (in `sys/sys/event.h`) embeds one of these as `kn_kevent` and adds a list entry `kn_tqe`, a pointer to the watched object `kn_hook`, and an identifier `kn_hookid`. Notably, `kn_flags` is not a separate field — it is a macro that aliases `kn_kevent.flags`, so the action flags the user set and the state the kernel tracks live in the same word that gets copied back out. The filter identifiers are negative: `EVFILT_READ` is -1, `EVFILT_WRITE` -2, `EVFILT_VNODE` -4, `EVFILT_PROC` -5, `EVFILT_SIGNAL` -6, `EVFILT_TIMER` -7, with `EVFILT_SYSCOUNT` at 15.
+`ident` is chosen by the caller and is only meaningful to the filter; `udata` is the
+caller's private cookie, which is why a kqueue-based server can keep its own struct per
+connection in userland and never consult the kernel to find out which connection fired.
+The action and flag values are `EV_ADD` 0x0001, `EV_DELETE` 0x0002, `EV_ENABLE` 0x0004,
+`EV_DISABLE` 0x0008, `EV_ONESHOT` 0x0010, `EV_CLEAR` 0x0020, `EV_RECEIPT` 0x0040,
+`EV_DISPATCH` 0x0080 (`sys/sys/event.h`). The `NOTE_*` values are per-filter payload:
+`NOTE_LOWAT` and `NOTE_FILE_POLL` for `EVFILT_{READ|WRITE}`, `NOTE_DELETE`/`NOTE_WRITE`/
+`NOTE_EXTEND` and friends for `EVFILT_VNODE`, `NOTE_FFNOP`/`NOTE_FFAND`/`NOTE_FFOR`/
+`NOTE_FFCOPY`/`NOTE_TRIGGER` for `EVFILT_USER`.
 
-The pipe, from `sys/sys/pipe.h`, is the clearest example of a structure that exists to avoid a copy:
+### select/poll: a per-thread list plus a knlist per object
 
 ```c
+/* sys/sys/selinfo.h:44 */
+struct selinfo {
+	struct selfdlist	si_tdlist;	/* List of sleeping threads. */
+	struct knlist		si_note;	/* kernel note list */
+	struct mtx		*si_mtx;	/* Lock for tdlist. */
+};
+```
+
+The older API needed somewhere to park the list of threads blocked in `select()`; the
+newer API needed somewhere to park knotes. Rather than duplicate the field in every
+driver, FreeBSD put both in one struct and every object fills in `pipe_sel`-style members
+once. `sys/kern/sys_generic.c:142` and `:158` hold the per-thread bookkeeping:
+
+```c
+struct seltd {
+	STAILQ_HEAD(, selfd)	st_selq;	/* (k) List of selfds. */
+	struct selfd		*st_free1;	/* (k) free fd for read set. */
+	struct selfd		*st_free2;	/* (k) free fd for write set. */
+	struct mtx		st_mtx;	/* Protects struct seltd */
+	struct cv		st_wait;	/* (t) Wait channel. */
+	int			st_flags;	/* (t) SELTD_ flags. */
+};
+
+struct selfd {
+	STAILQ_ENTRY(selfd)	sf_link;	/* (k) fds owned by this td. */
+	TAILQ_ENTRY(selfd)	sf_threads;	/* (f) fds on this selinfo. */
+	struct selinfo		*sf_si;	/* (f) selinfo when linked. */
+	struct mtx		*sf_mtx;	/* Pointer to selinfo mtx. */
+	struct seltd		*sf_td;	/* (k) owning seltd. */
+	void			*sf_cookie;	/* (k) fd or pollfd. */
+};
+```
+
+`struct seltd` is per-thread and holds a free list of `selfd` records (`st_free1` for the
+read set, `st_free2` for the write set) so that a `select()` call does not allocate per
+descriptor. `struct selfd` is the cross-reference: `sf_link` chains all the descriptors
+*this thread* is watching, while `sf_threads` chains all the threads watching *this
+object*. That double link is what makes wakeup O(number of waiters) instead of
+O(number of waiters × number of descriptors).
+
+### Pipes: a ring buffer with two ends and a peer pointer
+
+```c
+/* sys/sys/pipe.h:103 */
 struct pipe {
 	struct	pipebuf pipe_buffer;	/* data storage */
 	struct	pipemapping pipe_pages;	/* wired pages for direct I/O */
@@ -131,24 +505,244 @@ struct pipe {
 };
 ```
 
-`pipe_buffer` (a `struct pipebuf` with `cnt`, `in`, `out`, `size`, and a kernel `buffer`) is used for small writes. `pipe_pages` (a `struct pipemapping` with `cnt`, `pos`, `npages`, and an array of pinned `vm_page_t`) is used for direct writes. Two `pipe` structures are linked by `pipe_peer` and wrapped in a `struct pipepair` (`pp_rpipe`, `pp_wpipe`, `pp_mtx`) to form a bidirectional pipe. The size constants are `PIPE_SIZE` 16384, `BIG_PIPE_SIZE` 64 KiB, `SMALL_PIPE_SIZE` one page, and `PIPE_MINDIRECT` 8192 — the threshold above which direct write kicks in.
-
-The System V segment descriptor, from `sys/sys/shm.h`:
+A pipe is half a duplex channel. [`pipe(2)`](../../lib/libsys/pipe.2) creates two `struct pipe` objects that point at
+each other through `pipe_peer` and are held together by the `struct pipepair` that
+`sys/kern/sys_pipe.c` allocates for them: writing to one end reads from the other. The
+pair lives in its own container rather than being two bare structs because the two halves
+must share one lifetime and one reference count — the read end cannot be freed while the
+write end still points at it, and the refcount on the container is what makes that
+impossible to get wrong. `pipe_buffer` is the actual storage:
 
 ```c
-struct shmid_ds {
-	struct ipc_perm shm_perm;	/* operation permission structure */
-	size_t          shm_segsz;	/* size of segment in bytes */
-	pid_t           shm_lpid;   /* process ID of last shared memory op */
-	pid_t           shm_cpid;	/* process ID of creator */
-	shmatt_t        shm_nattch;	/* number of current attaches */
-	/* ...timestamps follow... */
+/* sys/sys/pipe.h:63 */
+struct pipebuf {
+	u_int	cnt;		/* number of chars currently in buffer */
+	u_int	in;		/* in pointer */
+	u_int	out;		/* out pointer */
+	u_int	size;		/* size of buffer */
+	caddr_t	buffer;		/* kva of buffer */
 };
 ```
 
-The POSIX `shm_open(3)` object is a different animal — a path-keyed mapping to a swap-backed object, from `sys/kern/uipc_shm.c`:
+`cnt` is the load-bearing field: readers wait while `cnt == 0` and writers wait while
+`cnt == size`, and those two conditions are the entire flow-control mechanism.
+`pipe_sigio` is the async-IO hook that turns a pipe into an `FIOASYNC`/`SIGIO` source,
+which is one of the ways a signal and kqueue meet. `pipe_wgen` — the writer generation —
+exists for named pipes: when a FIFO's last reader closes and a new one opens, waiting
+readers must not be woken by the old writer's data.
+
+### System V IPC: three kernel tables, three shapes
 
 ```c
+/* sys/kern/sysv_sem.c:131 */
+struct sem {
+	u_short	semval;		/* semaphore value */
+	pid_t	sempid;		/* pid of last operation */
+	u_short	semncnt;	/* # awaiting semval > cval */
+	u_short	semzcnt;	/* # awaiting semval = 0 */
+};
+```
+
+`semncnt` and `semzcnt` are counters, not queues — System V semaphores were designed
+before the kernel had a general wait-channel abstraction, so the implementation records
+only *how many* waiters are waiting for what: `semncnt` counts threads that expect
+`semval > cval`, `semzcnt` counts threads that expect `semval == 0`. (These counters are
+unrelated to `SEM_UNDO`, which is a `semop()` flag meaning "reverse this adjustment when
+the calling process exits" — an accounting record kept so a crashed process does not
+leave a semaphore permanently mis-valued, not a waiter count.) `semop()` then uses those
+two numbers to decide whether a transaction has made anyone's expectation hold and how
+many waiters to wake; which threads those are, and how they actually sleep and get woken,
+is the sleepqueue machinery covered in the Locking chapter and deliberately out of scope
+here. The consequence is that the counters carry no identity — a wake has to go find the
+waiters — which is why the POSIX replacement below is preferable for anything hot.
+
+```c
+/* sys/sys/msg.h:104 */
+struct msg {
+	struct	msg *msg_next;  /* next msg in the chain */
+	long	msg_type; 	/* type of this message */
+				/* >0 -> type of this message */
+				/* 0 -> free header */
+	u_short	msg_ts;		/* size of this message */
+	short	msg_spot;	/* location of start of msg in buffer */
+	struct	label *label;	/* MAC Framework label */
+};
+```
+
+`msg_type == 0` marks a free header, so the queue is a free list and an allocated list
+over one buffer; `msg_spot` is an offset into the shared [message buffer](README_kdb.md#glossary) rather than a
+pointer, which lets the buffer be resized. The `label` field is the TrustedBSD [MAC](README_cred.md#glossary)
+framework hook — every IPC object carries one so that mandatory policy can gate [access](../fs/nfs/README.md#glossary).
+
+```c
+/* sys/sys/shm.h:102 */
+struct shmid_ds {
+	struct ipc_perm shm_perm;	/* operation permission structure */
+	size_t          shm_segsz;	/* size of segment in bytes */
+	pid_t           shm_lpid;	/* process ID of last shared memory op */
+	pid_t           shm_cpid;	/* process ID of creator */
+	shmatt_t        shm_nattch;	/* number of current attaches */
+	time_t          shm_atime;	/* time of last shmat() */
+	time_t          shm_dtime;	/* time of last shmdt() */
+	time_t          shm_ctime;	/* time of last change by shmctl() */
+};
+```
+
+`shm_nattch` is the reference count that decides when `shmctl(IPC_RMID)` actually frees
+the segment: removing the id is only a request, and the backing store goes away when the
+last attach goes. The per-process attach table is `struct shmmap_state`
+(`sys/kern/sysv_shm.c:116`), a pair of `va` and `shmid` — the kernel's record of which
+virtual address in this process holds which segment.
+
+### POSIX objects: a semaphore that is a file, and a shared object that is a file
+
+Both POSIX mechanisms are implemented in the kernel as named objects, and both keep the
+userland call names distinct from the kernel structures they land in. Named semaphores are
+a libc facility whose kernel object is a `struct ksem`. That struct is *defined* in
+`sys/sys/ksem.h`, for the same reason `struct shmfd` is defined in `sys/sys/mman.h`:
+the type has to be visible to the code that touches it, not to the file that happens to
+allocate it. The object itself — created, named, given a descriptor, and torn down — is
+managed by `sys/kern/uipc_sem.c`. The wait and post paths reduce to a sleep on `ks_cv`
+and a wakeup on the same condition variable. Shared memory is a libc facility whose
+kernel object is a `struct shmfd`, built by `sys/kern/uipc_shm.c`.
+
+```c
+/* sys/sys/ksem.h:38 */
+struct ksem {
+	int		ks_ref;	/* number of references */
+	mode_t		ks_mode;	/* protection bits */
+	uid_t		ks_uid;	/* creator uid */
+	gid_t		ks_gid;	/* creator gid */
+	unsigned int	ks_value;	/* current value */
+	struct cv	ks_cv;	/* waiters sleep here */
+	int		ks_waiters;	/* number of waiters */
+	int		ks_flags;
+	struct timespec	ks_atime;
+	struct timespec	ks_mtime;
+	struct timespec	ks_ctime;
+	struct timespec	ks_birthtime;
+	struct label	*ks_label;	/* MAC label */
+	const char	*ks_path;
+};
+```
+
+The contrast with `struct sem` is the design lesson: `ks_cv` is a real condition
+variable, so a wait blocks on a wait channel and a post wakes exactly the
+waiters that can proceed, instead of counting expectations and scanning. `ks_path` is
+the `/name` the caller passed in from userland, and `ks_mode`/`ks_uid`/`ks_gid` exist
+because a named semaphore is addressed by name in the filesystem namespace and therefore
+needs permissions. The source itself flags the timespec fields with "XXX: dubious" —
+they exist "solely to make this a better-behaved file descriptor for fstat() to run on".
+
+`sys/kern/uipc_sem.c` is where that object is created, named, and given a descriptor. It
+keeps the same name-to-object dictionary shape as `uipc_shm.c` does — an FNV hash (a
+simple non-cryptographic string hash, cheap to compute and well distributed over short
+path names) of the path indexing an array of `LIST_HEAD`s, guarded by `ksem_dict_lock`:
+
+```c
+/* sys/kern/uipc_sem.c:93 */
+struct ksem_mapping {
+	char		*km_path;
+	Fnv32_t		km_fnv;
+	struct ksem	*km_ksem;
+	LIST_ENTRY(ksem_mapping) km_link;
+};
+```
+
+with `KSEM_HASH(fnv)` expanding to `&ksem_dictionary[(fnv) & ksem_hash]` and the helpers
+`ksem_lookup()`, `ksem_insert()`, `ksem_create()`, `ksem_alloc()`, `ksem_hold()`,
+`ksem_drop()`, and `ksem_remove()` doing the work, while `kern_sem_wait()` is the sleeping
+side. The file also supplies its own `struct fileops`, which is what makes the object
+usable as a descriptor:
+
+```c
+/* sys/kern/uipc_sem.c:139 */
+static const struct fileops ksem_ops = {
+	.fo_read = invfo_rdwr,
+	.fo_write = invfo_rdwr,
+	.fo_truncate = invfo_truncate,
+	.fo_ioctl = invfo_ioctl,
+	.fo_poll = invfo_poll,
+	.fo_kqfilter = invfo_kqfilter,
+	.fo_stat = ksem_stat,
+	.fo_close = ksem_closef,
+	.fo_chmod = ksem_chmod,
+	.fo_chown = ksem_chown,
+	.fo_sendfile = invfo_sendfile,
+	.fo_fill_kinfo = ksem_fill_kinfo,
+	.fo_cmp = file_kcmp_generic,
+	.fo_flags = DFLAG_PASSABLE
+};
+```
+
+Read the table as a list of what a semaphore is *not*: `invfo_rdwr`, `invfo_truncate`,
+`invfo_ioctl`, and `invfo_poll` all reject, and `invfo_kqfilter` says a semaphore cannot
+be watched by kqueue either. What survives is `ksem_stat()` — which is exactly where the
+`ks_atime`/`ks_mtime`/`ks_ctime`/`ks_birthtime` fields get used, filling in an `sb` with
+`S_IFREG | ks->ks_mode` "to return sanish values for `fstat()` on a semaphore file
+descriptor" — plus `ksem_chmod()` and `ksem_chown()` for the permission checks, `ksem_closef()`
+to drop a reference, and `ksem_fill_kinfo()` to report the semaphore in the `sysctl`/`proc`
+walks. `DFLAG_PASSABLE` is the one capability it shares with `shm_ops`.
+
+The shared-memory half of the same idea is `struct shmfd`, the object `shm_open()` hands
+back. It lives in `sys/sys/mman.h:267` because the mapping code in `vm_mmap.c` needs it,
+not in `uipc_shm.c`:
+
+```c
+/* sys/sys/mman.h:267 */
+struct shmfd {
+	vm_ooffset_t	shm_size;
+	vm_object_t	shm_object;
+	vm_pindex_t	shm_pages;	/* allocated pages */
+	int		shm_refs;
+	uid_t		shm_uid;
+	gid_t		shm_gid;
+	mode_t		shm_mode;
+	int		shm_kmappings;
+
+	/*
+	 * Values maintained solely to make this a better-behaved file
+	 * descriptor for fstat() to run on.
+	 */
+	struct timespec	shm_atime;
+	struct timespec	shm_mtime;
+	struct timespec	shm_ctime;
+	struct timespec	shm_birthtime;
+	ino_t		shm_ino;
+
+	struct label	*shm_label;		/* MAC label */
+	const char	*shm_path;
+
+	struct rangelock shm_rl;
+	struct mtx	shm_mtx;
+
+	int		shm_flags;
+	int		shm_seals;
+
+	/* largepage config, synchronized by the rangelock */
+	int		shm_lp_psind;
+	int		shm_lp_alloc_policy;
+};
+```
+
+`shm_object` is the backing store, and it is the interesting field: a `vm_object` is the
+kernel's container for the pages behind a range of memory, and this one is the
+swap-backed anonymous object the file header describes — pages land in swap rather than
+in a file, which is what makes the object shareable without a directory entry.
+`shm_pages` counts the pages actually allocated so far, so a sparse object costs nothing
+for the regions nobody has touched. `shm_refs` is the reference count, and
+`shm_kmappings` counts the mappings of this object, which together decide when the
+backing store can be reclaimed; `shm_path` is the name the caller passed to `shm_open()`,
+and `shm_mode`/`shm_uid`/`shm_gid` exist for the same reason as `struct ksem`'s — the
+object is addressed by name and therefore needs permissions. `shm_seals` and
+`shm_lp_*` carry the seal state and the large-page allocation policy, both serialized by
+`shm_rl`, a range lock so that truncating one part of the object does not block a mapping
+operation on another part.
+
+The name-to-object side is a small dictionary in `sys/kern/uipc_shm.c`:
+
+```c
+/* sys/kern/uipc_shm.c:104 */
 struct shm_mapping {
 	char		*sm_path;
 	Fnv32_t		sm_fnv;
@@ -157,25 +751,61 @@ struct shm_mapping {
 };
 ```
 
-The POSIX named semaphore, from `sys/sys/ksem.h`, is a counter with a kernel condition variable that waiters sleep on:
+`shm_dictionary` is an array of `LIST_HEAD`s indexed by `SHM_HASH(fnv)`, an FNV hash of
+the path, so `shm_open("/name")` resolves to a `struct shmfd` in one hash [probe](README_driver.md#glossary) instead of
+a scan; `shm_dict_lock` guards it. What makes the object behave like a file is that
+`uipc_shm.c` supplies a full `struct fileops`:
 
 ```c
-struct ksem {
-	int		ks_ref;		/* number of references */
-	mode_t		ks_mode;	/* protection bits */
-	uid_t		ks_uid;		/* creator uid */
-	gid_t		ks_gid;		/* creator gid */
-	unsigned int	ks_value;	/* current value */
-	struct cv	ks_cv;		/* waiters sleep here */
-	int		ks_waiters;	/* number of waiters */
-	int		ks_flags;
-	/* ...timestamps and MAC label follow... */
+/* sys/kern/uipc_shm.c:152 */
+const struct fileops shm_ops = {
+	.fo_read = shm_read,
+	.fo_write = shm_write,
+	.fo_truncate = shm_truncate,
+	.fo_ioctl = shm_ioctl,
+	.fo_poll = invfo_poll,
+	.fo_kqfilter = invfo_kqfilter,
+	.fo_stat = shm_stat,
+	.fo_close = shm_close,
+	.fo_chmod = shm_chmod,
+	.fo_chown = shm_chown,
+	.fo_sendfile = vn_sendfile,
+	.fo_seek = shm_seek,
+	.fo_fill_kinfo = shm_fill_kinfo,
+	.fo_mmap = shm_mmap,
+	.fo_get_seals = shm_get_seals,
+	.fo_add_seals = shm_add_seals,
+	.fo_fallocate = shm_fallocate,
+	.fo_fspacectl = shm_fspacectl,
+	.fo_cmp = file_kcmp_generic,
+	.fo_flags = DFLAG_PASSABLE | DFLAG_SEEKABLE,
 };
 ```
 
-The umtx key, from `sys/sys/umtxvar.h`, is how the kernel turns a userland address into a stable identity. It is a union so the same key works for locks in private (process) address space and in shared (`vm_object`-backed) memory:
+Two entries in that table are worth reading closely. `fo_mmap = shm_mmap` is where the
+mapping is set up, and it is the reason `shm_open()` and `mmap()` are a pair rather than
+two independent mechanisms. `fo_kqfilter = invfo_kqfilter` — "invalid" — says that you
+cannot register an `EVFILT_VNODE` knote on a POSIX shared-memory object, even though the
+descriptor can be passed and `fstat()`-ed; the notification story for shared memory is
+`ftruncate()` plus `mmap()`, not knotes. `DFLAG_PASSABLE` is what allows the descriptor to
+be sent to another process, which is how a parent sets up a shared region and hands the
+child the descriptor.
+
+### umtx: a key, a waiter record, and a PI record
 
 ```c
+/* sys/sys/_umtx.h:36 */
+struct umtx {
+	volatile unsigned long	u_owner;	/* Owner of the mutex. */
+};
+```
+
+That is the entire kernel-visible view of a userland mutex: one word. The kernel does
+not own the lock; it only needs to know who holds it, so that when a waiter parks it can
+record the owner and later detect that the owner is the one that will release it.
+
+```c
+/* sys/sys/umtxvar.h */
 struct umtx_key {
 	int	hash;
 	int	type;
@@ -189,65 +819,457 @@ struct umtx_key {
 			struct vmspace	*vs;
 			uintptr_t	addr;
 		} private;
-		struct {
-			void		*a;
-			uintptr_t	b;
-		} both;
 	} info;
 };
 ```
 
-The `type` field selects among `TYPE_SIMPLE_WAIT`, `TYPE_CV`, `TYPE_SEM`, `TYPE_SIMPLE_LOCK`, `TYPE_NORMAL_UMUTEX`, `TYPE_PI_UMUTEX`, `TYPE_PP_UMUTEX`, `TYPE_RWLOCK`, `TYPE_FUTEX`, `TYPE_SHM`, and the mutex variants that carry a recovery list. `shared` is one of `THREAD_SHARE`, `PROCESS_SHARE`, or `AUTO_SHARE`. A waiting thread is a `struct umtx_q` (with `uq_key`, `uq_thread`, `uq_bitset`, and queue links), and the per-key wait queues are `struct umtxq_queue` objects bucketed into `struct umtxq_chain` structures — there are `UMTX_CHAINS` (512) of them, each guarded by its own mutex, so that contention on one lock does not serialize every other lock in the system.
+The `info` union above is shown with its two load-bearing cases; the real definition at `sys/sys/umtxvar.h:58` also carries a third `both` case with `void *a` and `uintptr_t b`.
+
+The key is how the kernel turns "the word at address 0x801a0" into a globally unique
+identity. The `shared` case keys on the `vm_object` and offset, which is what makes the
+same mutex in a `shm_open()`-backed mapping identical across processes; the `private`
+case keys on [vmspace](README_syscall.md#glossary) plus address, which is enough for threads of one process. The
+`type` field indexes the enum in `sys/sys/umtxvar.h` — `TYPE_SIMPLE_WAIT`, `TYPE_CV`,
+`TYPE_SEM`, `TYPE_SIMPLE_LOCK`, `TYPE_NORMAL_UMUTEX`, `TYPE_PI_UMUTEX`, `TYPE_PP_UMUTEX`,
+`TYPE_RWLOCK`, `TYPE_FUTEX`, and `TYPE_SHM` — so a plain wait, a condition variable, a
+semaphore, and a priority-inheriting mutex never collide on the same word.
+
+```c
+/* sys/sys/umtxvar.h:113 */
+struct umtx_q {
+	TAILQ_ENTRY(umtx_q)	uq_link;	/* Linked list for the hash. */
+	struct umtx_key		uq_key;	/* Umtx key. */
+	int			uq_flags;	/* Umtx flags. */
+#define UQF_UMTXQ	0x0001
+	u_int			uq_bitset;	/* Futex bitset mask */
+	struct thread		*uq_thread;	/* The thread waits on. */
+	struct umtx_pi		*uq_pi_blocked;	/* Blocked on PI mutex. */
+	TAILQ_ENTRY(umtx_q)	uq_lockq;	/* On blocked list */
+	TAILQ_HEAD(,umtx_pi)	uq_pi_contested;	/* Thread contending with us */
+	u_char			uq_inherited_pri;	/* Inherited priority from PP mutex */
+	struct umtxq_queue	*uq_spare_queue;
+	struct umtxq_queue	*uq_cur_queue;
+};
+```
+
+One `umtx_q` per blocked thread, chained into a hash by `uq_key` so that a wakeup can
+find all waiters on one word. `uq_bitset` is the mask a futex operation uses to say which
+bits of the shared word it is waiting on, so a wake can tell whether a particular waiter's
+condition is the one that changed. `uq_spare_queue` and `uq_cur_queue` are the two queue
+pointers a waiter cycles through: the wake path links a waiter onto one queue and the
+sleeping thread takes the other, which is how a waiter can be removed from the queue it
+was woken on without racing the path that is still walking it. `uq_inherited_pri` is where protocol priority (PP) mutexes
+store the priority a thread has been boosted to. The PI bookkeeping is `struct umtx_pi`,
+which carries `pi_owner`, `pi_refcount`, `pi_blocked` (the waiters), and `pi_key`.
+
+That record exists to solve *[priority inversion](README_locking.md#glossary)*, and it is worth stating the problem
+before the fields. Suppose a low-priority thread takes a mutex and a high-priority thread
+then blocks on it. Under ordinary scheduling the high-priority thread cannot run until the
+low-priority one releases — but the low-priority one may not get to run at all, because
+medium-priority threads preempt it. The high-priority thread is now waiting on something a
+low-priority thread controls, and its effective priority has been dragged down to the
+floor. Priority inheritance fixes this by handing the holder the waiter's priority, so the
+holder runs to completion promptly and releases sooner; the boost is temporary and is
+dropped again at unlock.
+
+None of that can be done in userland, and the reason is not the atomic — it is knowledge
+of who is queued. The holder may be descheduled, and a userland word cannot say "thread X
+is asleep on me right now." Only the kernel knows which thread holds the word and which
+threads are parked on it, so the owner/waiter bookkeeping has to live there. That is what
+`pi_owner` and `pi_blocked` record. `pi_refcount` exists because one PI record is shared by
+*every* waiter on the same mutex: when five threads block on one contended mutex they do
+not each get their own PI record, so the record needs a lifetime of its own, independent of
+any single `umtx_q`, and a count saying when the last waiter has left. `pi_key` ties the
+record back to the userland word it protects.
+
+The operation set is a long flat list of `__umtx_op_*` functions in
+`sys/kern/kern_umtx.c` — `__umtx_op_lock_umtx`, `__umtx_op_lock_umutex`,
+`__umtx_op_wake`, `__umtx_op_wake2_umutex`, `__umtx_op_sem_wait`, `__umtx_op_sem_wake`,
+`__umtx_op_cv_wait`, `__umtx_op_cv_signal`, `__umtx_op_cv_broadcast`,
+`__umtx_op_rw_rdlock`, `__umtx_op_set_ceiling`, `__umtx_op_wait_uint_private`, and so
+on — with `do_lock_normal()`, `do_lock_pi()`, `do_lock_pp()`, and `do_wait()` as the
+shared bodies. The `private` suffix marks the variants that key on vmspace rather than on
+a shared mapping, which is the fast path for intra-process threads.
 
 ## Deep Dive
 
-### Posting and delivering a signal
+### Tracing a signal from post to handler
 
-The disposition path is straightforward: `sys_sigaction` (and the legacy `osigaction`) updates `struct sigacts` under `ps_mtx`, installing the handler in `ps_sigact`, the blocked-while-handling mask in `ps_catchmask`, and the relevant bits in `ps_sigcatch`/`ps_sigignore`/`ps_sigreset`. `sys_sigsuspend` is the only call that both changes the mask and sleeps, which is what makes the classic "block, wait, unblock" idiom race-free.
+The path has four distinct stages, and the split between "record it" and "run it" is the
+whole design.
 
-Posting is where the design decisions show up. `postsig()` in `sys/kern/kern_sig.c` is the single funnel that every signal source — a [`kill(2)`](../../lib/libsys/kill.2)/[`sigqueue(2)`](../../lib/libsys/sigqueue.2) syscall, a device driver, a timer, or the scheduler — goes through. It takes the process lock, builds or reuses a `siginfo_t` for the target, appends it to the pending list, and records a signal-post ktrace event. Group signals (`killpg`, `SIGCONT` to a stopped group) route through `killpg1()`. Once a signal is pending, the kernel does *not* run the handler in place; it sets the thread's state so that the next return to userland notices it.
+**Stage 1 — posting.** A [`kill(2)`](../../lib/libsys/kill.2), [`sigqueue(2)`](../../lib/libsys/sigqueue.2), or in-kernel notifier ends up in
+`sys/kern/kern_sig.c` and calls `sigqueue_add()`. What this does is set a bit in the
+target's pending set — `sq_kill` for a payload-free signal, or append a `ksiginfo_t` to
+`sq_list` when there is payload — and mark the target thread as needing an AST. Nothing
+is executed on the target's behalf yet. This is why [`kill(2)`](../../lib/libsys/kill.2) from a fast path is cheap:
+it is a lock, a bit-set, and a flag.
 
-Delivery happens on the AST path. When a thread is about to return to userland (and the kernel determines an AST is owed), `ast_sig()` runs. It calls `issignal()`, which checks whether any pending signal is both unmasked and catchable; if so, `cursig()` picks the highest-priority one, applies the `ps_catchmask`, and arranges for the userland [trampoline](../../stand/efi/loader/README.md#glossary) to run the handler. The handler itself runs in user mode on a (possibly alternate) stack — the kernel only sets up the frame. Signals that are being *ignored* are dropped; ones that are consumed are cleared from the pending list. `reschedule_signals()` re-evaluates the pending set after the mask changes, and `sigprop()` classifies a signal number into its category (fatal, stop, ignore-by-default) which is what drives the uncatchable cases: `SIGKILL` and `SIGSTOP` cannot be caught, blocked, or ignored, and the kernel enforces this in the posting path rather than trusting userland.
+**Stage 2 — the AST hook.** On the way out of a trap or syscall, the kernel checks the
+thread's AST state and calls the registered handlers. `ast_sig()` in `sys/kern/kern_sig.c`
+is the signal one; `ast_sigsuspend()` covers the [`sigsuspend(2)`](../../lib/libsys/sigsuspend.2) case where the mask
+change itself must be applied; `ast_kqueue()` in `sys/kern/kern_event.c` is the analogous
+hook on the kqueue side, used to wake a thread blocked in `kevent()` without going
+through a signal at all. The AST mechanism is why a signal handler cannot run in the
+middle of an arbitrary kernel operation: the kernel only looks for pending work at points
+where the thread's state is well defined.
 
-### Registering and scanning a kqueue
+**Stage 3 — deciding what to do.** `issignal()` in `sys/kern/kern_sig.c` is the decision
+function. It walks the pending sets and, for each signal, consults the disposition in
+`ps_sigact[]` and the thread's mask. Three outcomes: blocked signals stay pending;
+`SIG_IGN` dispositions drop the signal; `SIG_DFL` dispositions take the default action
+(terminate, stop, continue, core). Only a caught signal proceeds. The uncatchable cases
+are enforced here rather than in the syscall layer: `SIGKILL` and `SIGSTOP` have no
+catchable disposition, so no amount of [`sigaction(2)`](../../lib/libsys/sigaction.2) bookkeeping — which only writes a
+slot in `ps_sigact[]` in the target's `struct sigacts` — can make them interceptable. `curproc_sigkilled()`, `cursig()`, and `cursig_ast()` in the same file are
+the helpers that answer "is this process being killed?" and "which signal is current?".
 
-`sys_kqueue` allocates a `struct kqueue`; `sys_kevent` is the workhorse. On a registration call, `kqueue_register()` looks up (or creates, via `kqueue_expand()`) the knote for the `(filter, ident)` pair in `kq_knhash`, calls the filter's attach operation, and stores the user's `kevent` fields in `kn_kevent`. The hash is what makes registration O(1) in the number of *watched* objects rather than the number of *ready* ones — that is the core reason kqueue scales where select/poll does not.
+**Stage 4 — building the frame.** `sendsig()` (declared in `sys/sys/signalvar.h`,
+implemented in `sys/kern/kern_sig.c`) arranges the userland stack the handler will run
+on: it selects the alternate stack if `ps_sigonstack` says so and `td_sigstk` permits it,
+otherwise the normal stack, and writes the signal number plus the `siginfo_t` — via
+`copyout_siginfo()` when `ps_siginfo` marks the signal as wanting `SA_SIGINFO` arguments.
+The saved register state is what the CPU will restore when the handler returns. `td_xsig`
+carries the signal across the ptrace stop, which is how a debugger sees the signal before
+the program does.
 
-On the event side, a filter's note routine marks its knote ready and calls `knote_enqueue()` to push it onto `kq_head`. If the consumer is asleep, a `kqueue_task` is scheduled on the `kqueue_ctx` taskqueue, which wakes the thread. When the consumer calls `kevent(2)` to read, `kqueue_scan()` walks `kq_head`, respects `EV_ONESHOT`/`EV_CLEAR`/`EV_DISABLE`, and copies out at most `KQ_NEVENTS` events per pass via `kevent_copyout()`. Because the pending list only ever holds knotes that actually fired, a server watching ten thousand descriptors pays for the handful that changed, not for all ten thousand.
+The consequence for a programmer: a signal handler runs at a syscall boundary or an AST
+point, never at an arbitrary instruction. That is why a signal that arrives during a
+blocking `read()` can be handled by returning `EINTR` rather than by interrupting the
+`read()` mid-copy.
 
-### The select/poll contrast
+### Tracing kevent() — why it scales
 
-`sys_generic.c` implements the legacy path. For each descriptor in the caller's set it asks the file's operations whether it is readable/writable and parks the thread on the file's `selinfo` (the same `pipe_sel` field a pipe carries). `doselwakeup()` is the wake-up side. The structural weakness is that the *caller* owns the descriptor list and must resend it on every call, so the kernel's work grows linearly with the set size on every iteration of the event loop. kqueue moves that state into the kernel (`kq_knhash`) so the per-call work is proportional to the number of events, not the number of watches. This is why high-fd-count servers reached for kqueue and left select/poll behind.
+`kevent()` in `sys/kern/kern_event.c` does two things: it applies the action flags in the
+input array, then it calls `kqueue_scan()` to collect events.
 
-### Direct-write pipes
+The action side is straightforward. `EV_ADD` inserts a knote into `kq_head` and indexes
+it in `kq_knlist` (when `f_isfd` is set, so `ident` is an fd) or `kq_knhash` (otherwise).
+`EV_DELETE` does the reverse and calls `f_detach`, which releases the watched object's
+lock and removes the knote from that object's `kn_knlist`. `EV_ENABLE`/`EV_DISABLE`
+toggle `KN_DISABLED` without touching the index — the bookkeeping survives, the event
+just stops being reported.
 
-`sys_pipe.c` chooses its mode per write. A write smaller than `PIPE_MINDIRECT` goes into the kernel `pipe_buffer`. A larger one sets `PIPE_DIRECTW`: the writer pins its own pages into `pipe_pages` and the reader copies directly from them, so there is no intermediate kernel copy. If the writer receives a signal and its address space changes, the pipe code falls back to copying into a pageable kernel buffer. Resource use is bounded by the `kern.ipc.maxpipekva` sysctl (with `kern.ipc.pipekva` tracking current use); as that limit is approached, new pipes are given smaller backing and existing pipes are shrunk. Named FIFOs are the same `struct pipe` with `PIPE_TYPE_NAMED`, attached to a `fifoinfo` in `sys/fs/fifofs/fifo_vnops.c` that tracks reader/writer generations so that the classic "open a FIFO for reading blocks until a writer arrives" behavior works.
+The scan side is where the scaling argument lives. `kqueue_scan()` walks `kq_head`, and
+for each knote it calls the filter's `f_touch` to re-evaluate whether the event is still
+true *right now*, then checks `KN_ACTIVE`. Two properties make this cheap:
 
-### umtx: the kernel half of a userland mutex
+1. **The caller stops re-supplying the descriptor set, and the kernel stops
+   re-validating it per call.** `select()` and `poll()` must copy the caller's set into the
+   kernel, scan every entry, and copy the result back — every call, whether or not
+   anything is ready. With 50,000 idle connections that is 50,000 entries touched per
+   iteration to discover zero events. A kqueue with 50,000 registered knotes has none of
+   that per-call input cost; the scan is bounded by the knotes that have been activated
+   since the last scan marker rather than by the whole registration set. Be precise about
+   what that bound is, though: `kqueue_scan()` walks from the queue marker forward, so the
+   quantity it pays for is *knotes visited since the last scan*, and visited can exceed
+   active — a knote that was activated and then drained before the scan reached it is still
+   visited, and `f_touch` is what discards it. The honest claim is therefore not "work
+   proportional to events" but "work proportional to the knotes activated since the last
+   scan, with no dependence on how many descriptors are registered." The visited-versus-
+   `KN_ACTIVE` ratio is the measurable quantity here; see the [probe](../cddl/dev/dtrace/README.md#glossary) note in Advanced Notes
+   for how to measure it on a live system rather than take it on faith.
 
-A pthread mutex is, in the uncontended case, a single atomic compare-and-swap on a userland word — no kernel involvement. The problem is the contended case: a thread that loses the CAS cannot just spin, or it will burn a CPU core and starve everyone else, but it also cannot sleep on a userland object because there is no kernel wait queue attached to it. umtx solves exactly this. When a thread finds the lock held, it enters the umtx kernel path, which maps the userland address to a `struct umtx_key`, finds (or creates) the `umtxq_chain` bucket for that key, enqueues a `struct umtx_q` on the per-key `umtxq_queue`, and sleeps on a kernel wait queue. The lock owner's `unlock` path does a matching `kern_umtx_wake()`. `do_lock_umutex()`, `do_cv_wait()`, `do_cv_signal()`, `do_sem_wait()`, `do_sem_wake()`, and the `do_rw_*` read/write-lock helpers are the per-type entry points; the `__umtx_op_*` functions are the syscall-visible wrappers. Priority-inheritance mutexes (`do_lock_pi()`) additionally track the owner via `struct umtx_pi` so a high-priority waiter can boost the lock holder. The `UPRI()` macro deliberately clamps time-sharing priorities so a PI mutex cannot be abused to permanently boost a busy thread.
+2. **The registration is one-time.** The `EV_ADD` cost — the knote allocation, the index
+   insertion, the filter's `f_attach` taking the watched object's lock — is paid when the
+   connection is accepted and amortized over the connection's lifetime, not per iteration.
+   This is the half of the argument that is unconditional: whatever the scan costs, it is
+   not paid again per descriptor per call.
+
+The "in flux" handling is the subtle part. An event can fire (a knote gets `KN_ACTIVE`
+set by `f_event`) at the same moment `kqueue_scan()` is walking the queue. If the scan
+passes a knote just before it is activated, the event would be lost; if the scan
+re-activates it, it would be reported twice. `KN_SCAN` is commented "flux set in
+kqueue_scan()", `kn_influx` counts re-entrancy, and `KQ_FLUXWAIT` marks a kqueue whose
+scanner has to come back for stragglers. This is a real concurrency problem, not a
+theoretical one: the notifier runs under the watched object's lock and the scanner runs
+under `kq_lock`.
+
+Two separate mechanisms get conflated here, and it is worth pulling them apart.
+`f_touch` is the scan-time re-validation hook: `kqueue_scan()` calls it to re-evaluate
+whether the event is still true *right now*, so a knote that went `KN_ACTIVE` because data
+arrived and was then drained before the scan reached it is not reported as a false
+positive. That is correctness, and it happens in both modes. Level- versus edge-triggered
+*reporting* is what `EV_CLEAR` controls: a filter registered without it keeps re-reporting
+"readable" for as long as the condition holds, which is what a [level-triggered](README_intr.md#glossary) filter has
+to do to avoid losing a wake-up; with `EV_CLEAR` set, the filter resets its state after
+reporting, so the next `kevent()` returns nothing until new data arrives — the
+edge-triggered mode. `kn_sfflags` is what makes `EV_ENABLE`/`EV_DISABLE` work with
+either: it saves the filter's flags across a disable/enable cycle so re-enabling a knote
+restores the mode it was registered with instead of resetting it. `NOTE_LOWAT` is the threshold knob for
+`EVFILT_READ`/`EVFILT_WRITE`: the event fires when the buffer holds at least that many
+bytes, which lets a server ask "tell me when there are 64KB to read" instead of "tell me
+when there is any". `NOTE_FILE_POLL` is the compatibility knob that makes the filter
+"behave like poll()".
+
+`EVFILT_PROC` is the filter that connects kqueue to process state. Its `kn_ptr.p_proc`
+points at a `struct proc`, and the process code calls into the knote machinery when the
+process changes state — `childproc_exited()`, `childproc_stopped()`,
+`childproc_continued()`, and `childproc_jobstate()` — declared in `sys/sys/proc.h` — are the
+hooks that fire on child state transitions. This is how a supervisor waits for children
+without polling `waitpid()` in a loop, and it is the intersection with the Process
+Management chapter: the *state change* is scheduling, the *notification* is kqueue.
+
+`EVFILT_SIGNAL` is the same idea aimed at signals: a thread registers interest in signal
+numbers and the pending-signal path wakes the `kevent()` instead of running a handler.
+That is how a program can multiplex signals and I/O in one event loop.
+
+### Pipes: the two wait conditions
+
+`sys/kern/sys_pipe.c` implements read and write against `struct pipebuf`. The logic is
+small enough to state exactly:
+
+- A reader with `pipe_buffer.cnt == 0` waits, releasing the pipe lock, until a writer
+  puts data in and wakes it.
+- A writer with `pipe_buffer.cnt == pipe_buffer.size` waits until a reader drains it.
+- A reader on a pipe whose write end is all closed sees `cnt == 0` and no writers, which
+  is end-of-file — `read()` returns 0 rather than blocking.
+
+`pipe_waiters` counts threads parked on the pipe lock, and `pipe_busy` — commented
+"busy flag, mostly to handle rundown sanely" — exists because a pipe can be closed by one
+thread while another is blocked on it. `pipe_present` and `pipe_state` track whether the
+[endpoint](../dev/usb/README.md#glossary) is still live. `pipe_sel` is the `struct selinfo` that lets `select()` and
+`kqueue()` both watch the pipe, and `pipe_sigio` does the same for `SIGIO`.
+
+The bounded buffer is the point. A pipe is not an unbounded queue that happens to block;
+the size limit is what makes a producer that outruns its [consumer](../geom/README.md#glossary) eventually block
+instead of exhausting memory. That is backpressure, implemented with one `u_int`.
+
+### System V shared memory: `shmget()`, `shmat()`, and `IPC_RMID`
+
+`sys/kern/sysv_shm.c` keeps its state in two places that are easy to confuse, because one
+is global and one is per-process. The global side is a flat array — `static struct
+shmid_kernel *shmsegs`, with `shmalloced` entries allocated, `shm_nused` segments in use,
+`shm_committed` pages committed, and `shm_last_free` remembering the slot a just-freed
+segment left behind so the next `shmget()` can reuse it instead of scanning. The whole
+array is guarded by one sleep lock, `sysvshmsx`, taken by `SYSVSHM_LOCK()` in the syscall
+wrappers and asserted held by the `kern_*_locked()` bodies. The per-process side is the
+attach table: `p->p_vmspace->vm_shm` points at an array of `struct shmmap_state`
+(`sysv_shm.c:116`), one entry per attach, each a `va` and a `shmid`.
+
+`shmget()` splits into two paths. `shmget_existing()` handles the case where the key
+already resolves — it rejects `IPC_CREAT | IPC_EXCL` with `EEXIST`, checks that the
+requested size does not exceed the existing segment's, and returns the id.
+`shmget_allocate_segment()` does the work when it does not, and the order of its checks is
+the order of the limits a caller can hit: size against `shminfo.shmmin`/`shmmax`, then
+`shm_nused >= shminfo.shmmni` for "any shmids left?" (`ENOSPC`), then `shm_committed +
+btoc(size) > shminfo.shmall` (`ENOMEM`). If `shm_last_free` is negative it calls
+`shmrealloc()` to grow `shmsegs[]` and scans for a slot with `SHMSEG_FREE` set. Lookup by
+key is `shm_find_segment_by_key()`, which is a linear scan over `shmalloced` entries
+matching on `shm_perm.key` — fine at `SHMMNI`'s default of 192, and deliberately not a hash
+table, because the id space is small enough to scan.
+
+`shmat()` is where the two halves meet, and it is worth reading closely because it shows
+exactly what an attach *is* — a mapping plus one table entry:
+
+```c
+/* sys/kern/sysv_shm.c, kern_shmat_locked() */
+	shmmap_s = p->p_vmspace->vm_shm;
+	if (shmmap_s == NULL) {
+		shmmap_s = malloc(shminfo.shmseg * sizeof(struct shmmap_state),
+		    M_SHM, M_WAITOK);
+		for (i = 0; i < shminfo.shmseg; i++)
+			shmmap_s[i].shmid = -1;
+		KASSERT(p->p_vmspace->vm_shm == NULL, ("raced"));
+		p->p_vmspace->vm_shm = shmmap_s;
+	}
+	shmseg = shm_find_segment(rpr, shmid, true);
+	...
+	vm_object_reference(shmseg->object);
+	rv = vm_map_find(&p->p_vmspace->vm_map, shmseg->object, 0, &attach_va,
+	    size, 0, find_space, prot, prot, cow);
+	...
+	shmmap_s->va = attach_va;
+	shmmap_s->shmid = shmid;
+	shmseg->u.shm_lpid = p->p_pid;
+	shmseg->u.shm_atime = time_second;
+	shmseg->u.shm_nattch++;
+	td->td_retval[0] = attach_va;
+```
+
+The attach table is allocated lazily on the first attach and every slot starts at
+`shmid == -1`, which is the free marker; running out of slots is `EMFILE`, bounded by
+`shminfo.shmseg`. `vm_object_reference()` plus `vm_map_find()` is the whole sharing
+mechanism — the same `shmseg->object` mapped into a second process's `vm_map` is what makes
+two address spaces resolve to one set of pages. The `shmmap_state` entry is not bookkeeping
+for its own sake: it is how `shmdt()` finds the right mapping later, since the caller passes
+only an address. `kern_shmdt_locked()` scans this process's table for a slot whose `va`
+matches the argument and hands it to `shm_delete_mapping()`, which tears the mapping down
+and drops the reference.
+
+`shmctl()` is a switch over commands in `kern_shmctl_locked()`, and `IPC_RMID` is the
+interesting case:
+
+```c
+/* sys/kern/sysv_shm.c, kern_shmctl_locked() */
+	case IPC_RMID:
+		error = ipcperm(td, &shmseg->u.shm_perm, IPC_M);
+		if (error != 0)
+			return (error);
+		shm_remove(shmseg, IPCID_TO_IX(shmid));
+		break;
+```
+
+`shm_remove()` is the two-step teardown that the `shm_nattch` field exists to support. It
+removes the segment from the id namespace — so `shm_find_segment_by_key()` will no longer
+resolve the key and no *new* attach can be made, which is what the `shm_allow_removed`
+[sysctl](README_cred.md#glossary) ("Enable/Disable attachment to attached segments marked for removal") is gating —
+but it does not free anything while processes still have the segment mapped. The storage is
+released by `shm_deallocate_segment()` once the last attach goes away and `shm_nattch`
+reaches zero. That is why `IPC_RMID` returning success does not mean the memory is gone, and
+why [`ipcs(1)`](../../usr.bin/ipcs/ipcs.1) can show a segment that no program claims to own.
+
+One more detail worth knowing when reading the file: the id a program sees and the index
+into `shmsegs[]` are not the same number. `IXSEQ_TO_IPCID()` and `IPCID_TO_IX()` convert
+between them, because the external id carries generation bits from `shm_perm.seq` so that a
+reused slot is not mistaken for the old segment by a process that cached the id.
+
+### shm_open() and mmap(): from a name to a mapping
+
+`shm_open()` and `mmap()` are two halves of one mechanism, and the split is visible in
+the structures. `shm_open("/name", O_CREAT | O_RDWR, 0600)` copies the userland path with
+`shm_copyin_path()`, hashes it, and probes `shm_dictionary` through `shm_lookup()`; on a
+miss it allocates a `struct shmfd`, sets `shm_object` to a swap-backed anonymous
+`vm_object`, records `shm_uid`/`shm_gid`/`shm_mode` from the caller's credentials, fills
+in the timespec fields, and inserts a `struct shm_mapping` so the next `shm_open()` on the
+same name finds the same object. The result is wrapped in a `struct file` whose `f_ops`
+point at `shm_ops` — which is the whole trick: from here on the kernel treats it as a
+file descriptor, so `close()`, `fstat()`, `ftruncate()`, and descriptor passing all work
+without a special case anywhere else.
+
+`mmap()` on that descriptor goes through `fo_mmap`, i.e. `shm_mmap()`, and this is where
+the mapping logic the file header mentions actually lives: `vm_mmap.c` grows the mapping
+into the caller's `vm_map` with the `shmfd`'s `shm_object` as the object being mapped.
+Two processes that both did `shm_open("/name")` end up with two `struct file` descriptors
+pointing at *one* `struct shmfd` and therefore one `shm_object`, so their two mappings
+resolve to the same physical pages — that is the sharing. `shm_refs` and `shm_kmappings`
+are what the kernel checks when either side goes away: removing the name with
+`shm_unlink()` deletes the `shm_mapping` entry, but the object survives while references
+and mappings remain, exactly as `shm_nattch` does for System V segments.
+
+The difference from `shmget()`/`shmat()` is worth stating because it is the reason to
+prefer this path. A System V segment is an integer id in a kernel table, and `shmat()`
+returns a raw pointer the caller must unmap by hand; a POSIX shared-memory object is a
+descriptor, so it can be sealed with `shm_seals`, resized through the fileops entry
+`.fo_fallocate = shm_fallocate` in `shm_ops`, and handed to a child in a `fork()`/`exec()`
+without any shared convention about integer ids.
+
+### umtx: what the kernel actually does
+
+The uncontended path never enters the kernel. A pthread mutex is a word in memory;
+locking it is an atomic compare-and-swap in userland — atomic in the sense that no other
+thread can ever observe the word between the compare and the swap, so two threads racing
+for an uncontended lock cannot both conclude they won it. The kernel is involved only when a
+thread finds the word already taken and must sleep.
+
+At that point `__umtx_op_lock_umtx()` (or `__umtx_op_lock_umutex()` for the mutex-shaped
+variant) in `sys/kern/kern_umtx.c` runs. It builds a `struct umtx_key` from the userland
+address — keyed on `vm_object` plus offset for shared mappings, on vmspace plus address
+for private ones — looks up the waiters hash for other `umtx_q` records on the same key,
+allocates a `umtx_q` for the calling thread, records the current owner, and sleeps. The
+`type` field in the key keeps a `TYPE_NORMAL_UMUTEX` word from colliding with a
+`TYPE_CV` or `TYPE_SEM` word at the same address.
+
+The release path is `__umtx_op_wake()` / `__umtx_op_wake2_umutex()`, which finds the
+waiters on the key and wakes them. `do_lock_normal()`, `do_lock_pi()`, and `do_lock_pp()`
+are the three bodies for normal, priority-inheriting, and protocol-priority mutexes;
+`do_wait()` and `do_wake_umutex()` are the shared sleep/wake helpers.
+
+Which of the three a caller gets is decided by the `type` in the key, which libc sets from
+the mutex's scheduling protocol. `TYPE_NORMAL_UMUTEX` is the ordinary case: threads of one
+scheduling [class](../geom/README.md#glossary), no boost needed, and the lock body does nothing but park the thread and
+record the owner. `TYPE_PI_UMUTEX` is chosen when waiters can have a higher priority than
+the holder — the priority-inversion case described in the `struct umtx_pi` discussion
+earlier in this chapter — so the kernel must track the waiter set and raise the holder when
+one arrives. `TYPE_PP_UMUTEX` is the
+protocol-priority/real-time case, where the boosted priority is recorded per waiter in
+`uq_inherited_pri` rather than being derived from the shared PI record, because under
+protocol priority the ceiling is a property of the mutex's protocol rather than of whichever
+thread happened to arrive first.
+
+The reason userland cannot do this alone is not the atomic — it is the sleep. A thread
+that finds a mutex held has no way to be told "it is free now" without either spinning
+(burning CPU and hurting the thread that holds the mutex, especially on a machine with
+fewer cores than threads) or making a syscall to find out. The kernel's job is to be the
+place that knows when the word changes, and the `umtx` interface is the minimum surface
+for that: one word, one key, one sleep, one wake. `pthread_cond_wait()` is the same story
+with `__umtx_op_cv_wait()`, `__umtx_op_cv_signal()`, and `__umtx_op_cv_broadcast()`, plus
+the `struct umtx_pi` machinery for priority inheritance when a `TYPE_PI_UMUTEX` is
+involved.
 
 ## Flow / Diagram
 
 ```mermaid
 classDiagram
+  class proc {
+    +sigacts p_sigacts
+    +sigqueue p_sigqueue
+    +ksiginfo p_ksi
+    +int p_pendingcnt
+    +int p_sigparent
+    +int p_pdeathsig
+  }
+  class thread {
+    +sigqueue td_sigqueue
+    +sigset_t td_oldsigmask
+    +stack_t td_sigstk
+    +int td_xsig
+    +int td_flags
+  }
+  class sigacts {
+    +sig_t ps_sigact
+    +sigset_t ps_catchmask
+    +sigset_t ps_sigintr
+    +sigset_t ps_sigignore
+    +sigset_t ps_sigcatch
+    +sigset_t ps_sigonstack
+    +uint ps_refcnt
+    +mtx ps_mtx
+  }
+  class sigqueue {
+    +sigset_t sq_signals
+    +sigset_t sq_kill
+    +sigset_t sq_ptrace
+    +ksiginfo_list sq_list
+    +proc sq_proc
+    +int sq_flags
+  }
+  class ksiginfo {
+    +ksiginfo_link ksi_link
+    +siginfo_t ksi_info
+    +int ksi_flags
+    +sigqueue ksi_sigq
+  }
   class kqueue {
     +mtx kq_lock
-    +int kq_refcnt
-    +knote kq_head
+    +knote_head kq_head
     +int kq_count
-    +int kq_state
-    +knote kq_knlist
-    +knote kq_knhash
-    +u_long kq_knhashmask
-    +task kq_task
-    +kqueue kq_forksrc
+    +selinfo kq_sel
+    +klist kq_knlist
+    +klist kq_knhash
+    +filedesc kq_fdp
   }
   class knote {
-    +knote kn_tqe
+    +kqueue kn_kq
     +kevent kn_kevent
-    +void kn_hook
-    +uintptr_t kn_hookid
+    +knlist kn_knlist
+    +int kn_status
+    +int kn_influx
+    +filterops kn_fop
+  }
+  class filterops {
+    +int f_isfd
+    +f_attach
+    +f_detach
+    +f_event
+    +f_touch
+    +f_copy
+  }
+  class knlist {
+    +klist kl_list
+    +kl_lock
+    +kl_unlock
+    +void kl_lockarg
   }
   class kevent {
     +uintptr_t ident
@@ -257,137 +1279,274 @@ classDiagram
     +int64_t data
     +void udata
   }
-  class filterops {
-    +fattach()
-    +fdetach()
-    +fnote()
-    +flist()
+  class selinfo {
+    +selfdlist si_tdlist
+    +knlist si_note
+    +mtx si_mtx
   }
-  class sigacts {
-    +sig_t ps_sigact
-    +sigset_t ps_sigonstack
-    +sigset_t ps_sigintr
-    +sigset_t ps_sigreset
-    +sigset_t ps_sigignore
-    +sigset_t ps_sigcatch
-    +int ps_flag
-    +u_int ps_refcnt
-    +mtx ps_mtx
+  class seltd {
+    +selfd st_selq
+    +selfd st_free1
+    +selfd st_free2
+    +cv st_wait
+  }
+  class selfd {
+    +selinfo sf_si
+    +seltd sf_td
+    +void sf_cookie
   }
   class pipe {
     +pipebuf pipe_buffer
-    +pipemapping pipe_pages
     +selinfo pipe_sel
-    +sigio pipe_sigio
     +pipe pipe_peer
     +pipepair pipe_pair
-    +u_short pipe_state
-    +u_char pipe_type
+    +int pipe_waiters
   }
-  class pipepair {
-    +pipe pp_rpipe
-    +pipe pp_wpipe
-    +mtx pp_mtx
-  }
-  class shmid_ds {
-    +ipc_perm shm_perm
-    +size_t shm_segsz
-    +pid_t shm_lpid
-    +pid_t shm_cpid
-    +shmatt_t shm_nattch
-  }
-  class shm_mapping {
-    +char sm_path
-    +Fnv32_t sm_fnv
-    +shmfd sm_shmfd
-    +shm_mapping sm_link
+  class pipebuf {
+    +uint cnt
+    +uint in
+    +uint out
+    +uint size
+    +caddr_t buffer
   }
   class ksem {
     +int ks_ref
-    +mode_t ks_mode
     +uint ks_value
     +cv ks_cv
     +int ks_waiters
-    +int ks_flags
+    +char ks_path
   }
-  class ksem_mapping {
-    +char km_path
-    +Fnv32_t km_fnv
-    +ksem km_ksem
-    +ksem_mapping km_link
+  class sem_sysv {
+    +ushort semval
+    +pid_t sempid
+    +ushort semncnt
+    +ushort semzcnt
   }
   class umtx_key {
     +int hash
     +int type
     +int shared
-    +umtx_key_info info
   }
   class umtx_q {
-    +umtx_q uq_link
     +umtx_key uq_key
-    +int uq_flags
-    +uint uq_bitset
     +thread uq_thread
     +umtx_pi uq_pi_blocked
-    +umtxq_queue uq_cur_queue
+    +uchar uq_inherited_pri
   }
-  class umtxq_queue {
-    +umtxq_head head
-    +umtx_key key
-    +umtxq_queue link
-    +int length
+  class umtx_pi {
+    +thread pi_owner
+    +int pi_refcount
+    +umtx_q_list pi_blocked
+    +umtx_key pi_key
   }
-  class umtxq_chain {
-    +mtx uc_lock
-    +umtxq_queue uc_queue
-    +int uc_busy
-    +int uc_waiters
-  }
-  class thread {
-    +int td_tid
-  }
-  class shmfd
 
-  kqueue "1" --> "many" knote : kq_head
+  proc --> sigacts : p_sigacts
+  proc --> sigqueue : p_sigqueue
+  proc --> ksiginfo : p_ksi
+  thread --> sigqueue : td_sigqueue
+  sigqueue --> ksiginfo : sq_list
+  kqueue --> knote : kq_head
+  kqueue --> selinfo : kq_sel
+  knote --> kqueue : kn_kq
   knote --> kevent : kn_kevent
-  knote --> filterops : fops
-  kqueue --> kqueue : kq_forksrc
+  knote --> filterops : kn_fop
+  knote --> knlist : kn_knlist
+  selinfo --> knlist : si_note
+  selinfo --> selfd : si_tdlist
+  seltd --> selfd : st_selq
+  selfd --> selinfo : sf_si
+  selfd --> seltd : sf_td
+  pipe --> pipebuf : pipe_buffer
+  pipe --> selinfo : pipe_sel
   pipe --> pipe : pipe_peer
-  pipe --> pipepair : pipe_pair
-  shm_mapping --> shmfd : sm_shmfd
-  ksem_mapping --> ksem : km_ksem
   umtx_q --> umtx_key : uq_key
-  umtx_q --> umtxq_queue : uq_cur_queue
-  umtxq_chain --> umtxq_queue : uc_queue
-  umtx_q --> thread : uq_thread
+  umtx_q --> umtx_pi : uq_pi_blocked
+  umtx_pi --> umtx_q : pi_blocked
 ```
+
+The diagram shows three clusters and the two bridges between them. The signal cluster
+(`proc`, `thread`, `sigacts`, `sigqueue`, `ksiginfo`) has no path into the kqueue cluster
+except `EVFILT_SIGNAL`, which registers a knote against a `struct proc`. The kqueue and
+select clusters meet in `struct selinfo`, which holds a `si_tdlist` for the older API and
+a `si_note` knlist for the newer one — one structure, two consumers. `struct pipe`
+appears in both because a pipe fills in `pipe_sel` once and serves both. The IPC cluster
+is deliberately disconnected: `ksem` and the System V `sem` share no structure at all,
+which is the point made in the next section.
 
 ## Advanced Notes
 
-**Tracing signals with ktrace.** The signal-post and signal-catch ktrace events in `kern_sig.c` are the right hooks for understanding *why* a process is dying or being stopped. A blocked signal is not caught; it sits pending until the mask changes, while a signal that is ignored is dropped before it is ever caught. Because delivery is deferred to the AST boundary, the timestamp gap between post and catch is a direct measure of how long the signal sat pending, which is useful when debugging latency spikes in signal-driven servers.
+### Seeing what the kernel is doing
 
-**kqueue pitfalls.** The `EV_CLEAR` and `EV_ONESHOT` flags change the level/edge semantics in ways that are easy to get wrong. A plain (level triggered) `EVFILT_READ` keeps firing as long as the descriptor is readable, so a busy loop that fails to drain the buffer will see the same knote re-enqueued on every `kevent(2)`. `EVFILT_PROC` interacts with the run-queue and sleepqueue machinery (covered in the Process Management and Locking chapters): a `NOTE_EXIT` fires when the watched process is actually reaped, not when it calls `exit()`, so a reaper that does not `waitpid()` must be careful not to double count. The `KQ_FLUXWAIT` state exists precisely for knotes that are in the middle of a state transition; reading a kqueue while a flux knote is pending blocks until the transition settles.
+The kernel's own introspection hooks are the fastest way to confirm what a running system
+believes about its signals and knotes. `struct knote` carries `f_userdump` in
+`struct filterops`, and `struct kinfo_knote` is the record type it fills in — that is the
+interface behind the `kinfo`-style dumps of a process's knotes, and `f_userdump`'s
+signature takes a `struct proc *`, so the dump is per-process. For signals, `p_pendingcnt`
+and the [`sigpending(2)`](../../lib/libsys/sigpending.2) syscall — which reads `p_sigqueue.sq_signals` and `p_pendingcnt`
+rather than keeping its own copy — are the userland-visible view of the same state; if
+[`sigpending(2)`](../../lib/libsys/sigpending.2) says a signal is pending but the handler has not run, the signal is either
+blocked in the thread's mask or the thread is not on its way back to userland.
 
-**umtx and priority inheritance.** The `UPRI()` clamp in `kern_umtx.c` is a deliberate security decision, not an optimization: without it, a low-priority thread could acquire a PI mutex, a high-priority thread could block on it, and priority propagation would boost the low-priority holder permanently while it burns the CPU. The trade-off is that PI only boosts within the real-time priority band. When debugging a "stuck" PI mutex, check `struct umtx_pi` (`pi_owner`, `pi_blocked`) via [DDB](README_kdb.md#glossary) or `procstat(8)` — a non-null `pi_owner` with an empty `pi_blocked` list is the signature of a holder that exited without unlocking, which is what the mutex types with a recovery list (`TYPE_PI_ROBUST_UMUTEX`) are meant to recover from.
+`kern_proc_kqueues_drain_ctx` and `kern_proc_kqueues_out1_cb_args` in
+`sys/kern/kern_event.c` are the context and callback structures for the walk that
+inspects kqueues across processes — the machinery behind "how many knotes exist", and a
+reminder that knotes are reachable from the watching process as well as from the kqueue
+that owns them.
 
-**Choosing the primitive.** The decision is about the lifetime and shape of the data, not raw speed. Byte streams between related processes: anonymous pipe. A stream that must survive the creating process or be discovered by name: named FIFO. Shared structured state with no kernel copy per access: POSIX `shm_open(3)` (swap-backed, name-based) for new code, System V [`shmget(2)`](../../lib/libsys/shmget.2) only for compatibility. Cross-process counting or admission control: a POSIX named semaphore (created via the `ksem_open(2)` syscall) for a named, persistent semaphore, or a shared-memory counter guarded by umtx when the semaphore overhead is not needed. Intra-process thread synchronization: umtx-backed pthread primitives, never a kernel semaphore. And for multiplexing I/O readiness across many descriptors: kqueue, unambiguously — select/poll remain only for ports of old code.
+On a live system there are two generic ways to watch this machinery work, and neither
+needs a rebuilt kernel. [`ktrace(1)`](../../usr.bin/ktrace/ktrace.1)/[`ktrace(2)`](../../lib/libsys/ktrace.2) records the syscall entry and exit points
+around the paths described above, so the posting half of signal delivery and each
+`kevent()` call are visible as a timeline: a [`kill(2)`](../../lib/libsys/kill.2) that returns successfully followed
+by a long gap before the target's next `sigreturn`-shaped return is the signature of a
+signal that was posted but blocked. DTrace is the better tool for the interior, and the
+useful thing about it here is that the three boundaries this chapter draws are all
+separately observable: the signal post path (a probe at `sigqueue_add()` tells you what
+was posted and to which target, before any disposition is consulted), the knote
+activation path (a probe at `f_event` in the owning filter shows which filter fired and
+with what `hint`, which is how you tell a spurious activation from a real one), and the
+`kevent()` scan (a probe around `kqueue_scan()` shows how many knotes were visited versus
+how many came back `KN_ACTIVE` — the ratio is the scaling argument measured rather than
+asserted). Because the notifier runs under the watched object's lock and the scanner runs
+under `kq_lock`, a probe pair straddling those two points is also how you catch the flux
+race described below: activations that arrive while a scan is in flight show up as
+`kn_influx` climbing rather than as events appearing twice in the application.
 
-**Theory connection.** Textbooks describe the futex as the resolution of a fundamental tension: spinning is right under light contention but wastes CPU under heavy contention, while always sleeping is the opposite. umtx is FreeBSD's version of that idea — the userland CAS is the fast path, and the kernel wait queue (the `umtxq_chain`/`umtx_q` structures) is the slow path entered only when the CAS loses. The same level/edge distinction that kqueue exposes through `EV_CLEAR`/`EV_ONESHOT` is the distinction between "state is true" and "state just changed," and it is why an edge-triggered loop must always drain a descriptor to EOF before parking.
+### The races that matter
+
+**Knote state across fork.** `KN_CPONFORK` is defined as `(KN_ACTIVE | KN_DISABLED)` with
+the comment "state preserved by fork", which tells you exactly which knote state the fork
+path copies. Everything else is rebuilt. Registering interest in a process and then
+forking does not hand the child your knotes.
+
+**Signal delivery in a multithreaded process.** Because dispositions are per-process
+(`p_sigacts`) and masks are per-thread, a signal posted to the process can be delivered to
+any thread that has not blocked it. `p_ksi` is annotated "Locked by parent proc lock",
+which is a warning: the `SIGCHLD` record belongs to the *waiting* process's lock, so code
+touching it must not hold a different process lock in the opposite order.
+
+**The flux race.** `KN_SCAN` and `kn_influx` exist because a notifier and a scanner can
+both be inside the queue at once. If you write a new filter and your `f_event` returns
+without setting `KN_ACTIVE` correctly, or your `f_touch` reports an event that `f_event`
+already reported, you will get duplicate or lost events under load and the bug will not
+reproduce single-threaded.
+
+**umtx and the lost wakeup.** The reason a `umtx` operation must re-check the userland
+word after taking the kernel lock is the classic lost wakeup: userland sees the mutex
+free, the kernel is entered, and in between another thread took it. Any `umtx` operation
+that sleeps has to re-validate its precondition under the lock it just took.
+
+### Choosing a primitive
+
+For many descriptors that are mostly idle, `kqueue()` — register once, get events pushed
+to you. For a handful of descriptors, `select()` and `poll()` are fine and portable; the
+FreeBSD Handbook frames the trade-off directly: kqueue is the FreeBSD-native interface,
+while select and poll exist on every platform. To wait for a child, `EVFILT_PROC` beats a
+`waitpid()` polling loop. For one-shot asynchronous notification with no payload, a
+signal. To pass bytes between related processes, a pipe or FIFO — bounded, with
+backpressure, and no naming problem beyond the FIFO path. To pass structured messages
+between unrelated processes, a POSIX message queue or a socket rather than System V
+`msgqid`, whose counters-based wakeup is the wrong shape for a hot path. To share memory,
+`shm_open()` plus `mmap()` rather than `shmget()`/`shmat()`, because the POSIX form is a
+file descriptor you can `close()`, `fstat()`, seal, and pass through the descriptor
+namespace, while the System V form is an integer id in a kernel table with no descriptor
+semantics. (It is not a kqueue-filterable descriptor — see the `invfo_kqfilter` note
+above — so choose it for the descriptor semantics, not for event notification.)
+
+For locking shared state between threads, use `pthread_mutex` and let libc decide whether
+`umtx` is needed. Reaching for a SysV semaphore to serialize threads is a category error:
+`semncnt` and `semzcnt` in `struct sem` are counters for `semop()` transactions, not a
+lock.
+
+### Textbook connections
+
+Signal delivery is the concrete instance of the general problem of asynchronous event
+handling inside a synchronous execution model. Textbooks present two solutions — hardware
+interrupts with a vector table, and software signals with pending sets and masks — and
+FreeBSD implements the second, splitting the pending set by target (`sq_signals`,
+`sq_kill`, `sq_list`) precisely because the event classes have different payload
+requirements.
+
+kqueue is the concrete answer to the C10K problem and to the general observation that
+polling a set costs O(set size) per iteration while being notified costs O(events). The
+`struct filterops` vtable is the same technique as a device-driver dispatch table: one
+generic container, many object types, dispatch by function pointer.
+
+System V versus POSIX IPC is the interface-versioning problem every operating system
+faces. System V's interfaces are dated — integer ids, counters instead of condition
+variables, `shmat()` returning a pointer the caller must unmap by hand — but they are on
+the wire in decades of software. FreeBSD keeps both because removing the old one breaks
+programs and keeping only the new one denies programs a descriptor-shaped API. The same
+pressure appears at the syscall-ABI level in the compatibility argument structures:
+`freebsd11_kevent`, `freebsd11_kevent32`, `freebsd4_sigaction_args`,
+`freebsd7_shmctl_args`, and `osigaction`/`osigevent`/`osigprocmask_args`/
+`osigpending_args` in `sys/kern/kern_sig.c` and `sys/kern/kern_event.c` carry old argument
+shapes alongside new ones so old binaries keep running.
+
+### Pitfalls
+
+- **Blocking syscalls and `EINTR`.** A caught signal interrupts a blocking syscall. If
+  your loop does not retry, a stray `SIGCHLD` silently ends your server. `ps_sigintr` is
+  the set that decides which signals do this.
+- **Handler reentrancy.** A handler can interrupt itself. `ps_catchmask` — commented
+  "Signals to be blocked" in `struct sigacts` — is why the kernel masks the signal being
+  handled by default, and `ps_signodefer` is the set whose members do not get that
+  protection.
+- **Depth-1 collapse.** Posting `SIGUSR1` a hundred times delivers it once if the handler
+  has not run yet, because `sq_kill` is a bitset. If you need a count, use [`sigqueue(2)`](../../lib/libsys/sigqueue.2)
+  with payload, which appends `ksiginfo_t` records to `sq_list` instead.
+- **`EV_CLEAR` and lost events.** Edge-triggered kqueue requires draining until the scan
+  comes back empty. Register `EVFILT_READ` with `EV_CLEAR`, read one byte, and return to
+  `kevent()`, and the connection is invisible until more data arrives.
+- **FIFO open semantics.** A FIFO opened for write blocks until a reader opens it, and a
+  reader blocks until a writer does. `pipe_wgen` — "writer generation for named pipe" —
+  exists so a new reader is not confused by the previous writer's generation.
+- **SysV IPC leaks.** `shmctl(IPC_RMID)` removes the id, but the segment persists while
+  `shm_nattch` is non-zero. A program that dies without detaching leaves the segment
+  reachable until the last attach goes away, which is why [`ipcs(1)`](../../usr.bin/ipcs/ipcs.1) shows segments nobody
+  owns.
 
 ## See Also
 - [Process Management — Scheduling and Lifecycle](README_process.md)
 - [The Socket Layer — sockets, sockbuf, and UNIX-domain](README_socket.md)
 - [VFS — Virtual File System Layer](../fs/README.md)
 
+**Related chapters**
 
+- **Locking and Synchronization** — the sleepqueue machinery that `struct cv` is built
+  on, including the turnstile (the ranking structure that lets a high-priority sleeper cut
+  ahead of lower-priority ones, which is what you reach for by sleeping on a condition
+  variable or a priority sleep queue instead of a plain sleep queue when wake-up ordering
+  matters); `struct ksem`'s `ks_cv` and `struct seltd`'s `st_wait` are both
+  condition variables, and the `(c)`/`(t)`/`(x)` annotations in `struct proc` and
+  `struct thread` refer to the lock-ordering rules covered there.
+- **Process Management** — `fork()` and `exec()`, and how `KN_CPONFORK` knote state and
+  `p_sigacts` are carried across them; the run-queue side of the `EVFILT_PROC` state
+  changes (the run queue being the kernel's per-CPU list of threads eligible to run, which
+  is scheduling's concern, not notification's).
+- **Socket Layer** — UNIX-domain sockets (sockets that live in the filesystem namespace
+  rather than on a network, so two processes on one machine can talk over a socket
+  interface) and file-descriptor passing, which ride the socket KPI — the set of
+  in-kernel functions and structures the socket subsystem exports to other subsystems, as
+  opposed to a syscall entry point — and are out of scope for this chapter.
+- **Virtual Memory** — `vm_object` (the kernel's container for the pages behind a range
+  of memory) and `vmspace`, the two halves of `struct umtx_key`'s
+  addressing scheme, and the `shmmap_state` attach table used by `shmat()`.
 
-- **Process Management — Scheduling and Lifecycle** ([`sys/kern/README_process.md`](README_process.md)): the run queues and the `exit()`/reap path that `EVFILT_PROC` and the uncatchable-signal handling depend on.
-- **Locking Primitives — Mutexes, sx, rmlocks, and Atomics** ([`sys/kern/README_locking.md`](README_locking.md)): the sleepqueue/turnstile wakeup machinery that `knote_enqueue()`, `doselwakeup()`, and the umtx wait queues all build on.
-- **System Calls and Image Activation** ([`sys/kern/README_syscall.md`](README_syscall.md)): the `sys_sigaction`, `sys_kevent`, and `shm_open` entries in [`sys/kern/init_sysent.c`](init_sysent.c) that this chapter's kernel functions serve.
-- **Virtual Memory Subsystem** ([`sys/vm/README.md`](../vm/README.md)): the `vm_object`/swap pager backing behind POSIX `shm_open(3)` and the shared-memory case of a `umtx_key`.
-- Source: [`sys/kern/kern_sig.c`](kern_sig.c), [`sys/kern/kern_event.c`](kern_event.c), [`sys/kern/sys_generic.c`](sys_generic.c), [`sys/kern/sys_pipe.c`](sys_pipe.c), [`sys/kern/sysv_shm.c`](sysv_shm.c), [`sys/kern/uipc_shm.c`](uipc_shm.c), [`sys/kern/uipc_sem.c`](uipc_sem.c), [`sys/kern/kern_umtx.c`](kern_umtx.c), and the headers [`sys/sys/signalvar.h`](../sys/signalvar.h), [`sys/sys/event.h`](../sys/event.h), [`sys/sys/eventvar.h`](../sys/eventvar.h), [`sys/sys/pipe.h`](../sys/pipe.h), [`sys/sys/shm.h`](../sys/shm.h), [`sys/sys/ksem.h`](../sys/ksem.h), [`sys/sys/umtxvar.h`](../sys/umtxvar.h).
-- Man pages: `signal(5)`, [`sigaction(2)`](../../lib/libsys/sigaction.2), [`sigsuspend(2)`](../../lib/libsys/sigsuspend.2), [`kqueue(2)`](../../lib/libsys/kqueue.2), `kevent(2)`, [`select(2)`](../../lib/libsys/select.2), [`poll(2)`](../../lib/libsys/poll.2), [`pipe(2)`](../../lib/libsys/pipe.2), `mkfifo(3)`, [`shmget(2)`](../../lib/libsys/shmget.2), [`shmat(2)`](../../lib/libsys/shmat.2), `shm_open(3)`, `umtx(2)`, `knote(9)`, `filterops(9)`.
+**Source directories to explore next**
+
+- [`sys/kern/`](.) — `kern_sig.c`, `kern_event.c`, `sys_generic.c`, `sys_pipe.c`,
+  `uipc_shm.c`, `uipc_sem.c`, `sysv_shm.c`, `sysv_msg.c`, `sysv_sem.c`, `kern_umtx.c`,
+  `kern_prot.c`.
+- [`sys/sys/`](../sys) — `signalvar.h`, `event.h`, `eventvar.h`, `selinfo.h`, `pipe.h`, `ksem.h`,
+  `shm.h`, `msg.h`, `umtxvar.h`, `_umtx.h`, `sigio.h`, `filedesc.h`, `proc.h`.
+
+**Man pages**
+
+[`kill(2)`](../../lib/libsys/kill.2), [`sigaction(2)`](../../lib/libsys/sigaction.2), [`sigpending(2)`](../../lib/libsys/sigpending.2), [`sigprocmask(2)`](../../lib/libsys/sigprocmask.2), [`sigsuspend(2)`](../../lib/libsys/sigsuspend.2),
+[`sigqueue(2)`](../../lib/libsys/sigqueue.2), [`sigaltstack(2)`](../../lib/libsys/sigaltstack.2), `kevent(2)`, [`select(2)`](../../lib/libsys/select.2), [`poll(2)`](../../lib/libsys/poll.2), [`pipe(2)`](../../lib/libsys/pipe.2),
+`mkfifo(3)`, `shm_open(3)`, [`sem_open(3)`](../../lib/libc/gen/sem_open.3), [`shmget(2)`](../../lib/libsys/shmget.2), [`shmat(2)`](../../lib/libsys/shmat.2), [`semop(2)`](../../lib/libsys/semop.2),
+[`msgsnd(2)`](../../lib/libsys/msgsnd.2), `umtx_op(2)`, [`ipcs(1)`](../../usr.bin/ipcs/ipcs.1), `signal(7)`.
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-08-25 18:26 UTC using model `Qwen3.8-27B-UD-Q8_K_XL` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-07 04:39 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b13007-8f50b1db9`). AI-generated content — verify against source before relying on it._

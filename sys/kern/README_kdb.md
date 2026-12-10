@@ -11,166 +11,203 @@
 
 ## Quick Summary
 
-When a FreeBSD kernel wedges, deadlocks, or takes a fatal trap, the ordinary
-userland tools are gone: there is no [`ps(1)`](../../bin/ps/ps.1), no [`top(1)`](../../usr.bin/top/top.1), and often no
-responsive console. The kernel still has a console, a symbol table, and the
-live contents of memory, and a small set of in-kernel facilities is built
-exactly to exploit that. This chapter documents that toolchain: **[KDB](#glossary)**
-(`sys/kern/subr_kdb.c`), the machine-independent framework that decides *that*
-a debugger should run and *which* one; **[DDB](#glossary)** (`sys/ddb/`), the interactive
-in-kernel debugger that gives a developer a prompt at the console; the
-**panic and crash-dump path** (`sys/kern/kern_shutdown.c` and
-`sys/kern/kern_dump.c`) that captures memory to a dump device before rebooting;
-and **[KTR](#glossary)** (`sys/kern/kern_ktr.c`), a low-overhead ring-buffer event tracer
-for reconstructing the moments just before a hang.
+When a FreeBSD system is healthy, you observe it with DTrace: probes fire, predicates [filter](README_ipc.md#glossary),
+aggregations accumulate, and you read a picture of a system that is still running. When a
+system is *not* healthy — wedged in a lock cycle, spinning with interrupts off, or dead with a
+panic string on the console — none of that machinery may be available any more. The toolchain
+described in this chapter is the complement to DTrace: it is what you use when the kernel has
+stopped being able to answer questions politely, or has stopped being able to answer them at all.
 
-The division of labor is worth stating up front because it is the whole reason
-this chapter exists. **DTrace** is the tool for a *healthy, running* system: it
-instruments live code paths with probes and lets you observe behavior without
-stopping the machine. **DDB, the crash dump, and KTR** are the tools for a
-*broken* system: DDB lets you inspect and even poke a wedged kernel, a crash
-dump lets you dissect a dead one with `kgdb(1)`, and KTR lets you read back a
-timeline of events that a running tracer might never have caught because the
-system stopped responding. DTrace can see what a healthy system is doing; this
-chapter is about what a broken system did, and how to find out.
+The chain has four links. **KDB** (the framework layer that decides a debugging context has been entered and which [backend](#glossary) owns the console) (`sys/kern/subr_kdb.c`) is the machine-independent *backend
+framework*. It is not a debugger; it is the small layer that decides "we have entered a
+debugging context," picks which backend owns the console, and provides thread iteration helpers
+so that a backend can walk every process and thread in the system. **[DDB](../fs/README.md#glossary)** (the actual interactive debugger, and the default KDB backend) (`sys/ddb/`) is the
+default backend: an interactive debugger compiled *into* the kernel, with its own command
+parser, expression evaluator, memory examination commands, stack tracer, and a set of `show`
+commands that decode live kernel state — processes, threads, locks, and so on. [DDB](../README.md#glossary) has no
+source files and no line numbers; it works from symbol tables and, increasingly, from CTF (Compact C Type Format) type
+information.
 
-The mental model is three layers. At the bottom, KDB is a thin, backend-driven
-dispatcher: it is called from `panic()`, from a fatal trap, from a console
-break, or from the watchdog, and it hands control to one registered backend. In
-the default configuration that backend is DDB. DDB itself is a classic
-command-line debugger — a lexer, an expression parser, a symbol table, a memory
-examiner, and a set of `show` commands that decode live kernel [state](../netpfil/pf/README.md#glossary) such as
-processes, threads, and locks. Above both sits the post-mortem path: when the
-kernel cannot be saved, it writes a dump, reboots, and a developer later runs
-[`savecore(8)`](../../sbin/savecore/savecore.8) and `kgdb(1)` against the resulting `vmcore`.
+The second half of the chain is post-mortem. When the kernel panics, `sys/kern/kern_shutdown.c`
+drives the shutdown sequence: it prints the panic message, takes a backtrace, and — if a dump
+device is configured — hands off to `sys/kern/kern_dump.c`, which walks physical memory chunk by
+chunk and writes it to the [dump device](#glossary). The machine then reboots. On the next boot,
+[`savecore(8)`](../../sbin/savecore/savecore.8) finds the dump on the dump device, expands a [minidump](#glossary) into a full core, and writes
+it to the crash directory; `kgdb(1)` then reads that core against the kernel and its debug
+symbols. The final link is **KTR** (`sys/kern/kern_ktr.c`), a low-overhead ring buffer
+that records timestamped events so that, after the fact, you can reconstruct the sequence of
+kernel activity in the microseconds before a hang or a race — something no post-mortem snapshot
+can give you, because a snapshot only shows one instant.
+
+The division of labour is worth stating plainly. DTrace instruments a *running* system and tells
+you what the code is doing while it is doing it. DDB and crash dumps dissect a *broken* system
+and tell you what the code had left behind when it stopped. KTR sits between them: it is
+compiled into the kernel and always available, costs a few instructions per event, and survives
+long enough to be read after the fact. Note the distinction: no *new* records are written once the
+kernel has panicked — `ktr_tracepoint()` returns immediately when `KERNEL_PANICKED()` is set — but the
+ring buffer's existing contents live in ordinary kernel memory and therefore appear in the dump.
 
 ## Glossary
 
-**KDB** — the Kernel Debugger *backend* framework (`sys/kern/subr_kdb.c`); it decides whether to enter a debugger and which registered backend to run, but contains no debugger of its own.
-
-**DDB** — the interactive in-kernel debugger in `sys/ddb/`; the default KDB backend that presents a command prompt at the console.
-
-**vmcore** — the on-disk crash-dump file (typically `/var/crash/vmcore.<timestamp>`) produced by the dump path and consumed by [`savecore(8)`](../../sbin/savecore/savecore.8) and `kgdb(1)`.
-
-**minidump** — a kernel crash dump that captures only the memory pages the kernel uses, rather than all of physical memory; the default dump type.
-
-**textdump** — a compact dump that stores captured DDB output, the kernel config, the message buffer, and the panic string as text files instead of raw memory.
-
-**KTR** — the Kernel Trace Recorder (`sys/kern/kern_ktr.c`), a fixed-size ring buffer of timestamped events used to reconstruct what happened before a hang.
-
-**dot** — DDB's "current location" pointer (`db_dot`), analogous to gdb's `$pc`; commands like `x` and `b` operate relative to it.
-
-**WITNESS** — the kernel lock-ordering verifier; its state is surfaced through DDB's `show lockchain` and `show alllocks` commands (its mechanism is covered in the Locking chapter).
-
-**savecore** — the userland [`savecore(8)`](../../sbin/savecore/savecore.8) utility that runs after reboot, reads the raw dump from the dump device, and writes out the `vmcore` and a metadata file.
-
-**kgdb** — the userland `kgdb(1)` front end that drives GDB (GNU Debugger) over a kernel symbol table and a `vmcore` for offline analysis.
+**backend** — a KDB implementation registered in `kdb_dbbe_set`; DDB is one backend, and a
+serial-protocol or remote backend can be another (`struct kdb_dbbe`, `sys/sys/kdb.h:44`) —
+useful when the machine has no usable local console, so the `db>` prompt is moved onto a serial
+line or a network connection you can attach to from elsewhere.
+**minidump** — the default dump type: only the pages in use by the kernel are written, which is
+far smaller than a full memory dump and is enough for most kernel-state problems.
+**textdump** — a dump type that captures scripted or interactive debugger *output* rather than
+memory, produced by the `db_capture_*` machinery in `sys/ddb/db_capture.c`.
+**dump device** — the block device (often a swap partition) that `kern_dump.c` writes the panic
+image to; [`savecore(8)`](../../sbin/savecore/savecore.8) reads it back after reboot.
+**vmcore** — the kernel core file that [`savecore(8)`](../../sbin/savecore/savecore.8) produces in the crash directory, consumed by
+`kgdb(1)`.
+**message buffer** — the fixed-size kernel log buffer (`struct msgbuf`, `sys/sys/msgbuf.h:38`)
+that `printf()` appends to and [`dmesg(8)`](../../sbin/dmesg/dmesg.8) reads.
+**KTR class** — a named group of trace events (for example `KTR_PROC`) selected at compile time
+and filtered at run time by the `ktr_mask` variable.
+**WITNESS** (the kernel's lock-order validation option) — the run-time lock-order verifier; this chapter only shows how its findings surface
+through DDB commands such as `show lockchain` and `show alllocks`, not how it works.
 
 ## Architecture
 
-The subsystem is organized around a clean separation between the *decision* to
-debug and the *act* of debugging. `sys/kern/subr_kdb.c` implements the decision.
-It is machine-independent: it knows how to be called from a panic, a trap, a
-console break, or the watchdog, and it knows how to select and invoke a backend,
-but it does not print a backtrace or parse a command. The backends register
-themselves through a [linker set](README_kld.md#glossary). The null backend is always present:
+### KDB: the backend framework
+
+`sys/kern/subr_kdb.c` is deliberately small. It owns one global, `kdb_active`, which marks that
+the machine is currently inside a debugging context, and one pointer, `kdb_dbbe`, naming the
+backend that owns the console. Backends register themselves into the `kdb_dbbe_set` set and are
+selected at `kdb_init()` time by priority:
+
+```c
+/* sys/kern/subr_kdb.c (kdb_init) */
+void
+kdb_init(void)
+{
+	struct kdb_dbbe *be, **iter;
+	int cur_pri, pri;
+
+	TSENTER();
+	kdb_active = 0;
+	kdb_dbbe = NULL;
+	cur_pri = -1;
+	SET_FOREACH(iter, kdb_dbbe_set) {
+		be = *iter;
+		pri = (be->dbbe_init != NULL) ? be->dbbe_init() : -1;
+		be->dbbe_active = (pri >= 0) ? 0 : -1;
+		if (pri > cur_pri) {
+			cur_pri = pri;
+			kdb_dbbe = be;
+		}
+	}
+	if (kdb_dbbe != NULL) {
+		printf("KDB: debugger backends:");
+		SET_FOREACH(iter, kdb_dbbe_set) {
+			be = *iter;
+			if (be->dbbe_active == 0)
+				printf(" %s", be->dbbe_name);
+		}
+		printf("\n");
+		printf("KDB: current backend: %s\n",
+		    kdb_dbbe->dbbe_name);
+	}
+	TSEXIT();
+}
+```
+
+The `TSENTER()`/`TSEXIT()` pair is the kernel's thread-state assertion macro: it tells the
+debugging assertions that the current thread is in a state where it is allowed to do unusual
+things. The important consequence of this design is that *nothing above KDB knows which debugger
+it is talking to*. A panic, a trap, or a console break all funnel into the same
+`kdb_enter()`/backend-[hook](../netgraph/README.md#glossary) [path](../cam/README.md#glossary), and the backend merely receives control.
+
+KDB also owns the thread-iteration primitives that any backend needs, because walking every
+thread in the system is awkward enough that it should be written once. `kdb_thr_first()` walks
+the `pidhashtbl` hash, `kdb_thr_next()` walks `td_plist` and then rolls over into the next hash
+[bucket](../vm/README.md#glossary), and `kdb_thr_ctx()` returns the right `struct pcb` — the per-thread structure holding that CPU's
+register set — which matters on SMP (symmetric multiprocessing: more than one CPU running the same
+kernel), where a stopped CPU's register state lives in a per-CPU scratch area rather than in the
+thread:
 
 ```c
 /* sys/kern/subr_kdb.c */
-KDB_BACKEND(null, NULL, NULL, NULL, NULL);
+struct pcb *
+kdb_thr_ctx(struct thread *thr)
+{
+#ifdef SMP
+	struct pcpu *pc;
+#endif
+
+	if (thr == curthread)
+		return (&kdb_pcb);
+
+#ifdef SMP
+	STAILQ_FOREACH(pc, &cpuhead, pc_allcpu)  {
+		if (pc->pc_curthread == thr &&
+		    CPU_ISSET(pc->pc_cpuid, &stopped_cpus))
+			return (&stoppcbs[pc->pc_cpuid]);
+	}
+#endif
+	return (thr->td_pcb);
+}
 ```
 
-and DDB registers itself the same way from `sys/ddb/db_main.c`:
+Re-entrancy is handled with a saved `jmp_buf`. `kdb_jmpbuf()` swaps in a new jump buffer and
+returns the old one; `kdb_reenter()` long-jumps back to it so that a second fault while already
+in the debugger does not recursively re-enter:
 
 ```c
-/* sys/ddb/db_main.c */
-KDB_BACKEND(ddb, db_init, db_trace_self_wrapper, db_trace_thread_wrapper,
-    db_trap);
+/* sys/kern/subr_kdb.c */
+void
+kdb_reenter(void)
+{
+
+	if (!kdb_active || kdb_jmpbufp == NULL)
+		return;
+
+	printf("KDB: reentering\n");
+	kdb_backtrace();
+	longjmp(kdb_jmpbufp, 1);
+	/* NOTREACHED */
+}
 ```
 
-The `KDB_BACKEND` macro (in `sys/sys/kdb.h`) builds a `struct kdb_dbbe` and
-drops it into the `kdb_dbbe_set` [linker set](../README.md#glossary), so the set of available backends is
-discovered at link time rather than maintained in a central table. This is why
-the same `panic()` path works whether the operator wants an interactive console
-debugger, a remote GDB session over a serial line (selected via
-`kdb_alt_break_gdb`), or nothing at all on a production machine (the `null`
-backend). The currently selected backend is the global `struct kdb_dbbe
-*kdb_dbbe`, and the sysctls `debug.kdb.available` and `debug.kdb.current` (both
-defined in `subr_kdb.c`) list and select it at runtime.
+### DDB: the in-kernel debugger
 
-Four entry points feed KDB, and each one tags *why* it is entering so DDB can
-name the moment. The tag is the global `const char *volatile kdb_why`, whose
-values are defined in `sys/sys/kdb.h`:
+`sys/ddb/` is a complete, small, self-contained program that happens to be linked into the
+kernel. `db_main.c` initialises it, `db_command.c` implements the command table and dispatch,
+`db_lex.c`/`db_expr.c` implement the lexer and expression evaluator, `db_examine.c` implements
+`ex`, the memory-inspection command, `db_print.c` and `db_pprint.c` implement printing and
+pretty-printing, `db_thread.c` and `db_ps.c` implement the `show` commands, `db_break.c` and
+`db_watch.c` implement breakpoints and watchpoints, `db_script.c` implements saved command
+scripts, `db_capture.c` implements text dumps, and `db_ctf.c` reads CTF type information so that
+`p`-style pretty printing works without DWARF (Debugging With Attributed Record Formats, the standard compiler debugging-information format).
 
-```c
-/* sys/sys/kdb.h */
-#define	KDB_WHY_UNSET		NULL		/* No reason set. */
-#define	KDB_WHY_PANIC		"panic"		/* panic() was called. */
-#define	KDB_WHY_KASSERT		"kassert"	/* kassert failed. */
-#define	KDB_WHY_TRAP		"trap"		/* Fatal trap. */
-#define	KDB_WHY_SYSCTL		"sysctl"	/* Sysctl entered debugger. */
-```
+Commands are registered by macro. `DB_COMMAND()` adds a top-level command, `DB_SHOW_COMMAND()`
+adds a subcommand of `show`, and `DB_SHOW_ALL_COMMAND()` adds a subcommand of `show all` —
+which is why `show alllocks` and `show allpcpu` exist as one-word expansions of a per-[item](../netgraph/README.md#glossary)
+command. The registration macros are documented in [`DB_COMMAND(9)`](../../share/man/man9/DB_COMMAND.9).
 
-The comment in `kdb.h` notes that these values are deliberately short
-alpha-numeric strings "as they will be used to construct DDB(4) script names" —
-a small but telling coupling: the reason a debugger was entered becomes the name
-of the DDB script that can be pre-loaded for it. The four paths are:
+### The panic and dump path
 
-- **Panic.** `panic()`/`vpanic()` in `sys/kern/kern_shutdown.c` call
-  `kdb_panic()`, which sets `kdb_why = KDB_WHY_PANIC` and calls `kdb_enter()`.
-  Whether a panic actually drops into the debugger is controlled by
-  `debugger_on_panic` (a KDB global in `kern_shutdown.c`, defaulting to `1`
-  unless `KDB_UNATTENDED` is set).
-- **Fatal trap.** The architecture trap handler calls `kdb_trap(int, int,
-  struct trapframe *)`, gated by `debugger_on_trap`.
-- **Console break.** `kdb_break()` (and `kdb_alt_break()` /
-  `kdb_alt_break_gdb()`) are wired to a key sequence — by default Alt+Break —
-  and are enabled by the `BREAK_TO_DEBUGGER` / `ALT_BREAK_TO_DEBUGGER` kernel
-  options, which `subr_kdb.c` reads into `kdb_break_to_debugger` and
-  `kdb_alt_break_to_debugger`.
-- **Watchdog.** A CPU that has been spinning without making progress is detected
-  by the watchdog (`sys/watchdog.h`, included by both `kern_shutdown.c` and
-  `db_command.c`), which forces a panic and therefore a KDB entry. DDB also
-  exposes a `watchdog` command for inspecting that state.
+`sys/kern/kern_shutdown.c` contains `panic()`, the reboot [sysctl](README_cred.md#glossary) handlers, and the shutdown
+sequencing. `sys/kern/kern_dump.c` contains the machine-independent dump algorithm
+(`dumpsys()` and friends). The device side is a `struct dumperinfo` (`sys/sys/conf.h:345`) — a
+vtable of `dumper`, `dumper_start`, and `dumper_hdr` callbacks plus the geometry of the target
+media. `sys/sys/kerneldump.h` defines the on-disk `struct kerneldumpheader`.
 
-Once `kdb_enter()` has picked a backend, it invokes that backend's `dbbe_init`
-and `dbbe_trap` hooks. For DDB those lead into `db_command_loop()` in
-`sys/ddb/db_command.c`, which is the prompt. From there the developer has the
-console and the full live kernel: registers, memory, every process and [thread](README_process.md#glossary),
-and the lock state. The `kdb_active` byte (exported from `subr_kdb.c`) is
-non-zero for the whole time the debugger owns the console, and it is the flag
-other subsystems check to know that normal output is suspended.
+### KTR and the log buffer
 
-The crash-dump path is a separate, deliberately dumb pipeline. After the
-debugger hands control back (or when `KDB_UNATTENDED` skips it), `vpanic()`
-calls `doadump()` in `kern_shutdown.c`, which drives the generic dumper in
-`sys/kern/kern_dump.c`. The dumper walks the physical memory ranges, writes each
-block through `dump_append()` to the configured dump device, and then the kernel
-reboots (after `panic_reboot_wait_time`, default 15 seconds, a sysctl in
-`kern_shutdown.c`). On the next boot, [`savecore(8)`](../../sbin/savecore/savecore.8) reads the raw dump, verifies
-its header, and writes out the `vmcore`. KTR is orthogonal to all of this: it is
-a ring buffer that is written to by `ktr_tracepoint()` throughout normal
-operation and dumped to the console or the dump on demand, so it survives the
-panic and can be read either live in DDB or offline from the `vmcore`.
-
-`sys/kern/subr_prf.c` is the plumbing that makes all of the above legible: it
-implements the kernel `printf`/`vprintf`, the [`dmesg(8)`](../../sbin/dmesg/dmesg.8) message buffer, and the
-routing of output to the console, the tty, and the log. It matters to this
-chapter for two reasons — the message buffer is one of the things a [textdump](#glossary) and
-a `vmcore` preserve, and because `printf` is *unsafe* in exactly the contexts
-where a debugger is most needed (interrupts, held locks, panic), which is why
-DDB uses its own `db_printf()` instead of the normal console path.
+`sys/kern/kern_ktr.c` implements a single shared ring buffer of `struct ktr_entry`
+records, with each CPU claiming its slot by atomically advancing one global index. Events are
+grouped into classes at compile time (`sys/sys/ktr_class.h`, `KTR_COMPILE`) and filtered at run
+time by `ktr_mask`, `ktr_cpumask`, and `ktr_verbose` (see [`ktr(9)`](../../share/man/man9/ktr.9)). `sys/kern/subr_prf.c`
+implements `printf()` and the log; the buffer it writes into is `struct msgbuf`.
 
 ## Key Data Structures
 
-**`struct kdb_dbbe`** (`sys/sys/kdb.h`) — one registered debugger backend. The
-function-pointer fields are the entire contract between the KDB framework and a
-backend: `dbbe_init` runs once when the backend is first selected,
-`dbbe_trace`/`dbbe_trace_thread` produce a backtrace of the current thread or a
-named one, and `dbbe_trap` is entered with the reason and code of a trap.
+### `struct kdb_dbbe` — the backend vtable
 
 ```c
-/* sys/sys/kdb.h */
+/* sys/sys/kdb.h:44 */
 struct kdb_dbbe {
 	const char	*dbbe_name;
 	dbbe_init_f	*dbbe_init;
@@ -181,21 +218,22 @@ struct kdb_dbbe {
 };
 ```
 
-The registration macro that builds one of these and adds it to the linker set:
+Six members, and that is the whole extension surface. `dbbe_init` returns a priority (or -1 to
+decline), which is how `kdb_init()` picks a winner when more than one backend is compiled in.
+`dbbe_trace` and `dbbe_trace_thread` are the stack-unwinding hooks — a backend that cannot walk
+stacks itself delegates to DDB's. `dbbe_trap` is the entry point a machine-dependent trap or
+break handler calls. `dbbe_active` records whether `dbbe_init` accepted this backend.
+
+Note what is *not* here: there is no set-link member, and none is needed. `kdb_dbbe_set` is a
+non-intrusive set — it holds pointers to backends rather than embedding them — so the
+`SET_FOREACH(iter, kdb_dbbe_set) { be = *iter; ... }` in `kdb_init()` above dereferences the
+iterator to get the backend pointer itself. A backend can therefore live wherever it likes (in a
+loadable module, say) without exporting a link field.
+
+### `struct db_command` — one DDB command
 
 ```c
-/* sys/sys/kdb.h */
-#define	KDB_BACKEND(name, init, trace, trace_thread, trap) 	static struct kdb_dbbe name##_dbbe = {				.dbbe_name = #name,					.dbbe_init = init,					.dbbe_trace = trace,					.dbbe_trace_thread = trace_thread,			.dbbe_trap = trap				};							DATA_SET(kdb_dbbe_set, name##_dbbe)
-```
-
-**`struct db_command`** (`sys/ddb/ddb.h`) — one entry in a DDB command table.
-DDB does not use a big `switch`; it uses linked lists of these. `name` is the
-command word, `fcn` is the handler (or NULL for a sub-table), `flag` carries
-syntax hints, and `more` points at a sub-table when this entry is itself a
-command group such as `show`.
-
-```c
-/* sys/ddb/ddb.h */
+/* sys/ddb/db_command.h:122 */
 struct db_command {
 	char *name;		/* command name */
 	db_cmdfcn_t *fcn;	/* function to call */
@@ -203,31 +241,44 @@ struct db_command {
 #define	CS_OWN		0x1	/* non-standard syntax */
 #define	CS_MORE		0x2	/* standard syntax, but may have other words
 				 * at end */
-#define	CS_SET_DOT	0x100	/* set dot */
-	struct db_command_table *more;
+#define	CS_SET_DOT	0x100	/* set dot after command */
+#define	DB_CMD_MEMSAFE	0x1000	/* Command does not allow reads or writes to
+					 * arbitrary memory. */
+#define	DB_MAC1		0x10000	/* For MAC policy use */
+#define	DB_MAC2		0x20000
+	struct db_command_table *more; /* another level of command */
+	LIST_ENTRY(db_command) next; /* next entry in the command table */
+	void *mac_priv;		/* For MAC policy use */
 };
 ```
 
-Every handler has the same signature, `db_cmdfcn_t`, which is why a single
-dispatcher can drive them all:
+The `more` pointer is what makes `show alllocks` a two-word command: the `show` entry points at
+a nested `db_command_table` containing `alllocks`, `locks`, `pcpu`, and so on. `CS_OWN` marks
+commands that parse their own arguments rather than using DDB's standard
+`command / modifier address, count` syntax. `DB_CMD_MEMSAFE` marks commands that refuse to touch
+arbitrary memory — relevant when a [MAC](README_cred.md#glossary) policy or a locked-down debug interface restricts what
+the debugger may read.
+
+### `struct db_variable` and `struct db_breakpoint`
 
 ```c
-/* sys/ddb/ddb.h */
-typedef void db_cmdfcn_t(db_expr_t addr, bool have_addr, db_expr_t count,
-	    char *modif);
+/* sys/ddb/db_variables.h:42 */
+struct db_variable {
+	char	*name;		/* Name of variable */
+	db_expr_t *valuep;	/* value of variable */
+				/* function to call when reading/writing */
+	db_varfcn_t *fcn;
+#define	DB_VAR_GET	0
+#define	DB_VAR_SET	1
+};
 ```
 
-`CS_SET_DOT` (used by `x`/`examine` and `w`/`write`) tells the dispatcher to
-update `db_dot` after the command; `DB_CMD_MEMSAFE` (used by `show`, `set`, and
-`dump`) marks commands that are still meaningful even if the heap is corrupt —
-exactly the commands you want when a panic has already trashed memory.
-
-**`struct db_breakpoint`** (`sys/ddb/db_break.h`) — a hardware or software
-breakpoint. The saved instruction `bkpt_inst` is the original instruction that
-was patched with a trap; `init_count`/`count` implement "break after N hits".
+A `db_variable` is how DDB exposes a kernel symbol as a settable name. When `valuep` is NULL and
+`fcn` is set, reads and writes are mediated by the callback — which is how a command can expose a
+value that must be computed or must be written through a side channel.
 
 ```c
-/* sys/ddb/db_break.h */
+/* sys/ddb/db_break.h:44 */
 struct db_breakpoint {
 	vm_map_t map;			/* in this map */
 	db_addr_t address;		/* set here */
@@ -241,34 +292,15 @@ struct db_breakpoint {
 };
 ```
 
-**`struct ktr_entry`** (`sys/sys/ktr.h`) — one record in the KTR ring. Note that
-there is no variable-length payload: there are exactly `KTR_PARMS` (6) fixed
-`u_long` slots, which is what keeps the record a constant size and the ring a
-simple index-and-overwrite structure. The timestamp is a cycle count
-(`KTR_TIME` defaults to `get_cyclecount()`), not a wall-clock time.
+The `bkpt_inst` field explains how software breakpoints work at all: DDB overwrites the
+instruction at `address` with a trap instruction and keeps the original bytes here, restoring
+them when the breakpoint is removed. `init_count`/`count` implement "break on the 1000th hit,"
+which is how you debug a loop that executes a million times before going wrong.
+
+### `struct kerneldumpheader` and `struct dumperinfo`
 
 ```c
-/* sys/sys/ktr.h */
-struct ktr_entry {
-	u_int64_t ktr_timestamp;
-	int	ktr_cpu;
-	int	ktr_line;
-	const	char *ktr_file;
-	const	char *ktr_desc;
-	struct	thread *ktr_thread;
-	u_long	ktr_parms[KTR_PARMS];
-};
-```
-
-**`struct kerneldumpheader`** (`sys/sys/kerneldump.h`) — the 512-byte,
-self-describing header that makes a dump usable without the original kernel.
-`magic` distinguishes a full dump from a textdump from a cleared one,
-`compression` and the separate key record select gzip/zstd and AES/ChaCha20, and
-`parity` lets [`savecore(8)`](../../sbin/savecore/savecore.8) reject a torn write. `CTASSERT(sizeof(struct
-kerneldumpheader) == 512);` in `kern_dump.c` pins the size.
-
-```c
-/* sys/sys/kerneldump.h */
+/* sys/sys/kerneldump.h:76 */
 struct kerneldumpheader {
 	char		magic[20];
 #define	KERNELDUMPMAGIC		"FreeBSD Kernel Dump"
@@ -277,6 +309,9 @@ struct kerneldumpheader {
 	char		architecture[12];
 	uint32_t	version;
 #define	KERNELDUMPVERSION		4
+#define	KERNELDUMP_TEXT_VERSION		4
+	uint32_t	architectureversion;
+	/* ... per-architecture version constants ... */
 	uint64_t	dumplength;		/* excl headers */
 	uint64_t	dumptime;
 	uint32_t	dumpkeysize;
@@ -291,13 +326,48 @@ struct kerneldumpheader {
 };
 ```
 
-**`struct msgbuf`** (`sys/sys/msgbuf.h`) — the circular kernel log that backs
-[`dmesg(8)`](../../sbin/dmesg/dmesg.8) and is preserved in a textdump. The read/write sequence numbers
-(`msg_rseq`/`msg_wseq`) and the `MSGBUF_WRAP` flag are what let a reader tell
-that the buffer has wrapped and therefore that the oldest lines are gone.
+This header is the reason a dump survives a reboot: it is self-describing. [`savecore(8)`](../../sbin/savecore/savecore.8) reads
+`magic`, `architecture`, `version`, `dumplength`, `blocksize`, and `compression` before it has
+seen any payload, so it can validate the dump and know how much to read. `panicstring` carries
+the panic message out of the crashed kernel, and `dumpkeysize` plus the `kerneldumpcrypto` state
+support encrypted dumps.
 
 ```c
-/* sys/sys/msgbuf.h */
+/* sys/sys/conf.h:345 */
+struct dumperinfo {
+	dumper_t *dumper;	/* Dumping function. */
+	dumper_start_t *dumper_start; /* Dumper callback for dump_start(). */
+	dumper_hdr_t *dumper_hdr; /* Dumper callback for writing headers. */
+	void	*priv;		/* Private parts. */
+	u_int	blocksize;	/* Size of block in bytes. */
+	u_int	maxiosize;	/* Max size allowed for an individual I/O */
+	off_t	mediaoffset;	/* Initial offset in bytes. */
+	off_t	mediasize;	/* Space available in bytes. */
+
+	/* MI kernel dump state. */
+	void	*blockbuf;	/* Buffer for padding shorter dump blocks */
+	off_t	dumpoff;	/* Offset of ongoing kernel dump. */
+	off_t	origdumpoff;	/* Starting dump offset. */
+	struct kerneldumpcrypto	*kdcrypto; /* Kernel dump crypto. */
+	struct kerneldumpcomp *kdcomp; /* Kernel dump compression. */
+
+	TAILQ_ENTRY(dumperinfo)	di_next;
+
+	char			di_devname[];
+};
+```
+
+This is the seam between machine-independent dump logic and whatever device happens to be the
+dump target. `kern_dump.c` never talks to a driver directly; it calls `di->dumper()` with a
+virtual address and a length, and the device-specific dumper does the I/O. `maxiosize` bounds
+each request because a panic-time I/O path cannot assume unbounded resources; `blockbuf` exists
+because the final block is usually shorter than `blocksize` and the media still needs a whole
+block written.
+
+### `struct msgbuf` and `struct ktr_entry`
+
+```c
+/* sys/sys/msgbuf.h:38 */
 struct msgbuf {
 	char	   *msg_ptr;		/* pointer to buffer */
 #define	MSG_MAGIC	0x063062
@@ -315,188 +385,318 @@ struct msgbuf {
 };
 ```
 
-**`struct ddb_script`** (`sys/ddb/db_script.c`) — a named, stored list of DDB
-commands. This is the mechanism behind `script`/`run`: the `kdb_why` strings
-from above become script names, so a kernel can be configured to run a canned
-set of `show` commands the instant it enters DDB for a given reason.
+The [message buffer](#glossary) is a single fixed-size buffer with a write sequence number, a read sequence
+number, and a checksum — not a linked list of messages. That is a deliberate trade: a fixed
+buffer means the log cannot exhaust memory during a panic, but it also means the log wraps and
+`MSGBUF_WRAP` tells [`dmesg(8)`](../../sbin/dmesg/dmesg.8) that early boot messages are gone. `msg_lastpri` saves the
+previous priority so that a message split across a wrap or an interrupt is not interleaved with
+unrelated output.
 
 ```c
-/* sys/ddb/db_script.c */
-struct ddb_script {
-	char	ds_scriptname[DB_MAXSCRIPTNAME];
-	char	ds_script[DB_MAXSCRIPTLEN];
+/* sys/sys/ktr.h:55 */
+struct ktr_entry {
+	u_int64_t ktr_timestamp;
+	int	ktr_cpu;
+	int	ktr_line;
+	const	char *ktr_file;
+	const	char *ktr_desc;
+	struct	thread *ktr_thread;
+	u_long	ktr_parms[KTR_PARMS];
 };
 ```
+
+Every KTR record carries its own CPU number and thread pointer. That is what makes KTR usable on
+an SMP machine at all: the records land in one shared ring in arrival order, so `ktr_cpu` is the
+field you sort and filter that single chronological stream by afterwards, and without `ktr_thread`
+you could not tell which of forty CPUs was the one that mattered.
 
 ## Deep Dive
 
-### Entering the debugger
+### Getting into KDB
 
-`subr_kdb.c` keeps the debugger's working state in a small set of globals:
-`kdb_active` (zero unless the debugger owns the console), `kdb_dbbe` (the chosen
-backend), `kdb_thread`, `kdb_thrctx` (a `struct pcb *`, the process context
-block that holds the saved register state), `kdb_frame` (the
-`struct trapframe *` for trap entries), and a private `struct pcb kdb_pcb`. When
-`panic()` runs, the chain is `panic()` → `vpanic()` → (if `debugger_on_panic`)
-`kdb_panic()`, which sets `kdb_why` and calls `kdb_enter()`. `kdb_enter()`
-selects `kdb_dbbe` (from `debug.kdb.current`), calls its `dbbe_init` once, and
-then calls `dbbe_trap`. For DDB, `db_trap` in `db_main.c` ultimately drops into
-`db_command_loop()`.
+There are four practical ways in, and they differ in what state the machine is in when control
+arrives.
 
-The symbol table is the other half of the setup. DDB needs the kernel's ELF
-symbol and string tables to turn addresses into names; these are the globals
-`ksymtab`, `kstrtab`, `ksymtab_size`, and `ksymtab_relbase` declared in `ddb.h`.
-`db_fetch_ksymtab()` (in `db_main.c`) loads them, and the `X_db_*` functions in
-the same file are the backend's answers to the framework's questions about
-symbols:
+1. **A panic.** `panic()` in `sys/kern/kern_shutdown.c` is the last thing the kernel does before
+   it tries to save its state. If DDB is compiled in and dumping is not already in progress, the
+   debugger is entered *before* the dump is written, which is the single most valuable moment in
+   the whole sequence: the machine is stopped, the console is yours, and the dump has not yet
+   been taken.
+2. **A trap.** A machine-dependent fault handler calls the backend's `dbbe_trap` hook, which
+   reaches `db_trap()` in `sys/ddb/db_main.c`. This is how `options BREAK_TO_DEBUGGER` and
+   assertion failures turn into a `db>` prompt.
+3. **A console break.** With `options BREAK_TO_DEBUGGER` and a serial console, a BREAK character
+   enters the debugger. This is the path you want when the machine is wedged but not dead: the
+   kernel is still executing, so `show pcpu` and `alltrace` will show live state.
+4. **A watchdog.** The watchdog subsystem can force entry into the debugger when a CPU has been
+   unresponsive. The same `wdog_kern_pat(WD_LASTVAL)` call that appears in the dump loop below is
+   the watchdog's "I am still alive" signal, which is why the dump loop pokes it: writing a dump
+   can take long enough to look like a hang.
+
+Once DDB has the console, what can you actually do? The help text in `sys/ddb/db_command.c` says
+it directly:
 
 ```c
-/* sys/ddb/db_main.c */
-c_db_sym_t
-X_db_lookup(db_symtab_t *symtab, const char *symbol)
-{
-	c_linker_sym_t lsym;
-	Elf_Sym *sym;
-
-	if (symtab->private == NULL) {
-		return ((c_db_sym_t)((!linker_ddb_lookup(symbol, &lsym))
-			? lsym : NULL));
-	} else {
-		...
-	}
-}
+			case CMD_HELP:
+				if (cmd_table == &db_cmd_table) {
+					db_printf("This is ddb(4), the kernel debugger; "
+					    "see https://man.FreeBSD.org/ddb/4 for help.\n");
+					db_printf("Use \"bt\" for backtrace, \"dump\" for "
+					    "kernel core dump, \"reset\" to reboot.\n");
+					db_printf("Available commands:\n");
+				}
+				db_cmd_list(cmd_table);
 ```
 
-When `symtab->private` is NULL the symbol is resolved through the live linker
-set (`linker_ddb_lookup`), which is how DDB finds symbols in loaded KLDs as well
-as in the base kernel; otherwise it walks a raw ELF symtab supplied by a
-non-native boot loader.
+`bt` (backtrace, `db_stack_trace`/`_db_stack_trace_all`), `show pcpu`, `show allpcpu`, `show
+locks`, `show alllocks`, `show lockedvnods`, `ps`, `alltrace`, `dump`, and `reset` are the
+commands that answer real questions. `db_fncall()` can call a kernel function — useful and
+dangerous. `db_script_kdbenter` (in `sys/ddb/db_script.c`) lets a saved script run automatically
+the moment the debugger is entered, which is how you capture a fixed set of state from a machine
+you will not otherwise get to type into.
 
 ### Command dispatch
 
-`db_command.c` holds the top-level command table and the loop. The table is a
-linked list of `struct db_command`; the built-in entries are declared with the
-`DB_CMD` and `DB_TABLE` macros, where `DB_TABLE` names a sub-table (the `more`
-field) rather than a function:
+`db_command()` in `sys/ddb/db_command.c` is the whole dispatcher. It reads one token, and the
+token decides the branch:
 
 ```c
-/* sys/ddb/db_command.c */
-static struct db_command db_show_cmds[] = {
-	DB_TABLE("active",	&db_show_active_table),
-	DB_TABLE("all",		&db_show_all_table),
-	DB_CMD("registers",	db_show_regs,		DB_CMD_MEMSAFE),
-	DB_CMD("breaks",	db_listbreak_cmd,	DB_CMD_MEMSAFE),
-	DB_CMD("threads",	db_show_threads,	DB_CMD_MEMSAFE),
-};
-struct db_command_table db_show_table = LIST_HEAD_INITIALIZER(db_show_table);
-
-static struct db_command db_cmds[] = {
-	DB_TABLE("show",	&db_show_table),
-	DB_CMD("print",		db_print_cmd,		0),
-	DB_CMD("p",		db_print_cmd,		0),
-	DB_CMD("examine",	db_examine_cmd,		CS_SET_DOT),
-	DB_CMD("x",		db_examine_cmd,		CS_SET_DOT),
-	DB_CMD("search",	db_search_cmd,		CS_OWN|CS_SET_DOT),
-	DB_CMD("set",		db_set_cmd,		CS_OWN|DB_CMD_MEMSAFE),
-	DB_CMD("write",		db_write_cmd,		CS_MORE|CS_SET_DOT),
-	DB_CMD("w",		db_write_cmd,		CS_MORE|CS_SET_DOT),
-	DB_CMD("delete",	db_delete_cmd,		0),
-	DB_CMD("d",		db_delete_cmd,		0),
-	DB_CMD("dump",		db_dump,		DB_CMD_MEMSAFE),
-	...
+/* sys/ddb/db_command.c (db_command) */
+	t = db_read_token();
+	if (t == tEOL) {
+		/* empty line repeats last command, at 'next' */
+		cmd = *last_cmdp;
+		addr = (db_expr_t)db_next;
+		have_addr = false;
+		count = 1;
+		modif[0] = '\0';
+	} else if (t == tEXCL) {
+		db_fncall((db_expr_t)0, false, (db_expr_t)0, NULL);
+		return;
+	} else if (t != tIDENT) {
+		db_printf("Unrecognized input; use \"help\" "
+	            "to list available commands\n");
+		db_flush_lex();
+		return;
+	} else {
+		/*
+		 * Search for command
+		 */
+		while (cmd_table != NULL) {
+			result = db_cmd_search(db_tok_string, cmd_table, &cmd);
+			switch (result) {
+			case CMD_NONE:
+				db_printf("No such command; use \"help\" "
+				    "to list available commands\n");
+				db_flush_lex();
+				return;
+			case CMD_AMBIGUOUS:
+				db_printf("Ambiguous\n");
+				db_flush_lex();
+				return;
+			/* ... CMD_HELP, CMD_UNIQUE, CMD_FOUND ... */
+			}
+			if ((cmd_table = cmd->more) != NULL) {
+				t = db_read_token();
+				if (t != tIDENT) {
+					db_printf("Subcommand required; "
+					    "available subcommands:\n");
+					db_cmd_list(cmd_table);
+					db_flush_lex();
+					return;
+				}
+			}
+		}
 ```
 
-The four built-in tables are declared in `ddb.h` — `db_cmd_table` (top level,
-shown by `help`), `db_show_table`, `db_show_all_table`, and
-`db_show_active_table` — and the `DB_SHOW_COMMAND` / `DB_SHOW_ALL_COMMAND`
-macros in `ddb.h` are how *other* files add to the `show` and `show all` tables
-without editing `db_command.c`. That is the key design point: a subsystem that
-wants a `show foo` command just registers one, so `show procs` comes from
-`db_ps.c`, `show lockchain` and `show alllocks` come from the [WITNESS](#glossary) verifier
-(`sys/kern/subr_witness.c`), and [mbuf](../sys/README_mbuf.md#glossary) (the kernel's network packet buffer) decoding
-comes from the network stack — none of it is hard-wired into the dispatcher.
-The dispatcher itself is `db_command_loop()` (read a line via the lexer in
-`db_lex.c`, tokenize it, look the command up in the table, and call `fcn`),
-with `db_command_register()` / `db_command_unregister()` maintaining the list
-and `db_cmd_match()` / `db_cmd_search()` doing prefix matching.
+Three details are worth noticing. First, an empty line repeats the last command with `db_next` as
+the address — the same idiom as a debugger's "repeat and advance." Second, `db_cmd_search()`
+distinguishes `CMD_AMBIGUOUS` from `CMD_NONE`, so an abbreviation that matches two commands is
+rejected rather than guessed. Third, the `while (cmd_table != NULL)` loop is how nesting works:
+each time the found command has a `more` table, the loop reads *another* token and searches the
+deeper table. That is why `show alllocks` parses as two tokens with one transition, from the
+top-level table into the `show` table.
 
-### Examining memory
+### Examining memory and registers
 
-`db_examine.c` implements `x`/`examine`. The format string is remembered across
-calls in `db_examine_format` (default `"x"`), and each character selects a size
-and a rendering. The size letters `b`/`h`/`l`/`g` pick 1/2/4/8 bytes; the
-rendering letters then interpret the fetched value:
+`db_examine.c` implements `ex`, the command that reads memory in a configurable format and
+width. The general calling convention (documented in [`DB_COMMAND(9)`](../../share/man/man9/DB_COMMAND.9)) is
+`command / modifier address, count`, where `count` is a number of units and `modif` carries
+single-letter options — `ex` uses `d` for signed decimal and `u` for unsigned decimal, so reach for
+`u` rather than `d` when the value is a large unsigned quantity. `db_examine_cmd()` is registered as a top-level
+command in the command table like any other, and it stores the modifier string in a file-static
+buffer so that the format persists from one invocation to the next:
 
 ```c
 /* sys/ddb/db_examine.c */
-static void
-db_examine(db_addr_t addr, char *fmt, int count)
+static char	db_examine_format[TOK_STRING_SIZE] = "x";
+
+void
+db_examine_cmd(db_expr_t addr, bool have_addr, db_expr_t count, char *modif)
 {
-	...
+	if (modif[0] != '\0')
+	    db_strcpy(db_examine_format, modif);
+
+	if (count == -1)
+	    count = 1;
+
+	db_examine((db_addr_t) addr, db_examine_format, count);
+}
+```
+
+The default is `"x"` — unsigned hex, one *word* (four bytes, which is the `size = 4` the loop
+below starts from) at a time — because kernel addresses and bitfields are hex. Ask for quadwords
+explicitly with `/gx`; the bare default is not eight bytes. The real work is in the loop that walks the format string one letter at a time,
+where each letter selects both a *size* and a *radix*:
+
+```c
+/* sys/ddb/db_examine.c (db_examine) */
 	while (--count >= 0 && !db_pager_quit) {
 	    fp = fmt;
 	    size = 4;
 	    while ((c = *fp++) != 0) {
 		switch (c) {
-		    case 'b': size = 1; break;
-		    case 'h': size = 2; break;
-		    case 'l': size = 4; break;
-		    case 'g': size = 8; break;
+		    case 'b':
+			size = 1;
+			break;
+		    case 'h':
+			size = 2;
+			break;
+		    case 'l':
+			size = 4;
+			break;
+		    case 'g':
+			size = 8;
+			break;
 		    case 'a':	/* address */
 			size = sizeof(void *);
-			...
+			/* always forces a new line */
+			if (db_print_position() != 0)
+			    db_printf("\n");
+			db_prev = addr;
 			db_printsym(addr, DB_STGY_ANY);
-			db_printf(":	");
+			db_printf(":\t");
 			break;
 		    default:
-			...
+			if (db_print_position() == 0) {
+			    /* Print the address. */
+			    db_printsym(addr, DB_STGY_ANY);
+			    db_printf(":\t");
+			    db_prev = addr;
+			}
+
+			width = size * 4;
 			switch (c) {
+			    case 'r':	/* signed, current radix */
+				value = db_get_value(addr, size, true);
+				addr += size;
+				db_printf("%+-*lr", width, (long)value);
+				break;
 			    case 'x':	/* unsigned hex */
 				value = db_get_value(addr, size, false);
 				addr += size;
 				db_printf("%-*lx", width, (long)value);
 				break;
-			    ...
+			/* ... 'z' signed hex, 'd' signed decimal,
+			 * 'u' unsigned decimal, 'o' octal, 'c' character,
+			 * 's' null-terminated string ... */
+			}
+		}
+	}
 ```
 
-Two things stand out. Memory is read through `db_get_value()` (in
-`db_access.c`), which is the *only* place DDB touches kernel memory for reads —
-and it is written through `db_put_value()`. Concentrating all memory access in
-two functions is what lets the kernel keep DDB usable even when a page is
-unmapped or the address is bogus: the access is fault-checked rather than
-assumed valid. Second, every line of output goes through `db_printf()` (in
-`db_output.c`), which is DDB's own pager-aware printer, not the kernel's
-`printf()`. The `db_pager_quit` check in the loop is what lets the operator
-scroll a long listing one screen at a time.
+Two things are worth understanding about this. First, the size letters and the radix letters play two
+*mutually exclusive* roles, not two independent axes that combine. In the loop above, `b`/`h`/`l`/`g`
+(and `a`) assign `size` and `break` out of the inner switch, so they never print anything themselves;
+the radix letters fall into the `default:` branch, compute `width = size * 4`, and do the printing.
+A format string is thus a sequence of units, each unit being one size letter followed by one radix
+letter, and if two size letters are given the last one wins. `/gx` is the everyday form — quadwords,
+eight bytes each, printed as unsigned hex; `/bx` is the form for walking a structure byte by byte or
+hunting a magic number, because `b` leaves `size` at 1 and the `x` then prints one byte per unit.
+`/gb`, by contrast, prints nothing at all: `g` sets `size = 8` and breaks, `b` sets `size = 1` and
+breaks, and no radix letter is left to render anything. `width = size * 4` is what
+keeps the columns aligned. Second, `a` and the `db_printsym()` calls are what make raw addresses
+legible: before printing each line the command resolves the address through the symbol table, so
+`ex /x some_function` shows you `foo+0x10:` rather than a bare number. That is the difference between
+"reading kernel memory by hand" being a way of confirming a hypothesis and being a way of forming
+one.
 
-### Decoding live state: `show procs`
+Underneath, `db_get_value()` and `db_put_value()` in `sys/ddb/db_access.c` are the only places that
+actually touch memory, and they go through `db_map_addr()`/`db_map_current()` so that a kernel
+virtual address is translated correctly for the current CPU's map.
 
-`db_ps.c` is the model `show` command. It registers itself into the `show all`
-table with a one-line wrapper, then walks the live process list:
+`watch` is a different tool that is easy to confuse with `ex`. `ex` reads memory *once*, at your
+request, and tells you nothing about what happens next. A watchpoint, implemented in `db_watch.c`,
+*arms* the machine's data-breakpoint hardware (or a software substitute where the hardware cannot
+cover the address) so that the kernel stops the moment that address is written. Use `ex` when you
+already have an address and want to see its contents; use `watch` when you have an address and want
+to know who is touching it.
+
+Register state comes from `db_show_regs()`, which uses `kdb_thr_ctx()` to find the right `struct
+pcb` — the per-thread structure holding the CPU's register set. On a wedged SMP machine this is the
+difference between a useful backtrace and nonsense: the CPU that panicked has its registers in
+`kdb_pcb`, a stopped CPU has them in `stoppcbs[]`, and only the running thread has them in
+`td_pcb`.
+
+### Stack tracing
+
+`db_stack_trace()` unwinds one thread; `_db_stack_trace_all()` unwinds every thread in the
+system, which is what `alltrace` runs. The per-thread entry points are
+`db_trace_self_wrapper()` and `db_trace_thread_wrapper()`; the wrapper exists so that the frame
+being unwound belongs to the tracer rather than to the tracing machinery. For a deadlock
+investigation, `alltrace` is the first command to type: it prints every thread's stack, and the
+pattern of "N threads blocked in `lock_manager_wait`" or "N threads in the same driver's
+unlock path" is usually the whole diagnosis.
+
+`db_findstack_cmd()`, `db_trace_until_call_cmd()`, and `db_trace_until_matching_cmd()` go
+further: they search all stacks for a given function or a matching frame, which is how you answer
+"who, anywhere in the system, is inside this function right now?"
+
+### The `show` commands and `db_ps.c`
+
+`db_ps()` in `sys/ddb/db_ps.c` is DDB's `ps`. It walks the process hash and prints one line per
+process, and the state character is computed by looking at *every thread* in the process:
 
 ```c
-/* sys/ddb/db_ps.c */
-DB_SHOW_ALL_COMMAND(procs, db_procs_cmd)
-{
-	db_ps(addr, have_addr, count, modif);
-}
+/* sys/ddb/db_ps.c (db_ps_proc) */
+	/* Determine our primary process state. */
+	switch (p->p_state) {
+	case PRS_NORMAL:
+		if (P_SHOULDSTOP(p))
+			state[0] = 'T';
+		else {
+			/*
+			 * One of D, L, R, S, W.  For a
+			 * multithreaded process we will use
+			 * the state of the thread with the
+			 * highest precedence.  The
+			 * precendence order from high to low
+			 * is R, L, D, S, W.  If no thread is
+			 * in a sane state we use '?' for our
+			 * primary state.
+			 */
+			rflag = sflag = dflag = lflag = wflag = 0;
+			FOREACH_THREAD_IN_PROC(p, td) {
+				if (TD_GET_STATE(td) == TDS_RUNNING ||
+				    TD_GET_STATE(td) == TDS_RUNQ ||
+				    TD_GET_STATE(td) == TDS_CAN_RUN)
+					rflag++;
+				if (TD_ON_LOCK(td))
+					lflag++;
+				if (TD_IS_SLEEPING(td)) {
+					if (!(td->td_flags & TDF_SINTR))
+```
 
-void
-db_ps(db_expr_t addr, bool hasaddr, db_expr_t count, char *modif)
-{
-	struct proc *p;
-	int i;
+The comment states the design: for a multithreaded process there is no single state, so DDB
+picks the highest-precedence thread state, ordered R, L, D, S, W, and falls back to `'?'` if no
+thread is in a recognisable state. That `'?'` is a real signal — it usually means the process
+structure is being torn down or has been corrupted.
 
-	ps_mode = modif[0] == 'a' ? PRINT_ARGS : PRINT_NONE;
+The iteration itself is in `db_ps()`, and it runs two passes. The first walks `allproc`, the list
+of processes linked into the process list:
 
-#ifdef __LP64__
-	db_printf("  pid  ppid  pgrp   uid  state   wmesg   wchan               cmd
-");
-#else
-	db_printf("  pid  ppid  pgrp   uid  state   wmesg   wchan       cmd
-");
-#endif
-
+```c
+/* sys/ddb/db_ps.c (db_ps) */
 	if (!LIST_EMPTY(&allproc))
 		p = LIST_FIRST(&allproc);
 	else
@@ -508,335 +708,486 @@ db_ps(db_expr_t addr, bool hasaddr, db_expr_t count, char *modif)
 	 * Processes such as zombies not in allproc.
 	 */
 	for (i = 0; i <= pidhash && !db_pager_quit; i++) {
-		LIST_FOREACH(p, &pidhashtbl[i], p_has...
+		LIST_FOREACH(p, &pidhashtbl[i], p_hash) {
+			if (p->p_list.le_prev == NULL)
+				db_ps_proc(p);
+		}
+	}
 ```
 
-The column layout (`pid ppid pgrp uid state wmesg wchan cmd`) is the same as
-[`ps(1)`](../../bin/ps/ps.1), and the `wmesg`/`wchan` fields are the ones that matter for a wedge:
-`wchan` is the symbol a thread is blocked in, and `wmesg` is the message. For a
-multi-threaded process, `db_ps_proc()` calls `dumpthread()` for each thread, so
-you see every thread's state and wait channel. Reading `show procs` on a wedged
-system is usually the first move: a [cluster](../sys/README_mbuf.md#glossary) of threads all parked in the same
-`wchan` is the signature of a lock or a CV they are all waiting on.
+The two passes exist because `p_list` and `p_hash` are *different* chains: `p_list` is membership
+in `allproc`, `p_hash` is membership in a `pidhashtbl` bucket, and a `struct proc` can be on one
+without being on the other. The second pass walks the hash buckets and prints only those procs
+whose `p_list.le_prev == NULL`. Under the standard `queue.h` convention a removed element has its
+`le_prev` cleared, so that test selects the procs that are *not* on `allproc` — which is exactly
+the set the first pass missed, and what the source comment names: zombies, processes unlinked from
+`allproc` but not yet reaped. The guard is what keeps `ps` from omitting the processes you most
+want to see on a dying machine.
 
-### The panic-to-dump path
+For deadlocks, the `show` family is where [WITNESS](README_intr.md#glossary)'s findings surface — WITNESS being a
+compile-time kernel option (`options WITNESS`) whose lock-order bookkeeping exists only in a kernel
+built with it, so a kernel built without it has no graph to print. `show locks` prints the
+lock list, `show alllocks` prints every lock held by every thread, `show lockchain` prints the
+lock-order graph that WITNESS has been maintaining, and `show lockedvnods` maps locks to vnodes — the kernel object representing an open file or
+directory, whatever the underlying filesystem is.
+This chapter deliberately stops at the interface: *how* WITNESS builds the graph and detects
+cycles is the [subject](README_cred.md#glossary) of the Locking chapter. What matters here is that these commands are the
+post-mortem view of a live verifier — on a hung machine they are usually faster than reading
+code.
 
-`kern_shutdown.c` owns `panic()`, `vpanic()`, and `doadump()`. The relevant
-knobs live at the top of the file:
+### `panic()` and the dump sequence
+
+`panic()` in `sys/kern/kern_shutdown.c` prints the panic string, takes a backtrace, and then
+decides between three fates: enter the debugger, write a dump, or reboot immediately. The
+`dump_savectx()` macro (defined in `sys/sys/conf.h`) marks the point of no return in the dump
+path — after it, the kernel is in a context where almost nothing is safe.
+
+`kern_dump.c` drives the write. The machine-independent loop maps physical memory in chunks,
+hands each chunk to the device dumper, and pokes the watchdog so that a long dump is not mistaken
+for a hang:
+
+```c
+/* sys/kern/kern_dump.c (dumpsys chunk loop) */
+	dumpsys_wbinv_all();
+	while (pgs) {
+		chunk = pgs;
+		if (chunk > maxdumppgs)
+			chunk = maxdumppgs;
+		sz = chunk << PAGE_SHIFT;
+		counter += sz;
+		if (counter >> 24) {
+			printf(" %ju", (uintmax_t)PG2MB(pgs));
+			counter &= (1 << 24) - 1;
+		}
+
+		dumpsys_map_chunk(pa, chunk, &va);
+		wdog_kern_pat(WD_LASTVAL);
+
+		error = dump_append(di, va, sz);
+		dumpsys_unmap_chunk(pa, chunk, va);
+		if (error)
+			break;
+		pgs -= chunk;
+		pa += sz;
+
+		/* Check for user abort. */
+		c = cncheckc();
+		if (c == 0x03)
+			return (ECANCELED);
+		if (c != -1)
+			printf(" (CTRL-C to abort) ");
+	}
+	printf(" ... %s\n", (error) ? "fail" : "ok");
+	return (error);
+```
+
+Note `dumpsys_wbinv_all()` before the loop: write-back and invalidate the caches, because the
+data being dumped is still sitting in CPU caches and the dump device would otherwise read stale
+memory. Note also `cncheckc()` — the dump loop is interruptible with CTRL-C, because a dump that
+cannot be aborted on a machine with a bad dump device is a machine you cannot recover.
+
+After the payload, `kern_shutdown.c` continues toward reboot. The shutdown path unmounts
+filesystems and re-mounts a new root; the code around `sys/kern/kern_shutdown.c:560-636` shows
+the mechanism, including the reason `/dev` is special-cased:
 
 ```c
 /* sys/kern/kern_shutdown.c */
-#ifndef PANIC_REBOOT_WAIT_TIME
-#define PANIC_REBOOT_WAIT_TIME 15 /* default to 15 seconds */
-#endif
-static int panic_reboot_wait_time = PANIC_REBOOT_WAIT_TIME;
-SYSCTL_INT(_kern, OID_AUTO, panic_reboot_wait_time, CTLFLAG_RWTUN,
-    &panic_reboot_wait_time, 0,
-    "Seconds to wait before rebooting after a panic");
-...
-#ifdef KDB
-#ifdef KDB_UNATTENDED
-int debugger_on_panic = 0;
-#else
-int debugger_on_panic = 1;
+	/*
+	 * Remove the filesystem containing currently-running executable
+	 * from the mount list, to prevent it from being unmounted
+	 * by vfs_unmountall(), and to avoid confusing vfs_mountroot().
+	 *
+	 * Also preserve /dev - forcibly unmounting it could cause driver
+	 * reinitialization.
+	 */
+
+	vfs_ref(rootdevmp);
+	devmp = rootdevmp;
+	rootdevmp = NULL;
+
+	mtx_lock(&mountlist_mtx);
+	TAILQ_REMOVE(&mountlist, mp, mnt_list);
+	TAILQ_REMOVE(&mountlist, devmp, mnt_list);
+	mtx_unlock(&mountlist_mtx);
 ```
 
-So the sequence after a panic is: print the message, enter the debugger (unless
-`KDB_UNATTENDED`), and on the way out call `doadump()` to write the dump, then
-reboot after `panic_reboot_wait_time`. The actual writing is in `kern_dump.c`,
-whose entry point for the generic dumper is `dumpsys_generic()`, reached on x86
-through the thin wrapper in `sys/x86/include/dump.h`:
+Two filesystems are pulled off `mountlist` before `vfs_unmountall()` runs: the one holding the
+currently-running executable (unmounting it would pull the binary out from under the kernel that
+is executing it) and `/dev` (unmounting it could cause drivers to reinitialise, which during a
+reboot is exactly the wrong thing).
+
+### savecore and kgdb
+
+On the next boot, [`savecore(8)`](../../sbin/savecore/savecore.8) runs before the dump device is used as swap. It reads the
+`struct kerneldumpheader`, checks `magic` and `architecture`, and writes the recovered core into
+the crash directory named by `dumpdir` in [`rc.conf(5)`](../../share/man/man5/rc.conf.5) — a directory that must already exist;
+[`savecore(8)`](../../sbin/savecore/savecore.8) will not create it. The result is `/var/crash/vmcore.0` for the most recent dump,
+with previous cores shifted up to `vmcore.1`, `vmcore.2`, and so on, alongside a `vmcore.info` file
+recording the panic string and the dump's key fields. For a minidump, [`savecore(8)`](../../sbin/savecore/savecore.8) expands the
+captured pages into a full core, which is why the default dump type is small but the analysis
+experience is the same as for a full dump.
+
+The kernel binary matters more than anything else in the procedure. `kgdb(1)` pairs the core with a
+kernel *and* its debug symbols, and those must come from the build that crashed — same source, same
+options, same compiler. That is why the distribution ships a separate debug kernel
+(`kernel.debug` / `kernel.debug.gz`): it is built with full debugging information, which is far too
+large to install as the running kernel but is exactly what `kgdb(1)` wants to read. If you rebooted
+into a different kernel, [`savecore(8)`](../../sbin/savecore/savecore.8) needs to be told which kernel to use with `-N`, and the usual
+trick is to interrupt the boot countdown and boot single user (`ok boot -s`) so that the dump
+device is not yet in service.
+
+A worked session, from the crash to a diagnosis:
+
+```sh
+# On the crashed machine's next boot, as root:
+# savecore -f /var/crash/vmcore.0 /usr/obj/usr/src/amd64.amd64/sys/GENERIC-NODEBUG/kernel.debug
+savecore: reboot after panic: page fault
+savecore: system went down at ...
+```
+
+Then, on a machine with the matching sources and the debug kernel:
+
+```
+# kgdb /usr/obj/.../kernel.debug /var/crash/vmcore.0
+GNU gdb ...
+...
+# bt
+#0  do_deadlock (p=0xfffff80012345000) at /usr/src/sys/kern/kern_lock.c:412
+#1  0xffffffff80b12345 in lock_manager_wait (lk=0xffffffff81c00000)
+    at /usr/src/sys/kern/kern_lock.c:388
+#2  0xffffffff80b1abcd in some_driver_ioctl (p=0xfffff80012345000)
+    at /usr/src/sys/dev/foo/foo.c:901
+#3  0xffffffff80a1eeee in devfs_ioctl_f (...) at ...
+#4  <kernel entry frames>
+```
+
+`bt` is the first command, and it is the one that answers the question you actually asked: what was
+the kernel doing. Because the panicking thread is the one `kgdb` selects by default, its backtrace
+is the death scene. Read it bottom-up — the frames near the bottom are the entry path (a syscall, an
+interrupt, a kernel thread), and the frames near the top are where the invariant broke.
+
+The remaining commands, in the order they are usually useful:
+
+- **`thread apply all bt`** — every thread's backtrace, the post-mortem equivalent of DDB's
+  `alltrace`. This is the step that turns "a lock timed out" into "these six threads are in the same
+  driver's unlock path and one of them is holding the lock the rest want."
+- **`frame N`** (or `f N`) — select frame `N` from a backtrace so that subsequent commands evaluate
+  in *that* frame's scope. Without it, a bare `p` prints globals and the current frame's locals,
+  not the ones you were reading about.
+- **`p *p`** — print a structure by pointer, with field names and values. This is the payoff of
+  pairing the core with a debug kernel: `p *p` works because `kgdb(1)` has the type information,
+  where DDB would need CTF. `p *td`, `p *lk`, `p p->p_flag` are the everyday forms.
+- **`x/16gx 0xfffff80012345000`** — examine raw memory at an address, sixteen quadwords at a time.
+  This is what you reach for when the structure has been overwritten and the typed view is
+  nonsense, or when you want to see the bytes a `memcpy` actually wrote.
+- **`info registers`**, **`list`**, and **`up`/`down`** — register state at the fault, the source
+  lines around the current frame, and moving between frames without retyping `frame`.
+
+`kgdb(1)` then reads the core against the kernel binary and its debug symbols. This is where DDB's
+limitations disappear: `kgdb(1)` has source files, full DWARF, line numbers, and the ability to
+print structured types. The FreeBSD developers' handbook is explicit about the trade — DDB can
+breakpoint and single-step kernel code, which `kgdb(1)` cannot do against a core file; `kgdb(1)`
+has source-level context, which DDB does not.
+
+### KTR
+
+`ktr_tracepoint()` in `sys/kern/kern_ktr.c` is the single entry point. It is macro-expanded — the
+`CTR3()`-style macros fill in the file, line, and up to six pre-sized arguments — but the function
+it expands to is short enough to show in full, and it is the evidence for the "handful of stores"
+claim:
 
 ```c
-/* sys/x86/include/dump.h */
-static inline int
-dumpsys(struct dumperinfo *di)
+/* sys/kern/kern_ktr.c (ktr_tracepoint) */
+void
+ktr_tracepoint(uint64_t mask, const char *file, int line, const char *format,
+    u_long arg1, u_long arg2, u_long arg3, u_long arg4, u_long arg5,
+    u_long arg6)
 {
+	struct ktr_entry *entry;
+	int newindex, saveindex;
+	int cpu;
 
-	return (dumpsys_generic(di));
+	if (KERNEL_PANICKED() || kdb_active)
+		return;
+	if ((ktr_mask & mask) == 0 || ktr_buf == NULL)
+		return;
+	cpu = KTR_CPU;
+	if (!CPU_ISSET(cpu, &ktr_cpumask))
+		return;
+
+	/* ... KTR_ALQ path omitted ... */
+
+	do {
+		saveindex = ktr_idx;
+		newindex = (saveindex + 1) % ktr_entries;
+	} while (atomic_cmpset_rel_int(&ktr_idx, saveindex, newindex) == 0);
+	entry = &ktr_buf[saveindex];
+
+	entry->ktr_timestamp = KTR_TIME;
+	entry->ktr_cpu = cpu;
+	entry->ktr_thread = curthread;
+	if (file != NULL)
+		while (strncmp(file, "../", 3) == 0)
+			file += 3;
+	entry->ktr_file = file;
+	entry->ktr_line = line;
+	/* ... ktr_verbose echo, then return ... */
 }
 ```
 
-`kern_dump.c` buffers the output in `di->blockbuf` (a `KERNELDUMP_BUFFER_SIZE`,
-i.e. 4096-byte, block) and only calls `dump_append()` when a block is full —
-see `dumpsys_buf_write()` and `dumpsys_buf_flush()`. The physical ranges come
-from `dump_map[]`, built by `dumpsys_gen_pa_init()` from the `dump_avail`
-pairs; `dumpsys_gen_pa_next()` walks them. Each range is handed to
-`dumpsys_cb_dumpdata()`, which maps a chunk, writes it, and unmaps it
-(`dumpsys_gen_unmap_chunk()`), so the dumper never holds more than one chunk of
-physical memory mapped at a time. The header written first is the
-`struct kerneldumpheader` from the Key Data Structures section, and the
-compression/encryption selection (`KERNELDUMP_COMP_GZIP`/`ZSTD`,
-`KERNELDUMP_ENC_AES_256_CBC`/`CHACHA20`) is what the crypto includes at the top
-of `kern_shutdown.c` (`chacha.h`, `rijndael-api-fst.h`, `sha256.h`) back.
+Read the guards first, because they are the whole design. The `KERNEL_PANICKED() || kdb_active`
+test comes first in the code, and it is the one that costs nothing on the hot path — a couple of
+loads and a branch, paid once per event, so that tracing stops the instant the machine is coming
+apart. Among the first things that happen after it is the `ktr_mask & mask` test, so a disabled
+[class](../geom/README.md#glossary) costs one load and one branch and never reaches the buffer.
+The `atomic_cmpset_rel_int()` loop is the only synchronisation: each CPU claims its own slot by
+atomically advancing the shared index, so there is no mutex on the path and no way to block. The
+`KERNEL_PANICKED() || kdb_active` guard is why KTR is silent once you are in the debugger — the
+state you stopped to inspect is not allowed to be perturbed by the tracing of it. Everything after
+the guards is stores: a cycle-count read, the CPU number, the thread pointer, the file and line.
+No allocation, no path that can block. That is the entire point: KTR must be cheap enough to leave
+enabled in a production kernel, because the event you need is the one that has not happened yet.
 
-On reboot, [`savecore(8)`](../../sbin/savecore/savecore.8) reads the dump device, checks the `magic` and `parity`
-in the header, decompresses/decrypts if needed, and writes
-`vmcore.<timestamp>` plus a metadata file to the dumpdir (default
-`/var/crash`). The handbook is
-explicit that `savecore` must run *before* the swap device is mounted, because
-the dump device may be a swap partition — and that `/var/crash` is sensitive,
-since a dump can contain passwords and keys.
-
-### Post-mortem analysis with kgdb
-
-The dump is only half the job: the other half is reading it. `kgdb(1)` is a
-thin wrapper around GDB (GNU Debugger) that knows how to load a FreeBSD kernel
-and its `vmcore` together, so that the ELF debug info in the kernel maps every
-address in the dump back to a function name, source file, and line number. The
-launch command is:
-
-```
-# kgdb /boot/kernel/kernel /var/crash/vmcore.0
-```
-
-The first argument is the exact `kernel` binary that produced the panic (it
-must match the `vmcore`'s `versionstring`); the second is the dump file
-[`savecore(8)`](../../sbin/savecore/savecore.8) wrote out. Once loaded, [kgdb](#glossary) stops at the panic point, with the
-registers and stack frame of the panicking thread already in place.
-
-A typical post-mortem session starts with `bt` (backtrace), which prints the
-call stack from the panic point upward. This is the single most informative
-command: it tells you *where* the kernel died, and the frames below the panic
-call are the code that was running when the fatal condition was hit.
-
-```
-(kgdb) bt
-#0  0xffffffff802c8a1b in panic at /usr/src/sys/kern/kern_shutdown.c:531
-#1  0xffffffff802c8b2c in vpanic at /usr/src/sys/kern/kern_shutdown.c:558
-#2  0xffffffff803a1f03 in witness_debugger at /usr/src/sys/kern/subr_witness.c:1102
-#3  0xffffffff803a2011 in witness_checkorder at /usr/src/sys/kern/subr_witness.c:1345
-#4  0xffffffff802c9d44 in __mtx_lock_flags at /usr/src/sys/kern/kern_mutex.c:268
-#5  0xffffffff80412309 in ugen_probe at /usr/src/sys/dev/usb/usb_device.c:412
-```
-
-To inspect a specific stack frame, use `frame <N>` to select it, then examine
-the local variables in that frame. Here frame 4 is the lock acquisition that
-triggered the WITNESS violation:
-
-```
-(kgdb) frame 4
-#4  0xffffffff802c9d44 in __mtx_lock_flags at /usr/src/sys/kern/kern_mutex.c:268
-268     if (mtx_owned(mtx))
-(kgdb) p mtx
-$1 = (struct mtx *) 0xffffffff81234567
-(kgdb) p *mtx
-$2 = {mtx_lock = 0xffffffff81234567, mtx_type = 1, mtx_flags = 0, ...}
-```
-
-`p <variable>` (print) reads the value of any named kernel variable or
-expression, using the ELF debug info to find its address and type. `x`
-(examine) reads raw memory at an address, e.g. `x/8gx 0xffffffff81234567` dumps
-eight 8-byte words starting there. `info threads` lists every thread captured
-in the dump, which is the post-mortem equivalent of DDB's `show procs`:
-
-```
-(kgdb) info threads
-  Id   Target Id         Frame
-* 1    LWP 0 (swi0)      0xffffffff802c8a1b in panic ()
-  2    LWP 10 (usb0)     0xffffffff80412309 in ugen_probe ()
-  3    LWP 42 (nfs4io)   0xffffffff80388f21 in nfsrpc_getattr1 ()
-```
-
-The asterisk marks the thread kgdb is currently examining (the one that
-panicked). You can switch to any other thread with `thread <N>` and then run
-`bt` on it, which is the post-mortem equivalent of DDB's `trace <pid>`.
-
-**Correlating with live DDB output.** The panic backtrace from kgdb should
-correlate directly with what you would have gotten live in DDB: the `bt` frames
-below `vpanic` are the same call stack that DDB's `trace` command prints, and
-the `info threads` list is the same process/thread table that `show procs`
-displays, with each thread's top frame corresponding to its `wchan`. If you had
-a console at the time of the panic, the DDB `show procs` / `trace` output is a
-faster first look; kgdb is what you use after the fact when the machine has
-already rebooted and only the `vmcore` remains. The two views should agree —
-if they do not, the `vmcore` was not produced by the kernel binary you pointed
-kgdb at (see the symbol-table pitfall in Advanced Notes).
-
-### KTR: the ring buffer
-
-`kern_ktr.c` is small and allocation-free, which is the whole point. The buffer
-is a fixed array indexed by a single volatile counter:
+Events are grouped into classes at compile time (`KTR_COMPILE` in `sys/sys/ktr_class.h`) and
+filtered at run time. The usage pattern from [`ktr(9)`](../../share/man/man9/ktr.9) is:
 
 ```c
-/* sys/kern/kern_ktr.c */
-volatile int	ktr_idx = 0;
-uint64_t ktr_mask = KTR_MASK;
-uint64_t ktr_compile = KTR_COMPILE;
-int	ktr_entries = KTR_BOOT_ENTRIES;
-int	ktr_version = KTR_VERSION;
-struct	ktr_entry ktr_buf_init[KTR_BOOT_ENTRIES];
-struct	ktr_entry *ktr_buf = ktr_buf_init;
-cpuset_t ktr_cpumask = CPUSET_T_INITIALIZER(KTR_CPUMASK);
+CTR3(KTR_PROC, "mi_switch: old proc %p (pid %d)", p, p->p_pid);
 ```
 
-`ktr_buf` starts as a static boot-time array (`ktr_buf_init`,
-`KTR_BOOT_ENTRIES` = 1024) and can be grown at runtime up to `KTR_ENTRIES_MAX`
-(8 MB) via the `debug.ktr.*` sysctls. `ktr_mask` is the runtime filter,
-`ktr_compile` is the compile-time mask of which event classes were built in, and
-`ktr_cpumask` selects which CPUs record. The recording side is the `CTR0`–`CTR6`
-macros in `sys/sys/ktr.h`, which expand to `ktr_tracepoint()` only if the class
-was compiled in:
+`ktr_mask` selects which classes are recorded, `ktr_cpumask` selects which CPUs, and
+`ktr_verbose` additionally echoes events to the console.
+
+Two filtering levels exist because they cost different things at different times. A class must be
+named in `KTR_COMPILE` to be in the kernel at all: that costs code size and, more importantly, the
+argument evaluation and the call site itself, which is paid on *every* system forever. `ktr_mask`
+costs nothing to change and can be flipped with a sysctl on a machine that has been running for a
+week. So the rule of thumb is: compile in the classes you would want on any machine you might
+debug, and enable them at run time only on the machine you are debugging. `ktr_cpumask` is the
+third lever and the one that matters on SMP — narrowing it to one CPU cuts the volume of records
+and the contention on the shared index, so the single ring covers a longer window of time.
+
+Because the buffer is a ring, enabling KTR for a chatty class on a busy machine gives you the
+*most recent* events and silently drops older ones — which is fine for "what happened in the last
+millisecond" and useless for "what happened an hour ago."
+
+### printf and the message buffer
+
+`sys/kern/subr_prf.c` implements the kernel's `printf()` and the log. `printf()` is a thin wrapper;
+everything funnels through `_vprintf()`, which formats into a small stack buffer and then hands the
+whole chunk to `prf_putbuf()`:
 
 ```c
-/* sys/sys/ktr.h */
-#define CTR6(m, format, p1, p2, p3, p4, p5, p6) do {				if (KTR_COMPILE & (m))								ktr_tracepoint((m), __FILE__, __LINE__, format,				    (u_long)(p1), (u_long)(p2), (u_long)(p3),				    (u_long)(p4), (u_long)(p5), (u_long)(p6));			} while (0)
+/* sys/kern/subr_prf.c */
+int
+vprintf(const char *fmt, va_list ap)
+{
+	int retval;
+
+	retval = _vprintf(-1, TOCONS | TOLOG, fmt, ap);
+
+	if (!KERNEL_PANICKED())
+		msgbuftrigger = 1;
+
+	return (retval);
+}
+
+static void
+prf_putchar(int c, int flags, int pri)
+{
+
+	if (flags & TOLOG) {
+		msglogchar(c, pri);
+		msgbuftrigger = 1;
+	}
+
+	if ((flags & TOCONS) && !cn_mute) {
+		if ((!KERNEL_PANICKED()) && (constty != NULL))
+			msgbuf_addchar(&consmsgbuf, c);
+
+		if ((constty == NULL) || always_console_output)
+			cnputc(c);
+	}
+}
+
+static void
+prf_putbuf(char *bufr, int flags, int pri)
+{
+
+	if (flags & TOLOG) {
+		msglogstr(bufr, pri, /*filter_cr*/1);
+		msgbuftrigger = 1;
+	}
+	/* ... same TOCONS path, writing the buffered chunk to the console ... */
+}
 ```
 
-Because a tracepoint is a single store into a pre-allocated slot (no malloc, no
-lock, no console I/O), the overhead is a few instructions and it is safe in the
-tight contexts — interrupts, locked sections — where a real tracer would be
-forbidden. That is precisely the regime a hang lives in, which is why KTR is the
-right tool for "what was the last thing this CPU did before it stopped making
-progress."
+This is the direct evidence for the chapter's strongest claim. `TOLOG` routes the text into
+`msglogchar()`/`msglogstr()`, and *that* is where `msg_lock` is taken and where `MSGBUF_NEEDNL` and
+`MSGBUF_WRAP` are set on the `struct msgbuf`. So every `printf()` is, at its core, a lock acquire on
+`msg_lock` followed by a memcpy into a fixed buffer. Note also the `KERNEL_PANICKED()` guards: once
+the kernel has panicked, `vprintf()` deliberately stops setting `msgbuftrigger`, because there is
+no longer anyone to wake to read the buffer — the text goes to the console instead.
 
-### The message buffer and why printf is unsafe
+Three properties matter for debugging:
 
-`subr_prf.c` routes kernel output along three flags — `TOCONS` (0x01), `TOTTY`
-(0x02), `TOLOG` (0x04) — combining console, tty, and the message buffer. The
-buffer itself is the `struct msgbuf` above, guarded by `msg_lock`. Two globals
-gate it: `msgbufp` (the buffer pointer) and `msgbufmapped`, which the source
-comments describe as "Set when safe to use msgbuf". The reason printf is unsafe
-in some contexts is now concrete: writing to the log takes `msg_lock`, and
-writing to the console/tty can block. If you are in an interrupt, holding the
-lock that `msg_lock`'s owner needs, or already inside `panic()`, taking that
-mutex or sleeping is exactly what will deadlock the machine. DDB therefore never
-calls the kernel `printf`; it uses `db_printf()` and the pager in `db_output.c`,
-and the crash path captures the *already-written* message buffer (via
-`msgbuf_copy()`/`msgbuf_getbytes()`) into the dump rather than trying to print
-new output. The `BOOT_TAG` string `"---<<BOOT>>---"` in `subr_prf.c` is the
-marker [`dmesg(8)`](../../sbin/dmesg/dmesg.8) uses to find the start of the current boot in a wrapped
-buffer.
+- **The buffer is fixed size and wraps.** `MSGBUF_WRAP` records that it has. Early boot messages
+  are lost on a long-running system, so "the log does not mention X" is not evidence that X did
+  not happen.
+- **`printf()` takes a mutex.** That makes it unsafe in contexts where sleeping is not allowed:
+  interrupt handlers with critical sections held, `mtx_lock()`-protected regions you are already
+  inside, and — most importantly — the panic path itself, where the lock you are deadlocked on
+  may well be `msg_lock`. This is the single most common reason a debugging attempt makes a hang
+  worse.
+- **Priority and interleaving.** `msg_lastpri` exists to keep a message from being split by
+  output from another CPU. It reduces interleaving; it does not eliminate it.
+
+When you cannot use `printf()`, KTR is the fallback: it does not take `msg_lock`, and it does not
+touch the console unless `ktr_verbose` is set.
 
 ## Flow / Diagram
 
-The diagram below traces the two halves of the chapter: the live path (how a
-fault reaches the DDB prompt) and the post-mortem path (how memory becomes a
-`vmcore` that `kgdb(1)` can read).
-
 ```mermaid
 sequenceDiagram
-    participant Fault as panic() / trap / watchdog / console break
+    participant SRC as Fault source
+    participant SH as kern_shutdown.c
     participant KDB as KDB (subr_kdb.c)
     participant DDB as DDB (sys/ddb)
-    participant Dump as dumper (kern_dump.c)
-    participant Dev as dump device
-    participant Save as savecore(8)
-    participant KGDB as kgdb(1)
+    participant KD as kern_dump.c
+    participant DEV as Dump device
+    participant SC as savecore(8)
+    participant CORE as /var/crash/vmcore.0
+    participant GDB as kgdb(1)
 
-    Fault->>KDB: kdb_panic() / kdb_trap() / kdb_break()
-    KDB->>KDB: set kdb_why, select kdb_dbbe
-    KDB->>DDB: dbbe_init() then dbbe_trap()
-    DDB->>DDB: db_command_loop() prompt
-    DDB-->>Fault: show procs / x / trace / show lockchain
-    Note over DDB: live inspection of a wedged kernel
-    DDB->>KDB: continue / reboot
-    KDB->>Dump: doadump() -> dumpsys_generic()
-    Dump->>Dump: dumpsys_gen_pa_init() walks dump_map[]
-    Dump->>Dev: dump_append() per block (dumpsys_buf_write)
-    Dump->>Dev: write kerneldumpheader + pages
-    Note over Dev: reboot after panic_reboot_wait_time
-    Dev->>Save: next boot, read raw dump
-    Save->>Save: verify magic + parity, decompress
-    Save->>KGDB: write /var/crash/vmcore.<ts>
-    KGDB->>KGDB: offline analysis against kernel symbols
+    Note over SRC: panic() / trap / BREAK / watchdog
+    SRC->>SH: panic()
+    SH->>SH: print panic string + backtrace
+    SH->>KDB: kdb_enter() or dbbe_trap hook
+    KDB->>KDB: kdb_active = 1; hand console to kdb_dbbe (chosen at kdb_init())
+    KDB->>DDB: backend trace/trap entry
+    DDB->>DDB: db_command_loop() -> db_command()
+    Note over DDB: bt, show pcpu, show alllocks, ps
+
+    opt operator runs the dump command
+        DDB->>KD: dumpsys()
+        KD->>KD: dumpsys_wbinv_all()
+        loop physical memory chunks
+            KD->>KD: dumpsys_map_chunk()
+            KD->>KD: wdog_kern_pat(WD_LASTVAL)
+            KD->>DEV: dump_append(di, va, sz)
+            KD->>KD: dumpsys_unmap_chunk()
+        end
+        KD-->>SH: error / ECANCELED
+    end
+
+    opt automatic dump: no interactive debugger, but a dump device is configured
+        SH->>KD: dumpsys() straight from the reboot path
+        KD->>KD: dumpsys_wbinv_all()
+        loop physical memory chunks
+            KD->>KD: dumpsys_map_chunk()
+            KD->>KD: wdog_kern_pat(WD_LASTVAL)
+            KD->>DEV: dump_append(di, va, sz)
+            KD->>KD: dumpsys_unmap_chunk()
+        end
+        KD-->>SH: error / ECANCELED
+    end
+
+    SH->>SH: unmount filesystems, reboot
+    Note over SH,DEV: machine restarts
+
+    SC->>DEV: read kerneldumpheader
+    SC->>SC: validate magic, expand minidump
+    SC->>SC: write vmcore to dumpdir (/var/crash/vmcore.0)
+    SC-->>CORE: core file on disk
+    CORE-->>GDB: core file
+    GDB->>GDB: load kernel.debug + symbols
+    GDB->>GDB: bt, thread apply all bt, p *ptr, x/16gx
 ```
-
-KTR sits outside this sequence: it is written to by `ktr_tracepoint()` during
-normal operation and is read either live (a DDB command) or offline from the
-`vmcore`, so it does not appear as a step in the fault-to-dump flow but rather
-as a side channel that records the lead-up to it.
 
 ## Advanced Notes
 
-**Choosing the right tool.** The decision tree is about *state*, not about
-preference. If the system is still responsive, DTrace is the tool: it can [attach](README_driver.md#glossary)
-probes to a running kernel, sample, and report without stopping anything, and it
-can be left enabled in production. If the system has wedged but a console still
-answers, DDB is the tool — you can `show procs`, `trace`, set breakpoints, and
-single-step, none of which a post-mortem dump can do. If the system has panicked
-and rebooted, the `vmcore` and `kgdb(1)` are the tool: you get the full ELF
-debug information and can script the analysis. KTR is the tie-breaker for the
-hardest case — a hang where the console is dead and there is no dump, or a race
-you can only see as a sequence of events — because it is the only one of the
-four that records *before* the failure and survives being in an interrupt or
-holding a lock.
+**DTrace versus this toolchain.** DTrace answers "what is the code doing right now, and how often"
+on a system that is still responding. It cannot help when the scheduler is wedged, when a CPU has
+interrupts disabled, or when the kernel has panicked. Conversely, DDB cannot tell you the latency
+distribution of an operation over an hour, and a crash dump cannot tell you the order of events
+across CPUs unless KTR was recording. The practical rule: instrument with DTrace while the system
+is healthy; if it wedges, break into DDB and take `alltrace`, `show pcpu`, `show alllocks`, and
+`show lockchain`; if it panics, take the dump and analyse with `kgdb(1)`; and if the bug is a
+race, leave KTR enabled on the affected class so that the next occurrence leaves a timestamped
+trail.
 
-**Reading a deadlock.** The standard DDB sequence for a suspected lock inversion
-is: `show procs` to find the threads and their `wchan`, `trace <pid>` to see the
-call stack of the blocked thread, and then `show lockchain` / `show alllocks`
-to see which [lock object](README_locking.md#glossary) is held and by whom. The first two are DDB's own
-(`db_ps.c`, `db_stack_trace()`); the last two are registered by WITNESS, and
-this chapter deliberately does not re-derive how WITNESS builds its lock
-chains — see the Locking chapter for that. What matters here is that the *state*
-WITNESS maintains is exposed through the same `DB_SHOW_COMMAND` mechanism as
-`show procs`, so a verifier and a debugger share one command surface.
+**The dump is a snapshot, not a movie.** Everything in a [vmcore](#glossary) is true at one instant. If you
+need ordering — "did the driver free this before or after the timer fired" — you need KTR, or a
+DTrace script that was already running. This is the most common disappointment with crash dumps.
 
-**Why DDB can touch memory safely but printf cannot.** The asymmetry is the
-single most important subtlety in this chapter. `db_get_value()`/`db_put_value()`
-(`db_access.c`) route every DDB memory access through a fault-checked path, so a
-bad pointer degrades to an error message instead of a second panic. The kernel
-`printf()` (`subr_prf.c`) takes `msg_lock` and may block on the console; doing
-that while holding the very lock the console driver needs, or from an interrupt,
-or after a panic has already torn down the world, is how a debugging aid becomes
-the bug. This is why the panic path *captures* the message buffer rather than
-printing, and why DDB has its own `db_printf()`.
+**Why minidumps are the default.** A full memory dump of a large machine is many gigabytes written
+to a device that may be slow, and most kernel problems are visible in kernel state alone. The
+minidump captures the pages in use by the kernel — and "in use" is decided by the kernel's own
+bookkeeping, chiefly [UMA](README_process.md#glossary), the kernel's zone-based allocator, which hands out fixed-size objects from
+pre-allocated caches and so records which pages back live allocations; [`savecore(8)`](../../sbin/savecore/savecore.8) expands it. If you need userland
+pages — for a `ptrace`-related bug, say — you must ask for a full dump, and you should expect the
+dump to take a long time and the machine to appear hung while it happens. The `wdog_kern_pat()`
+call in the dump loop exists precisely because "appears hung" is otherwise a real risk.
 
-**Dump size and type.** A [minidump](#glossary) (the default) writes only kernel-resident
-pages, which is why it is small enough to fit on a swap partition and why it
-captures essentially everything needed for a kernel bug — kernel state lives in
-kernel memory. A full dump writes all of physical memory and is rarely needed
-for a kernel panic but is the only way to inspect user state. A textdump
-(`db_textdump.c`) is the opposite extreme: it writes captured DDB output, the
-kernel config, the message buffer, and the panic string as a set of text files
-wrapped in `ustar_header` archives, so you can read the crash without a matching
-`kgdb(1)` or even the original kernel binary. The `magic` field in
-`struct kerneldumpheader` is what tells [`savecore(8)`](../../sbin/savecore/savecore.8) which of the three it is
-looking at.
+**Text dumps.** The `db_capture_*` machinery in `sys/ddb/db_capture.c` (`db_capture_start`,
+`db_capture_write`, `db_capture_dump`, `db_capture_zeropad`) produces a *text* dump: debugger
+output rather than memory. This is the right choice when the machine cannot write gigabytes but
+can print, or when you want a specific set of `show` output from a machine that will not come back.
+`db_script_kdbenter` lets you register the script that runs on entry, so the capture is automatic.
 
-**Performance and pitfalls.** KTR's cost is a single indexed store per
-tracepoint, but the buffer is a fixed ring: if the event rate exceeds the
-buffer's capacity, the oldest entries are silently overwritten, so a long,
-quiet, then-busy period can leave only the tail. Size it with `debug.ktr.*`
-before you need it. DDB has no real memory protection — a `write` to the wrong
-address can corrupt the live kernel, so treat DDB as a live-wire tool. And
-remember the dump is only as good as its symbol table: `kgdb(1)` needs the exact
-kernel that produced the `vmcore`; if you booted a different kernel after the
-panic, you must point [`savecore(8)`](../../sbin/savecore/savecore.8) at the right one, or the addresses will not
-resolve.
+**printf is not safe everywhere.** Repeating this because it bites people: `printf()` takes
+`msg_lock`. If your hang is a lock-order inversion involving the log, or if you are inside an
+interrupt handler with a critical section held, `printf()` will either deadlock or corrupt state.
+KTR, `db_printf()`, and the DDB command set are the safe alternatives in those contexts —
+`db_printf()` writes through the backend's output path rather than through the log buffer.
 
-**Theory connection.** The split between a live debugger and a core dump is the
-same split that exists in every userland debugger: `gdb(1)` attached to a
-running process versus `gdb(1)` on a core file. FreeBSD's contribution is doing
-it in-kernel, where the "process" is the whole machine and the "core file" is
-physical memory. KTR is the analogue of a userspace trace or `strace(1)` that
-keeps running when the process stops responding — a bounded, lock-free log of
-what the kernel was doing, rather than a live [probe](README_driver.md#glossary) that requires the kernel to
-cooperate.
+**DDB on a locked-down machine.** `DB_CMD_MEMSAFE` marks commands that refuse arbitrary memory
+[access](../fs/nfs/README.md#glossary), and the `DB_MAC1`/`DB_MAC2` flags plus `mac_priv` in `struct db_command` exist so that a
+Mandatory Access Control (MAC) policy — the kernel's framework for enforcing security policy in
+code rather than by convention — can restrict what the debugger may read or write. On a production
+system with a security policy loaded, some DDB commands will be refused; that is intentional, and
+`show` commands that only read kernel structures are usually the ones that survive.
+
+**Symbol tables and modules.** DDB works from symbol tables, and loadable modules register theirs
+with `db_fetch_ksymtab()`/`db_add_symbol_table()`. If a module was built without symbols, its
+functions will appear as addresses and nothing else. CTF (`db_ctf_*` in `sys/ddb/db_ctf.c`) is
+the answer for type information in the kernel: it gives DDB enough to pretty-print a structure
+without shipping DWARF into the kernel.
+
+**Textbook connection.** Every operating systems text describes the panic button as a design
+question: when the invariant is broken, is it safer to stop or to continue? FreeBSD stops, and
+then goes further than most — it stops *and* preserves the evidence. The dump path is the
+implementation of that philosophy: `panic()` refuses to let the machine die without leaving a
+record, `kern_dump.c` writes it to durable media, and [`savecore(8)`](../../sbin/savecore/savecore.8) plus `kgdb(1)` let you replay
+the moment of death days later. KTR is the same philosophy applied to the run-up: a few
+instructions per event, always available, so that the interesting millisecond is not lost.
+
+**Common pitfalls.** (1) Dumping to a device that is also swap without checking that
+`dumpdir` exists — [`savecore(8)`](../../sbin/savecore/savecore.8) will not create it and the dump is lost. (2) Rebooting into a
+different kernel and then running [`savecore(8)`](../../sbin/savecore/savecore.8) without `-N`, which produces a core that `kgdb(1)`
+cannot interpret. (3) Reading the message buffer as if it were complete when `MSGBUF_WRAP` is set.
+(4) Using `printf()` in the context that is already deadlocked. (5) Enabling KTR for a very chatty
+class on a busy machine and then being confused that the ring buffer only holds the last few
+milliseconds.
 
 ## See Also
 - [DTrace — Dynamic Tracing Framework](../cddl/dev/dtrace/README.md)
 - [Kernel Core — Structure and Entry Point](../README.md)
 - [Locking Primitives — Mutexes, sx, rmlocks, and Atomics](README_locking.md)
 
-
-
-- **Locking chapter** ([`sys/kern/README_locking.md`](README_locking.md)) — the WITNESS lock
-  verifier's mechanism; this chapter only shows how its state is surfaced via
-  `show lockchain` and `show alllocks`.
-- **DTrace** — the complementary *live/dynamic* tracing tool for a healthy
-  running system; this chapter covers the *broken* system.
-- **Process Management** ([`sys/kern/README_process.md`](README_process.md)) — the `struct proc` /
-  `struct thread` layout that `db_ps.c` walks.
-- **Virtual Memory** ([`sys/vm/README.md`](../vm/README.md)) — the page and object state that a
-  `vmcore` preserves and `kgdb(1)` inspects.
-
-Key source directories: `sys/ddb/` (the debugger), `sys/kern/subr_kdb.c` (the
-backend framework), `sys/kern/kern_shutdown.c` and `sys/kern/kern_dump.c` (the
-panic and dump path), `sys/kern/kern_ktr.c` (KTR), and `sys/kern/subr_prf.c`
-(the message buffer). Man pages: [`ddb(4)`](../../share/man/man4/ddb.4), `kgdb(1)`, [`savecore(8)`](../../sbin/savecore/savecore.8), `kdb(4)`,
-`msgbuf(9)`, `ddb(9)`.
+- **Source directories**: [`sys/kern/subr_kdb.c`](subr_kdb.c) (KDB framework), [`sys/ddb/`](../ddb) (DDB — start at
+  `db_command.c` and `db_ps.c`), `sys/kern/kern_shutdown.c` (panic and reboot),
+  `sys/kern/kern_dump.c` (dump writing), `sys/kern/subr_prf.c` (printf and the log),
+  `sys/kern/kern_ktr.c` (KTR), `sys/sys/kdb.h`, `sys/sys/kerneldump.h`, `sys/sys/msgbuf.h`,
+  `sys/sys/ktr.h`.
+- **Related chapters**: Locking (WITNESS lock-order verification — this chapter only shows how its
+  state is surfaced via `show lockchain` and `show alllocks`); Tracing with DTrace (the live,
+  dynamic counterpart to everything here); Memory management and UMA (the kernel's zone-based
+  allocator, which hands out fixed-size objects from pre-allocated caches rather than going to the
+  general page allocator; what the minidump actually captures); Boot and loader (how [`savecore(8)`](../../sbin/savecore/savecore.8) fits into the boot sequence).
+- **Man pages**: [`ddb(4)`](../../share/man/man4/ddb.4), [`ddb(8)`](../../sbin/ddb/ddb.8), [`savecore(8)`](../../sbin/savecore/savecore.8), `kgdb(1)`, [`dmesg(8)`](../../sbin/dmesg/dmesg.8), [`rc.conf(5)`](../../share/man/man5/rc.conf.5),
+  [`ktr(9)`](../../share/man/man9/ktr.9), [`DB_COMMAND(9)`](../../share/man/man9/DB_COMMAND.9).
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-09-01 05:24 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-07 19:39 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b13007-8f50b1db9`). AI-generated content — verify against source before relying on it._

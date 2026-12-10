@@ -11,73 +11,86 @@
 
 ## Quick Summary
 
-Capsicum is FreeBSD's capability-based security framework. It gives a process a way to hand back, to the kernel, the ability to reach anything it has not explicitly been given. Two mechanisms work together. The first is *[capability mode](README_cred.md#glossary)*: a process calls [`cap_enter(2)`](../../lib/libsys/cap_enter.2) and from that point on it can no longer open new paths, create new descriptors that name global objects, or make most system calls that could grant it fresh access to resources. The second is *capability rights*: every open file descriptor carries a small bitmask describing exactly which operations — read, write, seek, mmap, ioctl, fcntl — are allowed on that particular descriptor. A process that wants to be sandboxed opens the files it needs, trims each descriptor down to the rights it truly requires, and then calls [`cap_enter(2)`](../../lib/libsys/cap_enter.2). After that, the kernel enforces both restrictions on every system call.
+A process on a traditional Unix system holds a great deal of [ambient authority](#glossary). It knows its own user id, its current working directory, its root directory, and it can name any file in the filesystem by [path](../cam/README.md#glossary). If it is exploited — through a buffer overflow, a format string, or a logic bug — the attacker inherits all of that authority, and the damage is limited only by what the process's owner could do. Capsicum, FreeBSD's capability-mode framework, removes that ambient authority. After a process calls `cap_enter()`, it can no longer name anything: no paths, no `getpid()`, no `open()`, no `fork()`. The only objects it can act on are file descriptors it already holds, and for each descriptor the kernel separately records a small set of *rights* saying which operations are permitted on it. A compromised process that has entered [capability mode](#glossary) cannot exfiltrate `/etc/master.passwd`, cannot enumerate the process table, and cannot reach the network except through the sockets it was handed.
 
-The design is deliberately built on top of the ordinary Unix file-descriptor model rather than replacing it. A file descriptor is already a token that names an open object; Capsicum attaches an authorization to that token. This lets existing programs move toward capability mode gradually: they keep their normal startup, and once their resources are in place they lock the door behind them. Because the rights live on the descriptor and not on the process, one program can hold a read-only log file, a read-write socket, and a read-only configuration file at the same time, each with its own independent limit.
+The two halves of the framework are deliberately independent. *Capability mode* is a per-process switch: one bit in the process's credentials, checked once at the top of every system call, deciding whether the call may run at all. *Capability rights* are per-file-descriptor: each open descriptor carries a bitmask of permitted operations, and individual syscalls check the mask for the descriptor they were given. Capability mode is all-or-nothing and coarse; rights are fine-grained and can differ between two descriptors in the same process. A program can use both, one, or neither.
 
-The enforcement happens in two places in the kernel. At the system-call entry point, a process in capability mode is only allowed to make the calls that were explicitly marked as safe when the call table was generated; anything else fails with `ECAPMODE`. Inside a call that operates on a descriptor, the descriptor's rights mask is tested against the operation being attempted; if the right is missing the call fails with `ENOTCAPABLE`. Capsicum is orthogonal to jails: a jail partitions the whole system across many processes using the traditional credential model, while Capsicum sandboxes a single process using per-descriptor [delegation](../fs/nfs/README.md#glossary). A process may sit inside a jail and also run in capability mode, and the two checks apply independently.
+Rights are attached to the descriptor, not to the underlying open file. That distinction matters. Two descriptors referring to the same `struct file` — after `dup()`, or after being passed across a Unix-[domain](README_socket.md#glossary) socket — can carry different rights, so a program can hand a client a write-only view of a file it can read itself. It also means the check is cheap and local: the kernel reads one bitmask out of the descriptor slot and compares it against the bits the syscall needs, with no lookup in any global policy database and no pathname resolution.
 
-In practice a handful of FreeBSD userland programs already run this way — the packet-capture tool `tcpdump`, the DHCP client `dhclient`, and the terminal emulator `xterm`. They all follow the same shape: do all the global-namespace work first, narrow each descriptor's rights, then enter capability mode and stay there. The rest of this chapter traces how that is implemented, starting from the data structures that store the rights and ending at the checks that run on every system call.
+Capsicum is orthogonal to the other isolation mechanisms in FreeBSD, and this is the part that trips people up. A [jail](../fs/README.md#glossary) (FreeBSD's system-level virtualization container) partitions the *system* — it decides which processes, which addresses, and which filesystem subtree a group of processes belongs to. Capsicum sandboxes an *individual process* — it decides what that one process can do with the descriptors it holds. Running a process inside a jail does nothing to restrict it if it has not entered capability mode, and a process in capability mode inside a jail is still confined by the jail. The two multiply rather than substitute for each other, and both are complementary to [MAC](README_cred.md#glossary) (Mandatory [Access](../fs/nfs/README.md#glossary) Control), which evaluates labels attached to subjects and objects on each access.
+
+## Glossary
+
+**ambient authority** — the ability to act on an object because the process knows something global about it (a pathname, a pid, a uid) rather than because it was given an object it already holds.
+
+**capability mode** — a per-process state, entered with `cap_enter()`, in which the process loses the ability to name objects and may only use file descriptors it already has.
+
+**right / capability rights bitmask** — a right is a single bit standing for one permitted operation such as `CAP_READ` or `CAP_LISTEN`, with the names defined in `sys/sys/capsicum.h`; the `cap_rights_t` bitmask stored per file descriptor records which of those operations that descriptor permits.
+
+**ECAPMODE** — the error returned to a process in capability mode when it calls a system call not flagged `SYF_CAPENABLED`.
+
+**ENOTCAPABLE** — the error returned when a descriptor exists but its rights do not include the operation the caller asked for.
+
+**SYF_CAPENABLED** — a flag in `struct sysent` marking system calls that remain available in capability mode.
+
+**filedescent** — the per-process descriptor slot (`struct filedescent`) that holds the pointer to the shared `struct file` plus that slot's own rights; this is where rights live.
+
+**ktrcapfail** — the kernel tracing hook that records a Capsicum permission failure, or a syscall the sandbox would refuse, when `CAP_TRACING(td)` is true.
 
 ## Architecture
 
-Capsicum is implemented in three source locations that correspond to the three jobs it does. The rights definitions and the inline check helpers live in headers: `sys/sys/caprights.h` defines the `cap_rights_t` type and the `cap_*_rights` constant sets, and `sys/sys/capsicum.h` defines the individual right macros (`CAP_READ`, `CAP_WRITE`, `CAP_MMAP`, ...) together with the `cap_check_inline()` helper. The mode and the rights-management system calls live in `sys/kern/sys_capability.c`, and the per-descriptor enforcement lives in `sys/kern/kern_descrip.c`, where the `fget*()` family of functions lives.
+Capsicum is implemented in three layers that live in different parts of the kernel, and it helps to keep them separate in your head.
 
-The capability-mode side is a per-process [state](../netpfil/pf/README.md#glossary). `sys_cap_enter()` in `sys/kern/sys_capability.c` is the entry point for [`cap_enter(2)`](../../lib/libsys/cap_enter.2); it validates the request, drops the process's privilege, and sets a flag on the process that marks it as being in capability mode. That flag is inherited by children across [`fork(2)`](../../lib/libsys/fork.2) and survives [`execve(2)`](../../lib/libsys/execve.2). Once set, the system-call entry layer consults it: a call that was not marked as allowed in capability mode is rejected before its handler runs. The set of allowed calls is not a hand-maintained list in C — it is encoded in the system-call table. In `sys/kern/syscalls.master`, each call may carry the `CAPENABLED` option, and the comment in that file states plainly that a `CAPENABLED` syscall "is allowed in capability mode". The table generator turns that option into a per-call flag that the entry layer tests, so the allowlist is audited in one place, in the same table that already defines every call's prototype and number.
-
-The capability-rights side is per-descriptor. When a descriptor is opened, the kernel installs a `struct filedescent` that pairs a `struct file` with a `struct filecaps` holding the rights (see Key Data Structures). The rights start out wide and are then reduced by [`cap_rights_limit(2)`](../../lib/libsys/cap_rights_limit.2) (implemented by `kern_cap_rights_limit()` in `sys/kern/sys_capability.c`); rights can only be removed, never added, so the mask is monotonic. When a system call needs a descriptor, it does not call a bare `fget()` — it calls the rights-aware variant for the operation it is about to perform: `fget_read()` for a read, `fget_write()` for a write, `fget_cap()` for a call that needs no specific right, and so on. Those variants look up the descriptor, then test the descriptor's rights against the required right and return `ENOTCAPABLE` if it is missing. Specialized checkers handle the trickier operations: `cap_ioctl_check()` and `cap_ioctl_limit_check()` for [`ioctl(2)`](../../lib/libsys/ioctl.2), `cap_fcntl_check()` and `cap_fcntl_check_fde()` for [`fcntl(2)`](../../lib/libsys/fcntl.2), and `cap_rights_to_vmprot()` to translate the mmap rights into the page protections that [`mmap(2)`](../../lib/libsys/mmap.2) will actually install.
-
-This two-layer split is the whole architecture in one sentence: capability mode gates *which calls a process may make at all*, and capability rights gate *what a call may do to a particular descriptor*. The first is a property of the process; the second is a property of the descriptor. They compose because a call must pass both — it must be an allowed call, and it must hold the right on the descriptor it names.
-
-## Key Data Structures
-
-The rights mask itself is a fixed-size array of 64-bit words, defined in `sys/sys/caprights.h`:
+**Layer 1 — the mode bit and the syscall gate.** Capability mode is a single flag in the process credentials. The test is one macro in `sys/sys/capsicum.h`:
 
 ```c
-#define	CAP_RIGHTS_VERSION_00	0
-#define	CAP_RIGHTS_VERSION	CAP_RIGHTS_VERSION_00
+#define	IN_CAPABILITY_MODE(td) (((td)->td_ucred->cr_flags & CRED_FLAG_CAPMODE) != 0)
+```
 
-struct cap_rights {
-	uint64_t	cr_rights[CAP_RIGHTS_VERSION + 2];
+The gate that consults it is in the shared system-call entry path, `syscallenter()` in `sys/kern/subr_syscall.c`. Because every system call in the kernel funnels through this one function, the capability-mode test is written exactly once and applies to every call without any per-syscall code:
+
+```c
+#ifdef CAPABILITY_MODE
+	/*
+	 * In capability mode, we only allow access to system calls
+	 * flagged with SYF_CAPENABLED.
+	 */
+	if ((se->sy_flags & SYF_CAPENABLED) == 0) {
+		if (CAP_TRACING(td))
+			ktrcapfail(CAPFAIL_SYSCALL, NULL);
+		if (IN_CAPABILITY_MODE(td)) {
+			td->td_errno = error = ECAPMODE;
+			goto retval;
+		}
+	}
+#endif
+```
+
+Note the ordering: the flag test on `se->sy_flags` comes first, so a call that is `SYF_CAPENABLED` costs nothing in capability mode, and the credential test only runs for calls that are not. Note also that the trace call sits *before* the capability-mode test, so it fires for every non-`SYF_CAPENABLED` syscall regardless of whether the process has entered capability mode; it is a record of the call site, not of a denial. Only when the process is in fact in capability mode does that same record correspond to an `ECAPMODE` return (see Advanced Notes). The flag itself is declared in `sys/sys/sysent.h` alongside the system call table:
+
+```c
+#define SYF_CAPENABLED 0x00000001
+```
+
+and the table entry it decorates is `struct sysent` in the same header, whose `sy_flags` field carries it:
+
+```c
+struct sysent {			/* system call table */
+	sy_call_t *sy_call;	/* implementing function */
+	systrace_args_func_t sy_systrace_args_func;
+				/* optional argument conversion function. */
+	u_int8_t sy_narg;	/* number of arguments */
+	u_int8_t sy_flags;	/* General flags for system calls. */
+	au_event_t sy_auevent;	/* audit event associated with syscall */
+	u_int32_t sy_entry;	/* DTrace entry ID for systrace. */
+	u_int32_t sy_return;	/* DTrace return ID for systrace. */
+	u_int32_t sy_thrcnt;
 };
-
-typedef	struct cap_rights	cap_rights_t;
 ```
 
-With `CAP_RIGHTS_VERSION` at 0 the array is two `uint64_t` words, 128 bits in all. The individual rights are not scattered flags; each is a 64-bit value built by the `CAPRIGHT(idx, bit)` macro in `sys/sys/capsicum.h`:
+Putting the gate at syscall entry rather than inside each implementation is the whole reason Capsicum is maintainable. There are several hundred system calls; if each one had to remember to check for capability mode, the check would eventually be forgotten in one of them and the sandbox would have a hole. Instead, a syscall is either marked `SYF_CAPENABLED` or it is not, and the default is the safe one — a new syscall is unavailable in capability mode until someone deliberately marks it.
 
-```c
-#define	CAPRIGHT(idx, bit)	((1ULL << (57 + (idx))) | (bit))
-```
-
-The high bits of the value carry an index marker identifying which element of the array the right belongs to, and the low bits are the right itself. This self-describing encoding is what lets a whole set of rights be tested with a single bitwise operation: a "does this set contain that right?" check is just an AND of the two masks. The header comment notes that the top 7 bits of every element are reserved, and that index 0 uses "2 bit array size + 5 bit array element" while higher indices use "2 bits of 0 + 5 bit array element" — which is why at most five elements are addressable.
-
-Concrete rights, also from `sys/sys/capsicum.h`, are composed from these primitives:
-
-```c
-/* Allows for openat(O_RDONLY), read(2), readv(2). */
-#define	CAP_READ		CAPRIGHT(0, 0x0000000000000001ULL)
-/* Allows for openat(O_WRONLY | O_APPEND), write(2), writev(2). */
-#define	CAP_WRITE		CAPRIGHT(0, 0x0000000000000002ULL)
-/* Allows for lseek(fd, 0, SEEK_CUR). */
-#define	CAP_SEEK_TELL		CAPRIGHT(0, 0x0000000000000004ULL)
-/* Allows for lseek(2). */
-#define	CAP_SEEK		(CAP_SEEK_TELL | 0x0000000000000008ULL)
-/* Allows for aio_read(2), pread(2), preadv(2). */
-#define	CAP_PREAD		(CAP_SEEK | CAP_READ)
-/* Allows for aio_write(2), openat(O_WRONLY), pwrite(2), pwritev(2). */
-#define	CAP_PWRITE		(CAP_SEEK | CAP_WRITE)
-/* Allows for mmap(PROT_NONE). */
-#define	CAP_MMAP		CAPRIGHT(0, 0x0000000000000010ULL)
-/* Allows for mmap(PROT_READ). */
-#define	CAP_MMAP_R		(CAP_MMAP | CAP_SEEK | CAP_READ)
-/* Allows for mmap(PROT_WRITE). */
-#define	CAP_MMAP_W		(CAP_MMAP | CAP_SEEK | CAP_WRITE)
-```
-
-Notice that compound rights are just unions of simpler ones: `CAP_PREAD` is `CAP_SEEK | CAP_READ`, and `CAP_MMAP_R` is `CAP_MMAP | CAP_SEEK | CAP_READ`. A program that wants to [`mmap(2)`](../../lib/libsys/mmap.2) a file read-only needs all three, and the kernel's `mmap` path will demand exactly that combination.
-
-The rights are stored per descriptor, not per process. In `sys/sys/filedesc.h` each descriptor in the table is a `struct filedescent`, and the capability state is a `struct filecaps` embedded in it:
+**Layer 2 — rights storage.** Each descriptor slot in the per-process file descriptor table carries its own rights. `sys/sys/filedesc.h` defines the slot and the struct that holds the rights:
 
 ```c
 struct filecaps {
@@ -99,104 +112,547 @@ struct filedescent {
 #define	fde_nioctls	fde_caps.fc_nioctls
 ```
 
-Three things are worth pausing on. First, the rights sit in `fde_caps.fc_rights`, reachable through the `fde_rights` alias — the check is "does *this* `filedescent`'s mask contain the right", which is why the model is per-fd. Second, `fc_ioctls` and `fc_fcntls` are separate from `fc_rights` because `ioctl` and `fcntl` are open-ended operation sets that cannot be captured by a fixed bitmask of named rights; instead a descriptor carries an explicit list of allowed `ioctl` request codes (`fc_ioctls`, sized by `fc_nioctls`) and a `fcntl` command mask (`fc_fcntls`). Third, `fde_seqc` is a sequence counter that keeps the `struct file` and its capability state consistent when the descriptor is duplicated or closed concurrently — the `fget*()` paths take it so a reader never sees a half-updated pair.
-
-The rights-management allocation is its own malloc tag, defined in `sys/kern/kern_descrip.c`:
+Before any right can be read, an fd has to reach a slot, and `sys/sys/filedesc.h` shows exactly how. A process holds a `struct filedesc`, which points at a separately allocated table of slots:
 
 ```c
-MALLOC_DEFINE(M_FILECAPS, "filecaps", "descriptor capabilities");
+struct fdescenttbl {
+	int	fdt_nfiles;		/* number of open files allocated */
+	struct	filedescent fdt_ofiles[0];	/* open files */
+};
+
+struct filedesc {
+	struct	fdescenttbl *fd_files;	/* open files table */
+	NDSLOTTYPE *fd_map;		/* bitmap of free fds */
+	int	fd_freefile;		/* approx. next free file */
+	int	fd_refcnt;		/* thread reference count */
+	/* ... reference/lock bookkeeping ... */
+};
+#define	fd_nfiles	fd_files->fdt_nfiles
+#define	fd_ofiles	fd_files->fdt_ofiles
 ```
 
-## Deep Dive
+`struct filedesc` has no array of descriptors of its own, and it has no `fd_nfiles` field: the slots live in the `struct fdescenttbl` that `fd_files` points at, and the bounds count is that table's `fdt_nfiles`. The table is a separate allocation rather than an inline array because a process's descriptor count is not known in advance: putting the slot array behind a pointer lets the table be grown and shrunk as the process opens and closes descriptors without moving the `struct filedesc` itself, and it keeps the `fd_map` bitmap and the slot array as one growable unit whose size the kernel allocates once per process. `fd_nfiles` and `fd_ofiles` are convenience macros that expand to `fd_files->fdt_nfiles` and `fd_files->fdt_ofiles`. That is the whole story behind the two spellings that recur in this chapter — the longhand `fdt_ofiles`/`fdt_nfiles` and the macro form `fd_ofiles`/`fd_nfiles` are the same two objects. In every excerpt below the route from an integer fd to its slot is identical: bounds-test the fd against the table's `fdt_nfiles`, then take the address of `fdt_ofiles[fd]`, written either longhand through a local `fdt` pointer or through the macros directly off `fdp`.
 
-The lifecycle of a sandboxed process moves through four kernel entry points, and it is useful to walk each one.
+The rights are *not* in `struct file` (`sys/sys/file.h:201`). That struct holds the shared state — offset, reference count, [vnode](../vm/README_bcache.md#glossary), `fileops` — that all descriptors for the same open file see in common. A *[vnode](README_syscall.md#glossary)* is the kernel's in-memory representation of a filesystem object (the thing a pathname resolves to, carrying its permissions and metadata); `fileops` is the per-type table of function pointers the kernel dispatches through, so that a vnode, a [pipe](../dev/usb/README.md#glossary) and a socket descriptor can each answer the same `read()` call in their own way. Rights are per-descriptor by design, and the reason is stated by the code layout: `fde_rights` is a macro into `fde_caps`, which is a member of `struct filedescent`, the per-process slot. Two processes sharing a file through `fork()` or through [SCM_RIGHTS](README_socket.md#glossary) — the Unix-socket ancillary-message mechanism for passing an open descriptor from one process to another — have separate `filedescent` structs, hence separate rights.
 
-**Entering capability mode.** The user calls [`cap_enter(2)`](../../lib/libsys/cap_enter.2), which lands in `sys_cap_enter()` in `sys/kern/sys_capability.c`:
+**Layer 3 — the check itself.** All permission evaluation is funnelled through one file, `sys/kern/sys_capability.c`, and the file says so in a comment above the accessor functions: *"Extract rights from a capability for monitoring purposes -- not for use in any other way, as we want to keep all capability permission evaluation in this one file."* The core predicate is `cap_rights_contains()`, wrapped by `_cap_check()`:
 
 ```c
-int
-sys_cap_enter(struct thread *td, struct cap_enter_args *uap)
+static inline int
+_cap_check(const cap_rights_t *havep, const cap_rights_t *needp,
+    enum ktr_cap_violation type)
 {
-	struct ucred *newcred, *oldcred;
-	...
+	const cap_rights_t rights[] = { *needp, *havep };
+
+	if (!cap_rights_contains(havep, needp)) {
+		if (CAP_TRACING(curthread))
+			ktrcapfail(type, rights);
+		return (ENOTCAPABLE);
+	}
+	return (0);
 }
 ```
 
-The function allocates a new credential, drops the privileges the process no longer needs, and sets the per-process capability-mode flag. After it returns, the process is in capability mode for its lifetime and for every child it forks; there is no `cap_exit` — the transition is one-way, which is exactly the point of a sandbox. Because the flag lives on the process and is inherited across [`fork(2)`](../../lib/libsys/fork.2) and [`execve(2)`](../../lib/libsys/execve.2), a supervised daemon can drop into capability mode once and every later re-exec stays inside it.
+Callers in individual syscalls and VFS entry points ask for the rights they need with the same accessor pair, `cap_rights_fde()` and `cap_rights()`, both defined in `sys/kern/sys_capability.c`:
 
-**Trimming rights.** Before entering, the process narrows each descriptor with [`cap_rights_limit(2)`](../../lib/libsys/cap_rights_limit.2), handled by `kern_cap_rights_limit()` in the same file. The operation is a bitwise AND of the new mask with the existing `fde_rights`: a bit that is already off cannot be turned back on. This monotonicity is what makes the model safe to reason about — a process can only ever give up rights, and a child can never hold more than its parent did at the moment of [`fork(2)`](../../lib/libsys/fork.2). The userland helper that builds a mask from named rights is [`cap_rights_init(3)`](../../lib/libc/capability/cap_rights_init.3), which ORs the `CAP_*` macros together; the kernel never trusts a mask that names a right the descriptor was never given.
+```c
+const cap_rights_t *
+cap_rights_fde(const struct filedescent *fdep)
+{
 
-**The per-descriptor check.** Now the interesting part: where the right is actually tested. A system call that reads a file does not call a plain `fget()`; it calls `fget_read(fd)`, defined in `sys/kern/kern_descrip.c`. That function resolves the descriptor to its `struct filedescent`, and before handing the `struct file` back it runs the rights test. The test itself is in `sys/kern/sys_capability.c`, where `cap_check()` (and the faster `cap_check_inline()` / `cap_check_inline_transient()` in `sys/sys/capsicum.h`) AND the required right against `fde_rights` and, on failure, call `cap_check_failed_notcapable()` to return `ENOTCAPABLE`. The whole family is visible in the descriptor code: `fget_read()`, `fget_write()`, `fget_cap()`, `fget_mmap()`, `fgetvp_rights()`, and the unlocked variants `fget_unlocked()`, `fget_unlocked_flags()`, `fget_unlocked_seq()`. Each one is a thin wrapper that knows which right its caller needs and lets `cap_check()` do the comparison.
+	return (cap_rights_fde_inline(fdep));
+}
 
-The special operations get their own checkers, also in `sys/kern/sys_capability.c`. [`ioctl(2)`](../../lib/libsys/ioctl.2) is checked by `cap_ioctl_check()` against the descriptor's `fc_ioctls` list (the limit is enforced by `cap_ioctl_limit_check()`), because an `ioctl` request is an arbitrary code that a fixed bitmask cannot enumerate. [`fcntl(2)`](../../lib/libsys/fcntl.2) is checked by `cap_fcntl_check()` and `cap_fcntl_check_fde()` against `fc_fcntls`. [`mmap(2)`](../../lib/libsys/mmap.2) is checked against the `CAP_MMAP*` rights, and `cap_rights_to_vmprot()` converts the granted rights into the `VM_PROT_*` flags the virtual-memory layer will install — so a descriptor that was limited to `CAP_MMAP_R` can be mapped read-only but not writable, regardless of what the caller asks for.
+const cap_rights_t *
+cap_rights(struct filedesc *fdp, int fd)
+{
 
-**The capability-mode gate.** The other half of enforcement is at the very top of the call path. When a system call enters the kernel, the entry layer checks whether the current process is in capability mode. If it is, and the call was not marked `CAPENABLED` in `sys/kern/syscalls.master`, the call is rejected with `ECAPMODE` before its handler runs. This is why, after [`cap_enter(2)`](../../lib/libsys/cap_enter.2), calls like [`open(2)`](../../lib/libsys/open.2) on an absolute path, [`chroot(2)`](../../lib/libsys/chroot.2), and most of the address-space and namespace calls fail with `ECAPMODE`: they are not in the audited allowlist. The allowlist is maintained in the same table that defines every call, so a new call is only reachable in capability mode if someone explicitly marked it and audited it for safety.
+	return (cap_rights_fde(&fdp->fd_ofiles[fd]));
+}
+```
 
-A useful way to see the division of labor: [`read(2)`](../../lib/libsys/read.2) on a read-only log descriptor passes the mode gate (it is a `CAPENABLED` call) and then passes the rights check (the descriptor has `CAP_READ`). [`read(2)`](../../lib/libsys/read.2) on a descriptor that was limited to `CAP_WRITE` passes the mode gate but fails the rights check with `ENOTCAPABLE`. A call like [`chroot(2)`](../../lib/libsys/chroot.2) fails the mode gate with `ECAPMODE` before any descriptor is even looked at. The two layers catch two different classes of mistake.
+`cap_rights_fde_inline()` is the one-line macro in `sys/sys/capsicum.h` that turns a descriptor into its rights pointer:
+
+```c
+#define cap_rights_fde_inline(fdep)	(&(fdep)->fde_rights)
+```
+
+Keeping the accessor in `sys_capability.c` rather than inlining it everywhere gives the kernel one place to attach tracing and one place to audit, without giving other kernel subsystems the ability to make their own judgement about what a right means.
+
+**Where the pieces meet.** A syscall that is `SYF_CAPENABLED` and takes a file descriptor passes the entry gate, then calls `fget_read()`/`fget_write()`/`fgetvp_*()` (`sys/kern/kern_descrip.c`) to resolve the descriptor to a `struct file`, then checks rights on the descriptor it resolved from. `sys/kern/sys_capability.c` also owns the syscall-visible limit calls, `kern_cap_rights_limit()` and `kern_cap_ioctls_limit()`, which let a program shrink a descriptor's rights at runtime. Both enforce the same monotonicity rule — a limit may only remove rights, never add them — but they reach it by different routes: `kern_cap_rights_limit()` calls `_cap_check()` on the old and new masks (with `CAPFAIL_INCREASE` as the trace type when the new set is not a subset), while the ioctl path has no bitmask to compare and uses the dedicated `cap_ioctl_limit_check()` instead.
+
+## Key Data Structures
+
+### `struct cap_rights` — the bitmask itself
+
+The rights are not a struct of booleans. They are a fixed-size array of 64-bit words, defined at `sys/sys/caprights.h:51`:
+
+```c
+struct cap_rights {
+	uint64_t	cr_rights[CAP_RIGHTS_VERSION + 2];
+};
+```
+
+`CAP_RIGHTS_VERSION` is defined in the same header as `CAP_RIGHTS_VERSION_00`, and `CAP_RIGHTS_VERSION_00` is `0`, so `CAP_RIGHTS_VERSION` is `0` today and the array is `0 + 2` = two `uint64_t` words — 128 bits — with `cap_rights_t` as the typedef for it. The size is derived from the version constant rather than hard-coded so that a future version bump grows the array and every [consumer](../geom/README.md#glossary) of `sizeof(cap_rights_t)` follows automatically. The array is sized by the version constant because the layout is designed to grow: the top two bits of word 0 record how many words are in use, so a future version can extend the set of rights without breaking the ABI — the application binary interface, meaning the in-memory layout that already-compiled programs depend on, so changing the size of this struct would break old binaries. Within the current version the layout is deliberately a flat bitmask: checking a right is a shift and a mask, not a loop or a tree walk.
+
+### The `CAPRIGHT(idx, bit)` encoding
+
+Each right is a named constant built by one macro in `sys/sys/capsicum.h`:
+
+```c
+#define CAPRIGHT(idx, bit)	((1ULL << (57 + (idx))) | (bit))
+```
+
+The macro sets two disjoint fields in one word. The right's *index tag* goes in the high bits — `1ULL << (57 + idx)`, so bit 57 for `idx` 0, bit 58 for `idx` 1 — and the right's *value* is the caller's `bit` argument, placed in the low bits. The header comment in `sys/sys/caprights.h` spells out the split: the top two bits of word 0 (bits 62-63) hold the number of array elements minus 2, i.e. the version, and the next five bits (57-61) hold the index tag, with one bit per array element. That is why there are only five index-tag bits and why at most five array elements can ever be addressed: the tag is a one-hot selector — exactly one of the five bits is set, naming which word a right's value bits belong to.
+
+In the current version every right in `sys/sys/capsicum.h` is declared `CAPRIGHT(0, ...)`, so all of them carry the same tag bit 57 and all of their value bits live in word 0. Word 1 is unused headroom, reserved for a future version bump; it is the reason the array is sized `CAP_RIGHTS_VERSION + 2` rather than `CAP_RIGHTS_VERSION + 1`, and nothing in the present right set reads from it. The index tag still does useful work today: it lets the kernel distinguish "this right exists but is not set" from "this bit position is not a right at all", which matters when validating a rights value coming from userspace.
+
+The individual rights are plain bit values in that low half. From `sys/sys/capsicum.h`:
+
+```c
+#define	CAP_READ		CAPRIGHT(0, 0x0000000000000001ULL)
+```
+
+and the rest of the first group, all in the same header:
+
+```c
+#define	CAP_CREATE		CAPRIGHT(0, 0x0000000000000040ULL)
+#define	CAP_FEXECVE		CAPRIGHT(0, 0x0000000000000080ULL)
+#define	CAP_FSYNC		CAPRIGHT(0, 0x0000000000000100ULL)
+#define	CAP_FTRUNCATE		CAPRIGHT(0, 0x0000000000000200ULL)
+#define	CAP_LOOKUP		CAPRIGHT(0, 0x0000000000000400ULL)
+#define	CAP_FCHDIR		CAPRIGHT(0, 0x0000000000000800ULL)
+#define	CAP_FCHFLAGS		CAPRIGHT(0, 0x0000000000001000ULL)
+#define	CAP_FCHMOD		CAPRIGHT(0, 0x0000000000002000ULL)
+#define	CAP_FCHOWN		CAPRIGHT(0, 0x0000000000004000ULL)
+#define	CAP_FCNTL		CAPRIGHT(0, 0x0000000000008000ULL)
+#define	CAP_FLOCK		CAPRIGHT(0, 0x0000000000010000ULL)
+#define	CAP_FPATHCONF		CAPRIGHT(0, 0x0000000000020000ULL)
+#define	CAP_FSCK		CAPRIGHT(0, 0x0000000000040000ULL)
+#define	CAP_FSTAT		CAPRIGHT(0, 0x0000000000080000ULL)
+#define	CAP_FSTATFS		CAPRIGHT(0, 0x0000000000100000ULL)
+#define	CAP_FUTIMES		CAPRIGHT(0, 0x0000000000200000ULL)
+```
+
+The socket rights are declared with the same `idx` 0 tag, so they too carry value bits in word 0; what separates them from the file rights is only the position of the value bit within that word, not the index tag:
+
+```c
+#define	CAP_ACCEPT		CAPRIGHT(0, 0x0000000020000000ULL)
+#define	CAP_BIND		CAPRIGHT(0, 0x0000000040000000ULL)
+#define	CAP_CONNECT		CAPRIGHT(0, 0x0000000080000000ULL)
+#define	CAP_GETPEERNAME		CAPRIGHT(0, 0x0000000100000000ULL)
+#define	CAP_GETSOCKNAME		CAPRIGHT(0, 0x0000000200000000ULL)
+#define	CAP_GETSOCKOPT		CAPRIGHT(0, 0x0000000400000000ULL)
+#define	CAP_LISTEN		CAPRIGHT(0, 0x0000000800000000ULL)
+#define	CAP_PEELOFF		CAPRIGHT(0, 0x0000001000000000ULL)
+#define	CAP_SETSOCKOPT		CAPRIGHT(0, 0x0000002000000000ULL)
+#define	CAP_SHUTDOWN		CAPRIGHT(0, 0x0000004000000000ULL)
+```
+
+Notice what is absent: there is no `CAP_OPEN`, no `CAP_CHROOT`, no `CAP_GETPID`. Rights describe operations on an object you already hold. Anything that would let you *find* an object is not a right, because granting it would reintroduce the naming ability that capability mode exists to remove.
+
+### `struct filecaps` and `struct filedescent` — where rights live
+
+Quoted from `sys/sys/filedesc.h:49`:
+
+```c
+struct filecaps {
+	cap_rights_t	 fc_rights;	/* per-descriptor capability rights */
+	u_long		*fc_ioctls;	/* per-descriptor allowed ioctls */
+	int16_t		 fc_nioctls;	/* fc_ioctls array size */
+	uint32_t	 fc_fcntls;	/* per-descriptor allowed fcntls */
+};
+```
+
+Four fields, three different mechanisms, and the split is deliberate. `fc_rights` is a fixed-size bitmask and covers the operations that have a right defined for them. `fc_ioctls` is a *pointer to an array* of `u_long` because the set of ioctl commands is open-ended — the kernel cannot enumerate every ioctl number a driver might invent, so it cannot fit them in a bitmask; instead the descriptor carries an explicit allow-list. `fc_nioctls` is the array length, and the sentinel value `-1` means "no restriction" (more on that in Deep Dive). `fc_fcntls` is again a bitmask, but of `fcntl()` commands rather than of abstract rights.
+
+Grouping the three into `struct filecaps` and then embedding that as one member of `struct filedescent` means the whole per-descriptor capability state moves together — `fde_copy()` in `sys/sys/filedesc.h` copies `fde_caps` with a single struct assignment, and any code that needs to reason about "the descriptor's Capsicum state" has one object to look at rather than three scattered fields.
+
+### `struct file` — what rights are deliberately *not* stored in
+
+From `sys/sys/file.h:201`:
+
+```c
+struct file {
+	volatile u_int	f_flag;		/* see fcntl.h */
+	volatile u_int 	f_count;	/* reference count */
+	void		*f_data;	/* file descriptor specific data */
+	const struct fileops *f_ops;	/* File operations */
+	struct vnode 	*f_vnode;	/* NULL or applicable vnode */
+	struct ucred	*f_cred;	/* associated credentials. */
+	short		f_type;		/* descriptor type */
+	short		f_vflags;	/* (f) Sleep lock flags for members */
+	/*
+	 *  DTYPE_VNODE specific fields.
+	 */
+	union {
+		int16_t	f_seqcount[2];	/* (a) Count of seq. reads and writes. */
+		int	f_pipegen;
+		int	f_pdflags;	/* Per-file flags for procdesc. */
+	};
+	off_t		f_nextoff[2];	/* next expected read/write offset. */
+	union {
+		struct cdev_privdata *fvn_cdevpriv;
+					/* (d) Private data for the cdev. */
+		struct fadvise_info *fvn_advice;
+	} f_vnun;
+	/*
+	 *  DFLAG_SEEKABLE specific fields
+	 */
+	off_t		f_offset;
+};
+```
+
+None of the type-specific members above matter to Capsicum, and they are shown only because they are part of the struct being quoted. For completeness: `DTYPE_VNODE` is the descriptor-type tag for a plain filesystem file, and the union member `f_pdflags` holds per-file flags for a `procdesc` — the process descriptor that the `kqueue()` and `proc*` calls hand out — a descriptor standing for another process's event queue rather than for a file — not a file descriptor in the sense used here. `struct cdev_privdata` is the per-open private-data block for a character device, and `struct fadvise_info` tracks pending read-ahead advice for the file. `DFLAG_SEEKABLE` is the descriptor-type tag for files whose offset can be moved, which is why the seekable `f_offset` lives outside the union.
+
+There is no rights field here, and that absence is the design. `struct file` is shared: `f_count` is a reference count precisely because several descriptors — in one process or several — point at the same one. If rights lived here, `dup()` could not produce a narrower descriptor, and passing a file to another process could not narrow it either. The shared-vs-per-descriptor split is the same split that gives you the file offset in `struct file` (shared — two descriptors on the same file must agree on where the next read starts) and the file flags in `struct filedescent` (per-process).
+
+## Deep Dive
+
+### Step 1 — turning the mode bit on
+
+`cap_enter()` is implemented by `sys_cap_enter()` in `sys/kern/sys_capability.c`, which is the file that owns every Capsicum syscall. It does not walk a list of open descriptors and revoke things; it sets one flag in the calling thread's credentials — `CRED_FLAG_CAPMODE`, the same flag that `IN_CAPABILITY_MODE(td)` tests — and returns. Everything else follows from that single bit.
+
+The call is one-way: there is no syscall that leaves capability mode. That is not an oversight: the moment a process has entered capability mode you cannot know what it has already learned about global names, so the state has to be irreversible. This is also why `cap_enter()` is placed late in a program's startup — after all the `open()`, `socket()`, and `bind()` work that needs names — and why the conversion work in this chapter is all front-loaded: once the enter returns, nothing in the process can be moved back.
+
+### Step 2 — the gate, one call at a time
+
+Once the bit is set, the behaviour change is entirely in `syscallenter()` in `sys/kern/subr_syscall.c`, quoted in the Architecture section above. The important detail is *what does not happen*: the syscall's argument structure has not been copied in — that is, the arguments have not yet been copied from the caller's address space into kernel memory — no credentials have been checked, and no vnode has been looked up. The gate runs before any of that, on `se->sy_flags` and `td->td_ucred->cr_flags` only. A process in capability mode calling `open()` gets `ECAPMODE` back after a couple of predictable branches, and the `open()` implementation in `sys/kern/vfs_syscalls.c` never executes.
+
+This is the answer to "why those syscalls specifically". The set of syscalls that stay available is exactly the set whose `struct sysent` entries carry `SYF_CAPENABLED`, and that set is defined by a rule rather than by a list: a call survives if it operates only on descriptors the caller already holds and cannot reach a global name. `read()`, `write()`, `fstat()`, `close()`, `fcntl()`, `poll()`, `kevent()`, `mmap()`, `sendmsg()`, `recvmsg()` all qualify. `open()`, `getpid()`, `fork()`, `socket()` and `sysctl()` do not — each of them either needs a name or exposes a global identifier. Two more operations a reader would expect to see in that same table are likewise excluded: the working-directory-change-by-pathname call, and the program-execution call that starts a new program image. Neither carries `SYF_CAPENABLED`, for the same reason `open()` does not — both have to resolve a name to do anything. The descriptor-relative working-directory change *is* available, and is guarded by the `CAP_FCHDIR` right. `getpid()` is the instructive one: it is not dangerous in itself, but a pid is a handle into the global process [namespace](../dev/acpica/README.md#glossary), and handing one out lets a sandboxed process start enumerating processes it should not be able to see.
+
+### Step 3 — resolving the descriptor and checking its rights
+
+For a syscall that does pass the gate, the rights check happens after descriptor resolution, not before. The syscall calls one of the `fget_*()` helpers in `sys/kern/kern_descrip.c` — `fget_read()`, `fget_write()`, `fgetvp_read()`, `fgetvp_rights()` — to turn the integer fd into a `struct file *`, and then checks the rights of the *descriptor* it resolved from. The accessor is `cap_rights_fde_inline(fdep)`, which is `&(fdep)->fde_rights`, so the check reads the bitmask straight out of the descriptor slot with no indirection.
+
+The resolution itself is where the fd becomes a descriptor, and the excerpt below from `fget_unlocked_flags()` in `sys/kern/kern_descrip.c` shows both halves of it in one place — the bounds check and index into the descriptor table, and the rights read off the slot that the index lands on:
+
+```c
+	fdp = td->td_proc->p_fd;
+	fdt = fdp->fd_files;
+	if (__predict_false((u_int)fd >= fdt->fdt_nfiles)) {
+		*fpp = NULL;
+		return (EBADF);
+	}
+#ifdef CAPABILITIES
+	seq = seqc_read_notmodify(fd_seqc(fdt, fd));
+	fde = &fdt->fdt_ofiles[fd];
+	haverights = cap_rights_fde_inline(fde);
+	fp = fde->fde_file;
+	flags = fde->fde_flags;
+#else
+	fp = fdt->fdt_ofiles[fd].fde_file;
+	flags = fdt->fdt_ofiles[fd].fde_flags;
+#endif
+```
+
+Two things are worth noticing. First, the two ways of spelling the table access above are the same access: `fdt` here is just `fdp->fd_files`, and `fdt->fdt_ofiles[fd]` is what the `fd_ofiles` macro expands to, so the `fdp->fd_ofiles[fd]` used by `cap_rights()` in the Architecture section and the `fdp->fd_nfiles` bounds test in `cap_ioctl_check()` below are not a second layout but the one layout written two ways. Second, the integer fd is only ever a table index; everything the kernel acts on afterwards is the `struct filedescent` at that index and the `struct file` it points at. And the rights are read from the *slot* (`cap_rights_fde_inline(fde)`), never from `fp` — which is the same claim the Architecture section makes about `struct file`, now visible in the resolution code. The `seqc_read_notmodify()` call is the reader side of the `fde_seqc` sequence counter discussed under Performance: the rights are sampled under a sequence number so that a concurrent limit call cannot make the answer stale without the reader being able to tell.
+
+`cap_ioctl_check()` in `sys/kern/sys_capability.c` shows the shape of a rights check end to end, including the sentinel that makes unrestricted descriptors free:
+
+```c
+/*
+ * Test whether a capability grants the given ioctl command.
+ * If descriptor doesn't have CAP_IOCTL, then ioctls list is empty and
+ * ENOTCAPABLE will be returned.
+ */
+int
+cap_ioctl_check(struct filedesc *fdp, int fd, u_long cmd)
+{
+	struct filedescent *fdep;
+	u_long *cmds;
+	ssize_t ncmds;
+	long i;
+
+	KASSERT(fd >= 0 && fd < fdp->fd_nfiles,
+	    ("%s: invalid fd=%d", __func__, fd));
+
+	fdep = fdeget_noref(fdp, fd);
+	KASSERT(fdep != NULL,
+	    ("%s: invalid fd=%d", __func__, fd));
+
+	ncmds = fdep->fde_nioctls;
+	if (ncmds == -1)
+		return (0);
+
+	cmds = fdep->fde_ioctls;
+	for (i = 0; i < ncmds; i++) {
+		if (cmds[i] == cmd)
+			return (0);
+	}
+
+	return (ENOTCAPABLE);
+}
+```
+
+Note the two spellings in this one function: the bounds test reads `fdp->fd_nfiles` and the slot is fetched by `fdeget_noref(fdp, fd)`, which is the `sys/sys/filedesc.h` inline that tests `fd >= fdp->fd_nfiles` and then returns `&fdp->fd_ofiles[fd]`. Both are the macro forms of the `fdt_nfiles`/`fdt_ofiles` pair used in `fget_unlocked_flags()` above — same table, same slot, reached by the same bounds-test-then-index route.
+
+`ncmds == -1` is the "no restriction" case, and it is why adding Capsicum to the kernel did not slow down ordinary programs: an fd that has never been limited takes one compare and returns. Only descriptors that a program explicitly restricted pay for the linear scan of the allow-list.
+
+The companion function, `cap_ioctl_limit_check()`, enforces the monotonicity rule — a limit may only remove rights, never add them:
+
+```c
+static int
+cap_ioctl_limit_check(struct filedescent *fdep, const u_long *cmds,
+    size_t ncmds)
+{
+	u_long *ocmds;
+	ssize_t oncmds;
+	u_long i;
+	long j;
+
+	oncmds = fdep->fde_nioctls;
+	if (oncmds == -1)
+		return (0);
+	if (oncmds < (ssize_t)ncmds)
+		return (ENOTCAPABLE);
+	...
+```
+
+An unlimited descriptor accepts any new list (going from unrestricted to restricted is a narrowing). A restricted descriptor can only be narrowed further, and asking for a longer list than the current one is `ENOTCAPABLE`. Without this rule, the limit call `kern_cap_rights_limit()` would be a [privilege](README_cred.md#glossary)-escalation primitive rather than a sandboxing one.
+
+### Step 4 — validating rights coming from userspace
+
+`__cap_rights_get()` in `sys/kern/sys_capability.c` is the read side: it copies a descriptor's rights out to userspace, and it refuses to hand back bits it does not understand. The comment in the source explains the intent — the descriptor *"doesn't contain rights not understood by the caller. If it does, we have to return an error."* — and the code is a loop over the words past the caller's version:
+
+```c
+		for (i = n; i < CAPARSIZE(&rights); i++) {
+			if ((rights.cr_rights[i] & ~(0x7FULL << 57)) != 0)
+				return (EINVAL);
+		}
+```
+
+`~(0x7FULL << 57)` is the mask of the index-tag bits in the word. Any set bit in the value region beyond what the caller's `CAP_RIGHTS_VERSION` can name means the kernel knows about a right that this program's library does not, so returning the value would give the program an unusable bitmask it might misinterpret. Failing with `EINVAL` is the safe direction.
+
+The userland wrapper, `user_cap_rights_limit(struct thread *td, int fd, cap_rights_t *rightsp)` in the same file, does the copyin and then delegates to `kern_cap_rights_limit(td, fd, &rights)`, returning `EINVAL` or `EBADF` for the cases the kernel layer will not accept.
+
+### Why per-fd rather than per-syscall
+
+The question "why is a right attached to a descriptor and not to a syscall number" has three answers, and they are visible in the code layout.
+
+First, granularity. A per-syscall policy can only say "this process may call `read()`". Per-fd rights say "this process may `read()` from *this* descriptor but only `write()` to *that* one", which is what a proxy or a parser actually needs. Two descriptors on the same `struct file` can hold different rights, so a program can hand out a narrower view than it keeps for itself.
+
+Second, cost and locality. The check is `have & need == need` over a bitmask that is already in the descriptor slot the kernel just indexed into. There is no pathname resolution, no policy lookup, no [label](README_cred.md#glossary) comparison. Compare that with MAC, where each access consults a policy module and compares labels attached to [subject](README_cred.md#glossary) and object.
+
+Third, transferability. A right travels with the descriptor. Passing an fd over SCM_RIGHTS on a Unix socket moves the object *and* its rights to the receiver, so authority can be handed out and taken back without any shared global state. A per-syscall policy would need a separate mechanism to say who may call what, and that mechanism would have to be consulted on every call.
+
+### Restructuring a real program for capability mode
+
+Converting a network tool is mostly an exercise in moving work earlier and narrowing descriptors later. The pattern is the same whether the program is a packet capture tool like `tcpdump` or a DHCP (Dynamic Host Configuration Protocol) client like `dhclient`, and it follows directly from what the kernel gate does.
+
+**Phase 1 — do everything that needs names, before `cap_enter()`.** A capture tool needs to resolve an interface name to a descriptor, open the device, and possibly read a configuration file. A DHCP client needs to open a raw or UDP socket, bind it, and read whatever lease state it keeps on disk. All of that happens while the process can still name things. The restructured program typically gains an explicit "open everything, then enter" startup stage, and the code that used to be interleaved with the main loop is pulled forward into it.
+
+**Phase 2 — declare the rights each descriptor needs.** This is where the per-fd model earns its keep. A descriptor that will only be read gets `CAP_READ`; a listening socket gets `CAP_ACCEPT` and `CAP_LISTEN` but not `CAP_CONNECT`; a socket that only sends never gets `CAP_BIND`. The names are the ones in `sys/sys/capsicum.h` quoted above — `CAP_READ`, `CAP_LOOKUP`, `CAP_FSTAT`, `CAP_FCNTL`, `CAP_LISTEN`, `CAP_ACCEPT`, `CAP_CONNECT`, `CAP_BIND`, `CAP_GETPEERNAME`, `CAP_GETSOCKNAME`, `CAP_GETSOCKOPT`, `CAP_SETSOCKOPT`, `CAP_SHUTDOWN`, `CAP_PEELOFF`. Building the set with `cap_rights_init()` and applying it through the limit path — `kern_cap_rights_limit()` in `sys/kern/sys_capability.c`, reached from userspace via `user_cap_rights_limit()` — means the kernel, not the program's own logic, enforces the narrowing.
+
+For a packet-capture descriptor the set is small enough to enumerate: the capture file descriptor is read from and occasionally written to, occasionally stat'd and `fcntl()`'d, and driven entirely through ioctls, so it wants `CAP_READ`, `CAP_WRITE`, `CAP_FSTAT` and `CAP_FCNTL` — and nothing else. In particular it does *not* want `CAP_LOOKUP`, `CAP_FEXECVE` or any of the socket rights; a capture tool has no business needing them, and listing them anyway is how a conversion quietly gives back part of the sandbox it was trying to build. A DHCP client's socket, by contrast, wants `CAP_CONNECT`, `CAP_GETSOCKOPT` and `CAP_SETSOCKOPT`, but not `CAP_ACCEPT` or `CAP_LISTEN` unless it is also serving.
+
+**Phase 3 — deal with the ioctls.** A capture tool talks to its device through `ioctl()`, and `ioctl()` is exactly the case that cannot be expressed as a bitmask because the set of commands is open-ended. That is why `struct filecaps` carries a separate `fc_ioctls` array and why `kern_cap_ioctls_limit()` exists: the program lists the specific ioctl numbers its driver interface uses, and `cap_ioctl_check()` rejects everything else with `ENOTCAPABLE`. This is usually the largest single source of `ENOTCAPABLE` failures during a conversion, because the list has to enumerate every command the program issues, including ones buried in a library.
+
+Concretely, a capture tool drives its descriptor through three commands: one that attaches the descriptor to a network interface, one that switches it to immediate mode so packets are delivered as they arrive, and one that installs the [filter](README_ipc.md#glossary) program. The one that gets missed most often is the filter-install command, because it is issued by the capture library rather than by the program's own source — so the conversion author greps their own tree, finds two of the three, and gets a descriptor that opens cleanly and then delivers nothing. The fix is to enumerate the commands from the running program (the trace records described above, or a syscall trace of `ioctl`) rather than from a grep of the source.
+
+**Phase 4 — enter, and fix what breaks.** `cap_enter()` is called once, near the end of startup. What remains is iterating on `ECAPMODE` and `ENOTCAPABLE` failures. Anything reporting `ECAPMODE` is a call the program should not be making at all and has to be replaced with a descriptor-based equivalent or moved before the enter. Anything reporting `ENOTCAPABLE` is a missing right and is fixed by widening the `cap_rights_init()` set for that descriptor.
+
+**Worked example.** The table below is the narrowing decision for the two descriptors that matter in each program; the excerpt that follows is the shape both programs take after the conversion.
+
+| Descriptor | `cap_rights_init()` set | ioctl allow-list |
+| --- | --- | --- |
+| Packet-capture device descriptor | `CAP_READ`, `CAP_WRITE`, `CAP_FSTAT`, `CAP_FCNTL` | the three commands the capture library issues: attach-to-interface, immediate mode, install filter |
+| DHCP client UDP socket | `CAP_BIND`, `CAP_CONNECT`, `CAP_GETSOCKOPT`, `CAP_SETSOCKOPT` | none — no ioctl is issued on it |
+
+```c
+/* Phases 1-3: do the naming work first, then narrow each descriptor. */
+int	cap_fd, udp_fd;
+cap_rights_t	r;
+
+cap_fd = open(devname, O_RDWR);		/* devname came from the command line */
+udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
+bind(udp_fd, ...);			/* needs a name, so it happens here */
+
+cap_rights_init(&r, CAP_READ, CAP_WRITE, CAP_FSTAT, CAP_FCNTL);
+cap_rights_limit(cap_fd, &r);
+cap_ioctls_limit(cap_fd, cmds, ncmds);	/* the three capture commands only */
+
+cap_rights_init(&r, CAP_BIND, CAP_CONNECT, CAP_GETSOCKOPT, CAP_SETSOCKOPT);
+cap_rights_limit(udp_fd, &r);
+
+/* Phase 4: from here on the process cannot name anything. */
+if (cap_enter() != 0)
+	err(1, "cap_enter");
+
+for (;;) {
+	n = read(cap_fd, buf, sizeof(buf));	/* CAP_READ is held: allowed */
+	write(log_fd, buf, n);			/* CAP_WRITE is held: allowed */
+	ioctl(cap_fd, cmd, arg);			/* allowed iff cmd is in cmds */
+	recvfrom(udp_fd, ...);			/* CAP_CONNECT is held: allowed */
+}
+```
+
+Note what the excerpt does not contain: no `open()`, no `socket()`, no `getpid()` and no pathname after `cap_enter()`. Every descriptor in the loop was resolved before the enter, and each one arrives with a rights set that is a strict subset of what the process could do before the conversion.
+
+The reason this is tractable at all is that the two error codes point at different defects, which is why the kernel distinguishes them and why `ktrcapfail()` records them differently.
 
 ## Flow / Diagram
 
 ```mermaid
 flowchart TD
   subgraph UserlandGroup ["Userland"]
-    U1["open files, bind sockets"]
-    U2["cap_rights_limit(fd, rights)"]
-    U3["cap_enter()"]
+    A["Application startup: open, socket, bind"] --> C["cap_rights_limit / cap_ioctls_limit"]
+    C --> B["cap_enter"]
+    B --> D["Work using only held fds"]
+    C -.->|"limit path still available after the enter"| D
   end
-  subgraph EntryGroup ["Syscall entry — capability-mode gate"]
-    E1["amd64_syscall()"]
-    E2{"in capability mode AND call not CAPENABLED?"}
-    E3["return ECAPMODE"]
-  end
-  subgraph RightsGroup ["Per-fd rights check (kern_descrip.c)"]
-    R1["fget_read / fget_write / fget_cap"]
-    R2{"cap_check(): fde_rights contains the required right?"}
-    R3["return ENOTCAPABLE"]
-  end
-  subgraph OpGroup ["Operation"]
-    O1["read / write / mmap / ioctl / fcntl"]
-  end
-  U1 --> U2 --> U3 --> E1
-  E1 --> E2
-  E2 -->|yes| E3
-  E2 -->|no| R1
-  R1 --> R2
-  R2 -->|no| R3
-  R2 -->|yes| O1
-```
 
-The left column is what the program does before it locks the door. The middle is the capability-mode gate, which only bites once [`cap_enter(2)`](../../lib/libsys/cap_enter.2) has been called. The bottom is the per-descriptor rights check, which runs on every descriptor-bearing call whether or not the process is in capability mode — a process that has limited a descriptor's rights but has not entered capability mode is still bound by them.
+  B --> E["sys_cap_enter<br/>sys/kern/sys_capability.c"]
+  E --> F[("ucred: CRED_FLAG_CAPMODE set")]
+
+  D --> G["trap: syscall N"]
+  G --> H["syscallenter<br/>sys/kern/subr_syscall.c"]
+  F --> H
+
+  H --> I{"se->sy_flags has<br/>SYF_CAPENABLED?"}
+  I -->|yes| J["Proceed: copyin args"]
+  I -->|"no: ktrcapfail CAPFAIL_SYSCALL fires here, before the mode test"| K{"IN_CAPABILITY_MODE td?"}
+  K -->|yes| L["ECAPMODE<br/>ktrcapfail CAPFAIL_SYSCALL"]
+  K -->|no| J
+
+  J --> M["fget_read / fget_write / fgetvp_*<br/>sys/kern/kern_descrip.c"]
+  M --> N["struct file<br/>sys/sys/file.h:201<br/>shared: f_count, f_offset, f_vnode"]
+  M --> O["struct filedescent<br/>sys/sys/filedesc.h<br/>per-slot: fde_caps"]
+
+  O --> P["cap_rights_fde_inline<br/>= &fdep->fde_rights"]
+  P --> Q["cap_rights_contains / _cap_check<br/>sys/kern/sys_capability.c"]
+
+  Q --> R{"have rights contain<br/>needed rights?"}
+  R -->|yes| S["Operation runs"]
+  R -->|no| T["ENOTCAPABLE<br/>ktrcapfail with need/have"]
+
+  subgraph IoctlPath ["ioctl allow-list path"]
+    U["cap_ioctl_check<br/>sys/kern/sys_capability.c"] --> V{"fde_nioctls == -1?"}
+    V -->|yes| W["Allow: no restriction"]
+    V -->|no| X["Linear scan fde_ioctls"]
+    X --> Y{"cmd found?"}
+    Y -->|yes| W
+    Y -->|no| Z["ENOTCAPABLE"]
+  end
+
+  O --> U
+
+  subgraph Orthogonal ["Orthogonal isolation layers"]
+    AA["Jail: partitions the system<br/>which processes, addresses, fs subtree"]
+    AB["MAC: labels on subject and object<br/>checked per access"]
+    AC["Capsicum: sandboxes one process<br/>what it may do with held fds"]
+  end
+
+  S --> AA
+  S --> AB
+  S --> AC
+```
 
 ## Advanced Notes
 
-**Debugging.** The kernel exposes a tunable that turns capability failures into traps: `sys/kern/sys_capability.c` defines
+### Observing capability failures
+
+The kernel has a built-in [hook](../netgraph/README.md#glossary) for recording Capsicum denials, and it is the right starting point for debugging a sandboxed program. `CAP_TRACING(td)` in `sys/sys/capsicum.h` expands to a call to `ktrcapfail()` when tracing is compiled in and to a no-op otherwise:
 
 ```c
-bool __read_frequently trap_enotcap;
-SYSCTL_BOOL(_kern, OID_AUTO, trap_enotcap, CTLFLAG_RWTUN, &trap_enotcap, 0,
-    "Deliver SIGTRAP on ECAPMODE and ENOTCAPABLE");
+#define	CAP_TRACING(td) KTRPOINT((td), KTR_CAPFAIL)
 ```
 
-Setting `kern.trap_enotcap` to 1 makes a capability failure raise `SIGTRAP` instead of just returning an error, which is invaluable when a program dies with `ENOTCAPABLE` and you need a stack trace showing exactly which call and which descriptor tripped it. For tracing the rights themselves, the kernel keeps the current mask in the descriptor's `fde_rights` field (see Key Data Structures), which a supervisor can inspect directly, and the `bitset_strprint()` / `bitset_strscan()` helpers in the capability code turn a mask into and from a human-readable string of right names. Under DTrace, the capability entry points are ordinary kernel functions, so a [probe](README_driver.md#glossary) on `sys_cap_enter` or on the `fget*()` family lets you watch a process enter the sandbox and watch each descriptor get tested.
+`KTRPOINT` is the kernel trace-record facility: it asks whether trace records of the given [class](../geom/README.md#glossary) are wanted for this thread, and the caller then emits one.
 
-**Performance.** The rights check is a single bitwise AND on a 128-bit value that is already resident in the descriptor the call is about to touch, so it adds essentially no cost to the common path; it is not a lock acquisition or a hash lookup. The capability-mode gate is a single flag test at the entry layer. The one place the cost is real is `ioctl`, where `cap_ioctl_check()` walks the `fc_ioctls` list rather than testing a bit — which is why `fc_ioctls` is a small, bounded array (`fc_nioctls` elements) and why the header caps it at `IOCTLS_MAX_COUNT` (256) in `sys/kern/sys_capability.c`.
+There are two distinct call sites, and the difference between them tells you which half of Capsicum rejected the operation. The syscall-entry gate passes `CAPFAIL_SYSCALL` with a `NULL` rights pair:
 
-**Pitfalls.** The first trap is assuming rights are per-process. They are not: two descriptors that point at the same `struct file` (for example, after a [`dup(2)`](../../lib/libsys/dup.2)) each carry their own `fde_rights`, and limiting one does not limit the other. The second is forgetting that `close`, `dup`, and `dup2` do not require a capability at all — the header comment in `sys/sys/capsicum.h` calls this out explicitly, because a sandboxed process still needs to manage its descriptor table. The third is the `mmap` and AIO paths, which the same comment flags as needing special attention because whether they read or write depends on context; that is exactly why `CAP_MMAP_R`, `CAP_MMAP_W`, and `CAP_MMAP_X` exist as distinct rights rather than a single `CAP_MMAP`. Finally, because capability mode is one-way, a program that enters too early — before it has opened everything it will ever need — is stuck; the discipline is to do all global-namespace work first.
+```c
+		if (CAP_TRACING(td))
+			ktrcapfail(CAPFAIL_SYSCALL, NULL);
+```
 
-**Connection to OS theory.** Textbooks describe the access matrix and note that it can be sliced two ways: by columns into access lists attached to objects, or by rows into *capability lists* attached to a domain, where each entry names an object plus the operations permitted on it (Tanenbaum and Bos, *Modern Operating Systems*, §9.2.3; Silberschatz, Galvin and Gagne, *Operating System Concepts*, §14.5.3). Capsicum is the row-slicing idea applied to the Unix file descriptor: the descriptor is the capability token, `fde_rights` is the set of permitted operations, and the kernel's `cap_check()` is the lookup that verifies the token before the operation proceeds. The textbook concern that a capability must not be forgeable maps directly onto the monotonic rights mask — a process cannot synthesize a right it was never given, and `cap_rights_limit()` can only shrink the set. Where the textbook model and the implementation diverge is the second axis: the capability-mode gate is not part of the classic capability model at all; it is a separate, process-level restriction that says "this domain may only make these calls", layered on top of the per-token rights.
+because at that point there is no descriptor and therefore no rights to compare. The rights checks inside `sys_capability.c` pass a two-element array holding the needed and the held rights:
 
-**Composition with jails and MAC.** Jails and Capsicum solve different problems and compose cleanly. A jail partitions the system — it gives a group of processes their own view of the network, the filesystem namespace, and the resource limits, using the traditional credential model. Capsicum sandboxes a single process by restricting what it can do with the specific descriptors it holds. A process can be inside a jail and in capability mode at the same time: the jail decides which global objects the process can even see, and Capsicum decides what it can do with the ones it has. MAC (Mandatory Access Control) is a third, orthogonal layer that reasons about labels and credentials across the system, enforced by policy modules; Capsicum, by contrast, is a self-imposed, per-descriptor restriction that the process sets on itself. The three can all be active on one process and each checks a different property.
+```c
+	const cap_rights_t rights[] = { *needp, *havep };
+
+	if (!cap_rights_contains(havep, needp)) {
+		if (CAP_TRACING(curthread))
+			ktrcapfail(type, rights);
+		return (ENOTCAPABLE);
+	}
+```
+
+So a trace record of `CAPFAIL_SYSCALL` means the program called something that is not `SYF_CAPENABLED`. Be careful reading it: as the gate above is written, the record is emitted *before* the capability-mode test, so it appears for every non-`SYF_CAPENABLED` syscall in the process, including in a process that never called `cap_enter()` and where nothing was denied. It is only diagnostic of a rejection when you already know the process is in capability mode — which is why the useful procedure is to confirm the mode bit is set and then treat the records as a census of the calls the sandbox would refuse. Read that way, a `CAPFAIL_SYSCALL` record points at a structural bug in how the program was restructured rather than a rights mistake. A record carrying a rights pair means the program called the right syscall on the right descriptor but forgot to request that right when it built the descriptor, or narrowed the descriptor too far. Distinguishing these two saves a lot of time: the first class is fixed by moving work before `cap_enter()`, the second by editing a `cap_rights_init()` call.
+
+The syscall table also carries DTrace [probe](../cddl/dev/dtrace/README.md#glossary) identifiers per entry — `sy_entry` and `sy_return` in `struct sysent`, where DTrace is FreeBSD's dynamic tracing framework, which lets you instrument a running kernel without rebuilding it — and `syscallenter()` fires them through `systrace_probe_func` at the entry and return points. That gives you a way to count how often a sandboxed process is hitting the gate at all, which is useful when you are trying to work out which syscalls a program still needs.
+
+### Performance
+
+The cost profile is deliberately asymmetric, and the asymmetry is what makes Capsicum affordable.
+
+For a process that has *not* entered capability mode and has not limited any descriptors, the added cost is: one flag test in the credential word per syscall (and only for syscalls that are not `SYF_CAPENABLED`, since the flag test on `se->sy_flags` comes first), and one comparison against the `ncmds == -1` sentinel per ioctl. Nothing allocates, nothing scans.
+
+For a process that *has* limited descriptors, the rights check is a bitmask containment test over `struct cap_rights` — a handful of shifts and masks over the two 64-bit words, on data that is already in the descriptor slot the kernel indexed into to resolve the fd. The one case that is not constant-time is the ioctl allow-list: `cap_ioctl_check()` walks `fde_ioctls` linearly. That is acceptable because the list is short and because ioctl is not on a hot path the way `read()` and `write()` are.
+
+The `seqc_t fde_seqc` field in `struct filedescent` exists because rights can be changed concurrently — one thread calling the limit path while another is in the middle of a syscall that reads them. The sequence counter lets a reader detect that the value moved underneath it and retry, rather than taking a lock on every rights check. This is the same seqlock reasoning you meet elsewhere in the kernel — a seqlock is a sequence-number-guarded copy, where the writer bumps a counter to an odd value, copies the data, then bumps it back to even, and a reader that saw an odd counter or a changed value retries: readers are the common case and must not block, so the writer publishes and the reader validates.
+
+### Pitfalls
+
+**Entering too early.** `cap_enter()` is irreversible — nothing can return the process to the ordinary naming world — and the failure mode is not a crash but a stream of `ECAPMODE` from calls you did not expect to be gated. Lazy initialisation is the enemy: a library that opens a config file or resolves a hostname the first time you touch it will fail after `cap_enter()`. Every descriptor the program will ever need has to be opened first.
+
+**Forgetting that stdio and locale do I/O.** A `printf()` to a terminal, a locale load, or a libc name-resolution lookup can all reach for a name. Programs converted to capability mode typically have to be told explicitly which fd to write diagnostics to.
+
+**Rights narrowing cannot be undone.** Narrowing a descriptor is permanent for that descriptor, enforced by `cap_ioctl_limit_check()` on the ioctl list and by the `_cap_check()` call inside `kern_cap_rights_limit()` on the rights mask, both returning `ENOTCAPABLE` when the new set is not a subset of the old. If a program needs to widen later, it needs a second descriptor with the wider rights from the start.
+
+**Confusing the two mechanisms.** A program that only calls `cap_enter()` gets no per-descriptor granularity — every held descriptor keeps whatever rights it had. A program that only calls the limit path keeps full naming ability and can still `open()` anything its uid permits. Both halves are needed for the sandbox you actually want.
+
+### Orthogonality with jails and MAC
+
+The three mechanisms answer different questions, and FreeBSD implements them in code that does not overlap.
+
+A **jail** partitions the system. It decides which processes exist in which namespace, which IP addresses they may bind, which filesystem subtree they see as `/`. Its unit of isolation is a group of processes, and it is configured externally via [`jail(8)`](../../usr.sbin/jail/jail.8). Nothing in `sys/kern/sys_capability.c` participates in this.
+
+**MAC** — the MAC framework described in [`mac(9)`](../../share/man/man9/mac.9) and the FreeBSD Handbook, which grew out of the TrustedBSD Project's work on bringing label-based access control into FreeBSD — evaluates labels attached to subjects and objects on each access. Its unit of decision is a single access, and its policy is pluggable. Its cost is a policy-module consultation per check.
+
+**Capsicum** sandboxes one process. Its unit of decision is a single operation on a single descriptor, its policy is the bitmask stored in that descriptor, and its cost is a bitwise AND. It needs no configuration and no administrator involvement: the program sandboxes itself.
+
+Because they operate on different axes, they compose by multiplication rather than by substitution. A Capsicum-sandboxed process inside a jail is confined by the jail's namespace *and* by its own descriptor rights. A process in capability mode that is *not* jailed is still confined — it just cannot reach outside its descriptors anyway. And a jailed process that has not entered capability mode is exactly as dangerous as an unjailed one that has not, which is the case people most often get wrong: putting a service in a jail is not sandboxing it.
+
+### Connection to the theory
+
+The textbook framing is the access-matrix model, where security is a boolean table over subjects and objects, and the classic UNIX implementation problem is that the matrix is sparse — most subjects have no entries for most objects — so it is represented as access control lists (attached to objects) or capability lists (attached to subjects). Tanenbaum and Bos describe a capability as *"a file (or more generally, an object) identifier and a bitmap for the various rights"*, and note that capability lists must be protected from user tampering, with tagged architectures as one hardware option.
+
+FreeBSD takes the capability-list side of that split and solves the tampering problem by keeping the list in kernel memory. `struct filedescent` is not reachable from userspace; the only way to read a descriptor's rights is the syscall path that copies them out, and `__cap_rights_get()` validates the value on the way out precisely because a program that could forge its own rights would defeat the model. The `CAPRIGHT` index tags in the high bits of word 0 serve the same purpose: they let the kernel tell a real right from a meaningless bit pattern.
+
+Where FreeBSD diverges from the pure capability model is in what it does *not* remove. Traditional capability systems replace uid-based access checks entirely. FreeBSD keeps the classic vnode permission checks and layers rights on top, so a descriptor must satisfy both the rights bitmask and the underlying file permissions. That is a pragmatic choice — it makes Capsicum additive rather than a rewrite of the VFS — but it means a capability-mode process is not automatically confined to its descriptors in the pure sense; it is confined by the absence of naming ability, which achieves nearly the same result by a different route.
 
 ## See Also
 - [Jails — OS-level Isolation](README_jail.md)
 - [Process Management — Scheduling and Lifecycle](README_process.md)
 - [VFS — Virtual File System Layer](../fs/README.md)
 
+**Source files to read next**
 
+- [`sys/kern/sys_capability.c`](sys_capability.c) — every Capsicum syscall, the rights accessors, and the limit functions. This is the file to read first.
+- [`sys/kern/subr_syscall.c`](subr_syscall.c) — `syscallenter()`, where the `SYF_CAPENABLED` gate lives.
+- [`sys/sys/capsicum.h`](../sys/capsicum.h) — the `CAPRIGHT` macro, every right name, `IN_CAPABILITY_MODE`, `CAP_TRACING`, and the `cap_rights_*` inline helpers.
+- [`sys/sys/caprights.h`](../sys/caprights.h) — `struct cap_rights` and `CAP_RIGHTS_VERSION`.
+- [`sys/sys/filedesc.h`](../sys/filedesc.h) — `struct filecaps`, `struct filedescent`, and the `fde_*` macros.
+- [`sys/sys/file.h`](../sys/file.h) — `struct file` and the `fget_*()` declarations.
+- [`sys/kern/kern_descrip.c`](kern_descrip.c) — descriptor table management and descriptor resolution.
+- [`sys/sys/sysent.h`](../sys/sysent.h) — `struct sysent` and `SYF_CAPENABLED`.
+- [`sys/kern/README_capsicum.md`](README_capsicum.md) — the in-tree overview of the framework.
 
-- Source: [`sys/kern/sys_capability.c`](sys_capability.c) (mode and rights-management calls), [`sys/kern/kern_descrip.c`](kern_descrip.c) (the `fget*()` rights-aware family and `M_FILECAPS`), [`sys/sys/caprights.h`](../sys/caprights.h) (`cap_rights_t` and the `cap_*_rights` sets), [`sys/sys/capsicum.h`](../sys/capsicum.h) (the `CAP_*` macros and `cap_check_inline()`), [`sys/sys/filedesc.h`](../sys/filedesc.h) (`struct filecaps` and `struct filedescent`).
-- Man pages: [`cap_enter(2)`](../../lib/libsys/cap_enter.2), [`cap_rights_limit(2)`](../../lib/libsys/cap_rights_limit.2), [`cap_rights_init(3)`](../../lib/libc/capability/cap_rights_init.3), [`jail(8)`](../../usr.sbin/jail/jail.8).
+**Related chapters**
+
+- Chapter 12, Jails and `prison(9)` — how FreeBSD partitions the system, and why that is a different axis from sandboxing a process.
+- The MAC framework and [`mac(9)`](../../share/man/man9/mac.9) — label-based access control, and how its per-access policy consultation contrasts with a per-descriptor bitmask.
+- File descriptor and VFS internals — `fget_*()`, `struct file`, `struct vnode`, and the classic permission checks that Capsicum layers on top of rather than replaces.
+- System call dispatch and `struct sysent` — how the syscall table is built and how `sy_flags` reaches the entry path.
+
+**Man pages**
+
+- [`cap_enter(2)`](../../lib/libsys/cap_enter.2), [`cap_rights_limit(2)`](../../lib/libsys/cap_rights_limit.2), [`cap_ioctls_limit(2)`](../../lib/libsys/cap_ioctls_limit.2), `cap_rights_get(2)`
+- [`capsicum(4)`](../../share/man/man4/capsicum.4) — the framework overview
+- [`jail(8)`](../../usr.sbin/jail/jail.8), `prison(9)`, [`mac(9)`](../../share/man/man9/mac.9)
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-08-29 07:14 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-07 17:39 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b13007-8f50b1db9`). AI-generated content — verify against source before relying on it._

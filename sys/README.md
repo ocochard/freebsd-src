@@ -9,43 +9,116 @@
 ---
 
 
+
 ## Quick Summary
 
-The FreeBSD kernel owns the narrow window between the last instruction of the bootloader and the first userland process. The loader hands off a small set of pointers — the module list and the end of kernel memory — and drops control into an assembly stub. That stub must get the CPU into a [state](netpfil/pf/README.md#glossary) where C code can run: a known stack, a known address space, and (on the architectures that need it) the memory management unit turned on. Only once that is true can the kernel begin the long, ordered walk through its own subsystems.
+When you press the power button, a long chain of small programs runs before anything
+that looks like an operating system exists. Firmware — the BIOS, or its newer
+replacement UEFI (Unified Extensible Firmware Interface), the firmware standard
+that replaced BIOS on most PCs — hands off to a bootloader, the
+bootloader loads the kernel image into memory, and then it jumps to an address inside
+the kernel. That address is not a normal function. It is a handful of assembly
+instructions in a file called `locore.S` — "locore" meaning low-core, the bottom of
+physical memory where the kernel is loaded — and its job is to turn a bare CPU into
+something that can run C code. On amd64 the entry symbol is `btext`
+(`sys/amd64/amd64/locore.S`); on arm64 it is `_start`
+(`sys/arm64/arm64/locore.S`). Both of them do roughly the same two things: switch to
+a stack the kernel owns, and zero the [BSS](#glossary) (Block Started by Symbol)
+section (the image region holding uninitialized statics, which C requires to read as
+zero) before any C code executes. Memory translation is where the two part company:
+amd64 inherits paging from the loader, which has already put the CPU in long mode with
+the kernel mapped at KERNBASE (the link-time constant giving the base of the kernel's virtual address space, where the kernel image is mapped), so the amd64 entry [path](cam/README.md#glossary) does no address-translation work
+at all; only arm64 has to build page tables and switch the MMU (the Memory Management
+Unit, the hardware that translates virtual addresses into physical ones) on for itself.
 
-FreeBSD does not scatter that walk across hand-edited call chains. Instead it uses the `SYSINIT` framework: every subsystem registers a startup function together with a numeric *subsystem* level (`SI_SUB_*`) and an *order* value (`SI_ORDER_*`). The linker collects all of those registrations into one contiguous block of memory, and `mi_startup` (in `sys/kern/init_main.c`) sorts that block and calls each function in order. The result is a deterministic dependency order: virtual memory is initialized before the code that allocates from it, the interrupt controller before the code that registers interrupt handlers, and so on. A subsystem author only has to pick the right level and order; nobody has to maintain a global list of call sites.
+Once a C function can run, the kernel enters a phase that is deliberately not a
+"main function" in the usual sense. There is no `printf`, no `malloc`, no filesystem,
+and no scheduler yet. Instead, the kernel uses a framework called **[sysinit](#glossary)**. Every
+subsystem in the kernel — the virtual memory system, the kernel memory allocator, the
+lock debugger, the device tree configurator, the network stack — declares a small
+record saying "run function X with argument Y, at priority Z." The compiler emits each one into a named section of the object file, and the linker concatenates all of those sections into one contiguous region of the binary called a *[linker set](#glossary)*. At a
+single point in `sys/kern/init_main.c`, the function `mi_startup()` sorts that region
+and calls every entry in order. Nothing calls the subsystems; the subsystems call
+themselves, in an order decided by numbers rather than by a hand-written call graph.
 
-The startup has two distinct phases. *Early boot* is the machine-specific, mostly single-threaded phase in which the CPU, memory, and interrupt machinery are brought up. *Userland bootstrap* is the final phase, in which the kernel finalizes the initial process, `proc0`, and then forks and executes `/sbin/init` to hand the machine to the operating system's userland. Everything up to `mi_startup` returning is kernel work; the moment `init` runs in user mode, normal system operation begins.
+The reason for this indirection is dependency management. Kernel subsystems have hard
+ordering constraints: you cannot allocate kernel memory before the page tables exist,
+you cannot configure devices before the allocator works, and you cannot start
+userland processes before the root filesystem is mounted. A hand-written
+`main()` that calls hundreds of initializers would encode those constraints as call
+order, which is brittle and impossible to extend from a loadable module. A sorted list
+encodes them as data, so a new subsystem can insert itself at the right point without
+anyone editing a central file. The ordering constants are the `SI_SUB_*` values in
+`sys/sys/kernel.h`, and they are spaced far apart on purpose so that new subsystems
+have room between existing ones.
 
-This chapter traces that path from `_start`/`btext` through `cpu_startup` to the functions in `sys/kern/init_main.c`, explains how `SI_SUB` ordering works, and draws the line between the two phases.
+The last act of kernel startup is the handoff to userland. `mi_startup()` sets up
+process 0 (`proc0`), the kernel itself — a static object baked into the kernel image
+rather than something the allocator creates — and process 1 (`initproc`), which is the
+first real user process. Process 1 is not special code — it is a `fork()` followed by the
+exec path that overlays a program image onto it, the same machinery used for every
+process on the machine afterwards. Understanding this boundary matters: everything before it happens
+in a single-threaded, no-interrupts context with no way to fail gracefully. The early
+boot path runs on one CPU with interrupts off, and in the default (late-AP) build no
+other CPU exists yet; with `EARLY_AP_STARTUP` the secondary CPUs are already running
+before this point, so the single-CPU condition describes the start of startup rather
+than all of it. Everything after it is an ordinary multiprogrammed system. This chapter
+walks that boundary in both directions.
 
 ## Glossary
 
-**linker set** — a named, contiguous block of memory that the linker fills with identical records emitted by many compilation units; the kernel reads the block between `__start_set_*` and `__stop_set_*` symbols. It is how `SYSINIT` gathers hundreds of registrations without a hand-edited list.
+**linker set** — A region of the final binary that the linker fills by concatenating
+data declared at many separate places in the source tree, so code scattered across
+hundreds of files can be discovered by iterating over one contiguous array.
 
-**`SI_SUB_*`** — the coarse subsystem level of a startup entry (e.g. `SI_SUB_CPU`, `SI_SUB_VM`, `SI_SUB_CONFIG`). Entries are sorted by this value first, which fixes the relative order of whole subsystems.
+**SI_SUB** — A priority constant (`enum sysinit_sub_id` in `sys/sys/kernel.h`) naming a
+subsystem's position in the boot order; the prefix stands for "system initialization
+subsystem."
 
-**`SI_ORDER_*`** — the fine-grained tie-breaker used *within* a single `SI_SUB_*` level (e.g. `SI_ORDER_FIRST`, `SI_ORDER_MIDDLE`, `SI_ORDER_ANY`). It lets several functions in the same subsystem run in a defined sequence.
+**sysinit** — One record of the form "call this function with this argument at this
+priority," stored in a linker set and dispatched by `mi_startup()`.
 
-**`proc0`** — the kernel's first and idle process, statically allocated in `sys/kern/init_main.c`. It has no user address space; it is the parent from which `/sbin/init` is forked.
+**locore.S** — The per-architecture assembly file holding the kernel's entry point and
+the code that runs before C can execute; the name means "low core," the bottom of
+physical memory where the kernel image is loaded.
 
-**`thread0`** — the kernel's first thread, statically stored in `thread0_st`. It runs `mi_startup` and carries the `TDP_NOFAULTING` flag until the VM subsystem is ready.
+**BSS** — The section of an executable holding statically declared variables with no
+initial value; the C standard requires them to read as zero, so early boot must zero
+them by hand before any C code runs.
 
-**BSP** — the bootstrap processor, the single CPU that performs early boot before secondary CPUs are brought online.
+**DDB** — The kernel's built-in interactive debugger, entered by breaking in from a
+serial console or a debugger breakpoint; unlike DTrace it is always present, including
+during early boot.
 
-**MMU** — the memory-management unit; the hardware that translates virtual addresses to physical ones using page tables. It must be enabled before the kernel can use its own virtual address space.
+**BSP / AP** — Bootstrap processor and application processor: the one CPU that starts
+executing kernel code, and the others that are brought online later.
 
-**GDT / IDT** — the Global Descriptor Table and Interrupt Descriptor Table; the per-CPU tables that define segment selectors and interrupt/exception entry points. Both must be built before C code on that CPU can run safely.
-
+**proc0 / process 0** — The statically allocated `struct proc` that *is* the kernel;
+every other process is created by forking from it, and it never exits.
 
 ## Architecture
 
-Kernel entry is architecture-specific and lives in `sys/<arch>/<arch>/locore.S`. The two most common paths are shown below; both converge on the same machine-independent function, `mi_startup`, defined in `sys/kern/init_main.c`.
+### The three layers of startup
 
-**x86_64.** The loader jumps to `btext`. The CPU is already in long mode on a 64-bit code segment, but the loader's stack and flags are not trusted. `btext` pushes `PSL_KERNEL` (a known-good program status word that sets the CPU into a safe kernel-mode state with interrupts disabled), moves onto the static `bootstack`, and then reads the two metadata pointers the loader left on the stack: `modulep` (the module list) and `kernend` (the end of kernel memory). It passes them to `hammer_time` (in `sys/amd64/amd64/machdep.c`), which performs the earliest C-level CPU setup — validating CPU features, building the GDT (Global Descriptor Table) and IDT (Interrupt Descriptor Table), and setting up per-CPU state. `hammer_time` returns a kernel stack address in `%rax`, which `btext` loads into `%rsp` before calling `mi_startup`. After `mi_startup` returns, the [BSP](#glossary) (bootstrap processor — the single CPU that performs early boot) parks in an `hlt`/`jmp` loop.
+FreeBSD kernel startup divides cleanly into three layers, each with a different set of
+things it is allowed to assume.
 
-```asm
-# From sys/amd64/amd64/locore.S
+**Layer 1 — architecture assembly (`locore.S`).** The CPU has just been handed control
+at the kernel's entry symbol. There is no stack the kernel owns, no page tables the
+kernel chose, no zeroed BSS, and no C runtime. On amd64 the entry point is `btext` in
+`sys/amd64/amd64/locore.S`, and the file documents the exact stack layout the loader
+leaves behind:
+
+```
+ * This is where the loader trampoline start us, set the ball rolling...
+ *
+ * We are called with the stack looking like this:
+ * 0(%rsp) = 32 bit return address (cannot be used)
+ * 4(%rsp) = 32 bit modulep
+ * 8(%rsp) = 32 bit kernend
+ *
+ * We are already in long mode, on a 64 bit %cs and running at KERNBASE.
+ */
 ENTRY(btext)
 
 	/* Don't trust what the loader gives for rflags. */
@@ -55,7 +128,28 @@ ENTRY(btext)
 	/* Get onto a stack that we can trust - there is no going back now. */
 	movq	%rsp, %rbp
 	movq	$bootstack,%rsp
+```
 
+Note the comment "there is no going back now": the loader's stack is about to be
+abandoned, so `%rsp` is first copied into `%rbp`. That is what keeps the two 32-bit
+values on it reachable after the switch — they are read through the saved `%rbp`, not
+through `%rsp`, which by then points at `bootstack`. The file also fixes the two link-time constants that
+every later calculation depends on:
+
+```
+	.globl	kernbase, kernload
+	.set	kernbase,KERNBASE
+	.set    kernload,KERNLOAD
+
+#define	BOOTSTACK_SIZE	(PAGE_SIZE * KSTACK_PAGES)
+```
+
+**Layer 2 — machine-dependent C (`cpu_startup`).** After the assembly stub sets up the
+minimum, control passes into C. On amd64, `btext` calls `hammer_time` (which lives in
+`sys/amd64/amd64/machdep.c`) with the module pointer and `kernend`, and uses the return
+value as the new stack pointer before calling `mi_startup`:
+
+```
 	/* Grab metadata pointers from the loader. */
 	movl	4(%rbp),%edi		/* modulep (arg 1) */
 	movl	8(%rbp),%esi		/* kernend (arg 2) */
@@ -68,10 +162,66 @@ ENTRY(btext)
 	jmp	0b
 ```
 
-**ARM64.** The entry point is `_start` (in `sys/arm64/arm64/locore.S`). ARM64 does the bulk of its early CPU work in assembly rather than delegating it to a C function like `hammer_time`. `_start` enters the kernel exception level, zeroes the context ID (a register that tags TLB entries to prevent stale translations from a previous kernel or hypervisor), computes the virtual-to-physical offset, builds the page tables, and enables the [MMU](#glossary). It then jumps to the virtual address of the kernel text and calls `mi_startup`. The reason for doing so much in assembly is that the MMU cannot be enabled from the physical address the kernel was loaded at — the code must first compute its own virtual mapping, switch to it, and only then is it safe to run the C startup.
+The `hlt` loop after `mi_startup` is the amd64 equivalent of "this should never return."
+`cpu_startup` in `sys/amd64/amd64/machdep.c` is the function that finishes the job in
+C: it is where the memory map the firmware described is turned into usable kernel
+memory, where the per-CPU state is allocated, and where the early page-table work the
+assembly could not finish is completed. Its body shows all three jobs at once — the
+firmware memory map is consumed by the physical-map code above it, and the excerpt below
+is where the free memory it found gets turned into a kernel stack, into `proc0`'s
+[thread](kern/README_process.md#glossary) (the kernel's unit of scheduled execution: a
+register set plus a stack, which is what the scheduler switches between), and into this
+CPU's `struct pcpu`: ```c
+	proc_linkup0(&proc0, &thread0);
 
-```asm
-# From sys/arm64/arm64/locore.S
+	/* Init basic tunables, hz etc */
+	init_param1();
+
+	thread0.td_kstack = (char *)physfree - kernphys + KERNSTART;
+	thread0.td_kstack_pages = kstack_pages;
+	kstack0_sz = ptoa(kstack_pages);
+	bzero(thread0.td_kstack, kstack0_sz);
+	cpu_thread_new_kstack(&thread0);
+	physfree += kstack0_sz;
+
+	pc = &temp_bsp_pcpu;
+	pcpu_init(pc, 0, sizeof(struct pcpu));
+
+	dpcpu_init((void *)(physfree - kernphys + KERNSTART), 0);
+	physfree += DPCPU_SIZE;
+```
+
+Three things are worth reading off this. `physfree` is the end of the memory the
+firmware map left usable, and each allocation advances it — the stack and the
+per-CPU area are carved out of that same bump region, which is why `cpu_startup` has to
+run before any allocator exists. `thread0.td_kstack` is assigned here rather than in C
+later, which is the same static-allocation argument Step 6 makes about `proc0`. And
+`pc = &temp_bsp_pcpu` uses a temporary bootstrap `struct pcpu` for the BSP (the bootstrap processor: the one CPU that starts executing kernel code), because the
+real per-CPU area does not exist yet; `dpcpu_init` is what makes the `DPCPU_*` variables
+resolve to this CPU's copy.
+
+Everything in `cpu_startup` runs with interrupts
+off and with no ability to sleep, because there is no scheduler to hand control to.
+
+**Layer 3 — machine-independent C (`mi_startup`).** `mi_startup()` in
+`sys/kern/init_main.c` knows nothing about CPUs or page tables. It sorts the sysinit linker set and calls each entry. This is the layer where the kernel becomes a kernel
+rather than a program.
+
+### arm64: more work, because the hardware demands it
+
+arm64 does not get the amd64 luxury of "we are already in long mode, running at
+KERNBASE." The arm64 entry point in `sys/arm64/arm64/locore.S` is `_start`, and the
+comments state its preconditions explicitly:
+
+```
+/*
+ * We assume:
+ *  MMU      on with an identity map, or off
+ *  D-Cache: off
+ *  I-Cache: on or off
+ *  We are loaded at a 2MiB aligned address
+ */
+
 ENTRY(_start)
 	/* Enter the kernel exception level */
 	bl	enter_kernel_el
@@ -81,160 +231,997 @@ ENTRY(_start)
 
 	/* Get the virt -> phys offset */
 	bl	get_load_phys_addr
+```
 
-	/* Create the page tables */
-	bl	create_pagetables
+The sequence that follows is a compact curriculum of what early boot must accomplish:
+`create_pagetables` builds translation tables, `start_mmu` turns translation on, and
+then the code jumps to a [label](kern/README_cred.md#glossary) in the *virtual* address space — the moment the kernel
+stops using physical addresses:
 
+```
 	/* Enable the mmu */
 	bl	start_mmu
+
+	/* Load the new ttbr0 pagetable */
+	adrp	x27, pagetable_l0_ttbr0
+	add	x27, x27, :lo12:pagetable_l0_ttbr0
 
 	/* Jump to the virtual address space */
 	ldr	x15, .Lvirtdone
 	br	x15
+
+virtdone:
+	BTI_J
+
+	/* Set up the stack */
+	adrp	x25, initstack_end
+	add	sp, x25, :lo12:initstack_end
+
+	/* Zero the BSS */
+	ldr	x15, .Lbss
+	ldr	x14, .Lend
+1:
+	stp	xzr, xzr, [x15], #16
+	cmp	x15, x14
+	b.lo	1b
 ```
 
-Once in C, both paths run the same sequence inside `mi_startup`: iterate the `sysinit` [linker set](#glossary), sort it, and call each entry. Architecture-specific initialization such as `cpu_startup` (amd64) is itself registered as a `SYSINIT` at `SI_SUB_CPU`, so it runs at the right point in the global order rather than at a hard-coded location. The tail of `mi_startup` is the userland bootstrap: after the `sysinit` loop, the kernel finalizes `proc0` and calls `create_init` (also in `sys/kern/init_main.c`), which forks a new process and `execve`s `/sbin/init`. That `execve` is the first time the image-activation code in `sys/kern/imgact_elf.c` runs for a real binary, and the first time control passes from kernel mode to user mode.
+The BSS-zeroing loop is not optional decoration. Every `static int foo;` in the kernel
+is a BSS symbol, and C requires it to read as zero. If the kernel forgot this loop,
+every uninitialized global would contain whatever the previous stage of the bootloader
+left in physical memory.
 
+### The handoff to C: a reserved block on the early stack
+
+arm64 makes the layer boundary explicit by reserving a block on the early stack, filling
+in fields at fixed `BP_*` offsets, and passing the block's address to the first C
+function, `initarm`:
+
+```
+	sub	sp, sp, #BOOTPARAMS_SIZE
+	mov	x0, sp
+
+	str	x1,  [x0, #BP_MODULEP]
+	adrp	x25, initstack
+	add	x25, x25, :lo12:initstack
+	str	x25, [x0, #BP_KERN_STACK]
+	str	x27, [x0, #BP_KERN_TTBR0]
+	str	w23, [x0, #BP_BOOT_EL]
+```
+
+The offsets are `BP_*` constants and the layout is machine-specific, but the idea is
+portable: assembly collects the facts it learned (where the
+[module list](../stand/efi/loader/README.md#glossary) is — the loader's linked list of the
+kernel and every loadable module it loaded, with each one's symbols — where the kernel
+stack lives, which exception level we booted at) and hands them over
+as one blob, so the C side has a single well-defined interface instead of a set of
+scattered global variables. amd64 achieves the same thing with two register arguments
+instead of a block of named offsets.
+
+After `initarm` returns, arm64 enables pointer authentication — deliberately *after*
+the call, because as the comment explains, enabling it inside `initarm` would break the
+return from `initarm` itself — and then calls `mi_startup`, the same machine-independent
+entry point amd64 uses:
+
+```
+	/* trace back starts here */
+	mov	fp, #0
+	/* Branch to C code */
+	bl	initarm
+	/* We are done with the boot params */
+	add	sp, sp, #BOOTPARAMS_SIZE
+	...
+	bl	ptrauth_start
+
+	bl	mi_startup
+
+	/* We should not get here */
+	brk	0
+```
+
+### Secondary CPUs
+
+Only one CPU runs any of the above. The other CPUs are released later, and each one
+enters through its own small assembly stub. On arm64 these are `mpentry_psci` and
+`mpentry_spintable`, both of which fall into `mpentry_common`, which re-does the MMU
+and stack setup for that CPU and then calls `init_secondary`. The spin-table variant
+shows the synchronization problem directly — a shared release address that each CPU
+polls:
+
+```
+LENTRY(spintable_wait)
+	/* Read the affinity bits from mpidr_el1 */
+	mrs	x1, mpidr_el1
+	ldr	x2, =CPU_AFF_MASK
+	and	x1, x1, x2
+
+	adrp	x2, ap_cpuid
+1:
+	ldr	x0, [x2, :lo12:ap_cpuid]
+	cmp	x0, x1
+	b.ne	1b
+
+	str	xzr, [x2, :lo12:ap_cpuid]
+	dsb	sy
+	sev
+
+	ret
+```
+
+Whether APs are started early or late is itself a build-time choice that changes the
+sysinit ordering: `sys/sys/kernel.h` contains two different values for `SI_SUB_SMP`
+guarded by `EARLY_AP_STARTUP` (Advanced Notes gives both). When APs come up early, secondary-CPU initialization has to happen *before* the subsystems that assume
+a single CPU; when they come up late, it happens near the end. That single `#ifdef` is a
+good illustration of why boot ordering is data rather than call structure.
 
 ## Key Data Structures
 
-The central record of the framework is `struct sysinit`, defined in `sys/sys/kernel.h`. Each element is one startup function together with the two values that place it in the global order and the argument passed to it:
+### `struct sysinit` — one initialization step
+
+The entire boot sequence is driven by one structure. It is defined in
+`sys/sys/kernel.h`:
 
 ```c
-# From sys/sys/kernel.h
+typedef void (*sysinit_nfunc_t)(void *);
+typedef void (*sysinit_cfunc_t)(const void *);
+
 struct sysinit {
-	void	(*func)(void *);	/* function to call */
-	struct sysinit	*next;	/* next entry in the list */
-	u_int32_t	order;		/* order within subsystem */
-	u_int32_t	subsystem;	/* subsystem number */
-	void	*udata;		/* data for function */
+	enum sysinit_sub_id	subsystem;	/* subsystem identifier */
+	enum sysinit_elem_order	order;		/* init order within subsystem */
+	STAILQ_ENTRY(sysinit)	next;		/* singly-linked list */
+	sysinit_cfunc_t func;			/* function */
+	const void	*udata;			/* multiplexer/argument */
 };
 ```
 
-The `func` pointer is what `mi_startup` calls; `udata` is the per-entry argument (often a pointer to a small descriptor). The `subsystem` and `order` fields are the two values the runtime sort keys on. A separate variant, `struct sysinit_tslog`, exists for entries that want a `tslog` timestamp; its fields are `func`, `*data`, and `*name`.
+Five fields, and each one exists to solve a specific problem. `subsystem` is the coarse
+priority — which subsystem am I part of. `order` is the tie-breaker — several
+initializers share a subsystem and must run in a defined sequence among themselves.
+`next` is the list linkage the sort produces. `func` is the initializer. `udata` is the
+argument, and it is `const void *` rather than `void *` for a reason the header
+explains at length: the same dispatch machinery is used for constant data (a table of
+descriptors) and for mutable data, and the split into `sysinit_cfunc_t` and
+`sysinit_nfunc_t` exists so that the compiler can warn when a function that promises
+not to modify its argument is handed modifiable data, or vice versa.
 
-The coarse ordering level is `enum sysinit_sub_id`, also in `sys/sys/kernel.h`. The values are explicit and chosen only for ordering; `SI_SUB_LAST` is a sentinel that must sort after every real level.
+The header comment also records the design assumption that there is exactly one
+instance of `sysinit` in the kernel — "We probably do not want two which is why this
+code is if'd out." That is a deliberate constraint: boot ordering only makes sense if
+there is one global sequence.
+
+### The `SI_SUB_*` ordering constants
+
+`enum sysinit_sub_id` in `sys/sys/kernel.h` is a sparse numbering scheme. The gaps are
+the point. Excerpting the early and middle portions verbatim:
 
 ```c
-# From sys/sys/kernel.h
-enum sysinit_sub_id {
-	SI_SUB_DUMMY		= 0x0000000,	/* not executed; placeholder */
-	SI_SUB_BOOT1,
-	SI_SUB_BOOT2,
-	SI_SUB_BOOT3,
-	SI_SUB_CPU,
-	SI_SUB_VM,
-	SI_SUB_INTR,
-	SI_SUB_IO,
-	SI_SUB_KMEM,
-	SI_SUB_LINKER,
-	SI_SUB_CONFIG,
-	SI_SUB_SOCKINIT,
-	SI_SUB_KLD,
-	SI_SUB_SMP,
-	SI_SUB_LAST		/* must have the highest lexical value */
+	SI_SUB_DUMMY		= 0x0000000,	/* not executed; for linker */
+	SI_SUB_FIRST		= 0x0600000,	/* mp_maxid, etc... */
+	SI_SUB_TUNABLES		= 0x0700000,	/* establish tunable values */
+	SI_SUB_COPYRIGHT	= 0x0800001,	/* first use of console */
+	SI_SUB_NUMA		= 0x0810000,	/* initialize NUMA topology */
+	SI_SUB_VM		= 0x1000000,	/* virtual memory system init */
+	SI_SUB_COUNTER		= 0x1100000,	/* counter(9) is initialized */
+	SI_SUB_KMEM		= 0x1800000,	/* kernel memory */
+	SI_SUB_KENV		= 0x1900000,	/* kernel environment */
+	SI_SUB_WITNESS		= 0x1A80000,	/* witness initialization */
+	SI_SUB_LOCK		= 0x1B00000,	/* various locks */
+	SI_SUB_EVENTHANDLER	= 0x1C00000,	/* eventhandler init */
+	SI_SUB_KLD		= 0x2000000,	/* KLD and module setup */
+	SI_SUB_CPU		= 0x2100000,	/* CPU resource(s) */
+	SI_SUB_RANDOM		= 0x2160000,	/* random number generator */
+	SI_SUB_INTRINSIC	= 0x2200000,	/* proc 0 */
+	SI_SUB_VM_CONF		= 0x2300000,	/* config VM, set limits */
+	SI_SUB_RUN_QUEUE	= 0x2400000,	/* set up run queue */
+	SI_SUB_CREATE_INIT	= 0x2500000,	/* create init process */
+	SI_SUB_SCHED_IDLE	= 0x2600000,	/* required idle procs */
+	SI_SUB_MBUF		= 0x2700000,	/* mbuf subsystem */
+	SI_SUB_INTR		= 0x2800000,	/* interrupt threads */
+	SI_SUB_TASKQ		= 0x2880000,	/* task queues */
+	SI_SUB_EPOCH		= 0x2888000,	/* epoch subsystem */
+```
+
+`SI_SUB_NUMA` comes early because "topology" here means which CPUs share which slice of
+physical memory: the [domain](kern/README_socket.md#glossary) map that `pc_domain` records. Subsystems that place memory or
+allocate per-CPU state have to know that map before they can decide where anything goes.
+
+The same [enumeration](dev/usb/README.md#glossary) carries the *other* `SI_SUB_SMP` definition, immediately after
+`SI_SUB_EPOCH` and immediately before `SI_SUB_SOFTINTR`:
+
+```c
+	SI_SUB_EPOCH		= 0x2888000,	/* epoch subsystem */
+#ifdef EARLY_AP_STARTUP
+	SI_SUB_SMP		= 0x2900000,	/* start the APs */
+#endif
+	SI_SUB_SOFTINTR		= 0x2A00000,	/* start soft interrupt thread */
+```
+
+and the tail of the enumeration, which holds the second of the two definitions — the
+one used when APs are started late:
+
+```c
+	SI_SUB_INTRINSIC_POST	= 0xd000000,	/* proc 0 cleanup */
+	SI_SUB_SYSCALLS		= 0xd800000,	/* register system calls */
+	SI_SUB_VNET_DONE	= 0xdc00000,	/* vnet registration complete */
+	SI_SUB_KTHREAD_INIT	= 0xe000000,	/* init process */
+	SI_SUB_KTHREAD_PAGE	= 0xe400000,	/* pageout daemon */
+	SI_SUB_KTHREAD_VM	= 0xe800000,	/* vm daemon */
+	SI_SUB_KTHREAD_BUF	= 0xea00000,	/* buffer daemon */
+	SI_SUB_KTHREAD_UPDATE	= 0xec00000,	/* update daemon */
+	SI_SUB_KTHREAD_IDLE	= 0xee00000,	/* idle procs */
+#ifndef EARLY_AP_STARTUP
+	SI_SUB_SMP		= 0xf000000,	/* start the APs */
+#endif
+	SI_SUB_RACCTD		= 0xf100000,	/* start racctd */
+	SI_SUB_LAST		= 0xfffffff	/* final initialization */
 };
 ```
 
-The fine-grained tie-breaker within a level is `enum sysinit_elem_order`. Its values are spaced with gaps so a subsystem author can insert a new ordering point between, say, `SI_ORDER_EARLY` and `SI_ORDER_MIDDLE` without renumbering the others — in the Device Drivers book's listing, `SI_ORDER_MIDDLE` is `0x1000000` and `SI_ORDER_ANY` is `0xfffffff`.
+Read the spacing as a dependency graph. `SI_SUB_VM` (`0x1000000`) comes before
+`SI_SUB_KMEM` (`0x1800000`) because the kernel memory allocator needs working virtual
+memory. `SI_SUB_KMEM` comes before `SI_SUB_KLD` (`0x2000000`) because loading a [KLD](kern/README_kld.md#glossary) (kernel link
+editor, the kernel's loadable-module mechanism — code linked against the kernel and
+inserted into a running system) allocates memory. `SI_SUB_CREATE_INIT` (`0x2500000`) comes after `SI_SUB_RUN_QUEUE`
+(`0x2400000`) because creating a process requires a scheduler to put it in. The
+`SI_SUB_KTHREAD_*` entries near the end are ordered `INIT`, `PAGE`, `VM`, `BUF`,
+`UPDATE`, `IDLE` — the daemons are created in dependency order, with the pageout daemon
+before the VM daemon that depends on it.
+
+The gaps between consecutive values are large (millions), which means a new subsystem
+can be inserted between two existing ones without renumbering anything. This is the
+single most important maintenance property of the whole scheme.
+
+### `enum sysinit_elem_order` — ordering within a subsystem
+
+A second, much smaller enumeration breaks ties inside one `SI_SUB`:
 
 ```c
-# From sys/sys/kernel.h
 enum sysinit_elem_order {
-	SI_ORDER_FIRST,		/* First. */
-	SI_ORDER_EARLY,		/* Early. */
-	SI_ORDER_MIDDLE,		/* Somewhere in the middle. */
-	SI_ORDER_LATE,		/* Late. */
-	SI_ORDER_LAST,		/* Last but one. */
-	SI_ORDER_ANY		/* Last. */
+	SI_ORDER_FIRST		= 0x0000000,	/* first */
+	SI_ORDER_SECOND		= 0x0000001,	/* second */
+	SI_ORDER_THIRD		= 0x0000002,	/* third */
+	SI_ORDER_FOURTH		= 0x0000003,	/* fourth */
+	SI_ORDER_FIFTH		= 0x0000004,	/* fifth */
+	SI_ORDER_SIXTH		= 0x0000005,	/* sixth */
+	SI_ORDER_SEVENTH	= 0x0000006,	/* seventh */
+	SI_ORDER_EIGHTH		= 0x0000007,	/* eighth */
+	SI_ORDER_MIDDLE		= 0x1000000,	/* somewhere in the middle */
+	SI_ORDER_ANY		= 0xf000000,	/* default */
+	SI_ORDER_LAST		= 0xfffffff	/* last */
 };
 ```
 
-Finally, the kernel's first process and [thread](kern/README_process.md#glossary) are not allocated dynamically — they are static objects in `sys/kern/init_main.c`. `struct thread0_storage` (in `sys/sys/proc.h`) holds the static thread plus room for the scheduler's per-thread state:
+Eight named slots, then `SI_ORDER_MIDDLE` for code that does not care, then `SI_ORDER_ANY`
+as the default and `SI_ORDER_LAST` for the end. Most subsystems use `SI_ORDER_ANY`, and
+only subsystems with genuine internal sequencing bother with the named slots.
+
+That leaves a question worth being blunt about: if two entries share both the same
+`subsystem` and the same `order`, what runs first? Nothing in the data decides. Their
+relative order falls out of the order the linker happened to concatenate the records in
+`set_sysinit_set`, which depends on link order and can change when files are added,
+removed, or renamed. That is not a contract, so treat it as unspecified rather than as
+"stable." If you need a guarantee, do not rely on the tie: give the entries distinct
+`SI_ORDER_*` values, or move one of them to a different `SI_SUB_*`.
+
+### The `SYSINIT` macro — how a record gets into the linker set
+
+The macro that creates a `struct sysinit` is in the same header:
 
 ```c
-# From sys/sys/proc.h
-struct thread0_storage {
-	struct thread	t0st_thread;
-	char		t0st_sched[10];
+#define	C_SYSINIT(uniquifier, subsystem, order, func, ident)	\
+	static struct sysinit uniquifier ## _sys_init = {	\
+		subsystem,					\
+		order,						\
+		{ NULL },					\
+		func,						\
+		(ident)					\
+	};							\
+	DATA_WSET(sysinit_set, uniquifier ## _sys_init)
+
+#define	SYSINIT(uniquifier, subsystem, order, func, ident)	\
+	C_SYSINIT(uniquifier, subsystem, order,			\
+	(sysinit_cfunc_t)(sysinit_nfunc_t)func, (void *)(ident))
+```
+
+Two things to notice. First, the record is a `static` local variable with a name derived
+from the caller's `uniquifier` token — `SYSINIT(foo_init, ...)` produces
+`foo_init_sys_init`. Because it is static and unused, the compiler would normally
+discard it; `DATA_WSET` is what forces it into the `set_sysinit_set` linker-set section
+so the linker concatenates it with every other one. Second, `SYSINIT` is a thin cast
+wrapper over `C_SYSINIT` that coerces the function pointer to the const-argument form;
+the double cast through `sysinit_nfunc_t` exists precisely to keep `-Wcast-qual` quiet
+while still catching genuinely wrong signatures.
+
+`TSLOG` is the kernel's boot-time timestamping instrumentation: built with it, the
+kernel records how long each initialization step takes, which is what makes a boot-timing
+breakdown possible at all. Under `TSLOG` the macro is different: it builds a
+`struct sysinit_tslog` holding the function, the identifier, and the stringized name, and
+dispatches through a shim called `sysinit_tslog_shim` that stamps the entry before and
+after calling the real initializer. That is how the instrumentation is added without
+changing any call site.
+
+### `struct kthread_desc` — what a kernel thread needs
+
+Many `SI_SUB_KTHREAD_*` entries hand a descriptor to `kthread_start`, which is the
+generic "make a kernel thread" function. From `sys/sys/kthread.h`:
+
+```c
+struct kthread_desc {
+	const char	*arg0;			/* arg 0 (for 'ps' listing) */
+	void		(*func)(void);		/* "main" for kernel thread */
+	struct thread	**global_threadpp;	/* ptr to thread ptr save area */
 };
 ```
 
-`thread0_st` is the instance that runs `mi_startup`. Its `td_pflags` is set with `TDP_NOFAULTING` to short-circuit the VM page-fault handler until `vm_init()` clears it — a guard against faults on a VM subsystem that is not yet ready.
+The third field is the interesting one. Kernel daemons like the pageout daemon are
+referenced by a global pointer elsewhere in the kernel, and rather than making every
+caller know where that pointer lives, `kthread_start` is given the *address* of the
+pointer and writes the new thread into it. That keeps `kthread_start` generic while
+still letting `vmdaemon` and friends be reachable by name.
 
+### Tunables as linker-set data
+
+`SI_SUB_TUNABLES` (`0x0700000`) is early enough that it runs before almost everything.
+What it processes is a set of small records, one per type, also declared in
+`sys/sys/kernel.h`:
+
+```c
+struct tunable_int {
+	const char *path;
+	int *var;
+};
+```
+
+```c
+struct tunable_bool {
+	const char *path;
+	bool *var;
+};
+```
+
+A tunable is just a string path and a pointer to the variable it controls. The
+`SI_SUB_TUNABLES` step walks the linker set and copies values from the kernel
+environment into those variables. Because the record is type-specific rather than
+generic, each type gets its own struct and its own linker-set section — a pattern used
+throughout the kernel where a single generic dispatch would cost more than it saves.
+
+### `struct pcpu` — per-CPU state, and why the layout is fixed
+
+`cpu_startup` is responsible for per-CPU state, and the structure it manages is
+`struct pcpu` in `sys/sys/pcpu.h`. Its layout carries an explicit engineering note that
+is worth quoting because it explains a real constraint:
+
+```c
+	/*
+	 * Keep MD fields last, so that CPU-specific variations on a
+	 * single architecture don't result in offset variations of
+	 * the machine-independent fields of the pcpu.  Even though
+	 * the pcpu structure is private to the kernel, some ports
+	 * (e.g., lsof, part of gtop) define _KERNEL and include this
+	 * header.  While strictly speaking this is wrong, there's no
+	 * reason not to keep the offsets of the MI fields constant
+	 * if only to make kernel debugging easier.
+	 */
+	PCPU_MD_FIELDS;
+} __aligned(CACHE_LINE_SIZE);
+```
+
+The `__aligned(CACHE_LINE_SIZE)` is not cosmetic. `struct pcpu` is indexed by CPU
+number on the hot path — every context switch (the save and restore of the running
+thread's register state when the scheduler moves to a different thread) reads
+`pc_curthread`, every clock tick
+touches `pc_switchtime` — and aligning to a cache line keeps one CPU's fields out of
+another CPU's cache line, which would otherwise cause the two cores to invalidate each
+other's copies constantly. The MI/MD split keeps offsets stable so that a debugger and
+a userland tool that includes the same header agree on where fields live.
+
+Among the fields the header defines are `pc_curthread`, `pc_idlethread`, `pc_curpcb`,
+`pc_cpuid`, `pc_domain` (the NUMA — non-uniform memory [access](fs/nfs/README.md#glossary): memory local to one socket is
+cheaper for that socket's CPUs to reach than for another's — memory domain this CPU
+belongs to), and
+`pc_early_dummy_counter`, whose comment reads "Startup time [counter(9)](../share/man/man9/counter.9)" —
+Advanced Notes explains why the boot path needs somewhere to put a counter before the
+real counter subsystem is initialized.
+
+### `struct cpu_quirks` — hardware bugs as data
+
+Architecture-specific boot is not only about setting up memory; it is also about working
+around hardware defects. `sys/arm64/arm64/cpu_errata.c` defines:
+
+```c
+struct cpu_quirks {
+	cpu_quirk_install *quirk_install;
+	u_int		midr_mask;
+	u_int		midr_value;
+#define	CPU_QUIRK_POST_DEVICE	(1 << 0)	/* After device attach */
+						/* e.g. needs SMCCC */
+	u_int		flags;
+};
+```
+
+Each entry matches a CPU part number (`midr_value` under `midr_mask`) and installs a
+workaround. The `CPU_QUIRK_POST_DEVICE` flag exists because some errata workarounds
+require a firmware call that cannot be made until the device that provides it has been
+attached — a boot-ordering constraint encoded in a data structure rather than in code
+flow. This is the same design instinct as sysinit: express ordering as data so it can
+be extended without editing a central sequence.
 
 ## Deep Dive
 
-The `SYSINIT` macro is the entry point of the whole mechanism. Its signature, from `sys/sys/kernel.h`, is:
+### Step 1: the loader's stack is the only thing you have
 
-```c
-# From sys/sys/kernel.h
-#define SYSINIT(uniquifier, subsystem, order, func, ident)	\
+Everything the kernel knows at entry comes from the stack the bootloader left. amd64
+documents it in `sys/amd64/amd64/locore.S`: a 32-bit return address that cannot be used,
+then `modulep`, then `kernend`. `modulep` is the address of the module list the loader
+built — a linked list describing the kernel and each loadable module, including where
+each one's symbols are. `kernend` marks the end of the loaded image as the loader recorded it, and it reaches C
+as the second argument to `hammer_time` (Step 2). It does not bound the BSS. The region
+the kernel clears is laid out by the linker, and the code that clears it uses
+linker-defined labels for its actual bounds (Step 3).
+
+The first two instructions of `btext` are worth pausing on:
+
+```
+	/* Don't trust what the loader gives for rflags. */
+	pushq	$PSL_KERNEL
+	popfq
+
+	/* Get onto a stack that we can trust - there is no going back now. */
+	movq	%rsp, %rbp
+	movq	$bootstack,%rsp
 ```
 
-It emits a `struct sysinit` record into the `set_sysinit` linker set, with the stringified `uniquifier` naming the record. Because every subsystem uses the same macro, the linker is free to place the records in any order it likes; the dependency order is imposed later, at runtime, by the sort.
+`%rbp` is used as a temporary to preserve the loader's stack pointer while `%rsp` is
+replaced with `bootstack`, a symbol the kernel itself defines. After that swap, the
+kernel is running on memory it allocated in its own image, and nothing depends on the
+bootloader any more. The comment is precise about the consequence: whatever the loader
+set up on its own stack is no longer reachable through `%rsp`, so anything still needed
+from it has to be read *after* the switch, through the saved `%rbp`. That is precisely
+why `%rbp` is loaded first: the instruction pair exists to keep the loader's stack
+addressable from the kernel's own stack, and the reads that open Step 2 go through it.
 
-The heart of the framework is `mi_startup` in `sys/kern/init_main.c`. It does three things: it collects the raw linker-set elements into a working list, it sorts that list, and it dispatches each entry.
+`PSL_KERNEL` is pushed and popped into `%rflags` rather than written with a single
+instruction because the x86 flag register cannot be loaded wholesale in a way that
+preserves the currently executing instruction; push/pop is the idiomatic way to set it.
+The point is that the kernel does not inherit whatever flag state the bootloader left
+behind.
 
-First, the elements are gathered. The linker set is a flat array of `struct sysinit` records bounded by `__start_set_sysinit` and `__stop_set_sysinit`. `mi_startup` copies those records into a working array it can reorder, because the in-place linker-set region is read-only and its order is not the order the subsystems need.
+### Step 2: `hammer_time` and the stack the C code gets
 
-Second, the list is sorted. The comparator is `sysinit_compar`, which orders records by `subsystem` first and `order` second. Because the `SI_SUB_*` values are explicit and `SI_SUB_LAST` is the maximum, a plain ascending sort produces the correct global dependency order. The sort is what turns a bag of registrations into a sequence — the linker only guarantees the records exist in one place, not that they are in any particular order. The cost is a one-time sort of a few hundred records at boot, which is negligible, and the benefit is that a subsystem author never has to reason about link order.
+```
+	/* Grab metadata pointers from the loader. */
+	movl	4(%rbp),%edi		/* modulep (arg 1) */
+	movl	8(%rbp),%esi		/* kernend (arg 2) */
+	xorq	%rbp, %rbp
 
-Third, each entry is dispatched. `mi_startup` walks the sorted list and calls `func(udata)` for each record, printing the entry when verbose [sysinit](../share/mk/README.md#glossary) output is enabled (`options VERBOSE_SYSINIT`). The architecture-specific `cpu_startup` is not called from `mi_startup` directly; it is registered as a `SYSINIT` at `SI_SUB_CPU`, so it executes in the global order at exactly the point where CPU-specific state must exist. On amd64, `cpu_startup` (in `sys/amd64/amd64/machdep.c`) finalizes per-CPU setup, brings up the local APIC, and starts the secondary CPUs (via `cpu_mp_start` in `sys/amd64/amd64/mp_machdep.c`) once the rest of the boot is ready to use them. Because it is a [sysinit](kern/README_kld.md#glossary), its ordering relative to `vm_init` (`SI_SUB_VM`) and the interrupt setup (`SI_SUB_INTR`) is enforced by the framework, not by a hand-edited call.
+	call	hammer_time		/* set up cpu for unix operation */
+	movq	%rax,%rsp		/* set up kstack for mi_startup() */
+	call	mi_startup		/* autoconfiguration, mountroot etc */
+0:	hlt
+	jmp	0b
+```
 
-The tail of `mi_startup` is the userland bootstrap. After the `sysinit` loop, the kernel has a working scheduler, a working VM, and a working console, but no user process. `mi_startup` finalizes `proc0` (the idle process, statically allocated above) and then calls `create_init` (also in `sys/kern/init_main.c`), which forks a new process and `execve`s `/sbin/init`. That `execve` is the first time the image-activation code in `sys/kern/imgact_elf.c` runs for a real binary, and the first time control passes from kernel mode to user mode. From that point on, the kernel is a service provider and `init` is its first client.
+`xorq %rbp, %rbp` zeroes the frame pointer. This is not just tidiness: it terminates the
+stack backtrace. A debugger walking `%rbp` from the entry point will find zero and stop,
+rather than following a stale pointer into the bootloader's memory.
 
+The return value of `hammer_time` becomes the new `%rsp`. That is unusual and important:
+`cpu_startup` (reached via `hammer_time`) allocates a fresh kernel stack and returns its
+address, so `mi_startup` runs on a stack whose size and location were chosen by C code
+rather than fixed at assembly time. If `mi_startup` ever returned, the `hlt` loop would
+spin forever with interrupts off — the machine has nothing else to do.
+
+### Step 3: arm64 has to build the world before it can call C
+
+The amd64 sequence above is short because the firmware has already put the CPU into
+long mode with paging enabled. arm64 `_start` in `sys/arm64/arm64/locore.S` starts from
+a much less certain place, and its own comment lists the assumptions:
+
+```
+/*
+ * We assume:
+ *  MMU      on with an identity map, or off
+ *  D-Cache: off
+ *  I-Cache: on or off
+ *  We are loaded at a 2MiB aligned address
+ */
+```
+
+Note "D-Cache: off", and note the MMU precondition "on with an identity map, or off": an
+*identity map* is a page table arrangement in which virtual address N maps to physical
+address N, which is what lets the code below keep using the same addresses for both
+kinds of translation while it works. The data cache cannot be enabled until memory is
+coherent and the MMU is configured, so the sequence has to be: enter the kernel
+exception level, build page tables, enable the MMU, *then* switch to virtual addresses,
+*then* set up the stack, *then* zero BSS. Each of those steps has a strict predecessor, and the ordering is
+enforced by control flow rather than by any framework — this is what the sysinit
+framework is later designed to avoid.
+
+The transition to virtual addresses is the sharpest moment in the file:
+
+```
+	/* Jump to the virtual address space */
+	ldr	x15, .Lvirtdone
+	br	x15
+
+virtdone:
+	BTI_J
+```
+
+The branch target is loaded from a label rather than computed, because the distance
+between the physical and virtual addresses is not known at assembly time. `BTI_J` is a
+Branch Target Identification instruction, part of armv8.5's control-flow-integrity
+hardening: it marks a legal branch destination so that a corrupted indirect branch
+anywhere else traps instead of executing. Placing it at the top of the virtual-address
+half means the very first indirect branch into new address space is checked.
+
+Then the stack and BSS:
+
+```
+	/* Set up the stack */
+	adrp	x25, initstack_end
+	add	sp, x25, :lo12:initstack_end
+
+	/* Zero the BSS */
+	ldr	x15, .Lbss
+	ldr	x14, .Lend
+1:
+	stp	xzr, xzr, [x15], #16
+	cmp	x15, x14
+	b.lo	1b
+```
+
+`adrp` plus a `:lo12:` addend is the standard arm64 way of forming an address across a
+4KB page boundary — the page-base half and the offset half are computed separately.
+`initstack_end` is the *top* of the stack region because arm64 stacks grow downward. The
+BSS loop stores two 64-bit zeros per iteration, so it clears 16 bytes at a time. Its
+bounds are `.Lbss` and `.Lend`, both linker-defined labels inside the kernel image:
+`.Lbss` sits at the first BSS symbol and `.Lend` at the end of the image. Neither comes
+from the loader, and the loader's `kernend` plays no part in this loop: BSS clearing is
+done entirely with linker-defined labels. `kernend` is a separate quantity — the end of
+the loaded image as the loader recorded it — and it is used only as metadata handed to
+`hammer_time` on amd64, never as the bound of a clearing loop.
+
+### Step 4: the `BP_*` block — a typed interface between layers
+
+arm64 does not pass its metadata as register arguments. It reserves space on the early
+stack and fills in fields by offset:
+
+```
+	sub	sp, sp, #BOOTPARAMS_SIZE
+	mov	x0, sp
+
+	str	x1,  [x0, #BP_MODULEP]
+	adrp	x25, initstack
+	add	x25, x25, :lo12:initstack
+	str	x25, [x0, #BP_KERN_STACK]
+	str	x27, [x0, #BP_KERN_TTBR0]
+	str	w23, [x0, #BP_BOOT_EL]
+```
+
+`%x0` holds the address of the block at the call, so `initarm` receives one pointer
+and reads whatever fields it needs. `BP_KERN_TTBR0` is the page table root the assembly
+just built — the C side needs it to extend or replace the mapping. `BP_BOOT_EL` records
+which exception level the kernel was entered at — arm64's four rings of access, EL0 for
+user code up to EL3 for firmware, with the kernel normally at EL1 — which determines what
+[privilege](kern/README_cred.md#glossary) operations are available later.
+
+The reason to use a block with named offsets instead of register arguments is
+extensibility. Registers are a fixed, scarce resource and their meaning is implicit; a
+block with named offsets can grow, and the C side can ignore fields it does not
+understand.
+
+### Step 5: `mi_startup` and the sorted dispatch
+
+`mi_startup()` is declared in `sys/kern/init_main.c` with a comment that is unusually
+candid for kernel code:
+
+```c
+void mi_startup(void);				/* Should be elsewhere */
+```
+
+It is the single machine-independent entry point: amd64 calls it directly from
+`btext`, arm64 calls it after `initarm`. Both architectures converge here, which is why
+one `mi_startup` serves every port.
+
+What it does is walk the `set_sysinit_set` linker set. The functions that implement this
+live in the same file: `sysinit_compar` is the comparison function used for sorting, and
+`sysinit_mklist` builds the list that gets sorted. The sort is driven by the `subsystem`
+field first and the `order` field second. Entries that tie on both keys have no defined
+relative order (see `enum sysinit_elem_order` above). The dispatch itself is a call
+through the function pointer with the argument:
+
+```c
+(*((*sipp)->func))((*sipp)->udata);
+```
+
+Two properties of this loop are worth internalizing. First, there is no error handling:
+an initializer either succeeds or panics, because there is no mechanism to recover with.
+Second, the loop runs to completion before any user process exists. It runs with
+interrupts disabled, and in the default (late-AP) configuration the whole sequence runs
+on the bootstrap CPU alone. With `EARLY_AP_STARTUP` that is no longer true of the whole
+sequence: secondary CPUs are already running by the time the dispatch reaches
+`SI_SUB_SMP`, so "serially on one CPU" describes the early part of the
+sequence, not all of it.
+
+The FreeBSD arch-handbook describes an older implementation that scanned a linear
+`sysinit[]` array with a bubble sort. The current code uses linker sets and a mergesort.
+The observable contract — sort by `subsystem`, then `order`, then call each entry once —
+has not changed, and that contract is what makes the framework extensible.
+
+### Step 6: process 0, the statically allocated kernel
+
+`sys/kern/init_main.c` begins by declaring the components of the first process, with a comment that states the lifetime rule. One term in that comment needs defining before the code: a *page fault* is the trap the CPU raises when an access touches a translation that is not present or not permitted, and the handler for it is what `TDP_NOFAULTING` short-circuits:
+
+```c
+/* Components of the first process -- never freed. */
+static struct session session0;
+static struct pgrp pgrp0;
+struct	proc proc0;
+struct thread0_storage thread0_st __aligned(32) = {
+	.t0st_thread = {
+		/*
+		 * thread0.td_pflags is set with TDP_NOFAULTING to
+		 * short-cut the vm page fault handler until it is
+		 * ready.  It is cleared in vm_init() after VM
+		 * initialization.
+		 */
+```
+
+"Never freed" is the key constraint. Every other process's `struct proc` is allocated
+from a zone ([UMA](kern/README_process.md#glossary)'s cache of same-sized kernel objects) and freed on exit; `proc0` is a static object baked into the kernel image,
+because the thing that allocates processes cannot itself be allocated by the thing it
+allocates. `session0` and `pgrp0` are `static` because they are only ever referenced by
+`proc0`.
+
+The `TDP_NOFAULTING` comment is a small but perfect illustration of boot-time
+dependency management. The page fault handler needs the virtual memory system to be initialized, but the virtual memory system is initialized
+*by* a sysinit entry that runs later. So `thread0` is flagged to bypass the fault handler, and `vm_init()` clears the
+flag once the VM system is ready. A chicken-and-egg problem is solved with a temporary
+flag rather than by reordering the whole boot — and the flag's lifetime is documented at
+the point where it is set, which is the only reason it is not a source of confusion.
+
+### Step 7: from `proc0` to `/sbin/init`
+
+The transition to userland is registered as a sysinit entry. The path list is a static
+string in `sys/kern/init_main.c`:
+
+```c
+static char init_path[MAXPATHLEN] =
+#ifdef	INIT_PATH
+__XSTRING(INIT_PATH);
+#else
+"/sbin/init:/sbin/oinit:/sbin/init.bak:/rescue/init";
+#endif
+```
+
+The colon-separated list is a fallback chain: if the first path does not exist, the next
+is tried. `/sbin/oinit` and `/sbin/init.bak` are the historical backup copies, and
+`/rescue/init` is the last resort for a system whose `/sbin` is on a filesystem that
+could not be mounted. `INIT_PATH` lets a build override the default.
+
+The `SI_SUB_CREATE_INIT` entry calls `create_init`, which forks from `proc0` and then
+executes the first entry in `init_path`. The arch-handbook's excerpt of this function
+shows the shape of the work:
+
+```c
+	panic("cannot fork init: %d\n", error);
+	KASSERT(initproc->p_pid == 1, ("create_init: initproc->p_pid != 1"));
+	/* divorce init's credentials from the kernel's */
+	newcred = crget();
+	sx_xlock(&proctree_lock);
+	PROC_LOCK(initproc);
+	initproc->p_flag |= P_SYSTEM | P_INMEM;
+	initproc->p_treeflag |= P_TREE_REAPER;
+	oldcred = initproc->p_ucred;
+	crcopy(newcred, oldcred);
+```
+
+The comment "divorce init's credentials from the kernel's" explains why the credential
+copy is necessary. `initproc` was forked from `proc0`, so it initially shares the
+kernel's credentials. If it kept them, any bug or privilege escalation in `/sbin/init`
+would be a kernel privilege escalation. Allocating a fresh credential with `crget()` and
+copying into it severs that link.
+
+`P_SYSTEM | P_INMEM` marks the process as a kernel-owned system process whose pages are
+resident, and `P_TREE_REAPER` makes it reap orphaned processes — the behaviour that makes
+PID 1 special in every Unix. That specialness is not magic; it is three flags set during boot.
+
+The `fork()` here uses the same code path as a userland `fork()`. This is the design
+property that matters most for understanding FreeBSD: there is no separate "bootstrap
+process creation" mechanism. `create_init` is a kernel thread calling into the same
+`fork` machinery that `fork1()` implements for syscalls, and the exec of `/sbin/init` goes
+through the same `exec()` machinery as every other program launch.
+
+### Step 8: the daemons, and why they come last
+
+After `create_init`, the remaining `SI_SUB_KTHREAD_*` entries create the background
+daemons. Each is registered with a `struct kthread_desc` and started by `kthread_start`.
+They come after the [run queue](kern/README_process.md#glossary) — the per-CPU set of threads the scheduler considers
+runnable — exists (`SI_SUB_RUN_QUEUE` at `0x2400000`) because a kernel thread cannot be
+scheduled until there is somewhere to schedule it. They come after
+`SI_SUB_KMEM` because creating a thread allocates a `struct thread`. And the pageout
+daemon (`SI_SUB_KTHREAD_PAGE`, `0xe400000`) comes before the VM daemon
+(`SI_SUB_KTHREAD_VM`, `0xe800000`) because the VM daemon's operation depends on pages
+being reclaimable.
+
+The ordering is not stylistic. Move `SI_SUB_KTHREAD_PAGE` after `SI_SUB_KTHREAD_VM` and
+the VM daemon can block waiting for memory that nothing is freeing — a deadlock that
+would appear only under memory pressure, long after boot, which is what makes it
+expensive to find.
 
 ## Flow / Diagram
 
+The diagram below traces control from firmware through the architecture layer, the
+machine-dependent C layer, the sysinit dispatch loop, and finally to the first userland
+process. The `Note over` blocks mark the points where the set of available services
+changes, because those boundaries are the substance of the chapter.
+
 ```mermaid
 sequenceDiagram
-    participant Loader
-    participant locore as locore.S
-    participant hammer as hammer_time
-    participant mi as mi_startup
-    participant set as sysinit linker set
-    participant cpu as cpu_startup
-    participant conf as configure
-    participant ci as create_init
-    participant user as init
+    participant FW as Firmware / UEFI or BIOS
+    participant LDR as Loader (boot1/boot2, loader.efi)
+    participant ASM as locore.S (btext / _start)
+    participant MD as Machine-dependent C (hammer_time / cpu_startup, initarm)
+    participant MI as mi_startup (sys/kern/init_main.c)
+    participant SI as sysinit linker set (set_sysinit_set)
+    participant P0 as proc0 / thread0 (static)
+    participant CI as create_init
+    participant INIT as /sbin/init (PID 1)
 
-    Loader->>locore: control + modulep, kernend (btext / _start)
-    locore->>locore: trusted stack; enable MMU (arm64)
-    locore->>hammer: hammer_time(modulep, kernend)
-    hammer-->>locore: kernel stack in %rax
-    locore->>mi: call mi_startup
-    mi->>set: gather __start_set_sysinit .. __stop_set_sysinit
-    mi->>mi: sort with sysinit_compar
-    mi->>cpu: dispatch SI_SUB_CPU
-    mi->>conf: dispatch SI_SUB_CONFIG
-    mi->>ci: after the sysinit loop
-    ci->>ci: fork + execve /sbin/init
-    ci->>user: first user-mode transition
-    user-->>Loader: system is up
+    FW->>LDR: load kernel image into memory
+    LDR->>ASM: jump to entry, leave modulep + kernend on stack
+    Note over ASM: no stack, no MMU choice,<br/>no zeroed BSS, no C runtime
+
+    alt amd64
+        ASM->>ASM: set %rflags from PSL_KERNEL
+        ASM->>ASM: save loader rsp in %rbp, switch %rsp to bootstack
+        ASM->>ASM: read modulep -> %rdi, kernend -> %rsi (through saved %rbp)
+        ASM->>ASM: xor %rbp,%rbp (terminate backtrace)
+        ASM->>MD: call hammer_time(modulep, kernend)
+        MD-->>ASM: %rax = new kernel stack address
+        ASM->>ASM: mov %rax,%rsp
+    else arm64
+        ASM->>ASM: enter_kernel_el, create_pagetables
+        ASM->>ASM: start_mmu -> jump to virtual address space
+        ASM->>ASM: sp = initstack_end
+        ASM->>ASM: zero BSS (stp xzr,xzr loop)
+        ASM->>ASM: reserve early-stack block, fill BP_MODULEP, BP_KERN_STACK,<br/>BP_KERN_TTBR0, BP_BOOT_EL
+        ASM->>MD: bl initarm(pointer to the BP_ block)
+        MD-->>ASM: return
+        ASM->>ASM: ptrauth_start
+    end
+
+    ASM->>MI: call mi_startup()
+    Note over MI: interrupts off, one CPU,<br/>no allocator, no filesystem
+
+    MI->>SI: sysinit_mklist / sort by subsystem then order
+    loop for each struct sysinit in sorted order
+        SI-->>MI: { subsystem, order, func, udata }
+        MI->>MI: (*func)(udata)
+        Note over MI: SI_SUB_TUNABLES -> SI_SUB_VM -><br/>SI_SUB_KMEM -> SI_SUB_KLD -><br/>SI_SUB_RUN_QUEUE -> ...
+    end
+
+    MI->>P0: SI_SUB_INTRINSIC sets up proc0 / thread0
+    Note over P0: TDP_NOFAULTING set until vm_init()<br/>clears it
+
+    MI->>CI: SI_SUB_CREATE_INIT -> create_init()
+    CI->>P0: fork() from proc0
+    P0-->>CI: initproc (PID 1)
+    CI->>CI: crget(), crcopy() - divorce init creds from kernel
+    CI->>CI: p_flag |= P_SYSTEM | P_INMEM,<br/>p_treeflag |= P_TREE_REAPER
+    CI->>INIT: exec() first existing path in init_path
+    Note over INIT: /sbin/init:/sbin/oinit:<br/>/sbin/init.bak:/rescue/init
+
+    MI->>MI: SI_SUB_KTHREAD_INIT, PAGE, VM, BUF, UPDATE, IDLE
+    Note over MI: kthread_start() with struct kthread_desc
+
+    MI-->>ASM: return
+    ASM->>ASM: hlt loop (amd64) / brk 0 (arm64)
+    Note over ASM: mi_startup must never return
 ```
+
+### Reading the diagram
+
+Three transitions carry the most weight. The first is `LDR ->> ASM`: at that arrow the
+kernel is a file in memory with no execution context of its own. The second is
+`ASM ->> MD`: at that arrow the CPU can run C code, but nothing is initialized. The
+third is `CI ->> INIT`: at that arrow the kernel has finished its own startup and has
+become a supervisor for user programs.
+
+The `loop` block is the sysinit dispatch, and it is the only part of the diagram that
+appears identically on every architecture. Everything above it is port-specific;
+everything below the `create_init` call is ordinary runtime behaviour that the kernel
+will repeat thousands of times per second.
 
 ## Advanced Notes
 
-**Debugging the order.** The `SI_SUB`/`SI_ORDER` values are the single most common source of boot regressions, and they are easy to mis-set. If a subsystem registers at too low a level, it runs before its dependencies exist and dereferences an uninitialized pointer; if too high, it may miss a window in which an earlier [hook](netgraph/README.md#glossary) expects it. The framework is single-threaded during early boot, so the failure is deterministic, not a race — a subsystem that is "sometimes" broken at boot is almost always an ordering bug, not a concurrency bug. Three tools expose the order. Build with `options VERBOSE_SYSINIT` to print each entry as it is dispatched. Use the `boottrace` facility (`sys/kern/kern_boottrace.c`) to capture a timestamped log of boot events, and `ktr` (`sys/sys/ktr.h`) to stamp specific transition points. In [DDB](kern/README_kdb.md#glossary), the `db_show_print_syinit` command dumps the sysinit state, which is useful for confirming whether a particular entry ran at all.
+### Diagnosing a kernel that hangs during boot
 
-**Why the sort is at runtime, not link time.** The linker set guarantees the records are collected in one contiguous region bounded by `__start_set_sysinit` and `__stop_set_sysinit`, but the order of that region is the order the linker happened to emit objects, which is not the order the subsystems need. `sysinit_compar` plus a sort in `mi_startup` is what imposes the real dependency order. The cost is a one-time sort of a few hundred records at boot, which is negligible, and the benefit is that a subsystem author only needs to pick the right `subsystem`/`order` and never has to reason about link order. This is the same idea as ELF constructors: registration at link time, ordering at run time.
+A hang inside `mi_startup` is the hardest [class](geom/README.md#glossary) of boot failure to debug, because there
+is no console for most of it, no allocator for most of the rest, and no way to attach a
+debugger until the hang has already happened. FreeBSD carries three mechanisms for this,
+and knowing which to reach for saves time.
 
-**Early boot vs. userland bootstrap.** The line is the `execve` in `create_init`. Before it, there is no `struct vmspace` (the per-process virtual address space descriptor) for a user process, no file descriptors, no user address space — only `proc0` and its statically allocated `thread0_st`, whose `TDP_NOFAULTING` flag keeps the fault handler out of the way until `vm_init()` clears it. After it, the kernel's job changes from "build the machine" to "service requests." A useful mental model: the `sysinit` loop is the kernel's constructor, and `create_init` is the point at which the constructor hands the object to the first client.
+**Boot tracing.** The kernel provides a boot-trace facility centred on
+two functions: `boottrace_display()`, which prints the recorded buffer, and
+`boottrace_dump_console()`, which pushes it out to the console. The idea is that a
+fixed-size ring of boot messages is recorded in memory as the kernel comes up, and can be
+dumped after the fact — `boottrace_dump_console()` exists precisely for the case where
+the console driver is not yet attached, so the recorded messages are pushed out once
+something can print them. The buffer is also exposed through [sysctl](kern/README_cred.md#glossary), so a running system
+can be asked what happened during an earlier phase of the same boot. Two macros, `TSENTER` and `TSEXIT`, mark entry to and
+exit from each initialization step by recording which step is currently running, so a
+kernel that hangs during boot can be diagnosed after the fact.
 
-**Textbook connection.** Tanenbaum and Bos describe kernel initialization in three stages: a machine-specific stage in assembly (get onto a stack, enable the MMU), a machine-specific stage in C (set up the CPU, memory, and devices), and a machine-independent stage that builds the process environment and starts userland. FreeBSD maps onto that model directly: `locore.S` is the first stage, `hammer_time`/`cpu_startup` are the second, and `mi_startup`'s `sysinit` loop plus `create_init` are the third. The `SYSINIT` framework is FreeBSD's answer to the question "how do you order hundreds of independent subsystems without a single point of failure in the call graph" — the answer is a data-driven, link-time-registered, run-time-sorted list.
+**Verbose sysinit.** `sys/kern/init_main.c` is built against an optional
+verbose-sysinit configuration header, which causes the dispatch loop to report each
+initializer as it runs. That converts "the machine froze" into "the machine froze during
+`some_subsystem_init`", and rebuilding a kernel with the option is usually the fastest
+way to localise a hang.
 
+**[DDB](kern/README_kdb.md#glossary)** (the kernel's built-in interactive debugger,
+entered by breaking in from a serial console or a debugger breakpoint). `sys/kern/init_main.c`
+defines `db_show_print_syinit()`, a debugger command that prints the sysinit list from
+the running kernel. If you can get into [DDB](#glossary) — via a break at the entry point, or via a
+serial console break — this command shows the ordering the kernel actually computed rather than the ordering you
+believe it computed.
 
-- Man pages: [`SYSINIT(9)`](../share/man/man9/SYSINIT.9), `proc(9)`, `thread(9)`, [`kenv(2)`](../lib/libsys/kenv.2)
-- Source: `sys/kern/init_main.c`, `sys/sys/kernel.h`, `sys/sys/linker_set.h`, `sys/kern/kern_boottrace.c`, `sys/kern/kern_conf.c`, `sys/amd64/amd64/locore.S`, `sys/amd64/amd64/machdep.c`, `sys/arm64/arm64/locore.S`
+### Why DTrace cannot help with early boot
+
+DTrace is the normal tool for observing a running FreeBSD kernel, but it is unavailable
+during most of startup. The DTrace [provider](geom/README.md#glossary) is itself brought up by a sysinit entry, and
+[probe](cddl/dev/dtrace/README.md#glossary) firing requires the provider's internal state to exist. This is not a limitation
+of DTrace specifically; it is a general property of the boot sequence. Any observability
+mechanism must either be initialized early (boottrace, verbose sysinit) or be compiled
+in unconditionally (DDB, which can break in from the outside).
+
+The practical consequence for anyone instrumenting boot: if you want to measure something
+inside `cpu_startup` or in an early sysinit entry, you cannot use a dynamic tracing
+framework. Use [`counter(9)`](../share/man/man9/counter.9) if it is already initialized — note that `struct pcpu`
+carries `pc_early_dummy_counter`, commented "Startup time [counter(9)](../share/man/man9/counter.9)", which exists
+because the boot path needs a counter before the real one is available — or record
+timestamps into a static buffer and print them later.
+
+### Ordering bugs are latent, not immediate
+
+The most expensive sysinit mistakes are the ones that do not fail at boot. Suppose
+subsystem A's initializer allocates memory but is ordered before `SI_SUB_KMEM`. Boot
+will not fail, because the allocator's early path may work for the first few allocations.
+The failure appears hours later under a different workload. This is why the `SI_SUB_*`
+values in `sys/sys/kernel.h` are treated as a contract rather than as suggestions, and
+why the gaps between them are preserved: a change that moves a subsystem to a different
+`SI_SUB` is a change to the kernel's dependency graph, not a cosmetic edit.
+
+The same reasoning explains `EARLY_AP_STARTUP`. `sys/sys/kernel.h` defines `SI_SUB_SMP`
+twice under this `#ifdef`, at `0x2900000` and at `0xf000000`. Building with early AP
+startup moves secondary-CPU bring-up from near the end of boot to just after the
+interrupt-thread, taskq and epoch initializers (`SI_SUB_INTR` `0x2800000`, `SI_SUB_TASKQ`
+`0x2880000`, `SI_SUB_EPOCH` `0x2888000`). A *taskq* is a queue of work items to be run
+later by a kernel thread — a deferred-work mechanism, not a lock. An *epoch* is a
+synchronization scheme in which the read side never blocks: a reader enters and leaves an
+epoch section, and the writer defers reclaiming or reusing the data until every reader
+that was present when the update began has left. A caller picks an epoch over a mutex or
+an `sx` lock (the kernel's reader-writer lock: many readers at once, or one writer
+exclusively) when read-side traffic is heavy and the protected data is reclaimed rather
+than modified in place; the price is that readers can still be touching the old data
+after the update completes, so reclamation has to wait for the pre-existing readers to
+drain. Any initializer that assumes "there is exactly one CPU" is then wrong, and
+the compiler cannot catch it. Code that touches per-CPU state during boot must therefore
+be written to work before the other CPUs exist.
+
+### The `udata` const-ness split, and what it protects
+
+`struct sysinit` has two function-pointer types, `sysinit_cfunc_t` (const argument) and
+`sysinit_nfunc_t` (non-const argument), and the `SYSINIT` macro casts through both to
+build the record. The engineering reason is that the same linker-set machinery is used
+for two different jobs: passing a pointer to constant descriptor data, and passing a
+pointer to state the initializer will modify. Without the split, every initializer would
+have to take `void *` and every call site would need an unchecked cast, so a mistake
+where an initializer wrote to data that was meant to be read-only would compile silently.
+With the split, the compiler catches it.
+
+### Textbook connections
+
+Three standard operating-systems ideas appear concretely here.
+
+**The bootstrap problem.** A general textbook statement is that an operating system must
+be able to create the mechanism it needs in order to create that mechanism. FreeBSD
+solves it in two places at once: `proc0` is statically allocated because the process
+allocator cannot depend on a process, and `thread0` carries `TDP_NOFAULTING` because the
+page fault handler cannot depend on a virtual memory system that is not yet built.
+
+**Ordered initialization as data.** Traditional designs encode startup as a call graph
+in `main()`. FreeBSD encodes it as a sorted array of records. The advantage is
+composability: a loadable module can register its own initializers at the right priority
+without any central file being edited, which is what makes `SI_SUB_KLD` and the module
+machinery work at all. The cost is that ordering errors become runtime behaviour rather
+than link errors.
+
+**Two-level process creation.** Most textbooks describe `fork()` and `exec()` as
+separate operations with a special case for the first process. FreeBSD's `create_init`
+demonstrates that there is no special case: PID 1 is the product of a `fork()` from
+`proc0` followed by an `exec()` of a path from `init_path`, and its "specialness" is
+just `P_SYSTEM | P_INMEM | P_TREE_REAPER`. Reading `create_init` alongside the ordinary
+`fork` and `exec` implementations makes both less mysterious.
+
+### Practical pitfalls
+
+- **Adding a `SYSINIT` with the wrong `SI_SUB` is silent.** There is no check that your
+  initializer ran at a usable time. If you need memory, you need to be after
+  `SI_SUB_KMEM`; if you need to schedule, after `SI_SUB_RUN_QUEUE`.
+- **`mi_startup` does not return, and neither should your initializer.** The amd64 entry
+  path falls into an `hlt` loop and the arm64 path into `brk 0` if control comes back.
+  Reaching either means startup completed without doing what it should.
+- **Do not assume a console exists early.** `SI_SUB_COPYRIGHT` is commented "first use of
+  console" in `sys/sys/kernel.h`, which tells you the console is not usable before that
+  point. Printing earlier than this either does nothing or faults.
+- **Per-CPU state before the second CPU exists.** Any code that reads per-CPU state during
+  boot is reading CPU 0's data by construction, not by luck.
+- **`struct pcpu` is cache-line aligned for a reason.** If you add fields during a
+  boot-time change, remember that the machine-dependent fields must stay last, as the
+  header comment in `sys/sys/pcpu.h` requires, or offsets shift for tools that include
+  the header from userland.
 
 ## See Also
 - [Source Tree — Layout and Conventions](../README_internals.md)
 - [Boot Process — UEFI Bootloader to Kernel Handoff](../stand/efi/loader/README.md)
 - [Process Management — Scheduling and Lifecycle](kern/README_process.md)
 
+### Source files to read next
 
+- [`sys/kern/init_main.c`](kern/init_main.c) — the whole chapter in one file: `proc0`, `thread0`,
+  `mi_startup`, `create_init`, `start_init`, `init_path`, and the sysinit sort helpers
+  `sysinit_compar` and `sysinit_mklist`.
+- [`sys/sys/kernel.h`](sys/kernel.h) — `struct sysinit`, `enum sysinit_sub_id`,
+  `enum sysinit_elem_order`, the `SYSINIT`/`C_SYSINIT` macros, and the tunable records.
+- [`sys/kern/kern_kthread.c`](kern/kern_kthread.c) and [`sys/sys/kthread.h`](sys/kthread.h) — `kthread_start` and
+  `struct kthread_desc`, which every `SI_SUB_KTHREAD_*` entry goes through.
+- [`sys/amd64/amd64/locore.S`](amd64/amd64/locore.S), [`sys/amd64/amd64/machdep.c`](amd64/amd64/machdep.c) — the amd64 entry path,
+  `hammer_time`, and `cpu_startup`.
+- [`sys/arm64/arm64/locore.S`](arm64/arm64/locore.S) — `_start`, the MMU bring-up sequence, the `BP_*` handoff
+  block, and the `mpentry_*` secondary-CPU stubs.
+- [`sys/arm64/arm64/cpu_errata.c`](arm64/arm64/cpu_errata.c) — `struct cpu_quirks`, hardware defects expressed as
+  ordered data.
+- [`sys/sys/pcpu.h`](sys/pcpu.h) — `struct pcpu`, and the `DPCPU_*` macros that give each CPU its own
+  copy of a variable.
+- [`sys/kern/kern_linker.c`](kern/kern_linker.c) — how a loadable module's sysinit records are added to the
+  set after the kernel has already booted.
+
+### Directories
+
+- [`sys/kern/`](kern) — machine-independent kernel core; the largest concentration of boot-time
+  subsystems.
+- [`sys/amd64/amd64/`](amd64/amd64), [`sys/arm64/arm64/`](arm64/arm64) — the two architectures traced here; compare
+  their `locore.S` files to see how much of early boot is genuinely port-specific.
+- [`sys/vm/`](vm) — what `SI_SUB_VM` and `SI_SUB_VM_CONF` bring up, including `vm_init()` and
+  the clearing of `TDP_NOFAULTING`.
+- [`sys/kern/kern_clocksource.c`](kern/kern_clocksource.c) — `struct pcpu_state`, the per-CPU timer state that the
+  clock subsystem initializes once the scheduler is running.
+
+### Man pages
+
+- [`SYSINIT(9)`](../share/man/man9/SYSINIT.9), `SYSUNINIT(9)` — the framework's documented interface, including the
+  teardown direction used when a module is unloaded.
+- [`kthread(9)`](../share/man/man9/kthread.9) — `kthread_start` and the descriptor structure.
+- [`module(9)`](../share/man/man9/module.9), [`DECLARE_MODULE(9)`](../share/man/man9/DECLARE_MODULE.9) — how loadable modules register and how their
+  initializers get ordered relative to the built-in kernel.
+- [`counter(9)`](../share/man/man9/counter.9) — the counter subsystem, whose `SI_SUB_COUNTER` entry is what makes
+  `pc_early_dummy_counter` necessary.
+- [`init(8)`](../sbin/init/init.8) — the userland process that `create_init` execs.
+- [`dmesg(8)`](../sbin/dmesg/dmesg.8) — prints the kernel messages from the current boot.
+- [`dtrace(1)`](../cddl/contrib/opensolaris/cmd/dtrace/dtrace.1) — dynamic tracing, unavailable during most of early boot for the reasons
+  given in Advanced Notes.
+
+### Related chapters
+
+- Device attachment and the `configure`/`configure_first`/`configure_final` sequence,
+  which is what `SI_SUB_*` ordering ultimately feeds into.
+- The virtual memory chapter, for `SI_SUB_VM` and the page tables that `locore.S` builds
+  by hand before C exists.
+- The scheduler chapter, for `SI_SUB_RUN_QUEUE` and the run queue that `create_init`
+  needs in order to place PID 1.
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-09-03 08:29 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-08 11:23 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b13007-8f50b1db9`). AI-generated content — verify against source before relying on it._

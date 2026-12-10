@@ -8,52 +8,143 @@
   **All chapters:** [Source Tree — Layout and Conventions](../../../README_internals.md) | [Boot Process — UEFI Bootloader to Kernel Handoff](../../../stand/efi/loader/README.md) | [Kernel Core — Structure and Entry Point](../../README.md) | [Build System — buildworld and buildkernel](../../../share/mk/README.md) | [System Calls and Image Activation — Entry, sysent, and exec](../../kern/README_syscall.md) | [Kernel Modules and the Linker — KLD, SYSINIT, and linker sets](../../kern/README_kld.md) | [Virtual Memory Subsystem — vm_page, UMA, and Pagers](../../vm/README.md) | [Process Management — Scheduling and Lifecycle](../../kern/README_process.md) ...
 ---
 
-
 ## Quick Summary
 
-The FreeBSD sound subsystem is built around a single idea: a hardware audio device is just a DMA engine that moves bytes at one fixed sample rate and in one fixed format, but the applications on a machine want many different rates, formats, and channel counts at the same time. The `pcm` framework in `sys/dev/sound/pcm/` sits between the two. It exposes a set of `/dev/dsp` character devices (see the Character Devices chapter for how `cdevsw` and `make_dev` turn these into nodes), and behind each device it keeps a *channel* — a `struct pcm_channel` in `sys/dev/sound/pcm/channel.c` — that owns a ring buffer, a set of capabilities, and a lock. A channel is the unit the rest of the kernel reasons about: is this playing, what format is it in, where is the DMA pointer now.
+A sound card is a hostile abstraction for an operating system. The hardware exposes exactly one DMA (direct memory [access](../../fs/nfs/README.md#glossary) — transfers performed by the hardware without CPU involvement) stream at exactly one sample rate in exactly one sample format, and it consumes data at a rate dictated by a crystal oscillator that the kernel cannot control. Meanwhile the applications on top of it want whatever they like: one process wants 44100 Hz stereo signed 16-bit, another wants 48000 Hz in 32-bit floats, a third wants to hand a compressed AC-3 bitstream (Dolby AC-3, the 5.1 surround encoding used on DVD and broadcast, which must reach the speaker's own decoder intact) straight to the S/PDIF output (a digital link that carries encoded audio over one coaxial or optical cable, as opposed to analogue wires per channel) without anybody touching it, and a fourth just wants to record. FreeBSD's answer is a layer called **pcm** (`sys/dev/sound/pcm/`), which sits between the character-device interface (`/dev/dsp*`, `/dev/mixer*`) and the hardware drivers, and which hides the mismatch by inserting a chain of small conversion stages on demand.
 
-The trick that lets one hardware stream serve many incompatible clients is the *[feeder chain](#glossary)*. A channel does not talk to the hardware in the client's format. Instead, a linked list of small conversion stages — `struct pcm_feeder` nodes built in `sys/dev/sound/pcm/feeder_chain.c` — is threaded between the client's buffer and the hardware buffer. Each stage does one job: convert sample width or endianness (`FEEDER_FORMAT`), resample the rate (`FEEDER_RATE`), mix several sources into one (`FEEDER_MIXER`), or apply a channel matrix (`FEEDER_MATRIX`). The chain is rebuilt whenever a client's format no longer matches the hardware's, and the CPU cost of every conversion lands in the interrupt path, not in the syscall that wrote the data.
+The unit of scheduling in pcm is the **channel**. A `struct pcm_channel` (`sys/dev/sound/pcm/channel.h:87`) owns two ring buffers — a *soft* buffer that applications read and write, and a *hard* buffer that the hardware DMAs from — plus a mutex, and a pointer to a chain of **feeders**. Hardware drivers create channels by calling `pcm_addchan()`, and each channel is described to the rest of pcm through a method table (`kobj_t methods`), so a driver only has to implement the handful of operations that are genuinely device-specific: start, stop, set format, set rate, set block size, get pointer, and the interrupt handler. Everything else — format conversion, resampling, upmixing (spreading two channels over four or more speakers; *down-mix* is the reverse, folding more channels into fewer), volume, equalisation, mixing several clients onto one stream — is pcm's business, not the driver's.
 
-When the hardware has only one playback stream but several applications want to play at once, the framework uses a *virtual channel* (`vchan`, `sys/dev/sound/pcm/vchan.c`). A vchan is a normal-looking channel that is not backed by hardware; it records into a soft buffer, and a periodic `vchan_sync` mixes all the vchans into the real hardware channel. This is what lets a browser play a sound while a music player runs. The trade-off is that the shared hardware stream can no longer do bit-perfect passthrough (compressed formats like AC3 need exclusive access), and mixing adds latency and CPU load.
+The **[feeder](#glossary) chain** is the mechanism that performs the conversions. When a channel is configured, `feeder_chain()` in `sys/dev/sound/pcm/feeder_chain.c` compares what the client asked for (*origin*) against what the hardware can actually do (*target*) and prepends exactly the stages that are needed: a format converter, a rate converter, a channel-matrix converter, a software volume stage, an equaliser, and a root stage that talks to the hardware buffer. The chain is built once per reconfiguration and then walked on every interrupt, so the steady-state cost is a fixed sequence of function calls over a fixed buffer rather than a per-read search for what to do.
 
-On top of the data path sits the *mixer control layer* (`sys/dev/sound/pcm/mixer.c`), a generic tree of named volume and mute controls that hardware backends populate. A hardware backend — the Intel HDA (High Definition Audio) function driver in `sys/dev/sound/pci/hda/hdaa.c` or the USB audio driver in `sys/dev/sound/usb/uaudio.c` — plugs in by implementing the channel method table and by registering its mixer controls. The HDA driver in particular has to *infer* the physical wiring of a codec from a graph of abstract widgets, which is why laptop audio is full of quirks and patch tables. In userland, the [`virtual_oss(8)`](../../../usr.sbin/virtual_oss/virtual_oss/virtual_oss.8) daemon sits in front of `/dev/dsp` to provide legacy OSS compatibility that the kernel path does not itself offer.
+Finally, **[vchan](#glossary)** (`sys/dev/sound/pcm/vchan.c`) is how several applications share one hardware stream. It creates *virtual* channels parented to a real hardware channel; each virtual channel gets its own feeder chain and its own soft buffer, and the hardware channel's playback chain then terminates at a mixer feeder rather than a root feeder — a plain hardware channel with no virtual children terminates at a root feeder instead, and for playback the two are mutually exclusive (a capture vchan parent gets both: a root feeder and, at the end, a mixer stage). Throughout this chapter, arrows in a chain follow audio data: application towards the hardware buffer for playback, hardware buffer towards the application for capture; the diagram in the Flow / Diagram section uses the same convention. Applications that want exclusive control can bypass all of this — the bit-perfect and passthrough paths let a client dictate the hardware format directly, at the price of every other client being locked out or forced to convert.
 
 ## Glossary
 
-**pcm channel** — a `struct pcm_channel`, the kernel object that owns one direction of audio (play or record) on a device, including its ring buffer, negotiated format and rate, and lock.
+**feeder** — one link in a per-channel conversion pipeline; a `struct pcm_feeder` (`sys/dev/sound/pcm/feeder.h:55`) is a kobj object with a feed method that transforms a buffer and knows its input and output format through a `struct pcm_feederdesc`.
 
-**feeder** — a `struct pcm_feeder`, one node in a channel's conversion chain; each performs a single transform (format, rate, mix, matrix, volume, or EQ) on the sample stream.
+**kobj** — FreeBSD's in-kernel object system (method tables plus classes carrying `size`, `name`, and `type`); pcm uses it so that feeders and channel classes can be registered, looked up by type, and instantiated without compile-time coupling.
 
-**feeder chain** — the linked list of feeders between a client's buffer and the hardware buffer, rebuilt in `feeder_chain()` whenever the client and hardware formats diverge.
+**soft buffer / hard buffer** — `c->bufsoft` is the buffer applications read and write; `c->bufhard` is the buffer the driver DMAs. They may differ in size, format, and rate, which is precisely the gap the feeder chain closes.
 
-**vchan (virtual channel)** — a channel flagged `CHN_F_VIRTUAL` that has no hardware of its own; it is mixed into a parent hardware channel by `vchan_sync()`.
+**xrun** — a buffer underrun (playback ran dry) or overrun (capture data was dropped because nobody read it); counted per channel in `c->xruns` and cleared by `chn_reset()`.
 
-**xrun** — an underrun (playback ran out of data) or overrun (recording data was not read in time), counted per channel in `struct pcm_channel` and surfaced to userspace.
+**OSS (Open Sound System) / OSS API** — the Open Sound System ioctl and struct vocabulary that FreeBSD's pcm implements as its userland ABI; `dsp_oss_audioinfo()`, `dsp_oss_engineinfo()`, and `dsp_oss_policy()` in `sys/dev/sound/pcm/dsp.c` answer those queries.
 
-**ring buffer / snd_dbuf** — the `struct snd_dbuf` circular DMA buffer with producer and consumer pointers (`rp`, `hp`, `rl`) that decouples the syscall writer from the interrupt-driven DMA reader.
+**bit-perfect / passthrough** — modes in which pcm makes origin and target identical so no conversion happens at all; the encoded bitstream reaches the codec untouched, which is what S/PDIF and HDMI (the digital audio-and-video link used by monitors and TVs) output need.
 
-**HDA widget** — a node in the High Definition Audio codec graph (a pin, amplifier, ADC (analog-to-digital converter), or DAC (digital-to-analog converter)) identified by a `nid`; the HDA spec describes these abstractly, leaving physical mapping to the OS.
+**HDA (High Definition Audio) widget / association** — the High Definition Audio codec's self-description: *widgets* are nodes (DACs, ADCs, mixers, pins, selectors) and *associations* group the nodes that together form one playback path; the driver must infer the topology from this graph.
 
-**association (AS)** — an HDA grouping of widgets that are wired together and should be treated as one logical function (for example, one output jack plus its amplifier), tracked in `struct hdaa_audio_as`.
-
-**softpcmvol** — software volume applied by a `FEEDER_VOLUME` feeder when the hardware has no working volume control for a path, flagged by `SD_F_SOFTPCMVOL`.
-
-**bit-perfect / passthrough** — a mode where compressed audio (AC3, DTS) is sent to the hardware untouched; it requires exclusive access to the stream and is incompatible with vchan mixing.
+**vchan** — virtual channel; a `struct pcm_channel` with `CHN_F_VIRTUAL` set, parented to a hardware channel, that owns its own feeder chain so several clients can share one hardware stream.
 
 ## Architecture
 
-The subsystem is layered, and the layering is the point. At the bottom, a hardware backend implements a *channel method table* — the `kobj` interface declared in `sys/dev/sound/pcm/channel_if.m`. That interface lists the operations a channel must provide: `init`, `free`, `reset`, `setformat`, `setspeed`, `setblocksize`, `setfragments`, `trigger`, `getptr`, `getcaps`, `notify`, and a handful of optional ones like `getpeaks` and `getmatrix`. The generic code in `channel.c` calls these through the `kobj_t methods` pointer stored in `struct pcm_channel`, so the same read, write, and interrupt logic drives HDA, USB, and AC97 hardware without knowing which one it is. This is the same object-table pattern used across the kernel (compare `cdevsw` in the Character Devices chapter); here it is the boundary that lets a new sound card be added by writing one set of methods.
+pcm is deliberately a *framework* rather than a driver. The FreeBSD Architecture Handbook chapter on the sound subsystem (`books/arch-handbook/sound/_index.adoc`) states the design goal plainly: "the FreeBSD sound subsystem cleanly separates generic sound handling issues from device-specific ones." Tanenbaum & Bos make the same point about driver interfaces in general (Modern Operating Systems, Fig. 5-14): with a standard interface, "it becomes much easier to plug in a new driver, providing it conforms to the driver interface." pcm pushes this further than most subsystems — the driver does not merely conform to an interface, it inherits an entire scheduling and conversion layer.
 
-Above the channel is the *[feeder](#glossary) layer*. `struct pcm_channel` carries a `struct pcm_feeder *feeder` pointer to the head of its chain. Each feeder [node](../../netgraph/README.md#glossary) has a `source` pointer (the node closer to the client) and a `parent` pointer (the node closer to the hardware), so the chain is doubly linked. The feeders are registered into a global table by the `FEEDER_DECLARE` macro (in `sys/dev/sound/pcm/feeder.h`), which emits a `SYSINIT` (a kernel ordered-startup entry point) that calls `feeder_register()` at `SI_SUB_DRIVERS` — the same ordered-startup framework described in the Kernel Core chapter. When a client's format differs from the hardware's, `feeder_chain()` walks from the client [state](../../netpfil/pf/README.md#glossary) to the hardware state and inserts exactly the feeders needed to bridge the gap.
+Three interfaces are involved, described in `sys/dev/sound/pcm/channel_if.m`, `mixer_if.m`, and `feeder_if.m`. A vocabulary note first, because these names will trip up anyone coming from userspace C: **CHANNEL**, **MIXER**, and **FEEDER** are not acronyms, macros, constants, or configuration options. Each is the name of a **[kobj](#glossary) *interface*** — the kobj equivalent of an abstract [class](../../geom/README.md#glossary) or a vtable. **CHANNEL** is the interface a hardware driver implements to run a channel; **MIXER** is the interface a pcm device implements to expose its volume and mute controls; **FEEDER** is the interface each conversion stage in a channel's chain implements, whose required `feed` method transforms a buffer. A `.m` file declares an interface as a list of method prototypes, and the build turns that into a generated header plus a dispatch table; a device then *instantiates* the interface by supplying a table of its own function pointers and pointing its `kobj_t methods` at it. A call such as `getmatrix` is then a virtual method call dispatched through that generated table, which is exactly how a driver's own `getmatrix` implementation gets reached — the call site never names the driver. All three dispatch tables are generated from the `.m` files named above, and the Architecture Handbook's AC-97 code (the AC-97 codec standard from the late 1990s, the analogue audio codec that most onboard audio of that era used, and which FreeBSD's `ac97(4)` driver still implements) is a codec implementation written against them.
 
-The *device layer* is `sys/dev/sound/pcm/dsp.c`. It creates the `/dev/dspN` nodes and implements the `open`, `read`, `write`, and `ioctl` entry points (`dsp_open`, `dsp_read`, `dsp_write`, `dsp_ioctl`). The per-open state is `struct dsp_cdevpriv`, which holds the unit's `snddev_info` (`sc`) and the two channels a process has open (`rdch`, `wrch`). A process that opens `/dev/dsp` for playback gets a write channel; one that opens it for recording gets a read channel. The actual data movement is delegated to `chn_write()` and `chn_read()` in `channel.c`, and the ioctl surface (setting format, rate, buffer size, volume) is delegated to the `chn_*` functions as well.
+1. **CHANNEL** — what a hardware driver must provide. The Architecture Handbook notes that sound drivers "declare themselves as pcm class devices, with a struct snddev_info device private structure," and that "the sound driver attach routine declares each of its channel objects by calls to `pcm_addchan()`," which is defined in `sys/dev/sound/pcm/sound.c`. pcm then calls back into the driver's `init`, `setformat`, `setspeed`, `setblocksize`, `trigger`, `getcaps`, `getptr`, `getmatrix`, and `intr` methods.
 
-The *mixer control layer* (`sys/dev/sound/pcm/mixer.c`) is separate from the data path. A `struct snd_mixer` is a tree of up to 32 named controls (the `level[]`, `parent[]`, `child[]` arrays), and hardware backends fill it in with their real volume and mute registers. The `mix_set` and `mix_get` functions route a control change to the backend's `set` and `get` method. This is what `mixer(4)` exposes to userspace, and it is distinct from the `FEEDER_MIXER` and `FEEDER_VOLUME` feeders, which transform the actual sample stream.
+2. **MIXER** — how a device exposes controls. `struct snd_mixer` (`sys/dev/sound/pcm/mixer.h:40`) is the generic control container. What a driver supplies is the MIXER kobj interface method table declared in `sys/dev/sound/pcm/mixer_if.m` — `init`, `reinit`, `uninit`, `set` and `setrecsrc`, the handful of operations it installs so that pcm can reach its volume and mute controls. The names that look like the other half of that table are not driver-supplied at all: `mixer_get()` and `mixer_set()` are generic-layer functions in `sys/dev/sound/pcm/mixer.c`. `mixer_set()` translates the OSS control index through `realdev[]` and dispatches to the driver's `set` method; `mixer_get()` answers from the generic layer's own `level[]`/`level_muted[]` copy. `mix_get()`, `mix_set()`, `mix_get_dev()`, `mix_getdevinfo()` and `mix_getdevs()` in the same file are framework accessors layered on top of those, which both drivers and shared implementations call. That is why the AC-97 mixer code (`ac97mix_init()`, `ac97mix_set()` in `sys/dev/sound/pcm/ac97.c`) and the HDA control parser (`hdaa_audio_ctl_ossmixer_init()` in `sys/dev/sound/pci/hda/hdaa.c`) are *callers* of `mix_getdevinfo()` and `mix_get_dev()` — each shared implementation starts from a generic `struct snd_mixer *` and uses those accessors to get back to the hardware it describes (see the Deep Dive).
+3. **FEEDER** — how conversion stages are described and instantiated. Each stage registers a `struct feeder_class` via `feeder_register()`; `feeder_getclass()` finds it by type, and `feeder_add()` instantiates one and splices it onto `c->feeder`. All three live in `sys/dev/sound/pcm/feeder.c`, which is walked in the Deep Dive below.
+
+The device-level bookkeeping lives in `struct snddev_info` (`sys/dev/sound/pcm/sound.h:187`), which keeps four channel lists per direction (`head`, `busy`, `opened`, `primary`), the vchan defaults (`pvchanrate`, `pvchanformat`, `pvchanmode` and their `rv*` recording counterparts), and a pointer to the device's `struct snd_mixer`:
+
+```c
+struct snddev_info {
+	struct {
+		struct {
+			SLIST_HEAD(, pcm_channel) head;
+			struct {
+				SLIST_HEAD(, pcm_channel) head;
+			} busy;
+			struct {
+				SLIST_HEAD(, pcm_channel) head;
+			} opened;
+			struct {
+				SLIST_HEAD(, pcm_channel) head;
+			} primary;
+		} pcm;
+	} channels;
+	unsigned playcount, reccount, pvchancount, rvchancount;
+	unsigned flags;
+	void *devinfo;
+	device_t dev;
+	char status[SND_STATUSLEN];
+	struct mtx lock;
+	struct sx sx;
+	struct cdev *dsp_dev;
+	struct snd_mixer *mixer;
+	uint32_t pvchanrate, pvchanformat, pvchanmode;
+	uint32_t rvchanrate, rvchanformat, rvchanmode;
+	int32_t eqpreamp;
+	struct sysctl_ctx_list play_sysctl_ctx, rec_sysctl_ctx;
+	struct sysctl_oid *play_sysctl_tree, *rec_sysctl_tree;
+	struct unrhdr *p_unr;
+	struct unrhdr *vp_unr;
+	struct unrhdr *r_unr;
+	struct unrhdr *vr_unr;
+};
+```
+
+Three macros in that dump are worth naming once, because they recur throughout the subsystem: `SLIST_HEAD` declares a singly-linked list head, `SLIST_ENTRY` is the per-element link field that splices an object into such a list, and `SLIST_FOREACH` is the loop that walks one — BSD's singly-linked-list macros, so a "list" here is a pointer that is followed by hopping through the `link` field of each element rather than by indexing an array.
+
+The four nested `head` lists are the same channel set viewed four ways — all channels, the ones currently running, the ones a client has open, and the ones that are the device's default — which is why `CHN_EMPTY(d, channels.pcm)` and the other `CHN_*` list macros in `channel.h` are written against this nesting rather than against separate lists. The `pvchan*`/`rvchan*` triples are the playback and recording vchan defaults the first virtual channel installs, and the four `unrhdr` unit-number allocators hand out the per-direction channel numbers.
+
+### `sound.c` — device registration and the `hw.snd` tree
+
+`sys/dev/sound/pcm/sound.c` is the file that makes a driver's device a pcm device in the first place, and it is where the `struct snddev_info` bookkeeping described above gets set up and taken down. It owns the device class every sound device hangs off — `devclass_t pcm_devclass`, where a `devclass_t` is, in [newbus](../../kern/README_driver.md#glossary) (FreeBSD's device-driver framework, in which drivers are matched against devices on a bus), the per-driver registry object that owns every device that driver has attached, hands out unit numbers, and is what `device_get_devclass()` returns — plus the unit-number state (`snd_unit`, `snd_unit_auto`), and the [sysctl](../../kern/README_cred.md#glossary) [node](../../netgraph/README.md#glossary) the rest of the subsystem's tunables live under — a *sysctl* is one entry in the kernel's runtime parameter tree, a named kernel variable that userland can read and, if it is flagged tunable, write through [`sysctl(8)`](../../../sbin/sysctl/sysctl.8) or [`sysctl(3)`](../../../lib/libc/gen/sysctl.3) (writing here means changing that kernel variable while the system is already running, as opposed to setting it only at boot time):
+
+```c
+devclass_t pcm_devclass;
+
+int snd_unit = -1;
+
+static int snd_unit_auto = -1;
+SYSCTL_INT(_hw_snd, OID_AUTO, default_auto, CTLFLAG_RWTUN,
+    &snd_unit_auto, 0, "assign default unit to a newly attached device");
+
+SYSCTL_NODE(_hw, OID_AUTO, snd, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
+    "Sound driver");
+```
+
+It also supplies the interrupt wrapper drivers use instead of calling `bus_setup_intr()` directly, `snd_setup_intr()`, which forces `INTR_TYPE_AV` (the audio interrupt class, so the interrupt is not starved by other device classes) and sets `SD_F_MPSAFE` on the `struct snddev_info` when the handler is safe to run without the Big Lock (the kernel global serialising lock, held by most subsystem code before MPSAFE came along).
+
+Registration state is exposed through `PCM_REGISTERED(d)`, the predicate that asks whether a `struct snddev_info` is live. That is the check `vchan_create()` makes before it will build a virtual channel, and it is also what `sound.c` uses to answer the "is this device usable" questions: the `hw.snd.default_unit` sysctl handler refuses a unit whose `PCM_REGISTERED(d)` is false or whose channel list is empty (`CHN_EMPTY(d, channels.pcm)`), and `pcm_hotswap()` uses the same predicate before emitting [`devctl(3)`](../../../lib/libdevctl/devctl.3) connection events (`SND`/`CONN`, `IN`/`OUT`/`NODEV`) that desktop frameworks watch to know when a usable audio device appeared or went away. So the same liveness flag guards both the vchan [path](../../cam/README.md#glossary) and the userland notification path.
+
+The userland edge is `sys/dev/sound/pcm/dsp.c`, which implements the `/dev/dsp*` *clone device* — a single driver that manufactures a fresh device node on demand for each unit number a client asks for, instead of having one node compiled in per card: `dsp_clone()`, `dsp_make_dev()`, `dsp_open()`, `dsp_read()`, `dsp_write()`, `dsp_ioctl()`, `dsp_mmap_single()`, `dsp_kqfilter()`, and the OSS query ioctls. `dsp_kqfilter()` is the [hook](../../netgraph/README.md#glossary) for *kqueue*, the kernel event-notification interface that [`select(2)`](../../../lib/libsys/select.2) and [`poll(2)`](../../../lib/libsys/poll.2) are built on and that lets a process register a file descriptor and be told when it becomes readable or writable. Per-open state is `struct dsp_cdevpriv`, which holds the device [softc](../../ufs/README.md#glossary) — the *softc*, the driver's own private "soft" state structure, allocated per attached device and reached via `device_get_softc()`, as opposed to the hard registers the device actually has — and the read and write channels chosen for that file descriptor:
+
+```c
+struct dsp_cdevpriv {
+	struct snddev_info *sc;
+	struct pcm_channel *rdch;
+	struct pcm_channel *wrch;
+};
+```
+
+Those two channel pointers are the whole channel-selection mechanism: every entry point pulls them out of the per-fd private data and works only on those channels, so a duplex `/dev/dsp` handle drives two channels at once. The ioctl path shows the pattern, including the death check that lets a vanished channel be skipped rather than used:
+
+```c
+	rdch = priv->rdch;
+	wrch = priv->wrch;
+
+	if (wrch != NULL && (wrch->flags & CHN_F_DEAD))
+		wrch = NULL;
+	if (rdch != NULL && (rdch->flags & CHN_F_DEAD))
+		rdch = NULL;
+
+	if (wrch == NULL && rdch == NULL) {
+		PCM_GIANT_EXIT(d);
+		return (EINVAL);
+	}
+```
+
+Read-only ioctls then fall back to whichever channel exists (`chn = wrch ? wrch : rdch;`), while ones that change state take the device lock with `PCM_ACQUIRE(d)` and update both channels in turn, bailing out as soon as one returns an error. The `cdevsw`/`make_dev` machinery behind it belongs to the Character Devices chapter; newbus (FreeBSD's device-driver framework, which builds a tree of buses and devices and binds a driver to each device it finds) attachment of the hardware drivers belongs to the Device Driver Framework chapter.
 
 ## Key Data Structures
 
-The central object is the channel. From `sys/dev/sound/pcm/channel.h`:
+### `struct pcm_channel` — the unit of scheduling
+
+From `sys/dev/sound/pcm/channel.h:87`:
 
 ```c
 struct pcm_channel {
@@ -84,16 +175,66 @@ struct pcm_channel {
 	char comm[MAXCOMLEN + 1];
 	struct mtx lock;
 	int trigger;
+	/**
+	 * For interrupt manipulations.
+	 */
 	struct cv intr_cv;
+	/**
+	 * Increment,decrement this around operations that temporarily yield
+	 * lock.
+	 */
 	unsigned int inprog;
-	unsigned int sleeping;
-	/* ... */
+	/**
+	 * Special channel operations should examine @c inprog after acquiring
+	 * lock.  If zero, operations may continue.  Else, thread should
+	 * wait on this cv for previous operation to finish.
+	 */
+	struct cv cv;
+```
+
+The interesting fields are the two buffers and the two condition variables — a condition variable (`struct cv`) is the kernel's wait/signal pair: one thread blocks in `cv_wait*()` until another thread calls `cv_signal()` (wake one waiter) or `cv_broadcast()` (wake all) on it, and the lock is released while it waits. `bufsoft` and `bufhard` are separate `struct snd_dbuf` objects precisely so that the client-visible format and the hardware format need not agree. `inprog` and `cv` exist because several pcm operations must drop the channel lock while they wait — `chn_sync()` calls `chn_sleep()`, and `chn_start()` waits on the driver — and holding a mutex across a sleep would block the interrupt handler that is supposed to make progress. The header comment states the protocol exactly: operations that temporarily yield the lock increment `inprog`, and any other special operation that finds `inprog` non-zero must wait on `cv` instead of proceeding. `intr_cv` is the separate condition variable the interrupt path wakes, so a thread blocked in `chn_sleep()` is not disturbed by unrelated broadcasts.
+
+The rest of the struct holds the parent/child links used by vchan and by sync groups. pcm has to start, stop and reconfigure several channels *together* — multi-channel or multi-device output — and if they are driven independently they drift apart: one channel's trigger lands a buffer later than its neighbour's, the two present different latencies, and the result is audibly smeared across the speakers. The group is what lets pcm start, stop and reconfigure them as one so they stay sample-aligned and present a single latency. A *sync group* (`struct pcmchan_syncgroup`, `sys/dev/sound/pcm/channel.h:68`) is a named set of channels that pcm drives as a unit, which is what gives them that single point of control: a group head carrying an `SLIST` of `struct pcmchan_syncmember` entries (`:77`), each of which points back at the group through `parent` and at its channel through `ch`. `sm` is that member link, and a non-NULL `sm` (`NULL` being the C null pointer constant) is what tells pcm that the channel is linked into a group's `SLIST` of `pcmchan_syncmember` entries and must therefore be started, stopped and reconfigured through the group's trigger path — `chn_notify()` on the group head — rather than on its own; a channel running on its own, or a vchan parent that no group claims, leaves it NULL and is driven directly.
+
+```c
+	struct pcmchan_syncmember *sm;
+	struct {
+		SLIST_HEAD(, pcm_channel) head;
+		SLIST_ENTRY(pcm_channel) link;
+		struct {
+			SLIST_HEAD(, pcm_channel) head;
+			SLIST_ENTRY(pcm_channel) link;
+		} busy;
+	} children;
+
+	struct {
+		struct {
+			SLIST_ENTRY(pcm_channel) link;
+			struct {
+				SLIST_ENTRY(pcm_channel) link;
+			} busy;
+			struct {
+				SLIST_ENTRY(pcm_channel) link;
+			} opened;
+			struct {
+				SLIST_ENTRY(pcm_channel) link;
+			} primary;
+		} pcm;
+	} channels;
+
+	struct pcmchan_matrix matrix;
+	struct pcmchan_matrix matrix_scratch;
+
+	int16_t volume[SND_VOL_C_MAX][SND_CHN_T_VOL_MAX];
+	int8_t muted[SND_VOL_C_MAX][SND_CHN_T_VOL_MAX];
 };
 ```
 
-`methods` is the channel's vtable; `format`, `speed`, and `trigger` are the negotiated state; `bufhard` is the buffer the hardware DMA touches and `bufsoft` is the one the client sees (they are the same object when no conversion is needed, different when a feeder chain sits between them). `parentchannel` is what makes vchans work: a virtual channel points at the real hardware channel it mixes into. `lock`, `intr_cv`, `inprog`, and `sleeping` are the synchronization machinery, discussed in the Deep Dive.
+`children` is the list of virtual channels hanging off a vchan parent; `channels` is the entry by which the channel is linked into the owning `struct snddev_info`'s lists. `matrix_scratch` is a per-channel scratch copy used when pcm has to synthesise a default matrix without clobbering the client's own `matrix`.
 
-The ring buffer that both feeders and DMA operate on is `struct snd_dbuf` in `sys/dev/sound/pcm/buffer.h`:
+### `struct snd_dbuf` — the ring buffer
+
+From `sys/dev/sound/pcm/buffer.h:38`:
 
 ```c
 struct snd_dbuf {
@@ -122,21 +263,19 @@ struct snd_dbuf {
 };
 ```
 
-`rp` (read pointer) and `hp` (head/write pointer) with `rl` (ready length) form the classic producer/consumer ring. The `volatile` qualifiers matter: the interrupt handler and the syscall [thread](../../kern/README_process.md#glossary) both touch these without holding a single global lock, so the buffer is the one part of the channel that is deliberately lock-free, guarded instead by the pointer invariants and the `xrun` counter.
+`rp`/`rl` describe the *ready* region — the part the [consumer](../../geom/README.md#glossary) may read — and `hp` is the hardware pointer. `total`/`prev_total` are monotonic byte counters, which is what makes a wrap-around-safe position computable without the consumer having to know the buffer size. `shadbuf` exists because a feeder that must emit silence or skip data cannot do so by advancing pointers into `buf`; it writes into a shadow buffer instead and `sl` tracks how much of it is ready. `tmpbuf` is the spare allocation `sndbuf_resize()` uses when it has to change the buffer's size: [`malloc(9)`](../../../share/man/man9/malloc.9) with `M_WAITOK` may sleep, so the new allocation is grabbed with the channel lock dropped and then swapped in over the old one once the lock is retaken and the buffer is confirmed idle — it is [scratch space](../../cddl/dev/dtrace/README.md#glossary) for resizing, not a second data path. `sel` is the [`select(2)`](../../../lib/libsys/select.2)/[`poll(2)`](../../../lib/libsys/poll.2) record, tied to the channel's [low-water mark](../../kern/README_socket.md#glossary).
 
-A feeder node and its class, from `sys/dev/sound/pcm/feeder.h`:
+### `struct pcm_feeder` and the chain descriptor
+
+From `sys/dev/sound/pcm/feeder.h:45` and `:55`:
 
 ```c
 struct pcm_feederdesc {
 	uint32_t in, out;
 };
+```
 
-struct feeder_class {
-	KOBJ_CLASS_FIELDS;
-	enum feeder_type type;
-	SLIST_ENTRY(feeder_class) link;
-};
-
+```c
 struct pcm_feeder {
 	KOBJ_FIELDS;
 	struct pcm_feederdesc desc;
@@ -146,17 +285,22 @@ struct pcm_feeder {
 };
 ```
 
-`desc.in` and `desc.out` record the format on each side of this node; `data` is a pointer to the feeder's private state (a `struct feed_format_info`, `feed_mixer_info`, and so on); `class` is the registered `feeder_class` that carries the `kobj` method table; and `source` and `parent` link the node into the chain. The `enum feeder_type` lists the node kinds: `FEEDER_ROOT`, `FEEDER_FORMAT`, `FEEDER_MIXER`, `FEEDER_RATE`, `FEEDER_EQ`, `FEEDER_VOLUME`, `FEEDER_MATRIX`.
+`desc.in` and `desc.out` are format/rate descriptors, and `source`/`parent` are the two links that make the chain walkable: `source` points at the upstream feeder whose output this feeder consumes, `parent` at the downstream one. A feeder therefore knows both ends of its own transformation, which is what lets `feeder_add()` splice a new stage in without the caller having to know the chain length.
 
-The chain-builder's working state, from `sys/dev/sound/pcm/feeder_chain.c`:
+The chain is *planned* using two small structs defined locally in `sys/dev/sound/pcm/feeder_chain.c`:
 
 ```c
+/* chain state */
 struct feeder_chain_state {
 	uint32_t afmt;				/* audio format */
 	uint32_t rate;				/* sampling rate */
 	struct pcmchan_matrix *matrix;		/* matrix map */
 };
 
+/*
+ * chain descriptor that will be passed around from the beginning until the
+ * end of chain process.
+ */
 struct feeder_chain_desc {
 	struct feeder_chain_state origin;	/* original state */
 	struct feeder_chain_state current;	/* current state */
@@ -172,9 +316,11 @@ struct feeder_chain_desc {
 };
 ```
 
-`origin` is the client's format, `target` is the hardware's, and `current` walks from one to the other as feeders are inserted. `mode` selects how aggressive the conversion is (the `FEEDER_CHAIN_LEAN` through `FEEDER_CHAIN_FULLMULTI` constants), which trades CPU against format fidelity.
+Two of the scalar fields are worth naming before they are used. `mode` indexes `feeder_chain_formats[]` — the table of preferred intermediate formats — and is initialised from the global `feeder_chain_mode` that the `hw.snd.feeder_chain_mode` sysctl writes (see Advanced Notes); it is what decides which format set a chain may funnel through. `expensive` is set to 1 unconditionally in `feeder_chain()` (the source carries an `XXX faster..` comment there) and is consulted only by the EQ-placement tests, which use it to decide whether the chain can afford a second EQ pass; it is a cost hint, not a mode. Three copies of the same state is the whole trick: `origin` is where the client is, `target` is where the hardware is, and `current` walks between them. Each `feeder_build_*()` advances `current` one step towards `target` and returns early if the two already agree on the dimension it handles — which is why "no conversion needed" costs nothing rather than requiring a separate code path.
 
-The mixer control tree, from `sys/dev/sound/pcm/mixer.h`:
+### `struct snd_mixer` and `struct vchan_info`
+
+From `sys/dev/sound/pcm/mixer.h:40`:
 
 ```c
 struct snd_mixer {
@@ -194,30 +340,96 @@ struct snd_mixer {
 	uint32_t child[32];
 	uint8_t realdev[32];
 	char name[MIXER_NAMELEN];
-	struct mtx lock;
+	struct mtx *lock;
+	struct mtx priv_lock;
 	int modify_counter;
+	struct cdev *cdev;
 };
 ```
 
-The parallel `parent[]` and `child[]` arrays encode a tree: each control has one parent and a bitmask of children, which is how a master volume can drive several sub-mixers. `devs`, `mutedevs`, and `recdevs` are bitmasks of which of the 32 slots are live, muted, or recording sources.
+The mixer is a flat 32-element control space with `parent`/`child` arrays describing the tree, `level_muted[]` remembering what the level was before a mute, and `realdev[]` mapping an OSS control index onto the driver's own control number. `hwvol_mixer` and `hwvol_step` say whether volume is done in hardware and in what granularity — if the hardware has no usable volume control, pcm sets `SD_F_SOFTPCMVOL` on the device and the feeder chain gains a software volume stage.
 
-For the HDA backend, the structure that captures the inferred wiring is `struct hdaa_audio_as` in `sys/dev/sound/pci/hda/hdaa.h`, whose fields (as extracted) are `enable`, `index`, `dir`, `pincnt`, `fakeredir`, `digital`, `pinset`, `hpredir`, `pins[16]`, and `dacs[2][16]`. An association groups the pins (jacks) and the DACs (the actual digital-to-analog converters) that belong to one logical output; `hdaa.c` fills this in by tracing the widget graph. The DMA side is `struct hdac_stream` in `sys/dev/sound/pci/hda/hdac_private.h`, with fields `dev`, `bdl`, `dir`, `stream`, `blksz`, `running`, `bw`, `stripe`, and `format` — the per-stream DMA descriptor list and the format the controller was programmed with.
+From `sys/dev/sound/pcm/vchan.c:50`:
+
+```c
+struct vchan_info {
+	struct pcm_channel *channel;
+	struct pcmchan_caps *caps;
+	uint32_t fmtlist[FMTLIST_MAX];
+	int trigger;
+};
+```
+
+This is the private data of a virtual channel: a back-pointer to itself, a cached [capability list](../pci/README.md#glossary) (including any `AFMT_PASSTHROUGH` formats the parent advertises), and the last trigger state, so that `vchan_trigger()` can detect a no-op transition and return without disturbing the parent.
 
 ## Deep Dive
 
-### The channel lock: who runs where
+### The feeder registry: `feeder.c`
 
-`struct pcm_channel` has a single `struct mtx lock`, taken and released by the `CHN_LOCK(c)` and `CHN_UNLOCK(c)` macros (`CHN_LOCK(c)` is defined as `mtx_lock(&(c)->lock)` in `channel.h`). The lock protects the *negotiated state* of the channel — `format`, `speed`, `trigger`, the `bufhard` and `bufsoft` pointers, and the feeder chain — because that state is read and written by two very different contexts.
+Before any chain can be built, the stages themselves have to exist as instantiable types, and that bookkeeping lives in `sys/dev/sound/pcm/feeder.c`. The file keeps one global list of registered stage types:
 
-One context is the **interrupt handler**. When the hardware DMA finishes a block, `chn_intr()` (in `channel.c`) runs. For a playback channel it calls `chn_wrintr()`, which checks whether there is enough data in the soft buffer to refill the hardware buffer; if so it pulls data through the feeder chain via `chn_wrfeed()` and advances the DMA pointer with `chn_dmaupdate()`. For a recording channel it calls `chn_rdintr()`, which makes recorded data available to readers. This path runs in interrupt context, at the device's interrupt priority, and it is the one that must stay short.
+```c
+static MALLOC_DEFINE(M_FEEDER, "feeder", "pcm feeder");
 
-The other context is the **syscall path**. `dsp_write()` (in `dsp.c`) hands the user's bytes to `chn_write()`, which copies them into the soft buffer and, if the channel is stopped, may start it. `dsp_ioctl()` routes `SNDCTL_DSP_SPEED`, `SNDCTL_DSP_SETFMT`, and friends to `chn_setspeed()`, `chn_setformat()`, and `chn_setparam()`, which change the negotiated state and — when the state no longer matches the hardware — rebuild the feeder chain. This path runs in process context, can sleep (it waits on the buffer when it is full), and holds the channel lock while doing so.
+static SLIST_HEAD(, feeder_class) feedertab = SLIST_HEAD_INITIALIZER(feedertab);
 
-The reason the lock is per-channel rather than a global lock is that the two contexts must serialize on the *same* state but not on each other's unrelated work. The `inprog` and `sleeping` counters in `struct pcm_channel` handle the awkward case where a thread must temporarily drop the lock (for example, to sleep in `chn_sleep()` while a buffer is full) without letting another thread tear down the channel underneath it; special operations re-check `inprog` after re-acquiring the lock and wait on the associated condition variable if it is non-zero. The buffer's own pointers (`rp`, `hp`, `rl` in `snd_dbuf`) are deliberately *not* behind this lock — they are `volatile` and updated by pointer arithmetic so the interrupt and the writer can make progress without a lock handoff on every byte.
+void
+feeder_register(void *p)
+{
+	struct feeder_class *fc = p;
 
-### Building the feeder chain
+	SLIST_INSERT_HEAD(&feedertab, fc, link);
+}
+```
 
-When `chn_setparam()` (or the initial `chn_init()`) determines that the client's format differs from what the hardware wants, it calls `feeder_chain()`. The function fills a `struct feeder_chain_desc`: `origin` is the client's `afmt`, `rate`, and `matrix`; `target` is the hardware's; and `mode` is chosen from the `FEEDER_CHAIN_*` constants. It then walks from `origin` toward `target`, and at each step inserts the single feeder that closes the biggest remaining difference:
+`feeder_register()` is a three-line list insertion. It is called at module load time by each feeder implementation with its own `struct feeder_class` (`sys/dev/sound/pcm/feeder.h:49`) — a kobj *class* object whose own fields are `type` and the `link` used to hang it on this list, on top of the generic class fields supplied by `KOBJ_CLASS_FIELDS` — so `feedertab` ends up holding one entry per compiled-in stage type. Lookup is a linear scan over that list, matched on the `type` field:
+
+```c
+struct feeder_class *
+feeder_getclass(uint32_t type)
+{
+	struct feeder_class *fc;
+
+	SLIST_FOREACH(fc, &feedertab, link) {
+		if (fc->type == type)
+			return (fc);
+	}
+	return (NULL);
+}
+```
+
+This is why `feeder_build_rate()` can ask for `FEEDER_RATE` by name and get a pointer back, and why a missing stage is a runtime `ENOTSUP` rather than a link error: the type is resolved by value, not by symbol.
+
+Instantiation and splicing are the two functions that make the chain walkable. `feeder_create()` allocates the object out of the `M_FEEDER` malloc zone with `M_NOWAIT | M_ZERO`, then copies the descriptor in and calls the class's init method. Both flags are worth pausing on, because the kernel gives a caller a *choice* here and the choice is the interesting part. `M_NOWAIT` means "do not sleep for memory — return NULL if the allocator is empty"; `M_ZERO` means zero the object before handing it back, so the feeder starts life with no uninitialised pointers. `M_NOWAIT` is the right flag precisely because chain building must not assume it can sleep: it runs under memory pressure on paths reachable from reconfiguration, and a failed build has to be reportable to the caller as an error rather than deferred. Its counterpart `M_WAITOK` means "sleep until you can have the memory," which is legal only where sleeping is allowed and failure is not an option — a caller that can block and cannot cope with a NULL pointer. A caller that can sleep but would rather not fail, and a caller that cannot sleep at all, are different situations, and pcm picks the flag accordingly.
+
+```c
+static struct pcm_feeder *
+feeder_create(struct feeder_class *fc, struct pcm_feederdesc *desc)
+{
+	struct pcm_feeder *f;
+	int err;
+
+	f = (struct pcm_feeder *)kobj_create((kobj_class_t)fc, M_FEEDER, M_NOWAIT | M_ZERO);
+	if (f == NULL)
+		return NULL;
+
+	f->class = fc;
+	if (desc != NULL)
+		f->desc = *desc;
+
+	err = FEEDER_INIT(f);
+	if (err) {
+		printf("feeder_init(%p) on %s returned %d\n", f, fc->name, err);
+		feeder_destroy(f);
+
+		return NULL;
+	}
+
+	return f;
+}
+```
+
+`feeder_add()` is then the entire splice, and it is worth reading slowly because it is the mechanism behind the `source`/`parent` pair described in Key Data Structures:
 
 ```c
 int
@@ -239,179 +451,764 @@ feeder_add(struct pcm_channel *c, struct feeder_class *fc, struct pcm_feederdesc
 }
 ```
 
-`feeder_create()` allocates a node from the registered class's `kobj` table and calls its `init` method; `feeder_add()` then splices it in by rewiring the `source` and `parent` pointers so the new node becomes the head of the chain. The individual `feeder_build_*` functions (`feeder_build_format`, `feeder_build_rate`, `feeder_build_matrix`, `feeder_build_volume`, `feeder_build_eq`, `feeder_build_mixer`) each decide whether their stage is needed for the current `origin` to `target` gap and, if so, call `feeder_add()` with the right `pcm_feederdesc`.
+Three assignments. The new feeder's `source` is whatever was at the head of the list, the old head's `parent` is pointed forward at the new feeder, and `c->feeder` is moved to the new feeder. So `feeder_add()` *prepends*: each call puts the new stage in front of everything already built, and every link in the chain is now reachable in both directions. That is the whole reason a feeder can walk either way — and it is also why the build order in `feeder_chain()` reads backwards relative to the order the stages appear in the list.
 
-The format stage is the most common. A `FEEDER_FORMAT` feeder is created only when the input and output formats differ, as `feed_format_init()` enforces:
+The teardown side is the mirror image, walking those same `source` links back down to the tail of the chain:
+
+```c
+void
+feeder_remove(struct pcm_channel *c)
+{
+	struct pcm_feeder *f;
+
+	while (c->feeder != NULL) {
+		f = c->feeder;
+		c->feeder = c->feeder->source;
+		feeder_destroy(f);
+	}
+}
+```
+
+`feeder_remove()` pops the list from the head until empty, so a reconfiguration discards the whole chain without needing to know how long it was.
+
+### Building a chain: `feeder_chain()`
+
+The function begins (around lines 600–735 of `sys/dev/sound/pcm/feeder_chain.c`) by asking the hardware what it actually supports:
+
+```c
+	/* Get the best possible hardware format. */
+	if (VCHAN_PASSTHROUGH(c))
+		hwfmt = c->parentchannel->format;
+	else {
+		caps = chn_getcaps(c);
+		if (caps == NULL || caps->fmtlist == NULL) {
+			device_printf(c->dev,
+			    "%s(): failed to get channel caps\n", __func__);
+			return (ENODEV);
+		}
+
+		if ((c->format & AFMT_PASSTHROUGH) &&
+		    !snd_fmtvalid(c->format, caps->fmtlist))
+			return (ENODEV);
+
+		hwfmt = snd_fmtbest(c->format, caps->fmtlist);
+```
+
+`snd_fmtbest()` picks the supported format closest to the requested one and is defined in `sys/dev/sound/pcm/feeder.c` (declared in `feeder.h`); `snd_fmtvalid()` is the predicate it uses, defined in `sys/dev/sound/pcm/channel.c` and declared in `channel.h`.
+
+The hardware's *interpretation* of the channel count is then queried, because "2 channels" means different things to different codecs. The CHANNEL interface's `getmatrix` method is dispatched through the generated interface table, so the call site never names the driver: whichever driver attached this device is the implementation that runs.
+
+```c
+	/*
+	 * The 'hardware' possibly have different interpretation of channel
+	 * matrixing, so get it first .....
+	 */
+	hwmatrix = <CHANNEL getmatrix>(c->devinfo, hwfmt);
+	if (hwmatrix == NULL) {
+		/* setup a default matrix */
+		hwmatrix = &c->matrix_scratch;
+		feeder_default_matrix(hwmatrix, hwfmt,
+		    SND_CHN_MATRIX_UNKNOWN);
+	}
+	/* ..... and rebuild hwfmt. */
+	hwfmt = SND_FORMAT(hwfmt, hwmatrix->channels, hwmatrix->ext);
+```
+
+In that excerpt `<CHANNEL getmatrix>` is a placeholder, not a symbol: the call is made through the generated CHANNEL interface table, so the source names the interface method and never the driver.
+
+`struct pcmchan_matrix` (declared at the top of `sys/dev/sound/pcm/channel.h`) carries an `id`, a `channels`/`ext` count, a per-type `map[]` of member bitmasks, and an `offset[]` array — enough to express "the hardware's channel 3 is the surround, not the centre." `matrix_scratch` is used here so the default matrix can be installed without disturbing `c->matrix`, which the client may have set explicitly.
+
+Then origin and target are assigned, with playback and capture as mirror images:
+
+```c
+	/*
+	 * PLAY and REC are opposite.
+	 */
+	if (c->direction == PCMDIR_PLAY) {
+		cdesc.origin.afmt    = softfmt;
+		cdesc.origin.matrix  = softmatrix;
+		cdesc.origin.rate    = c->speed;
+		cdesc.target.afmt    = hwfmt;
+		cdesc.target.matrix  = hwmatrix;
+		cdesc.target.rate    = c->bufhard->spd;
+	} else {
+		cdesc.origin.afmt    = hwfmt;
+		cdesc.origin.matrix  = hwmatrix;
+		cdesc.origin.rate    = c->bufhard->spd;
+		cdesc.target.afmt    = softfmt;
+		cdesc.target.matrix  = softmatrix;
+		cdesc.target.rate    = c->speed;
+	}
+```
+
+Note that the hardware *rate* comes from `c->bufhard->spd`, not from `c->speed`: the hardware buffer's rate is whatever the driver last programmed, and that is the rate the resampler must target.
+
+Bit-perfect and passthrough modes collapse the two ends:
+
+```c
+	/*
+	 * If channel is in bitperfect or passthrough mode, make it appear
+	 * that 'origin' and 'target' identical, skipping mostly chain
+	 * procedures.
+	 */
+	if (CHN_BITPERFECT(c) || (c->format & AFMT_PASSTHROUGH)) {
+		if (c->direction == PCMDIR_PLAY)
+			cdesc.origin = cdesc.target;
+		else
+			cdesc.target = cdesc.origin;
+		c->format = cdesc.target.afmt;
+		c->speed  = cdesc.target.rate;
+	} else {
+```
+
+Because every `feeder_build_*()` compares `current` against `target`, copying one onto the other makes the whole chain degenerate to a root stage — that is how "no conversion" is implemented without a separate code path.
+
+The flags that decide which stages are needed are set next:
+
+```c
+		if ((softfmt & AFMT_CONVERTIBLE) &&
+		    (!(c->flags & CHN_F_HAS_VCHAN) ||
+		    ((d->flags & SD_F_SOFTPCMVOL) &&
+		    !(c->flags & CHN_F_VIRTUAL))))
+			cdesc.use_volume = 1;
+
+		if (feeder_matrix_compare(cdesc.origin.matrix,
+		    cdesc.target.matrix) != 0)
+			cdesc.use_matrix = 1;
+
+		/* Soft EQ only applicable for PLAY. */
+		if (cdesc.dummy == 0 &&
+		    c->direction == PCMDIR_PLAY &&
+		    (d->flags & SD_F_EQ) && !(c->flags & CHN_F_VIRTUAL))
+			cdesc.use_eq = 1;
+```
+
+Two things to notice. First, a vchan parent gets no software volume stage of its own — the per-virtual-channel mixer stage does the volume, otherwise the parent would apply it twice. Second, the equaliser is skipped for virtual channels because it is already applied on the child.
+
+The tail of the function (lines 736–845) is where the ordering policy lives, and the comment states the reasoning:
+
+```c
+	cdesc.current = cdesc.origin;
+
+	/* Build everything. */
+
+	c->feederflags = 0;
+
+#define FEEDER_BUILD(t)	do {						\
+	ret = feeder_build_##t(c, &cdesc);				\
+	if (ret != 0)							\
+		return (ret);						\
+	} while (0)
+
+	if (!(c->flags & CHN_F_HAS_VCHAN) || c->direction == PCMDIR_REC)
+		FEEDER_BUILD(root);
+	else if (c->direction == PCMDIR_PLAY && (c->flags & CHN_F_HAS_VCHAN))
+		FEEDER_BUILD(mixer);
+	else
+		return (ENOTSUP);
+
+	/*
+	 * The basic idea is: The smaller the bandwidth, the cheaper the
+	 * conversion process, with following constraints:-
+	 *
+	 * 1) Almost all feeders work best in 16/32 native endian.
+	 * 2) Try to avoid 8bit feeders due to poor dynamic range.
+	 * 3) Avoid volume, format, matrix and rate in BITPERFECT or
+	 *    PASSTHROUGH mode.
+	 * 4) Try putting volume before EQ or rate. Should help to
+	 *    avoid/reduce possible clipping.
+	 * 5) EQ require specific, valid rate, unless it allow sloppy
+	 *    conversion.
+	 */
+```
+
+That first branch is the single most important line in the file for understanding vchan: a plain hardware channel's playback chain gets a root feeder, while a vchan parent's playback chain gets a mixer feeder *in root's place* — the two are alternatives, never both. (Note the direction convention used throughout this chapter: a chain is written in the order audio data flows — client towards hardware buffer for playback, hardware buffer towards client for capture. That written order is the reverse of the order the stages are built in — `feeder_add()` prepends, so the first stage built ends up at the tail of `c->feeder` and the last one built becomes the head.) Symmetrically, at the very end:
+
+```c
+	if (FEEDFORMAT_REQUIRED(&cdesc))
+		FEEDER_BUILD(format);
+
+	if (c->direction == PCMDIR_REC && (c->flags & CHN_F_HAS_VCHAN))
+		FEEDER_BUILD(mixer);
+
+	sndbuf_setfmt(c->bufsoft, c->format);
+	sndbuf_setspd(c->bufsoft, c->speed);
+
+	sndbuf_setfmt(c->bufhard, hwfmt);
+
+	chn_syncstate(c);
+
+	return (0);
+}
+```
+
+So the two ends of the branch differ by direction. For playback the branch is exclusive: a plain hardware channel has `root` and no mixer stage, and a vchan parent has `mixer` in root's place. For capture they are not alternatives — the first branch gives every channel a root feeder, and a vchan parent additionally gets a mixer stage at the very end, so its capture chain reads `root → mixer` — in audio-flow order, since for capture the data enters at the hardware buffer and leaves through the mixer stage on its way to the client. Each virtual channel hanging off a vchan parent has its own complete chain. The two `sndbuf_set*` calls record the two ends of the transformation on the buffers themselves, so anything that later looks at `bufsoft->fmt` versus `bufhard->fmt` sees the truth.
+
+Between those two ends sits a long `if`/`else if`/`else` on `FEEDMATRIX_UP`, `FEEDMATRIX_DOWN`, and neither, each ordering the remaining stages differently. The general principle is *convert at the narrowest width you can get away with*: if the matrix conversion reduces channel count, do it first so later stages have less data to touch; if it increases channel count, do it last. Rate conversion is placed after volume where possible, because resampling can overshoot and clipping after the fact is inaudible repair, whereas clipping before resampling is baked in.
+
+### A concrete stage: `feeder_build_rate()`
+
+From `sys/dev/sound/pcm/feeder_chain.c` (lines 118–297), the whole function is short enough to read at once:
 
 ```c
 static int
-feed_format_init(struct pcm_feeder *f)
+feeder_build_rate(struct pcm_channel *c, struct feeder_chain_desc *cdesc)
 {
-	struct feed_format_info *info;
+	struct feeder_class *fc;
+	struct pcm_feeder *f;
+	struct pcm_feederdesc *desc;
+	int ret;
 
-	if (f->desc.in == f->desc.out ||
-	    AFMT_CHANNEL(f->desc.in) != AFMT_CHANNEL(f->desc.out))
-		return (EINVAL);
-	...
+	ret = feeder_build_formatne(c, cdesc);
+	if (ret != 0)
+		return (ret);
+
+	desc = &(cdesc->desc);
+	desc->in = 0;
+	desc->out = 0;
+
+	fc = feeder_getclass(FEEDER_RATE);
+	if (fc == NULL) {
+		device_printf(c->dev,
+		    "%s(): can't find feeder_rate\n", __func__);
+		return (ENOTSUP);
+	}
+
+	desc->in = cdesc->current.afmt;
+	desc->out = desc->in;
+
+	ret = feeder_add(c, fc, desc);
+	if (ret != 0) {
+		device_printf(c->dev,
+		    "%s(): can't add feeder_rate\n", __func__);
+		return (ret);
+	}
+
+	f = c->feeder;
+```
+
+The rate feeder keeps the format the same and changes only the rate, so `desc->out = desc->in`. It then configures the freshly created object:
+
+```c
+	/*
+	 * If in 'dummy' mode (possibly due to passthrough mode), set the
+	 * conversion quality to the lowest possible (should be fastest) since
+	 * listener won't be hearing anything. Theoretically we can just
+	 * disable it, but that will cause weird runtime behaviour:
+	 * application appear to play something that is either too fast or too
+	 * slow.
+	 */
+	if (cdesc->dummy != 0) {
+		ret = FEEDER_SET(f, FEEDRATE_QUALITY, 0);
+		if (ret != 0) {
+			device_printf(c->dev,
+			    "%s(): can't set resampling quality\n", __func__);
+			return (ret);
+		}
+	}
+
+	ret = FEEDER_SET(f, FEEDRATE_SRC, cdesc->current.rate);
+	if (ret != 0) {
+		device_printf(c->dev,
+		    "%s(): can't set source rate\n", __func__);
+		return (ret);
+	}
+
+	ret = FEEDER_SET(f, FEEDRATE_DST, cdesc->target.rate);
+	if (ret != 0) {
+		device_printf(c->dev,
+		    "%s(): can't set destination rate\n", __func__);
+		return (ret);
+	}
+
+	c->feederflags |= 1 << FEEDER_RATE;
+
+	cdesc->current.rate = cdesc->target.rate;
+
+	return (0);
 }
 ```
 
-Its private state is `struct feed_format_info` (in `feeder_format.c`), which holds the input and output bytes-per-sample (`ibps` and `obps`), the per-frame alignment (`ialign` and `oalign`), the channel count, and a small `reservoir[]` array. The `reservoir` exists because a format conversion is not frame-aligned on both sides at once: when the input and output frame sizes differ, partial frames accumulate in the reservoir until a full output frame can be emitted. During `feed_format_feed()`, the code reads a sample with `pcm_sample_read()`, converts it to the internal signed representation, and writes it back with `pcm_sample_write()` — the conversion is a per-sample read, modify, write, which is why the "any-to-any" format feeder is the cheap, common case.
+The `dummy` case is worth reading closely: when the hardware format is a non-convertible passthrough, the rate feeder is still installed but with quality forced to the cheapest setting, because — as the comment explains — removing it entirely makes applications behave as though they were playing at the wrong speed. This is a kernel subsystem carrying a workaround for userland expectations rather than for hardware.
 
-The rate stage is the expensive one. The `FEEDER_RATE` feeder (codenamed the "Z Resampler" in `feeder_rate.c`) is a bandlimited sinc interpolator, and it is the only stage that changes the number of samples, not just their representation. It is created only when the client rate and hardware rate differ, and its quality is tunable via the `hw.snd.feeder_rate_quality` sysctl (with `feeder_rate_min`, `feeder_rate_max`, and `feeder_rate_round` bounding the acceptable rates). Because it does real filtering, it is the stage the `expensive` flag in `feeder_chain_desc` is tracking, and it is the one that dominates CPU when a client plays at, say, 44.1 kHz into a 48 kHz hardware stream.
+`feeder_build_formatne()`, immediately above it, shows the endian policy: if the current format is not in the preferred native-endian encoding `cdesc->afmt_ne`, it temporarily swaps target and current and builds a format converter to reach the native-endian form first, then restores the original target.
 
-**Where the conversion cost lands.** All of these feeders run in the interrupt path, not the syscall. `dsp_write()` only copies bytes into the soft buffer; the actual format, rate, and mix conversion happens later, when `chn_wrintr()` or `chn_rdintr()` pulls data through the chain to refill (or drain) the hardware buffer. That is the key design decision: the syscall stays cheap and non-blocking, and the CPU cost of conversion is amortized across the periodic DMA interrupts. The consequence is that a heavy chain (format plus rate plus mix) shows up as interrupt CPU, not as a slow `write()`.
+### The channel lock: what it protects and from whom
 
-### vchan: many clients on one stream
-
-When the hardware has a single playback stream but several processes want to play, the framework creates *virtual channels*. `vchan_create()` (in `vchan.c`) makes a new channel and sets `CHN_F_VIRTUAL` (`0x10000000`, "not backed by hardware") in its flags. Its `init` method, `vchan_init()`, points the vchan at its parent hardware channel and works out which formats it can accept:
+`CHN_LOCK(c)` is `mtx_lock(&(c)->lock)` (`sys/dev/sound/pcm/channel.h`), alongside `CHN_LOCKOWNED`, `CHN_TRYLOCK`, `CHN_LOCKASSERT`, and `CHN_UNLOCKASSERT`. The two `*ASSERT` forms are debugging aids that expand to nothing unless the kernel is built with `options WITNESS`; `MA_OWNED` and `MA_NOTOWNED` are the two expectations they encode — "this mutex is already held by me" and "this mutex is definitely not held" respectively — so `CHN_LOCKASSERT(c)` at the top of a helper is a machine-checked assertion that the caller really did take the lock.
 
 ```c
-static void *
-vchan_init(kobj_t obj, void *devinfo, struct snd_dbuf *b,
-    struct pcm_channel *c, int dir)
-{
-	struct vchan_info *info;
-	struct pcm_channel *p;
-	uint32_t i, j, *fmtlist;
-	...
-	info = malloc(sizeof(*info), M_DEVBUF, M_WAITOK | M_ZERO);
-	info->channel = c;
-	info->trigger = PCMTRIG_STOP;
-	p = c->parentchannel;
+#define CHN_LOCKOWNED(c)	mtx_owned(&(c)->lock)
+#define CHN_LOCK(c)		mtx_lock(&(c)->lock)
+#define CHN_UNLOCK(c)		mtx_unlock(&(c)->lock)
+#define CHN_TRYLOCK(c)		mtx_trylock(&(c)->lock)
+#define CHN_LOCKASSERT(c)	mtx_assert(&(c)->lock, MA_OWNED)
+#define CHN_UNLOCKASSERT(c)	mtx_assert(&(c)->lock, MA_NOTOWNED)
 
+#define CHN_BROADCAST(x)	cv_broadcastpri(x, PRIBIO)
+```
+
+`CHN_BROADCAST` uses `cv_broadcastpri(x, PRIBIO)`, which raises the woken thread's priority to `PRIBIO` — the kernel's priority class for processes blocked on I/O, high enough that the woken thread is scheduled promptly — the difference between a click and a non-event when the woken thread has to run before the next buffer deadline.
+
+Two classes of code take this lock, and they must not be confused:
+
+- **Syscall context.** `dsp_read()`, `dsp_write()`, `dsp_ioctl()`, `dsp_poll()`, and `dsp_mmap_single()` in `sys/dev/sound/pcm/dsp.c` run on behalf of a user process and can sleep arbitrarily. They take `CHN_LOCK(c)` and then call into the `chn_*` helpers, which is why nearly every helper in `sys/dev/sound/pcm/channel.c` opens with `CHN_LOCKASSERT(c)` — `chn_sync()` does, as seen below.
+- **Interrupt context.** `chn_intr()` is declared in `sys/dev/sound/pcm/channel.h` as `void chn_intr(struct pcm_channel *c);` and is called from the driver's interrupt handler. It drives the chain through `chn_wrfeed()` for playback and `chn_rdfeed()` for capture, moving bytes between `bufsoft` and `bufhard` via the `sndbuf_*` accessors, and wakes sleepers on `intr_cv`. Because it runs at interrupt level it cannot block, cannot allocate with `M_WAITOK` — the malloc flag meaning "sleep until you can have the memory," which is illegal here because there is no thread to sleep — and must not call anything that might sleep.
+
+The lock therefore serialises the interrupt's buffer-pointer updates against a syscall's reconfiguration. `chn_sync()` (`sys/dev/sound/pcm/channel.c`, lines 650–803) is the clearest example of a helper that runs with the channel lock held and releases it while waiting:
+
+```c
+int
+chn_sync(struct pcm_channel *c, int threshold)
+{
+	struct snd_dbuf *b, *bs;
+	int ret, count, hcount, minflush, resid, residp, syncdelay, blksz;
+	uint32_t cflag;
+
+	CHN_LOCKASSERT(c);
+
+	if (c->direction != PCMDIR_PLAY)
+		return (EINVAL);
+
+	bs = c->bufsoft;
+```
+
+It waits for the soft buffer to drain below a threshold, using `chn_sleep(c, c->timeout)` in a loop and detecting stalls by comparing `resid` against the previous `residp`. The trailing-buffer adjustment is worth quoting because it names the hardware class that motivates it:
+
+```c
+	/*
+	 * Append (0-1000) millisecond trailing buffer (if needed)
+	 * for slower / high latency hardwares (notably USB audio)
+	 * to avoid audible truncation.
+	 */
+	if (syncdelay > 0)
+		minflush += (bs->align * bs->spd *
+		    ((syncdelay > 1000) ? 1000 : syncdelay)) / 1000;
+```
+
+### vchan: several clients, one stream
+
+`vchan_create()` in `sys/dev/sound/pcm/vchan.c` is the only place channels are created after attach — hardware drivers create theirs earlier, by calling `pcm_addchan()` during their attach routine. It refuses to create anything if the device is being torn down (`PCM_REGISTERED(d)` false), calls `chn_init()` with the `vchan_class` and the parent channel, inserts the new channel into `parent->children`, and — for the *first* virtual channel — reconfigures the hardware channel to the device default rate and format stored in `struct snddev_info` (`pvchanrate`/`pvchanformat` for playback, `rvchan*` for capture). If the parent advertises a digital passthrough format, the parent's flags are switched to `CHN_F_VCHAN_PASSTHROUGH` and its dynamic-format flag is cleared, so the hardware stream is pinned to the encoded bitstream.
+
+`vchan_init()` marks the new channel `CHN_F_VIRTUAL` and caches the parent's capabilities in `struct vchan_info`. The consequence is visible in the method implementations: `vchan_setformat()` only checks the requested format against the cached `fmtlist` and never touches hardware, and `vchan_setspeed()` ignores the requested rate and returns the parent's maximum — a virtual channel does not change the hardware rate, it resamples to whatever the parent is running at. `vchan_trigger()` has to apply the trigger to the *parent*, and the lines that do it are short enough to quote in full — they are the whole of the lock hand-off:
+
+```c
+	CHN_LOCKASSERT(c);
+	if (!PCMTRIG_COMMON(go) || go == info->trigger)
+		return (0);
+
+	CHN_UNLOCK(c);
 	CHN_LOCK(p);
 
-	fmtlist = chn_getcaps(p)->fmtlist;
-	for (i = 0, j = 0; fmtlist[i] != 0 && j < DIGFMTS_MAX; i++) {
-		if (fmtlist[i] & AFMT_PASSTHROUGH)
-			info->fmtlist[j++] = fmtlist[i];
-	}
-	if (p->format & AFMT_VCHAN)
-		info->fmtlist[j] = p->format;
-	else
-		info->fmtlist[j] = VCHAN_DEFAULT_FORMAT;
-	...
-	c->flags |= CHN_F_VIRTUAL;
+	otrigger = info->trigger;
+	info->trigger = go;
 
-	return (info);
+	switch (go) {
+	case PCMTRIG_START:
+		if (otrigger != PCMTRIG_START)
+			CHN_INSERT_HEAD(p, c, children.busy);
+		break;
+	case PCMTRIG_STOP:
+	case PCMTRIG_ABORT:
+		if (otrigger == PCMTRIG_START)
+			CHN_REMOVE(p, c, children.busy);
+		break;
+	default:
+		break;
+	}
+
+	ret = chn_notify(p, CHN_N_TRIGGER);
+
+	CHN_LOCK(c);
+
+	if (ret == 0 && go == PCMTRIG_START && VCHAN_SYNC_REQUIRED(c))
+		ret = vchan_sync(c);
+
+	CHN_UNLOCK(c);
+	CHN_UNLOCK(p);
+	CHN_LOCK(c);
+
+	return (ret);
+```
+
+Note the shape: `CHN_UNLOCK(c)` before `CHN_LOCK(p)`, and at the end the parent is released first and the child re-acquired last, so the function returns with exactly the lock it was called with. No lock is held across that transition, so there is no nested acquisition here at all — the child lock is already gone by the time the parent lock is taken, and the "child above parent" ordering in Advanced Notes governs paths that need both locks at once, which this is not. The `CHN_INSERT_HEAD` / `CHN_REMOVE` pair is also where a child joins or leaves the parent's `children.busy` list, which is the same list the mixer feeder walks (see below). What keeps the two sides from deadlocking is that the parent-side trigger never reaches back into the child: `chn_notify(p, CHN_N_TRIGGER)` acts on the parent's own chain and buffer, and the only parent-side path that does touch children is the mixer feeder, which walks `children.busy` and takes each child's own lock rather than assuming the parent's lock says anything about the child. `vchan_sync()` is the passthrough path: it raises `CHN_F_PASSTHROUGH`, calls `feeder_chain()` to rebuild, and clears the flag afterwards, leaving `CHN_F_DIRTY` set if the rebuild failed so the next attempt retries.
+
+What vchan gives up is worth stating precisely. The hardware runs at one rate, chosen when the first client started, so a 44.1 kHz client and a 48 kHz client sharing a device both pay resampling on every buffer — one of them pays it in quality. Volume is applied per virtual channel on that child's own chain, by the child's own software volume stage, rather than by the device, so the device's own volume control no longer reflects what any single application hears. Exclusive properties are lost: the bit-perfect path exists precisely because some clients need the hardware format to be whatever they asked for, and that cannot be true for more than one at a time.
+
+### The mixer control layer: `mixer.c`
+
+`sys/dev/sound/pcm/mixer.c` is the file behind `/dev/mixerN`, and it is worth walking because it is where the OSS control vocabulary meets the driver's own control numbering. The device node is a clone device like `/dev/dspN`: `mixer_clone()` is registered as a `dev_clone` event handler and hands back `d->mixer->cdev` for a registered device, so a client that asks for `mixer` on unit N gets the mixer that driver already created with `mixer_init()`. Per-fd access is then just `m = i_dev->si_drv1`, the same trick `dsp.c` uses with `struct dsp_cdevpriv`.
+
+The ioctl path is `mixer_ioctl()` → `mixer_ioctl_cmd()`. It takes the device lock with `PCM_ACQUIRE(d)` and then the mixer's own lock, and the read and write ioctls are decoded by masking off the control index:
+
+```c
+	if ((cmd & ~0xff) == MIXER_WRITE(0)) {
+		switch (j) {
+		case SOUND_MIXER_RECSRC:
+			ret = mixer_setrecsrc(m, *arg_i);
+			break;
+		case SOUND_MIXER_MUTE:
+			mix_setmutedevs(m, *arg_i);
+			ret = 0;
+			break;
+		default:
+			ret = mixer_set(m, j, m->mutedevs, *arg_i);
+			break;
+		}
+		mtx_unlock(m->lock);
+		return (ret);
+	}
+	if ((cmd & ~0xff) == MIXER_READ(0)) {
+		switch (j) {
+		case SOUND_MIXER_DEVMASK:
+		case SOUND_MIXER_CAPS:
+		case SOUND_MIXER_STEREODEVS:
+			v = mix_getdevs(m);
+			break;
+		case SOUND_MIXER_MUTE:
+			v = mix_getmutedevs(m);
+			break;
+		case SOUND_MIXER_RECMASK:
+			v = mix_getrecdevs(m);
+			break;
+		case SOUND_MIXER_RECSRC:
+			v = mixer_getrecsrc(m);
+			break;
+		default:
+			v = mixer_get(m, j);
+			break;
+		}
+		*arg_i = v;
+		mtx_unlock(m->lock);
+		return ((v != -1) ? 0 : ENXIO);
+	}
+```
+
+`j` is `IOCNUM(cmd)`, the OSS control index the client passed, and `-1` from the underlying getter is turned into `ENXIO` — which is how `mixer(1)` learns that a control it is enumerating does not exist on this card. The three mask ioctls are answered straight out of the cached bitmasks rather than by querying the codec:
+
+```c
+uint32_t
+mix_getdevs(struct snd_mixer *m)
+{
+	return m->devs;
 }
 ```
 
-The `vchan_info` struct (in `vchan.c`) is small: a pointer to the channel, a `struct pcmchan_caps caps`, a `fmtlist[FMTLIST_MAX]`, and a `trigger`. The `fmtlist` is built from the parent's passthrough-capable formats plus a default (48 kHz, 16-bit stereo, `VCHAN_DEFAULT_FORMAT`), which is why a vchan will happily accept a 44.1 kHz client and resample it.
-
-The mixing itself happens in `vchan_sync()`. A vchan is *sync-required* when its format or rate no longer matches the parent's, as the macro in `vchan.h` states:
+The four entry points a driver or a shared implementation calls are thin and deliberately so. `mix_get()` and `mix_set()` are the locking wrappers — they take `m->lock` and call the unversioned `mixer_get()`/`mixer_set()` that callers already holding the lock may use directly:
 
 ```c
-#define VCHAN_SYNC_REQUIRED(c)						\
-	(((c)->flags & CHN_F_VIRTUAL) && (((c)->flags & CHN_F_DIRTY) ||	\
-	(c)->bufhard->fmt != (c)->parentchannel->format ||		\
-	(c)->bufhard->spd != (c)->parentchannel->speed))
+int
+mix_get(struct snd_mixer *m, unsigned int dev)
+{
+	int ret;
+
+	KASSERT(m != NULL, ("NULL snd_mixer"));
+
+	mtx_lock(m->lock);
+	ret = mixer_get(m, dev);
+	mtx_unlock(m->lock);
+
+	return (ret);
+}
 ```
 
-When that is true, the vchan's data is converted to the parent's format and *added* into the parent's buffer via a `FEEDER_MIXER` feeder (the `feed_mixer_feed()` function does the sample-wise sum with saturation). So the hardware stream is the sum of all the vchans' contributions, resampled and mixed in software.
+`mix_get_dev()` returns `m->dev`, the `device_t` the mixer belongs to, and `mix_getdevinfo()` returns `m->devinfo` — the driver's own private pointer to whatever it hung off the mixer (an `ac97mi` for AC-97, an `hdaa_audio_ctl` for HDA). Those two are how a shared helper such as the AC-97 mixer code (`ac97mix_init()`, `ac97mix_set()`) or the HDA control code gets from a generic `struct snd_mixer *` back to the hardware it describes without pcm knowing anything about either.
 
-**What is lost versus exclusive access.** Because the hardware stream is now a mix, it can no longer carry a bit-perfect passthrough stream: a compressed format like AC3 or DTS must be sent to the hardware untouched, and that is impossible once other vchans are being summed in. So passthrough-capable formats are only offered when the channel is exclusive (no other vchan is playing), which is why a passthrough format can suddenly disappear from the available list the moment a second app starts playing. Mixing also adds a fixed amount of latency (the vchan must accumulate a block before it can be mixed) and a per-vchan CPU cost in the sync path. Exclusive access gives you lower latency and the ability to use hardware features (passthrough, exact sample rate) that a shared stream cannot.
+The index translation is the part that is easy to miss. A driver does not have to number its controls the way OSS numbers them, so `struct snd_mixer` carries `realdev[]`, initialised to the identity mapping when the object is created:
 
-### What hdaa.c has to infer
+```c
+	for (i = 0; i < nitems(m->parent); i++) {
+		m->parent[i] = SOUND_MIXER_NONE;
+		m->child[i] = 0;
+		m->realdev[i] = i;
+	}
+```
 
-The HDA spec describes a codec as a *graph of widgets*: pins (the physical jacks), amplifiers, ADCs (analog-to-digital converters), and DACs (digital-to-analog converters), each identified by a `nid`. The spec does not say which widget is "the headphone jack" or "the internal microphone" — that wiring is board-specific. `hdaa.c` has to reconstruct it. `hdaa_widget_parse()` walks the graph and fills `struct hdaa_widget` (fields `nid`, `type`, `enable`, `nconns`, `selconn`, `conns[]`, `name`, and more), `hdaa_audio_as_parse()` groups widgets into `struct hdaa_audio_as` associations, and `hdaa_audio_build_tree()`, `hdaa_audio_assign_names()`, and `hdaa_audio_assign_mixers()` then decide which association is the main output, which is the recording source, and which mixer controls to expose.
+and overridden per control by `mix_setrealdev()`, which refuses an out-of-range index and an out-of-range target:
 
-The inference relies on three inputs: the pin's *default configuration* (a 32-bit value the BIOS programs into each pin that nominally describes its location, e.g. "front, headphone"), the association numbers (widgets that share an association index are meant to be wired together), and a large table of *patches* (`hdaa_patches.c`, `pin_patch_realtek.h`) keyed by codec vendor and device ID that override the inference for known-bad hardware. `hdaa_audio_trace_adc()` and `hdaa_audio_trace_dac()` follow the signal path from a DAC to its output pins and from an input pin to its ADC, which is how the driver learns that "this DAC feeds the front headphone jack."
+```c
+void
+mix_setrealdev(struct snd_mixer *m, uint32_t dev, uint32_t realdev)
+{
+	if (m == NULL || dev >= SOUND_MIXER_NRDEVICES ||
+	    !(realdev == SOUND_MIXER_NONE || realdev < SOUND_MIXER_NRDEVICES))
+		return;
+	m->realdev[dev] = realdev;
+}
+```
 
-This is why laptop audio is fragile. The same Realtek codec can be wired completely differently on two laptops, and the BIOS default-config values are sometimes wrong or absent. When the inference picks the wrong association as the output, you get sound in the wrong jack or no sound at all; when it mis-identifies a pin as a microphone, recording captures the wrong source. The patch tables are a growing list of per-model corrections, and the `hw.snd.quirks` and `hw.snd.reconfig` sysctls exist precisely so a user can override a bad inference at runtime. The AC97 driver (`ac97.c`) has the same problem in miniature, with its `ac97mixtable_entry` and `ac97_*_patch()` functions.
+So when a client asks for `SOUND_MIXER_VOLUME` at index `j`, `mixer_set()` looks up `m->realdev[j]` and passes *that* number to the driver's `set` method (dispatched through the generated MIXER table), meaning a card whose volume lives on the codec's control 2 rather than control 0 needs no special case in the generic layer. `mixer_get()` needs no such translation: it answers from the generic layer's own `level[]`/`level_muted[]` copy, which `mixer_set()` keeps up to date on every write. `mixer_init()` prints the non-identity mappings at boot for exactly this reason.
 
-### How a backend plugs in
+`level[]` and `level_muted[]` are the generic layer's own copy of the state, and they are what a read is answered from. A level is packed as two 8-bit halves — left in the low byte, right in the high byte — which is why the volume-key path unpacks and repacks it:
 
-A hardware backend plugs in at two points. First, it implements the channel method table from `channel_if.m`: HDA does this with `hdaa_channel_init`, `hdaa_channel_setformat`, `hdaa_channel_setspeed`, `hdaa_channel_setblocksize`, `hdaa_channel_setfragments`, `hdaa_channel_start`, `hdaa_channel_stop`, `hdaa_channel_trigger`, `hdaa_channel_getcaps`, and `hdaa_channel_getptr`. `hdaa_create_pcms()` then registers these channels with the framework via `pcm_addchan()` (in `sound.c`), which is what creates the `/dev/dsp` nodes. USB audio does the same with `ua_chan_init`, `ua_chan_setformat`, `ua_chan_setspeed`, `ua_chan_setblocksize`, and `ua_chan_setfragments` in `uaudio_pcm.c`, with the per-channel state in `struct uaudio_chan` (fields `usb_alt[]`, `pcm_buf`, `priv_sc`, `pcm_ch`) and the negotiated USB alternate setting in `struct uaudio_chan_alt` (fields `p_asf1d`, `p_sed`, `p_ed1`, `p_fmt`, `sample_size`, `iface_index`, `iface_alt_index`, `channels`). Second, the backend populates the mixer tree: HDA does this in `hdaa_audio_ctl_ossmixer_init()` and the `hdaa_audio_ctl_*` functions, which map the codec's amplifier registers onto `struct snd_mixer` controls. The DMA engine itself (HDA's CORB and RIRB command rings and the `hdac_stream` descriptors in `hdac.c`) is a detail the channel layer never sees — it only queries the `getptr` method to learn how much has been consumed.
+```c
+	level = mixer_get(m, m->hwvol_mixer);
+	if (level != -1) {
+		left = level & 0xff;
+		right = (level >> 8) & 0xff;
+		left += left_step * m->hwvol_step;
+		if (left < 0)
+			left = 0;
+		else if (left > 100)
+			left = 100;
+		right += right_step * m->hwvol_step;
+		if (right < 0)
+			right = 0;
+		else if (right > 100)
+			right = 100;
+
+		mixer_set(m, m->hwvol_mixer, m->mutedevs, left | right << 8);
+	}
+```
+
+`hwvol_mixer` is the control index the media keys drive (default `SOUND_MIXER_VOLUME`, settable through the `hw.snd.hwvol_mixer` sysctl) and `hwvol_step` is how far one keypress moves it (default 5 percent). `level_muted[]` is the parallel array that remembers the level a control had before it was muted, so unmuting restores the old value instead of jumping to full scale. When the codec has no usable volume control the generic layer cannot write one, so pcm sets `SD_F_SOFTPCMVOL` on the device and the level is applied in software instead — and the same function that would have written to hardware walks the busy channels and pushes the value into their chains:
+
+```c
+	CHN_FOREACH(c, d, channels.pcm.busy) {
+		CHN_LOCK(c);
+		if (c->direction == PCMDIR_PLAY &&
+		    (c->feederflags & (1 << FEEDER_VOLUME)))
+			chn_setvolume_multi(c, SND_VOL_C_MASTER, left, right,
+			    (left + right) >> 1);
+		CHN_UNLOCK(c);
+	}
+```
+
+The test on `c->feederflags` is the join between the control layer and the chain layer: a channel that has no volume stage in its chain is skipped, because there is nothing there to receive the value. `mixer_set_eq()` does the same for the tone controls, reaching the stage with `feeder_find(c, FEEDER_EQ)` — the lookup helper that walks a channel's chain for a given feeder type.
+
+`modify_counter` is the change-detection field. It is a monotonically bumped counter on the mixer, incremented whenever the control state is written, and it is exported to userland through `SOUND_MIXER_INFO`:
+
+```c
+static void
+mixer_mixerinfo(struct snd_mixer *m, mixer_info *mi)
+{
+	bzero((void *)mi, sizeof(*mi));
+	strlcpy(mi->id, m->name, sizeof(mi->id));
+	strlcpy(mi->name, device_get_desc(m->dev), sizeof(mi->name));
+	mi->modify_counter = m->modify_counter;
+}
+```
+
+That is the whole point of it: a control can also be changed by something other than the client holding the fd — a media key, a jack-sense handler, a driver noticing the codec reset itself — and there is no other signal to userland. A GUI that remembers the counter it last saw can tell that its picture of the controls is stale without polling every control individually.
+
+### The mixer feeder
+
+The node labelled `feed_mixer_feed` in the diagram is the chain stage that makes per-client volume possible, and it is the counterpart of the control layer above. Three things about where it lives are worth pinning down exactly, because they are easy to conflate.
+
+First, **which list it is spliced onto**: the **parent's**. `feeder_build_mixer()` is called with the vchan parent as its `c`, so the `feeder_add()` inside it links the new object into the parent's `c->feeder` — never into a child's. Because the `FEEDER_BUILD(mixer)` branch runs before the rest of the ordering ladder, the mixer feeder is the first stage built on that chain and therefore ends up at the tail of the parent's list, in the position `root` would otherwise have occupied.
+
+Second, **which stage performs the child summation**: this one, and no other. `feed_mixer_feed()` iterates `CHN_FOREACH(ch, c, children.busy)`, skips children that are stopped or flagged `CHN_F_DIRTY`, and pulls from each child's chain with `FEEDER_FEED(ch->feeder, ch, b, count, ch->bufsoft)`. The first child's contribution lands directly in the destination buffer; every later child is pulled into a scratch buffer and added in place by `feed_mixer_apply()`, which clamps the sum back into the output format. A vchan parent's playback chain has no root stage at all, so there is nothing else that could be doing this sum — which is precisely why `feeder_chain()` builds `mixer` *instead of* `root` rather than in addition to it.
+
+Third, **where per-child volume is applied**: on each **child's** own chain. The driver has exactly one stream and no idea which bytes in that stream came from which client; by the time data reaches `bufhard` the children have already been summed together by the stage above. Per-child volume therefore has to be applied *upstream* of that sum, and the only place it can go is the child's chain — the `FEEDER_FEED(ch->feeder, ch, ...)` call walks the child's whole chain, so a `FEEDER_VOLUME` stage there scales that child's samples before `feed_mixer_apply()` adds them in. That is also why the parent must not get a `use_volume` stage of its own (see Pitfalls): the child has already applied its share, and applying the master volume again in the parent would scale the sum a second time.
+
+### Hardware backends
+
+**HDA** (`sys/dev/sound/pci/hda/`) is the case where pcm has to *discover* the device rather than be told about it. The codec describes itself as a graph of nodes, and `struct hdaa_devinfo` (`sys/dev/sound/pci/hda/hdaa.h:187`) is the parsed result:
+
+```c
+struct hdaa_devinfo {
+	device_t		dev;
+	struct mtx		*lock;
+	nid_t			nid;
+	nid_t			startnode, endnode;
+	uint32_t		outamp_cap;
+	uint32_t		inamp_cap;
+	uint32_t		supp_stream_formats;
+	uint32_t		supp_pcm_size_rate;
+	uint32_t		gpio_cap;
+	uint32_t		quirks;
+	uint32_t		newquirks;
+	uint32_t		gpio;
+	uint32_t		newgpio;
+	uint32_t		gpo;
+	uint32_t		newgpo;
+	int			nodecnt;
+	int			ctlcnt;
+	int			ascnt;
+	int			num_devs;
+	int			num_chans;
+	struct hdaa_widget	*widget;
+	struct hdaa_audio_ctl	*ctl;
+	struct hdaa_audio_as	*as;
+	struct hdaa_pcm_devinfo	*devs;
+	struct hdaa_chan	*chans;
+	struct callout		poll_jack;
+	int			poll_ival;
+	uint32_t		init_clear;
+};
+```
+
+The three parallel arrays are the three things that must be inferred: `widget[]` is every node the codec reported, `ctl[]` is the mixer control tree derived from the mixer and selector nodes, and `as[]` is the list of *audio associations* — groups of nodes that together form one usable playback or capture path. `hdaa_audio_parse()` walks the widgets, `hdaa_audio_build_tree()` assembles associations, `hdaa_audio_trace_as_out()` and `hdaa_audio_trace_as_in()` follow a connection from an association to the physical pin (and back for capture), `hdaa_audio_bind_as()` links an association to the stream that will feed it, and `hdaa_audio_disable_useless()`, `hdaa_audio_disable_nonaudio()`, `hdaa_audio_disable_notselected()`, and `hdaa_audio_disable_unas()` prune the parts of the graph that cannot reach anything. `hdaa_audio_commit()` then writes the result to the codec, `hdaa_create_pcms()` and `hdaa_prepare_pcms()` turn the surviving associations into pcm devices, and `hdaa_pcmchannel_setup()` builds the `struct pcm_channel` for each.
+
+The fragility comes from the fact that none of this is fully specified by the standard. Which pin is "headphones" and which is "speakers" is a vendor-specific wiring decision, and the codec's own reports about it are often wrong or incomplete. That is why the tree contains `hdaa_patch()`, `hdaa_local_patch()`, `hdaa_local_patch_pin()`, `hdaa_widget_patch()`, `match_pin_patches()`, and per-vendor patch functions such as `ad198x_patch()`, `alc655_patch()`, and `cmi9739_patch()`: tables of known-good corrections keyed by vendor and subsystem ID, applied after parsing and before commit. When a laptop's audio "stops working after a FreeBSD update", it is almost always a case where the inferred association no longer matches reality and the patch table has no entry — the inference is a heuristic, and heuristics need per-model data.
+
+Runtime behaviour hangs off the same structure: `hdaa_presence_handler()` and `hdaa_jack_poll_callback()` (driven by the `poll_jack` [callout](../../netinet/README_transport.md#glossary) — a *callout* is the kernel's deferred-work slot: a timer that runs a named callback in process context at some later time, which is how code that cannot do its work at interrupt level gets a second chance) watch jack-sense, `hdaa_autorecsrc_handler()` re-points the record source when the input jack changes, and `hdaa_audio_wake()` and `hdaa_sense_wake()` handle resume. The DMA side lives in the `hdac_*` layer: `hdac_stream_alloc()`, `hdac_stream_start()`, `hdac_dma_cb()` for the buffer descriptor list (`struct hdac_bdle`), and `hdac_rirb_init()` and `hdac_rirb_start()` for the RIRB — the *reply inbox*, the ring buffer into which the controller posts its responses. Unsolicited jack events travel on that same reply-inbox path: the controller-side handling of those responses is what ultimately feeds `hdaa_presence_handler()` and `hdaa_jack_poll_callback()` described above.
+
+**USB audio** (`sys/dev/sound/usb/uaudio.c`) has the opposite problem: the device describes itself in standard descriptors, but the description is verbose and the interesting parts are optional. The driver parses the descriptor tree into `struct uaudio_format` (one per format/rate/channel-count combination the device accepts), `struct uaudio_chan_alt` (the alternate setting that carries a given format), and `struct uaudio_chan`, reachable from `struct uaudio_softc` with per-interface state in `struct uaudio_softc_child`.
+
+The first step of that walk is a table lookup rather than a hand-written parser per se: the format type and bit precision that come off the wire are matched against a static table of `struct uaudio_format` entries, and the `freebsd_fmt` column is the pcm `AFMT_*` value the match produces.
+
+```c
+struct uaudio_format {
+	uint16_t wFormat;
+	uint8_t	bPrecision;
+	uint32_t freebsd_fmt;
+	const char *description;
+};
+
+static const struct uaudio_format uaudio10_formats[] = {
+	{UA_FMT_PCM8, 8, AFMT_U8, "8-bit U-LE PCM"},
+	{UA_FMT_PCM8, 16, AFMT_U16_LE, "16-bit U-LE PCM"},
+	{UA_FMT_PCM8, 24, AFMT_U24_LE, "24-bit U-LE PCM"},
+	{UA_FMT_PCM8, 32, AFMT_U32_LE, "32-bit U-LE PCM"},
+
+	{UA_FMT_PCM, 8, AFMT_S8, "8-bit S-LE PCM"},
+	{UA_FMT_PCM, 16, AFMT_S16_LE, "16-bit S-LE PCM"},
+	{UA_FMT_PCM, 24, AFMT_S24_LE, "24-bit S-LE PCM"},
+	{UA_FMT_PCM, 32, AFMT_S32_LE, "32-bit S-LE PCM"},
+
+	{UA_FMT_ALAW, 8, AFMT_A_LAW, "8-bit A-Law"},
+	{UA_FMT_MULAW, 8, AFMT_MU_LAW, "8-bit mu-Law"},
+	{0, 0, 0, NULL}
+};
+```
+
+`wFormat` is the UAC format type, `bPrecision` the bit depth, and the row matching both yields the `AFMT_*` constant that the driver then advertises as one of the channel's capabilities. That is the whole point of the descriptor walk: it exists to fill in `struct pcmchan_caps` so that `feeder_chain()` has something to call `snd_fmtbest()` against. The UAC (USB Audio Class, the USB specification that defines how a USB device describes audio terminals, mixers and selectors) 1.0 and 2.0 unit descriptors — `usb_audio_input_terminal`, `usb_audio_output_terminal`, `usb_audio_mixer_unit_0`, `usb_audio_feature_unit`, `usb_audio_selector_unit`, and their `usb_audio20_*` equivalents — become `struct uaudio_mixer_node` and `struct uaudio_terminal_node`, which is how a USB speaker's physical volume button and mute LED get exported as pcm mixer controls; `struct uaudio_hid` covers controls that arrive as HID collections — the HID (Human Interface Device) protocol USB uses for mice and keyboards, which some audio devices borrow to expose their mute buttons and volume wheels. Because USB audio devices commonly expose only one alternate setting per format, changing format means re-configuring the interface, which is why `uaudio` leans on pcm's feeder chain rather than trying to negotiate one shared format.
+
+### Where userland fits: [virtual_oss(8)](../../../usr.sbin/virtual_oss/virtual_oss/virtual_oss.8)
+
+`/dev/dsp` gives an application a channel, and pcm's feeder chain gives that channel whatever conversions the kernel knows how to do. But the kernel path has hard limits: the number of simultaneous clients is bounded by the hardware channel count, the shared rate is fixed by the first client, and the available DSP is whatever feeders exist in the kernel. [`virtual_oss(8)`](../../../usr.sbin/virtual_oss/virtual_oss/virtual_oss.8) is a userland daemon that consumes `/dev/dsp` like any other client: it opens the real device, creates virtual OSS playback and capture devices for applications to use, and moves data between them in user space. Because it is userland it can do things the kernel path cannot — resample with a library of the user's choosing, mix an unbounded number of streams, apply arbitrary effects, and change its configuration while running — at the cost of one extra copy and one extra scheduling hop per buffer. It is the clearest illustration of this chapter's thesis: the kernel provides a channel abstraction with a fixed set of conversions, and anything beyond that set gets built one layer up.
 
 ## Flow / Diagram
 
 ```mermaid
 flowchart TD
   subgraph UserlandGroup ["Userland"]
-    App["Audio application"]
-    VOSS["virtual_oss(8) daemon"]
-  end
-  subgraph DspGroup ["/dev/dsp layer (dsp.c)"]
-    DspOpen["dsp_open / dsp_ioctl"]
-    DspRW["dsp_read / dsp_write"]
-  end
-  subgraph ChanGroup ["pcm channel (channel.c)"]
-    ChnSetparam["chn_setparam / chn_setformat"]
-    ChnRW["chn_read / chn_write"]
-    ChnIntr["chn_intr"]
-    ChnFeed["chn_wrfeed / chn_rdfeed"]
-  end
-  subgraph FeederGroup_grp ["feeder chain (feeder_chain.c)"]
-    FRoot["FEEDER_ROOT"]
-    FFormat["FEEDER_FORMAT"]
-    FRate["FEEDER_RATE"]
-    FMixer["FEEDER_MIXER"]
-  end
-  subgraph BufGroup ["ring buffer (buffer.c)"]
-    Dbuf["snd_dbuf"]
-  end
-  subgraph VchanGroup ["mixing (vchan.c)"]
-    VSync["vchan_sync"]
-  end
-  subgraph HwGroup ["hardware backend"]
-    Hdaa["hdaa.c (HDA)"]
-    Uaudio["uaudio.c (USB)"]
-    Hdac["DMA engine (hdac.c for HDA; USB bus DMA for USB)"]
+    APP1["application A<br/>44.1kHz s16le stereo"]
+    APP2["application B<br/>48kHz f32 5.1"]
+    VOSS["virtual_oss(8)<br/>userland mixer / resampler"]
+    MIXERCTL["mixer(1) client"]
   end
 
-  App --> DspOpen
-  VOSS --> DspOpen
-  DspOpen --> DspRW
-  DspRW --> ChnRW
-  DspOpen --> ChnSetparam
-  ChnSetparam --> FeederGroup
-  ChnRW --> Dbuf
-  Dbuf --> ChnFeed
-  ChnFeed --> FRoot
-  FRoot --> FFormat
-  FFormat --> FRate
-  FRate --> FMixer
-  FMixer --> Dbuf
-  Dbuf --> ChnIntr
-  ChnIntr --> ChnFeed
-  VSync --> FMixer
-  VSync -.-> ChnRW
-  Dbuf --> Hdaa
-  Dbuf --> Uaudio
-  Hdaa --> Hdac
-  Uaudio --> Hdac
+  subgraph CdevGroup ["Character device layer - dsp.c and mixer.c"]
+    DSP["/dev/dspN clone<br/>dsp_open / dsp_read / dsp_write<br/>struct dsp_cdevpriv"]
+    MIXDEV["/dev/mixerN<br/>mix_get / mix_getdevs<br/>struct snd_mixer"]
+    KQ["kqueue: dsp_kqfilter / dsp_kqevent"]
+  end
+
+  subgraph VchanLayer ["vchan.c - sharing one stream"]
+    VC1["virtual channel 1<br/>CHN_F_VIRTUAL<br/>own feeder chain"]
+    VC2["virtual channel 2<br/>CHN_F_VIRTUAL<br/>own feeder chain"]
+    PCH["vchan parent channel<br/>CHN_F_HAS_VCHAN<br/>own chain, tail stage is the mixer feeder"]
+    VMIX["mixer feeder - ON THE PARENT CHAIN<br/>feed_mixer_feed(): walks children.busy<br/>and sums with feed_mixer_apply()"]
+  end
+
+  subgraph ChainGroup ["feeder_chain.c - conversion pipeline"]
+    BUILD["feeder_chain()<br/>origin vs target"]
+    FMT["feeder_format<br/>width / endianness"]
+    RATE["feeder_rate<br/>resampling"]
+    MAT["feeder_matrix<br/>channel up/down-mix"]
+    VOL["feeder_volume<br/>software volume"]
+    EQ["feeder_eq<br/>biquad EQ (a two-pole filter section)"]
+    ROOT["feeder_root<br/>talks to bufhard"]
+  end
+
+  subgraph BufGroup ["buffer.c"]
+    SOFT["child c->bufsoft<br/>client rate + format"]
+    HARD["c->bufhard<br/>hardware rate + format"]
+  end
+
+  subgraph DriverGroup ["Hardware driver - CHANNEL kobj interface"]
+    CHNOPS["chn_start / chn_stop<br/>chn_trigger / chn_setformat<br/>chn_setspeed / chn_setblocksize"]
+    INTR["chn_intr() at interrupt level<br/>chn_wrfeed / chn_rdfeed"]
+    HDA["hda: hdac_stream_start<br/>hdac_dma_cb / hdaa_create_pcms"]
+    USB["uaudio: uaudio_chan_alt<br/>alt-setting reconfiguration"]
+    HW[("codec DMA engine")]
+  end
+
+  APP1 --> DSP
+  APP2 --> DSP
+  VOSS --> DSP
+  MIXERCTL --> MIXDEV
+  MIXDEV -. "control only: writes level[] into each busy child's chain<br/>via chn_setvolume_multi()" .-> VOL
+  DSP --- KQ
+  DSP --> VC1
+  DSP --> VC2
+
+  VC1 --> BUILD
+  VC2 --> BUILD
+  BUILD --> FMT
+  BUILD --> RATE
+  BUILD --> MAT
+  BUILD --> VOL
+  BUILD --> EQ
+  BUILD --> ROOT
+
+  PCH --> VMIX
+  VC1 --> SOFT
+  VC2 --> SOFT
+  SOFT -- "pulled per child" --> VMIX
+  VMIX --> HARD
+  ROOT --> HARD
+
+  HARD --> INTR
+  INTR --> CHNOPS
+  CHNOPS --> HDA
+  CHNOPS --> USB
+  HDA --> HW
+  USB --> HW
+  INTR -- "wakes cv intr_cv" --> DSP
 ```
 
-The left-to-right flow is the write path: an application (or the [`virtual_oss(8)`](../../../usr.sbin/virtual_oss/virtual_oss/virtual_oss.8) daemon) writes to `/dev/dsp`, the `dsp.c` layer hands the bytes to the channel, the channel copies them into the `snd_dbuf` ring buffer, and the interrupt path (`chn_intr` → `chn_wrfeed`) pulls data through the feeder chain — format, then rate, then mix — before it reaches the hardware. The `vchan_sync` path (dashed) is the mixing path that folds virtual channels into the same `FEEDER_MIXER` stage. The hardware backends (HDA and USB) both terminate at the DMA engine, which the channel layer only interacts with through the `getptr` method.
+Arrows in the data path follow audio data — application towards the hardware buffer for playback, hardware buffer towards the application for capture — with one carve-out: the edges inside the *Hardware driver* subgraph (`HARD --> INTR --> CHNOPS --> HDA/USB --> HW`) are control and DMA-trigger flow, not sample flow, so read them as "the interrupt runs, which calls the channel operations, which program the controller", never as samples moving backwards; the one edge leaving that group which is labelled for a different purpose is `INTR -- "wakes cv intr_cv" --> DSP`, which is a wakeup, not samples. With that in mind the vchan playback path is `PCH --> VMIX --> HARD`, with each child's buffer pulled into that stage along the edge labelled "pulled per child". The mixer feeder occupies root's position in the chain, so it is the stage that talks to `bufhard`; a vchan parent's playback chain has no root stage at all, and there is no intermediate hop. `ROOT --> HARD` and `VMIX --> HARD` are therefore the two **mutually exclusive** playback terminations: a plain hardware channel ends its chain at `feeder_root`, a vchan parent's at the mixer feeder, and never both. The child soft buffer is drawn separately because a virtual channel owns its own soft buffer and its own complete chain, while the parent hardware channel owns a chain of its own whose *tail* stage is the mixer feeder — the one stage that walks `children.busy` and sums the children, which is why it is drawn attached to the parent rather than to the child. The edges out of `feeder_chain()` list the stages it may insert rather than a fixed sequence. The mixer control layer is drawn as a separate branch and linked with a dotted control edge because it carries no audio: `mixer(1)` talks to `/dev/mixerN`, not to `/dev/dspN`, and no samples flow out of it — it writes levels into the *busy children's* chains, which is where its result enters the data path: the `CHN_FOREACH(c, d, channels.pcm.busy)` walk in `mixer.c` calls `chn_setvolume_multi()` on each playing child that has a `FEEDER_VOLUME` stage, and the mixer feeder itself never reads a level — it only sums. A [`write(2)`](../../../lib/libsys/write.2) on `/dev/dspN` lands in `dsp_write()`, which picks the channel recorded in the per-fd `struct dsp_cdevpriv` and copies into `bufsoft`. The interrupt handler later pulls from `bufsoft` through the feeder chain into `bufhard`. The hardware driver only ever sees `bufhard`.
 
 ## Advanced Notes
 
-**Debugging without a [probe](../../kern/README_driver.md#glossary).** The sound subsystem ships no SDT/DTrace probes of its own (a grep of `channel.c`, `dsp.c`, `vchan.c`, `hdaa.c`, and `uaudio.c` finds none), so the practical observability surface is the set of `hw.snd.*` sysctls and the `sndstat(8)` tool (built from `sys/dev/sound/sndstat.c`). `sndstat(8)` reads the per-channel counters that live in `struct pcm_channel` — `interrupts`, `xruns`, `feedcount`, and `blocks` — and reports them as a table, which is the fastest way to confirm whether a channel is actually running, whether it is xrunning, and how much data has moved. The `hw.snd.latency` and `hw.snd.latency_profile` sysctls (set through `sysctl_hw_snd_latency` in `channel.c`) let you trade buffer size against responsiveness to find a stable operating point; raising `hw.snd.timeout` (through `sysctl_hw_snd_timeout`) extends the interrupt watchdog before a channel is declared stalled. For HDA specifically, `hw.snd.quirks` (through `hdaa_sysctl_quirks`) and `hw.snd.reconfig` (through `hdaa_sysctl_reconfig`) are the runtime knobs for overriding a bad widget inference without rebuilding the kernel, and `hw.snd.config` (through `hdaa_sysctl_config`) dumps the parsed association table so you can see exactly what the driver decided the wiring is.
+### Debugging
 
-**Where the CPU actually goes.** Because every feeder runs in the interrupt path, the cost model is per-interrupt, not per-syscall. A channel whose client format exactly matches the hardware format has an empty feeder chain and its interrupt does almost nothing but advance a pointer. The moment a client plays at a different rate, the `FEEDER_RATE` stage (the "Z Resampler") appears and the interrupt CPU jumps by an amount proportional to the sample rate and the resampler quality (`hw.snd.feeder_rate_quality`); lowering that quality reduces CPU at the cost of audible artifacts. A channel that is mixing several vchans pays for one `FEEDER_MIXER` sum per vchan per interrupt. The practical rule is: keep the hardware at the rate most clients use, and let the minority of clients resample, rather than forcing everything through a converter.
+The first knob is `snd_verbose`, which the source tests directly — `chn_sync()` in `sys/dev/sound/pcm/channel.c` prints `[begin]`, `[stalled]`, and `[resume]` lines when `snd_verbose > 3`, and `feeder.c` logs bytes moved per feed at the same level. Raising it turns the buffer bookkeeping into a trace. `sys/dev/sound/pcm/channel.h` also exports `chn_latency`, `chn_latency_profile`, `report_soft_formats`, and `report_soft_matrix`, which control latency-table selection and whether pcm logs the formats and matrices it ended up with; the fastest way to answer "why is my 5.1 file playing as stereo" is to have pcm print the soft and hardware matrices it computed.
 
-**The [xrun](#glossary) and the race that causes it.** An xrun is the audible symptom of the buffer running dry (playback) or overflowing (recording). The `snd_dbuf` pointers are intentionally lock-free, so the correctness of the whole scheme rests on the invariant that the interrupt only ever advances `hp`/`rp` within the region the writer has published, and vice versa. The `inprog`/`sleeping` counters in `struct pcm_channel` exist to close the window where a thread drops the channel lock to sleep in `chn_sleep()`; if a second thread tears down or resets the channel in that window, the first thread must notice via `inprog` and re-wait rather than dereference a freed buffer. When you see intermittent xruns under load, the usual causes are a feeder chain that is too expensive for the interrupt period (resampling at a high rate while many vchans are mixed), a buffer that is too small for the latency the client needs, or a misbehaving client that writes in bursts instead of steadily.
+For runtime observation, the sysctl defined in `sys/dev/sound/pcm/feeder_chain.c` is:
 
-**Theory connection.** The channel/feeder split is a textbook instance of the *device driver layering* idea: a thin, hardware-specific layer (the `channel_if.m` method table) sits under a thick, hardware-independent layer (the `pcm` framework), so the expensive-to-get-right logic — buffer management, format conversion, mixing, locking — is written once and shared. The feeder chain is specifically a *pipeline* of *stages* (the classic producer/consumer pipeline), and the `origin`/`current`/`target` walk in `feeder_chain()` is a shortest-path construction: it inserts the minimum set of stages that transforms one state into another, which is why a matching client and hardware produce a zero-stage chain. The vchan is a *time-division multiplexer*: it gives the illusion of many hardware streams by round-robining one stream across clients, which is exactly the trade-off the operating-systems literature makes between statistical multiplexing (share, lose exclusivity) and dedicated allocation (exclusive, lose sharing). The HDA driver's widget inference is a *topological* problem — reconstructing a concrete physical graph from an abstract one — and its fragility is the same reason that every real codec driver in every OS carries a table of per-hardware overrides.
+```c
+SYSCTL_INT(_hw_snd, OID_AUTO, feeder_chain_mode, CTLFLAG_RWTUN,
+    &feeder_chain_mode, 0,
+    "feeder chain mode "
+    "(0=lean, 1=16bit, 2=32bit, 3=multiformat, 4=fullmultiformat)");
+```
+
+It forces the intermediate format every feeder must convert through, and the table above it maps each value to a format-set function (`feeder_chain_formats_16`, `feeder_chain_formats_32`, `feeder_chain_formats_multi`, `feeder_chain_formats_fullmulti`). Setting it to `1` makes every chain funnel through the 16-bit set, which is a good way to isolate whether a bug is format-specific. Per-device `vchanmode`, `vchanrate`, and `vchanformat` sysctls set the `pvchanmode`/`pvchanrate`/`pvchanformat` fields of `struct snddev_info` that the first virtual channel installs; toggling vchan off is the standard test for "is this a vchan problem or a driver problem".
+
+DTrace (FreeBSD's dynamic tracing framework) instruments code through two broad mechanisms: **SDT probes**, which are hand-placed `DTRACE_PROBE*()` markers in the source marking points the author considered interesting, and the **`fbt` [provider](../../geom/README.md#glossary)**, which needs no source changes at all because it derives its probes from the kernel's own function-boundary symbol table — hence "function, boundary, tracing". There are no verified SDT probes in this subsystem, so DTrace work here means the `fbt` provider: tracing `chn_intr`, `chn_wrfeed`, `chn_rdfeed`, and `feed_root` gives you per-interrupt work and per-buffer byte counts. The per-channel counters `c->interrupts`, `c->xruns`, and `c->feedcount` in `struct pcm_channel` are the ground truth for whether the interrupt rate matches the buffer rate; an `xruns` count climbing while `interrupts` stays flat means the consumer is the problem, not the producer.
+
+### Latency and block size
+
+Latency is a policy table rather than a formula, and the reason is that the relationship between block size and both CPU cost and audible delay is not smooth. `chn_setlatency()` and `chn_calclatency()` in `sys/dev/sound/pcm/channel.c` pick a block count and size for a requested latency in milliseconds; smaller blocks mean the interrupt fires more often, so the CPU spends more time in `chn_intr()` and in context switches, while larger blocks mean the first byte a client writes may sit for tens of milliseconds before it reaches the codec. This is the classic producer/consumer buffer-sizing argument from operating-systems text books, resolved here with a lookup table because a formula would have to encode hardware-specific quirks anyway.
+
+### Races and lock ordering
+
+The lock hierarchy is device (`struct snddev_info`'s lock) above channel, and within channels, child above parent. `vchan_trigger()`, `vchan_create()`, and `vchan_destroy()` all violate the naive "hold one lock" rule by dropping and re-acquiring, and each re-acquires in the same order it released. [`witness(4)`](../../../share/man/man4/witness.4) (the kernel's lock-order validator, active under `options WITNESS`) will catch a reversal here; if you are modifying vchan code, build with `options WITNESS` and check.
+
+The `inprog`/`cv` protocol in `struct pcm_channel` is the other hazard. Any operation that must drop the channel lock while waiting must increment `inprog` first, and any operation that must not run concurrently must check `inprog` after acquiring the lock and wait on `cv` if it is non-zero. Adding a new operation that forgets this produces a race that only shows up when a client reconfigures while the interrupt path is mid-buffer.
+
+### Pitfalls
+
+- **Forgetting that `bufhard->spd` is the hardware rate.** `feeder_chain()` targets `c->bufhard->spd`, not `c->speed`. If a driver changes the hardware rate without going through the channel API, the resampler targets a rate nobody is playing at and the output drifts.
+- **Installing volume twice.** A vchan parent must not get a `use_volume` stage; the test is `(!(c->flags & CHN_F_HAS_VCHAN) || ((d->flags & SD_F_SOFTPCMVOL) && !(c->flags & CHN_F_VIRTUAL)))`. Getting this wrong makes volume changes compound.
+- **Sleeping in the interrupt path.** `chn_intr()` and everything it calls run at interrupt level. `M_WAITOK` allocations, sleeping locks, and `chn_sleep()` are all off-limits, and `CHN_LOCKASSERT` will not catch this because the lock is legitimately held there.
+- **Assuming the chain is stable.** `feeder_chain()` rebuilds the whole chain on every `chn_setparam()`, `chn_setspeed()`, or `chn_setformat()`. Anything that caches a feeder pointer across a reconfiguration is stale the moment the client changes format.
+- **Trusting HDA pin defaults.** If audio "works on the line out but not the headphone jack", the cause is almost always in the association/pin inference, and the fix belongs in the patch tables (`hdaa_patch()`, `hdaa_local_patch()`) rather than in pcm.
 
 ## See Also
 - [Character Devices and the TTY Layer — cdev, devfs, and terminals](../../kern/README_cdev.md)
 - [Device Driver Framework — newbus and devclass](../../kern/README_driver.md)
 - [USB and Thunderbolt — Host Controllers, Enumeration, and Device Classes](../usb/README.md)
 
-
-
-- **Character Devices chapter** — the `cdevsw`/`make_dev` machinery behind the `/dev/dsp*` and `/dev/mixer*` nodes that this chapter treats as given.
-- **Device Driver Framework chapter** — the newbus (FreeBSD device bus) attachment that brings `hdac`/`hdaa` and `uaudio` up as devices before the sound framework registers channels on them.
-- **Kernel Core chapter** — the `SYSINIT`/`SI_SUB` ordered-startup framework that `FEEDER_DECLARE` and the `pcm` device registration both rely on.
-- [`sys/dev/sound/pcm/`](pcm) — the `pcm` framework: `sound.c` (device registration), `channel.c` (channel lifecycle and data path), `feeder.c` and `feeder_chain.c` (chain construction), the `feeder_*.c` stages, `buffer.c` (the `snd_dbuf` ring), `mixer.c` (the control tree), `vchan.c` (mixing), and `dsp.c` (the `/dev/dsp` entry points).
-- [`sys/dev/sound/pci/hda/`](pci/hda) — the Intel HDA backend: `hdac.c` (controller and DMA), `hdaa.c` (codec widget inference), `hdaa_patches.c` and `pin_patch_realtek.h` (per-model overrides).
-- [`sys/dev/sound/usb/`](usb) — the USB audio backend: `uaudio.c` (descriptor parsing and channel setup) and `uaudio_pcm.c` (the channel method table).
-- [`sys/dev/sound/sndstat.c`](sndstat.c) — the `sndstat(8)` tool that reads the per-channel counters.
-- Man pages: [`pcm(4)`](../../../share/man/man4/pcm.4), `mixer(4)`, `dsp(4)`, `sndstat(8)`, [`virtual_oss(8)`](../../../usr.sbin/virtual_oss/virtual_oss/virtual_oss.8).
+- **Character Devices chapter** — the `cdevsw`, `make_dev`, and clone-device machinery behind `/dev/dsp*` that `dsp_clone()` and `dsp_make_dev()` in [`sys/dev/sound/pcm/dsp.c`](pcm/dsp.c) rely on.
+- **Source directories**: [`sys/dev/sound/pcm/`](pcm) (framework: `channel.c`, `feeder*.c`, `mixer.c`, `vchan.c`, `buffer.c`, `dsp.c`), [`sys/dev/sound/pci/hda/`](pci/hda) (`hdaa.c` for topology inference, `hdac.c` for the controller), [`sys/dev/sound/usb/`](usb) (`uaudio.c` for descriptor-driven USB audio), and [`sys/dev/sound/isa/`](isa) for the older `pcm`-class drivers.
+- **Man pages**: [`pcm(4)`](../../../share/man/man4/pcm.4), `mixer(4)`, [`virtual_oss(8)`](../../../usr.sbin/virtual_oss/virtual_oss/virtual_oss.8), `mixer(1)`, [`witness(4)`](../../../share/man/man4/witness.4), [`dtrace(1)`](../../../cddl/contrib/opensolaris/cmd/dtrace/dtrace.1).
+- **Further reading**: the FreeBSD Architecture Handbook's Sound Subsystem chapter (`books/arch-handbook/sound/_index.adoc`) describes the same three kobj interfaces — CHANNEL, MIXER, and FEEDER — from a driver-writer's point of view, and is the natural companion to this chapter's internals walkthrough.
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-08-31 14:14 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-09 10:43 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b13007-8f50b1db9`). AI-generated content — verify against source before relying on it._

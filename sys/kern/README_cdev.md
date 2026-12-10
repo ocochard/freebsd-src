@@ -11,249 +11,207 @@
 
 ## Quick Summary
 
-Every piece of hardware that is not a disk — a serial port, a USB gadget, a virtual
-console, a network tap — reaches userland through the same two-part contract. The
-driver owns a `struct cdevsw`, a table of function pointers named `d_open`,
-`d_read`, `d_write`, `d_ioctl`, `d_poll`, and `d_kqfilter`. When a process calls
-[`open(2)`](../../lib/libsys/open.2) on a `/dev` [node](../netgraph/README.md#glossary), the kernel walks from the vnode back to that table and
-calls the right pointer. The driver never touches the path name, the permissions,
-the file descriptor, or the copy between user and kernel buffers; those are handled
-by the layers below it. This chapter is the second half of driver authorship: the
-Device Driver Framework chapter explains how a driver *attaches* to hardware; this
-one explains how it *exposes* that hardware as something a process can read from.
+Every file you open in FreeBSD that is not an ordinary file on disk is something else in disguise: a [pipe](../dev/usb/README.md#glossary), a socket, or a *character device*. A character device is a kernel object that speaks the same `read()`, `write()`, `ioctl()`, `close()` vocabulary as a file, but whose bytes come from a serial port, a cryptographic random-number generator, a terminal, or a loopback network tap. The kernel's half of this idea is a small struct called `struct cdevsw` — a table of function pointers — plus a per-instance `struct cdev` that carries the name, owner, permissions, and driver-private state for one particular device. A driver writes the functions; the kernel supplies the dispatch.
 
-The `/dev` directory is not a real directory on a real disk. It is a filesystem
-called devfs that the kernel populates on demand: each `make_dev()` call registers a
-`cdev` in an in-kernel list, and devfs turns that list into vnodes that `lookup(9)`
-can find. Because the entries are generated, not stored, the kernel can hand a
-different `/dev` to every jail by running a [ruleset](../netpfil/pf/README.md#glossary) over the same list. A device
-that exists in the base system can be hidden, renamed, or re-owned in a jail without
-touching the driver at all.
+The second half of the problem is naming. A `struct cdev` is a kernel object; userland needs a *[path](../cam/README.md#glossary)* — `/dev/ttyS0`, `/dev/pts/3`, `/dev/zero`. FreeBSD solves this with **[devfs](#glossary)**, a filesystem whose directory entries are not stored on any disk but are generated from the list of live `struct cdev`s at mount time. This is why `/dev` on a FreeBSD machine contains no entries for hardware you do not have, and why a [`jail(8)`](../../usr.sbin/jail/jail.8) — FreeBSD's OS-level virtualisation primitive, which partitions the process [namespace](../dev/acpica/README.md#glossary) so that a group of processes gets its own view of the system — can be given a `/dev` that shows only a permitted subset of the host's devices: devfs rules [filter](README_ipc.md#glossary) the same underlying list per-[jail](../fs/README.md#glossary).
 
-The terminal is the most-used character device, and it is where a byte stream
-becomes a line. The TTY core in `sys/kern/tty.c` owns the queues; the line
-discipline in `sys/kern/tty_ttydisc.c` decides what a byte *means*. In canonical
-mode it accumulates input until a newline, echoes what you type, and turns the
-special characters (Ctrl-C, Ctrl-Z, Ctrl-U) into signals aimed at the foreground
-process group. Pseudo-terminals in `sys/kern/tty_pts.c` are two `tty` structures
-wired back to back, which is what lets `sshd`, `xterm`, and [`script(1)`](../../usr.bin/script/script.1) present a
-shell with a terminal behind it even though no physical serial line exists.
+The third half is the terminal. A character device that happens to be a terminal is interesting because a raw stream of bytes arriving from a wire or a keyboard is almost never what a program wants. Interactive programs want *lines*: bytes accumulated until a carriage return, with backspaces removing the character you just typed, with echo, with Control-C turning into a signal. FreeBSD puts this in a layer called the **[line discipline](#glossary)** (`sys/kern/tty_ttydisc.c`), which sits between the driver's input queue and the reading process. The terminal layer also owns sessions and controlling terminals, which is how the shell knows to send your Control-Z to the foreground job and not to itself.
+
+Finally, there are terminals with no hardware behind them. A *pseudo-terminal*, abbreviated **PTY**, is a pair of character devices wired together in software and exposed in FreeBSD as `/dev/pts/N`: sshd writes to one end, a shell reads from the other, and the line discipline in the middle makes the shell believe it is talking to a real serial line. This is what makes `ssh`, `xterm`, `screen`, and [`script(1)`](../../usr.bin/script/script.1) work, and it lives in `sys/kern/tty_pts.c`.
+
+## Glossary
+
+**cdevsw** — "character device switch": a kernel struct holding a table of function pointers (`d_open`, `d_read`, `d_write`, …) that together define one class of character device; drivers fill one in at module load. A `cdevsw` flagged for cloning can manufacture new `struct cdev` instances on demand when userland opens a name the kernel does not recognise yet — this is how `/dev/pts/N` and `/dev/cuaU.N` appear without the kernel pre-creating them.
+
+**cdev** — the per-instance character device object: a name, an owner, permissions, a unit number, a back-pointer to its `cdevsw`, and two opaque driver-private pointers.
+
+**devfs** — the "device filesystem": a kernel-populated mount whose directory entries are derived from the live `cdev` list rather than from on-disk inodes; the thing mounted at `/dev`.
+
+**devfs ruleset** — an ordered list of devfs filter rules (`struct devfs_rule`) that can rename, re-permission, or hide device nodes; applied per-jail to control what a jail's `/dev` contains.
+
+**uiomove** — the kernel helper that copies bytes between a driver's kernel buffer and a userland buffer described by a `struct uio`, handling page faults, `readv()`/`writev()` scatter-gather lists, and the userspace/kernel address-space distinction.
+
+**line discipline** — the layer between a terminal driver's input queue and the reading process that implements canonical editing (erase, kill, word erase), echo, and the translation of special characters into signals. In *canonical mode* (`ICANON` in `c_lflag`) `read()` returns at most one line at a time, after those editing characters have been applied; in raw mode the bytes pass through untouched.
+
+**controlling terminal** — the terminal a session is bound to; the kernel uses it to decide which process group receives terminal-generated signals such as SIGINT (the interrupt signal) from the Break key or Control-C.
+
+**PTY (pseudo-terminal)** — a software-wired pair of terminal devices, a *master* and a *slave*, where writes to one end appear as input on the other; used by sshd, xterm, and [`script(1)`](../../usr.bin/script/script.1).
+
 
 ## Architecture
 
-The character-device abstraction lives in three files. `sys/kern/kern_conf.c`
-implements `make_dev()` and `destroy_dev()` and keeps the single in-kernel list of
-live devices, `cdevp_list`, guarded by the `devmtx` mutex. `sys/sys/conf.h` defines
-`struct cdev`, `struct cdevsw`, and the `d_*` typedefs. `sys/fs/devfs/` is the
-filesystem that turns those `cdev`s into vnodes: `devfs_devs.c` owns the list and
-the `devfs_create()`/`devfs_destroy()` bookkeeping, `devfs_vnops.c` implements the
-vnode operations that dispatch to the `d_*` methods, and `devfs_rule.c` implements
-the per-jail ruleset engine.
+### The cdev is the second half of driver authorship
 
-The data path for a read is short and worth tracing once. Userland calls [`read(2)`](../../lib/libsys/read.2)
-on a file descriptor that points at a devfs vnode. The VFS layer calls the vnode's
-`vop_foffread` entry, which for devfs is `devfs_read_f()` in `devfs_vnops.c`. That
-function calls `devfs_fp_check()` to resolve the file back to its `cdev` and
-`cdevsw`, then invokes `devsw->d_read(dev, uio, ioflag, cred, td)`. The driver's
-`d_read` copies bytes into the `struct uio` that the system call already built;
-the actual user/kernel copy is done by `uiomove()` in `sys/kern/subr_uio.c`, the
-same engine behind every `d_read`/`d_write` in the kernel. Note the layering: the
-driver sees a `uio`, not a user pointer, so it never has to call `copyin`/`copyout`
-itself.
+The Device Driver Framework chapter covers [newbus](README_driver.md#glossary): how a driver probes for hardware, allocates a `device_t`, and attaches. What it does not cover is what happens *after* the hardware is attached and the driver wants to hand it to userland. That is the [cdev](#glossary) layer, and it is a much smaller surface than people expect: a driver fills in a `struct cdevsw`, calls `make_dev()`, and the kernel takes care of the rest. The `struct cdevsw` is the [class](../geom/README.md#glossary); the `struct cdev` returned by `make_dev()` is the instance.
 
-The TTY layer sits on top of the same machinery. A terminal driver (the serial
-port `uart`, the virtual console, the null-modem `nmdm`) does not implement
-`d_read`/`d_write` itself; it implements a `struct ttydevsw` — the `tsw_*` table in
-`sys/sys/ttydevsw.h` — and registers it with `tty_alloc()`. The TTY core's
-`cdevsw` (`ttydevsw` in `sys/kern/tty.c`) handles the generic `d_open`/`d_read`/
-`d_write`/`d_ioctl`/`d_poll` and calls the driver's `tsw_*` callbacks only for the
-hardware-specific parts: setting baud rate (`tsw_param`), asserting modem lines
-(`tsw_modem`), and waking the other side of a link (`tsw_inwakeup`/`tsw_outwakeup`).
-The line discipline in `tty_ttydisc.c` is the part that interprets bytes; it is
-pluggable, which is why the same `tty` can run the standard `termios` discipline or
-a raw one.
+The dispatch path from userland to driver is short and worth memorising. A process calls `read(fd, buf, n)`. The [vnode](../vm/README_bcache.md#glossary) (the kernel's generic abstraction of a filesystem object, sitting above the concrete filesystem or device implementation) layer for a devfs [vnode](README_syscall.md#glossary) hands the call to the devfs vnode operations, which forward to the generic character device entry points in `sys/kern/kern_conf.c` — `devopen()`, `devread()`, `devioctl()`, `devpoll()`, `devkqfilter()`, `devclose()`. Each of those looks up the `struct cdevsw` attached to the `struct cdev` and calls the matching `d_*` pointer. A write takes the same route: the devfs vnode write operation dispatches into the `cdevsw`'s `d_write` pointer through that same `kern_conf.c` machinery, so `d_read` and `d_write` are reached by symmetric paths. If the driver left a pointer NULL (the null pointer constant, `((void *)0)`), the dispatch wrapper tests it before the call and returns `EINVAL` rather than jumping through a null function pointer — the same defensive pattern used by the vnode operation stubs.
 
-One note on scope: block devices no longer go through this path. The legacy
-`d_strategy`/`physio` mechanism is gone and disks are handled by [GEOM](../vm/README_bcache.md#glossary) and g_vfs, so
-`cdev` is effectively the only device abstraction a driver uses to expose anything
-to userland. We say that once and move on.
-## Key Data Structures
+### uiomove: the copyin/copyout engine
 
-`struct cdev` is the device instance. It is defined in `sys/sys/conf.h` and is
-embedded, by value, as the first field of `struct cdev_priv`:
+No character driver implements `d_read` by hand-copying to a user buffer. Drivers receive a `struct uio *` — a scatter/gather descriptor plus a residual byte count — and call `uiomove()`. `uiomove()` is defined in `sys/kern/subr_uio.c` and is a thin wrapper:
 
 ```c
-/* sys/sys/conf.h */
-struct cdev {
-	void		*si_spare0;
-	u_int		si_flags;
-#define	SI_ETERNAL	0x0001	/* never destroyed */
-#define	SI_ALIAS	0x0002	/* carrier of alias name */
-#define	SI_NAMED	0x0004	/* make_dev{_alias} has been called */
-	...
-	struct ucred	*si_cred;	/* cached clone-time credential */
+int
+uiomove(void *cp, int n, struct uio *uio)
+{
+
+	return (uiomove_faultflag(cp, n, uio, 0));
+}
+
+int
+uiomove_nofault(void *cp, int n, struct uio *uio)
+{
+
+	return (uiomove_faultflag(cp, n, uio, 1));
+}
+```
+
+`uiomove_faultflag()` walks the uio's iovec array — an `iovec` is the plain {base, length} pair that describes one [segment](README_busdma.md#glossary) of a scatter/gather transfer, and a `struct uio` carries an array of them — clamping each segment to the remaining count and calling `uiomove_step()` for each piece. `uiomove_step()` is where the userspace/kernel distinction actually lives:
+
+```c
+	switch (uio->uio_segflg) {
+	case UIO_USERSPACE:
+		maybe_yield();
+		switch (uio->uio_rw) {
+		case UIO_READ:
+			error = copyout(cp, base, len);
+			break;
+		case UIO_WRITE:
+			error = copyin(base, cp, len);
+			break;
+		}
+		break;
+	case UIO_SYSSPACE:
+		switch (uio->uio_rw) {
+		case UIO_READ:
+			memcpy(base, cp, len);
+			break;
+		case UIO_WRITE:
+			memcpy(cp, base, len);
+			break;
+		}
+		break;
+	case UIO_NOCOPY:
+		break;
+	}
+```
+
+The `maybe_yield()` before a `copyout()` is not decoration. Copying into a user buffer can trigger a page fault, and servicing that fault may require the faulting thread to run — which it cannot do while the kernel is already running on its behalf. The `UIO_NOCOPY` case exists for callers that only want to advance the uio offset without moving bytes.
+
+### devfs: a filesystem with no disk behind it
+
+`sys/fs/devfs/` is a small filesystem — six source files plus two headers — whose directory contents are computed rather than stored. On mount, `devfs_populate()` walks the global list of `struct cdev`s and creates a `struct devfs_dirent` for each one that is visible to the mounting process. Because the entries are derived, `/dev` on FreeBSD contains only devices that actually exist; the FreeBSD System Programming book makes exactly this point, contrasting it with the old static `/dev` directory that carried entries for SCSI controllers on machines with no SCSI hardware.
+
+The per-jail story rides on the same machinery. `struct devfs_rule` (in `sys/fs/devfs/devfs.h`) expresses a filter: match on `cdevsw` flags or a path pattern, then change the uid/gid/mode, or hide the entry entirely with `DRB_HIDE`. Rulesets are selected per-mount with the `DEVFSIO_SUSE` / `DEVFSIO_SAPPLY` ioctls and applied as that mount's dirents are populated, so a jail that gets its own devfs mount sees a different `/dev` than the host does, even though both trees are generated from the one global cdev list.
+
+### The TTY stack
+
+```
+userland  read()/write()/ioctl()/poll()
+             |
+          devfs vnode ops        sys/fs/devfs/devfs_vnops.c
+             |
+          devread()/devioctl()   sys/kern/kern_conf.c
+             |                  (d_read / d_write / d_ioctl)
+             |
+          d_read -> ttydev_read  sys/kern/tty.c
+             |
+          ttydisc_read/write     sys/kern/tty_ttydisc.c   <- line discipline
+             |
+          ttyinq / ttyoutq       sys/sys/ttyqueue.h       <- byte queues
+             |
+          t_devsw hooks          sys/kern/tty_*.c         <- real hardware or tty_pts.c
+```
+
+The TTY core in `sys/kern/tty.c` owns `struct tty`, the `termios` state, sessions and controlling terminals, and the `cdevsw` glue. The line discipline in `sys/kern/tty_ttydisc.c` owns the transformation between raw bytes and canonical lines. The two are separated so that a driver can implement only the hardware half — move bytes in and out of `tp->t_inq` / `tp->t_outq` — and inherit editing, echo, flow control, and signal generation for free.
+
+## Key Data Structures
+
+### struct cdevsw — the method table
+
+From `sys/sys/conf.h:201`, quoted verbatim:
+
+```c
+struct cdevsw {
+	int			d_version;
+	u_int			d_flags;
+	const char		*d_name;
+	d_open_t		*d_open;
+	d_fdopen_t		*d_fdopen;
+	d_close_t		*d_close;
+	d_read_t		*d_read;
+	d_write_t		*d_write;
+	d_ioctl_t		*d_ioctl;
+	d_poll_t		*d_poll;
+	d_mmap_t		*d_mmap;
+	d_strategy_t		*d_strategy;
+	void			*d_spare0;
+	d_kqfilter_t		*d_kqfilter;
+	d_purge_t		*d_purge;
+	d_mmap_single_t		*d_mmap_single;
+
+	int32_t			d_spare1[3];
+	void			*d_spare2[3];
+
+	/* These fields should not be messed with by drivers */
+	LIST_HEAD(, cdev)	d_devs;
+	int			d_spare3;
+	union {
+		struct cdevsw		*gianttrick;
+		SLIST_ENTRY(cdevsw)	postfree_list;
+	} __d_giant;
+};
+```
+
+The `d_spare*` arrays are ABI padding — ABI meaning application binary interface, the compiled contract of struct layouts and symbol names between a loadable module and the kernel: they exist so that a module compiled against an older header can still be loaded, and so that new methods can be added without moving the offsets of existing ones. The container macros in the struct are the BSD list macros: `LIST_HEAD(, cdev)` declares the list-head structure and `LIST_ENTRY(cdev)` embeds the linking pointers inside each element, so one global list can be threaded through every `struct cdev` without allocating separate nodes; `TAILQ_ENTRY` does the same job for a doubly linked tail queue, which is what the devfs dirent (a directory entry: the kernel's record of one name in a directory, with its file number, type and name) lists use. `d_version` must be set to the version constant the kernel checks, and the version history is recorded in the same header.
+
+The method typedefs in `sys/sys/conf.h` declare each entry point as a function type; the ones this chapter cares about are `d_open_t`, `d_fdopen_t`, `d_close_t`, `d_read_t`, `d_write_t`, `d_ioctl_t`, `d_poll_t`, and `d_kqfilter_t`. Note that `d_read` and `d_write` take no buffer and no length — only the uio:
+
+```c
+typedef int d_read_t(struct cdev *dev, struct uio *uio, int ioflag);
+typedef int d_write_t(struct cdev *dev, struct uio *uio, int ioflag);
+```
+
+That is the whole reason `uiomove` exists as a kernel service: the driver never sees a user pointer, so it cannot forget to validate one.
+
+`d_flags` carries device-class bits such as `D_TTY` — the bit that marks a switch table whose devices are terminals, so the tty core, devfs, and the debugger treat them specially — and driver-requested behaviour bits, including the flag that tells the kernel this switch wants clone support and the flag that marks a device whose file descriptor must not be smuggled into another process across [`fork(2)`](../../lib/libsys/fork.2) or a socket descriptor handoff.
+
+### struct cdev — the instance
+
+The load-bearing fields of `struct cdev` in `sys/sys/conf.h`:
+
+```c
+	uid_t		si_uid;
+	gid_t		si_gid;
+	mode_t		si_mode;
 	int		si_drv0;
 	int		si_refcount;
 	LIST_ENTRY(cdev)	si_list;
 	LIST_ENTRY(cdev)	si_clone;
 	LIST_HEAD(, cdev)	si_children;
-	LIST_ENTRY(cdev)	si_siblings;
 	struct cdev *si_parent;
-	struct mount	*si_mountpt;
 	void		*si_drv1, *si_drv2;
 	struct cdevsw	*si_devsw;
 	int		si_iosize_max;	/* maximum I/O size (for physio &al) */
 	u_long		si_usecount;
 	u_long		si_threadcount;
-	char		si_name[SPECNAMELEN + 1];
-};
 ```
 
-The two fields a driver cares about most are `si_drv1` (a single `void *` the
-driver uses to point at its per-device [softc](README_driver.md#glossary) — this is how `evdev_open` below
-recovers its `evdev_dev`) and `si_devsw` (the pointer to the method table). The
-`si_refcount`/`si_usecount` pair is the reason device destruction is deferred: a
-`cdev` cannot be freed while any [thread](README_process.md#glossary) holds it open, so `destroy_dev()` only
-marks it and frees it later, once the counts drain.
+`si_uid`/`si_gid`/`si_mode` are the [stat(2)](../../lib/libsys/stat.2) ownership and permission bits that devfs turns into a directory entry — this is why `make_dev()` takes uid, gid, and mode arguments. `si_drv1` and `si_drv2` are the driver's own storage, the cdev equivalent of a *[softc](../ufs/README.md#glossary)* pointer — softc meaning software context, the driver's private per-instance state struct: a serial driver stashes its per-port state here. `si_devsw` points back at the class, which is how `devread()` finds the `d_read` to call. `si_refcount` and `si_usecount` are what make `destroy_dev()` safe: the kernel will not free a cdev out from under an open file descriptor.
 
-`struct cdevsw` is the method table. It is a static, per-driver object; the
-`d_version` field must be `D_VERSION` so the kernel can reject a table built against
-a different kernel. A real initializer, from `sys/dev/evdev/cdev.c`:
+The unit number is not a separate field — it is packed into `si_drv0` and extracted with the macro defined in `sys/sys/conf.h`:
 
 ```c
-/* sys/dev/evdev/cdev.c */
-static struct cdevsw evdev_cdevsw = {
-	.d_version = D_VERSION,
-	.d_open = evdev_open,
-	.d_read = evdev_read,
-	.d_write = evdev_write,
-	.d_ioctl = evdev_ioctl,
-	.d_poll = evdev_poll,
-	.d_kqfilter = evdev_kqfilter,
-	.d_name = "evdev",
-};
+#define	dev2unit(d)	((d)->si_drv0)
 ```
 
-The full type, from `sys/sys/conf.h`, lists the methods in order:
+### struct tty — the terminal
+
+From `sys/sys/tty.h:61`. The struct is large; the fields that matter for this chapter:
 
 ```c
-/* sys/sys/conf.h (method table) */
-struct cdevsw {
-	int		d_version;	/* must be set to D_VERSION */
-	u_int		d_flags;	/* must be set to 0 */
-	const char	*d_name;
-	d_open_t	*d_open;
-	d_fdopen_t	*d_fdopen;
-	d_close_t	*d_close;
-	d_read_t	*d_read;
-	d_write_t	*d_write;
-	d_ioctl_t	*d_ioctl;
-	d_poll_t	*d_poll;
-	d_kqfilter_t	*d_kqfilter;
-	d_mmap_t	*d_mmap;
-	d_strategy_t	*d_strategy;
-	/* ... */
-};
-```
-
-`d_fdopen` is the variant of `d_open` that also receives the `struct file *`, used
-when a driver needs to [attach](README_driver.md#glossary) per-file private data (see `cdev_privdata` below).
-`d_kqfilter` returns a `struct filterops *` for [`kqueue(2)`](../../lib/libsys/kqueue.2); `d_poll` is the
-[`poll(2)`](../../lib/libsys/poll.2)/[`select(2)`](../../lib/libsys/select.2) path.
-
-`struct cdev_priv` is the wrapper devfs actually allocates. It is defined in
-`sys/fs/devfs/devfs_int.h`, a private header shared only by `kern_conf.c` and
-`fs/devfs`. The reason it exists is to keep the public `struct cdev` clean: the
-inode number (the filesystem-level identifier that [stat(2)](../../lib/libsys/stat.2) reports as st_ino), the
-dirent (directory-entry) array, and the per-open private-data list are devfs
-concerns, not driver concerns, so they live in the wrapper.
-
-```c
-/* sys/fs/devfs/devfs_int.h */
-struct cdev_priv {
-	struct cdev		cdp_c;
-	TAILQ_ENTRY(cdev_priv)	cdp_list;
-
-	u_int			cdp_inode;
-
-	u_int			cdp_flags;
-#define CDP_ACTIVE		(1 << 0)
-#define CDP_SCHED_DTR		(1 << 1)
-#define	CDP_UNREF_DTR		(1 << 2)
-#define CDP_ON_ACTIVE_LIST	(1 << 3)
-
-	u_int			cdp_inuse;
-	u_int			cdp_maxdirent;
-	struct devfs_dirent	**cdp_dirents;
-	struct devfs_dirent	*cdp_dirent0;
-
-	TAILQ_ENTRY(cdev_priv)	cdp_dtr_list;
-	void			(*cdp_dtr_cb)(void *);
-	void			*cdp_dtr_cb_arg;
-
-	LIST_HEAD(, cdev_privdata) cdp_fdpriv;
-	u_int			cdp_fdpriv_dtrc;
-
-	struct mtx		cdp_threadlock;
-};
-
-#define	cdev2priv(c)	__containerof(c, struct cdev_priv, cdp_c)
-```
-
-`cdp_inode` is the `dev_t` — the number [`stat(2)`](../../lib/libsys/stat.2) reports and [`devname(3)`](../../lib/libc/gen/devname.3) looks
-back up. `cdp_dirents` is the array of devfs directory entries this device
-materializes (a clone device with several names has several dirents). `cdp_fdpriv`
-holds the per-file private data; `devfs_get_cdevpriv()`/`devfs_set_cdevpriv()` are
-the API a driver uses to stash a pointer there so it survives across [`read(2)`](../../lib/libsys/read.2) and
-[`ioctl(2)`](../../lib/libsys/ioctl.2) calls on the same descriptor.
-
-The per-jail visibility is driven by `struct devfs_rule`, defined in
-`sys/fs/devfs/devfs.h`. A rule is a pure value (no pointers) so it can be shared
-verbatim between kernel and userland — [`devfs(8)`](../../sbin/devfs/devfs.8) and `devfs(5)` build rulesets
-from these. The `dr_icond`/`dr_iacts` bitfields select which conditions and actions
-are active:
-
-```c
-/* sys/fs/devfs/devfs.h */
-struct devfs_rule {
-	uint32_t dr_magic;			/* Magic number. */
-	devfs_rid dr_id;			/* Identifier. */
-	int	dr_icond;
-#define	DRC_DSWFLAGS	0x001
-#define	DRC_PATHPTRN	0x002
-	int	dr_dswflags;			/* cdevsw flags to match. */
-	char	dr_pathptrn[DEVFS_MAXPTRNLEN];	/* Pattern to match path. */
-	int	dr_iacts;
-#define	DRA_BACTS		0x001
-#define	DRA_UID		0x002
-#define	DRA_GID		0x004
-#define	DRA_MODE		0x008
-#define	DRA_INCSET		0x010
-	int	dr_bacts;			/* Boolean (on/off) action. */
-#define	DRB_HIDE	0x001			/* Hide entry (DE_WHITEOUT). */
-#define	DRB_UNHIDE	0x002			/* Unhide entry. */
-	uid_t	dr_uid;
-	gid_t	dr_gid;
-	mode_t	dr_mode;
-	devfs_rsnum dr_incset;			/* Included ruleset. */
-};
-```
-
-`DRB_HIDE` is the workhorse for jails: a rule that matches a path pattern and sets
-`dr_bacts = DRB_HIDE` makes that node a whiteout (`DE_WHITEOUT`), so the path
-resolves to "not found" inside the jail but still exists in the base system.
-On the TTY side, `struct tty` (in `sys/sys/tty.h`) is the per-terminal [state](../netpfil/pf/README.md#glossary). The
-first fields, read directly from the header, are:
-
-```c
-/* sys/sys/tty.h */
-struct tty {
 	struct mtx	*t_mtx;		/* TTY lock. */
-	struct mtx	t_mtxobj;	/* Per-TTY lock (when not borrowing). */
-	TAILQ_ENTRY(tty) t_list;	/* (l) TTY list entry. */
-	int		t_drainwait;	/* (t) TIOCDRAIN timeout seconds. */
 	unsigned int	t_flags;	/* (t) Terminal option flags. */
-	...
 	unsigned int	t_revokecnt;	/* (t) revoke() count. */
 
 	/* Buffering mechanisms. */
@@ -261,23 +219,56 @@ struct tty {
 	size_t		t_inlow;	/* (t) Input low watermark. */
 	struct ttyoutq	t_outq;		/* (t) Output queue. */
 	size_t		t_outlow;	/* (t) Output low watermark. */
-	...
+
+	/* Sleeping mechanisms. */
+	struct cv	t_inwait;	/* (t) Input wait queue. */
+	struct cv	t_outwait;	/* (t) Output wait queue. */
+
+	/* Polling mechanisms. */
+	struct selinfo	t_inpoll;	/* (t) Input poll queue. */
+	struct selinfo	t_outpoll;	/* (t) Output poll queue. */
+	struct sigio	*t_sigio;	/* (t) Asynchronous I/O. */
+
+	struct termios	t_termios;	/* (t) I/O processing flags. */
+	struct winsize	t_winsize;	/* (t) Window size. */
+
+	struct ttydevsw	*t_devsw;	/* (c) Driver hooks. */
+	struct ttyhook	*t_hook;	/* (t) Capture/inject hook. */
+
+	/* Process signal delivery. */
+	struct pgrp	*t_pgrp;		/* (t) Foreground process group. */
+	struct session	*t_session;	/* (t) Associated session. */
+	unsigned int	t_sessioncnt;	/* (t) Backpointing sessions. */
+
+	void		*t_devswsoftc;	/* (c) Soft config, for drivers. */
+	struct cdev	*t_dev;		/* (c) Primary character device. */
+```
+
+The `(t)` and `(c)` comments are FreeBSD's own documentation convention: `(t)` means the field belongs to the terminal layer, `(c)` means the driver owns it. `t_termios` is the state the line discipline reads on every byte; `t_pgrp` and `t_session` are what let the kernel decide who gets Control-C; `t_dev` links the terminal back to its character device so that `open("/dev/ttyS0")` can find the `struct tty` behind it.
+
+### struct termios — the settings a program changes
+
+From `sys/sys/_termios.h:226`:
+
+```c
+struct termios {
+	tcflag_t	c_iflag;	/* input flags */
+	tcflag_t	c_oflag;	/* output flags */
+	tcflag_t	c_cflag;	/* control flags */
+	tcflag_t	c_lflag;	/* local flags */
+	cc_t		c_cc[NCCS];	/* control chars */
+	speed_t		c_ispeed;	/* input speed */
+	speed_t		c_ospeed;	/* output speed */
 };
 ```
 
-Beyond the truncation point, the fields the line discipline and job control rely on
-are `t_termios` (the `struct termios` holding the `c_iflag`/`c_lflag`/`c_cc`
-settings), `t_pgrp` (the foreground process group, the target of terminal-generated
-signals), `t_session` (the owning session), `t_devsw` (the `struct ttydevsw *`), and
-`t_devswsoftc` (the driver's softc, reachable through the `tty_softc(tp)` macro).
-The `(t)` and `(l)` annotations in the header are a locking map: `(t)` means the
-field is protected by `t_mtx`, `(l)` by the global `tty_list_sx`.
+Those four flag words plus the control-character array plus two speeds are the entire public terminal API. `tcgetattr(3)` and [`tcsetattr(3)`](../../lib/libc/gen/tcsetattr.3) are thin wrappers over the `TIOCGETA` / `TIOCSETAF` ioctls handled by the ioctl method in `sys/kern/tty.c`.
 
-The two queues are block lists, not ring buffers. `struct ttyinq` (input) and
-`struct ttyoutq` (output) are defined in `sys/sys/ttyqueue.h`:
+### struct ttyinq and struct ttyoutq — the byte queues
+
+From `sys/sys/ttyqueue.h:45` and `:60`:
 
 ```c
-/* sys/sys/ttyqueue.h */
 struct ttyinq {
 	struct ttyinq_block	*ti_firstblock;
 	struct ttyinq_block	*ti_startblock;
@@ -290,7 +281,6 @@ struct ttyinq {
 	unsigned int		ti_nblocks;
 	unsigned int		ti_quota;
 };
-#define TTYINQ_DATASIZE 128
 
 struct ttyoutq {
 	struct ttyoutq_block	*to_firstblock;
@@ -300,44 +290,17 @@ struct ttyoutq {
 	unsigned int		to_nblocks;
 	unsigned int		to_quota;
 };
-#define TTYOUTQ_DATASIZE (256 - sizeof(struct ttyoutq_block *))
 ```
 
-The input queue carries extra cursors the output queue does not: `ti_startblock`/
-`ti_begin` mark the start of the current line, `ti_linestart` the end of the last
-canonicalized line, and `ti_reprintblock`/`ti_reprint` the position of the cursor
-for re-echoing a line (needed for line editing like Ctrl-U erase-to-start). The
-block lists exist because a terminal line can be longer than one 128-byte block;
-the queue grows by appending `ttyinq_block`s up to `ti_quota`.
+These are not `mbuf` chains (the kernel's m-buffer packet buffer, declared in `sys/mbuf.h`) or `vm_page` lists (a list of descriptors for physical page frames, one `struct vm_page` per frame); they are block-allocated ring buffers. The reason is that terminal traffic is a stream of single bytes, and the per-byte overhead of an [mbuf](../fs/nfs/README.md#glossary) would dominate at 9600 baud. The input queue carries three extra pointers the output queue does not — `ti_startblock`, `ti_linestart`, and `ti_reprintblock` — because canonical editing has to be able to *unsend* bytes: when you press the erase character, the line discipline must delete the last character from the queue and, if echo is on, overwrite it on screen. `ti_linestart` marks where the current line begins so a kill operation can discard the whole line, and `ti_reprint` remembers how much of the line was echoed so `ttydisc_reprint()` can redraw it after such an edit.
 
-`struct ttydevsw` is the terminal driver's method table, the TTY analogue of
-`cdevsw`. From `sys/sys/ttydevsw.h`:
+`ti_quota` and `to_quota` are the high-water marks that implement flow control: when the input queue exceeds its quota the terminal stops the wire (`TF_HIWAT_IN` in `t_flags`), and when the output queue exceeds its quota the writer sleeps.
+
+### struct pts_softc — the pseudo-terminal's software context
+
+From `sys/kern/tty_pts.c:86`:
 
 ```c
-/* sys/sys/ttydevsw.h */
-struct ttydevsw {
-	unsigned int	tsw_flags;	/* Default TTY flags. */
-	tsw_open_t	*tsw_open;	/* Device opening. */
-	tsw_close_t	*tsw_close;	/* Device closure. */
-	tsw_outwakeup_t	*tsw_outwakeup;	/* Output available. */
-	tsw_inwakeup_t	*tsw_inwakeup;	/* Input can be stored again. */
-	tsw_ioctl_t	*tsw_ioctl;	/* ioctl() hooks. */
-	tsw_cioctl_t	*tsw_cioctl;	/* ioctl() on control devices. */
-	tsw_param_t	*tsw_param;	/* TIOCSETA device parameter setting. */
-	tsw_modem_t	*tsw_modem;	/* Modem sigon/sigoff. */
-	tsw_mmap_t	*tsw_mmap;	/* mmap() hooks. */
-	tsw_pktnotify_t	*tsw_pktnotify;	/* TIOCPKT events. */
-	tsw_free_t	*tsw_free;	/* Destructor. */
-	tsw_busy_t	*tsw_busy;	/* Draining output. */
-	void		*tsw_spare[3];	/* For future use. */
-};
-```
-
-`struct pts_softc` (in `sys/kern/tty_pts.c`) is the per-pseudo-terminal state. It
-holds the two blocking primitives that make the master side behave like a pipe:
-
-```c
-/* sys/kern/tty_pts.c */
 struct pts_softc {
 	int		pts_unit;	/* (c) Device unit number. */
 	unsigned int	pts_flags;	/* (t) Device flags. */
@@ -358,416 +321,601 @@ struct pts_softc {
 };
 ```
 
-`pts_inwait`/`pts_outwait` are the condition variables that block a [`write(2)`](../../lib/libsys/write.2) to
-the master when the slave's input queue is full and a [`read(2)`](../../lib/libsys/read.2) from the master when
-the slave's output queue is empty. `pts_cdev` is the master's own `cdev`, kept so
-the slave side can find its pair.
-## Deep Dive
+The softc — short for *software context*, the driver's private per-instance state struct, by convention named `*_softc` — is deliberately tiny: no queues, no termios, no driver hooks — because a pty has no hardware to talk to. The queues and termios live in the `struct tty` that the slave end owns; the master end is a pipe into that `struct tty`'s input queue.
 
-### make_dev: what it creates
+### devfs's structures
 
-`make_dev()` is a variadic macro in `sys/sys/conf.h` that formats a name and calls
-`make_dev_credv()` in `sys/kern/kern_conf.c`. The work happens in three steps.
-First, `devfs_alloc()` in `devfs_devs.c` mallocs a `struct cdev_priv` (tagged
-`M_CDEVP`, name `"DEVFS1"`) and hands back a pointer to its embedded `cdp_c`, which
-is the `struct cdev` the driver sees. Second, the caller fills in `si_devsw`,
-`si_drv1`, the name, uid/gid/mode, and the `si_flags`. Third, `devfs_create()`
-assigns an inode number from the `devfs_inos` unique-number pool, links the
-`cdev_priv` into `cdevp_list` under `devmtx`, and schedules the devfs mount to
-materialize a dirent for it.
+From `sys/fs/devfs/devfs.h:129`:
 
 ```c
-/* sys/kern/kern_conf.c, make_dev_credv() (abridged) */
-static int
-make_dev_credv(int flags, struct cdev **dres, struct cdevsw *devsw,
-    int unit, struct ucred *cr, uid_t uid, gid_t gid, int mode, const char *fmt,
-    va_list ap)
-{
-	...
-	dev = devfs_alloc(flags);
-	...
-	snprintf(dev->si_name, sizeof(dev->si_name), fmt, __va_arg(ap));
-	...
-	dev->si_devsw = devsw;
-	dev->si_uid = uid;
-	dev->si_gid = gid;
-	dev->si_mode = mode;
-	...
-	devfs_create(dev);
-	...
-}
+struct devfs_dirent {
+	struct cdev_priv	*de_cdp;
+	int			de_inode;
+	int			de_flags;
+#define	DE_WHITEOUT	0x01
+	int			de_holdcnt;
+	struct dirent 		*de_dirent;
+	TAILQ_ENTRY(devfs_dirent) de_list;
+	struct devfs_dirent	*de_dir;
+	int			de_links;
+	mode_t			de_mode;
+	uid_t			de_uid;
+	gid_t			de_gid;
+	struct vnode 		*de_vnode;
+	char 			*de_symlink;
+	int			de_usecount;
+};
 ```
 
-A driver's attach routine typically does exactly this: build a static `cdevsw`,
-allocate a softc, point `si_drv1` at it, and call `make_dev()`. The return is the
-`struct cdev *`, which the driver stores in its softc so it can `destroy_dev()` it
-on detach.
+`de_dirent` is the on-the-wire `dirent` structure that `readdir()` returns; devfs builds these on demand rather than reading them from disk. `de_vnode` is the vnode this dirent is reachable through, and `de_usecount` is the reference count that keeps a dirent alive while a process has it open — the same problem any filesystem has with removing a file that is still open, solved the same way.
 
-### The read path: from vnode to d_read
+`DE_WHITEOUT` is the flag that makes jail `/dev` filtering work: a rule with `DRB_HIDE` does not delete the dirent, it marks it whiteout, so the entry is invisible to lookups through that mount but still present in every other mount. Removing it for real would break every other mount generated from the same cdev list.
 
-When userland calls [`read(2)`](../../lib/libsys/read.2) on a devfs file descriptor, the VFS layer resolves
-the vnode and calls its read operation. For devfs that is `devfs_read_f()` in
-`devfs_vnops.c`. The first thing it does is recover the `cdev` and `cdevsw` from
-the file, via `devfs_fp_check()`:
+## Deep Dive
+
+### 1. What `make_dev()` actually creates
+
+A driver's `make_dev()` call allocates and initialises one `struct cdev` and links it into the global list. The family of entry points declared in `sys/sys/conf.h` layers the arguments: `make_dev()` is the plain form taking uid, gid, and permissions; `make_dev_cred()` adds an explicit creating credential; `make_dev_credf()` adds a flags word; `make_dev_s()` takes a `struct make_dev_args` struct; and `make_dev_alias()` makes a second name that shares an existing device's backing.
+
+`struct make_dev_args` (also in `sys/sys/conf.h`) exists so that new arguments can be added without changing a prototype — the same size-prefixed-struct idiom used throughout the kernel for extensible ABIs. It carries the switch table, the credential, uid/gid/mode, the unit number, and the two `si_drv` pointers, so a driver can pre-populate its own private storage before the device becomes visible to userland.
+
+Everything funnels into `make_dev_credv()` in `sys/kern/kern_conf.c`. The work it does is mechanical, and each step corresponds to a field the reader will later see devfs turn into a directory entry:
+
+1. Allocate a `struct cdev` and set `si_devsw` to the caller's switch table.
+2. Validate `d_version` and check `d_flags` for the bits the caller is allowed to set.
+3. Format the device name from the printf-style name argument — this is the string that will become `/dev/<name>`.
+4. Record `si_uid`, `si_gid`, `si_mode` from the arguments, and cache the creating credential.
+5. Store the unit number in the field `dev2unit()` reads.
+6. Insert the new cdev onto the `d_devs` list of the `cdevsw` and onto the global list, under `dev_lock()` / `dev_unlock()`.
+7. Publish it to devfs, which creates the corresponding `struct devfs_dirent`.
+
+The flags accepted by the `_f` and `_s` forms control the edge cases. The "eternal" flag is the one that matters for built-in drivers: it marks the cdev so that unloading a module cannot destroy a device the base system depends on. `make_dev_alias()` exists because one device often needs more than one name — a serial port may be reachable under two names — and rather than duplicating state the kernel makes a second cdev that shares the first one's backing, linked through the `si_children` / `si_parent` fields.
+
+### 2. The open path: from `open("/dev/zero")` to `d_open`
+
+[`open(2)`](../../lib/libsys/open.2) resolves the path to a vnode. For a devfs vnode, the vnode operations in `sys/fs/devfs/devfs_vnops.c` handle the request; `devfs_open()` is the entry point. It does not implement `open()` semantics itself — it locates the `struct cdev` behind the dirent and hands off to the generic character-device entry point `devopen()` in `sys/kern/kern_conf.c`, which dereferences `cdev->si_devsw->d_open` and calls it with the oflags, the device type, and the calling thread.
+
+If the name does not resolve to an existing cdev, the kernel gets a chance to *create* one. This is the clone path. A driver calls `clone_setup()` on its own `struct clonedevs`, marks its switch table as needing clones, and installs a clone callback. When an unmatched name arrives, `clone_create()` is invoked to make the instance. The per-driver bookkeeping struct is minimal:
 
 ```c
-/* sys/fs/devfs/devfs_vnops.c */
+struct clonedevs {
+	LIST_HEAD(,cdev) head;
+};
+```
+
+(`sys/kern/kern_conf.c:1308`.) `dev_stdclone()` is the shared helper that parses a name of the form *stem followed by digits* and returns the unit number, which is why a clone driver does not have to write its own name parser.
+
+This is exactly how `/dev/pts/3` can exist without the kernel having created thousands of ptys at boot: the first `open()` of a name under `/dev/pts` runs the clone [hook](../netgraph/README.md#glossary), which allocates a `struct pts_softc` and makes the master and slave cdevs on the spot. `sys/sys/conf.h` also declares a `dev_clone` event handler type, so a driver does not need to be a devfs rule — it registers an event handler and devfs calls it.
+
+### 3. The read path: `devread()` and `uiomove()`
+
+[`read(2)`](../../lib/libsys/read.2) on a device vnode lands in `devfs_read_f()` (`sys/fs/devfs/devfs_vnops.c`), which calls `devread()` in `sys/kern/kern_conf.c`.
+
+The hand-off from the vnode layer is a single call. `devfs_read_f()` in `sys/fs/devfs/devfs_vnops.c` resolves the descriptor to its `struct cdev`, pins the switch table with `dev_refthread()`, and calls `devread()`; the condensed shape is:
+
+```c
+	error = devfs_fp_check(fp, &dev, &dsw, &ref);
+	if (error)
+		return (error);
+	error = devread(dev, uio, ioflag);
+	dev_relthread(dev, ref);
+```
+
+`devfs_open()` and `devfs_close()` use the same three-step shape — `devfs_fp_check()`, call the `kern_conf.c` wrapper, `dev_relthread()` — so the vnode layer never touches a `d_*` pointer itself. `devread()` takes the same defensive approach as every other dispatch layer: it pins the [cdevsw](#glossary) with `dev_refthread()`, checks that `d_read` is non-NULL and returns `EINVAL` if it is not, calls it, and releases with `dev_relthread()`. The pinning is not paranoia — a module can be unloaded between the check and the call, and the reference is what makes that wait. There is no nesting to account for: the reference shown in the snippet above *is* the pin that protects the `d_read` call. `devfs_fp_check()` acquires it, `dev_relthread(dev, ref)` at the end of `devfs_read_f()` releases it, and it is still held for the whole duration of `devread()` and of the driver's `d_read`.
+
+The driver's `d_read` then does the actual work. Every entry point has the signature `d_read_t` declares — a `struct cdev *`, a `struct uio *`, and a flags word — and there is no buffer and no length in it. Real in-tree implementations include `ttydev_read()` in `sys/kern/tty.c`, the read entry point of the tty switch table, and `null_read()` in `sys/dev/null/null.c`, the smallest one in the tree:
+
+```c
 static int
-devfs_fp_check(struct file *fp, struct cdev **devp, struct cdevsw **dswp,
-    int *ref)
+null_read(struct cdev *dev __unused, struct uio *uio __unused,
+    int flags __unused)
 {
-	*dswp = devvn_refthread(fp->f_vnode, devp, ref);
-	if (*dswp == NULL || *devp != fp->f_data) {
-		if (*dswp != NULL)
-			dev_relthread(*devp, *ref);
-		return (ENXIO);
-	}
-	KASSERT((*devp)->si_refcount > 0,
-	    ("devfs: un-referenced struct cdev *(%s)", devtoname(*devp)));
-	if (*dswp == NULL)
-		return (ENXIO);
-	curthread->td_fpop = fp;
 	return (0);
 }
 ```
 
-`devvn_refthread()` is the key: it takes the vnode, finds the `cdev_priv` that owns
-it, and returns both the `cdev` (in `*devp`) and its `cdevsw` (in `*dswp`), while
-bumping the reference count so the device cannot be torn down mid-read. Storing
-`curthread->td_fpop = fp` (curthread is the kernel macro for the currently running
-thread) is what lets the driver later call `devfs_get_cdevpriv()` to reach its
-per-file data. `devfs_read_f()` then calls `dswp->d_read(*devp, uio, ioflag,
-active_cred, td)`. Inside the driver, the copy into user space is `uiomove()`:
+A driver that has real bytes to deliver never touches a user pointer. It calls `uiomove()`, which in `sys/kern/subr_uio.c` reduces to `uiomove_faultflag(cp, n, uio, 0)`. That function loops over the uio's iovec segments, clamping each to the residual count, and calls `uiomove_step()` per segment. `uiomove_step()` is where the address space is chosen — `copyout()` for `UIO_USERSPACE` + `UIO_READ`, `copyin()` for `UIO_USERSPACE` + `UIO_WRITE`, plain `memcpy()` for `UIO_SYSSPACE`, and nothing at all for `UIO_NOCOPY`.
+
+The `UIO_NOCOPY` case is easy to misread as dead code. It exists because several callers want to move the uio offset without moving bytes: `lseek()` on a character device, and drivers that must skip a header. `copyinuio()` and `copyout_map()` in the same file are the inverse direction — building a uio from a user pointer, used by the syscall argument-copying machinery rather than by drivers.
+
+`uiomove_nofault()` is the variant that refuses to sleep. A driver calls it when it is in a context where faulting the user page in could deadlock — for example while holding a lock the fault handler also needs.
+
+### 4. The poll and kqueue paths: `d_poll` and `d_kqfilter`
+
+Two ways exist to ask "is this device readable yet?" without blocking, and they take different routes into the driver.
+
+[`poll(2)`](../../lib/libsys/poll.2) and [`select(2)`](../../lib/libsys/select.2) reach `devpoll()` in `sys/kern/kern_conf.c`. Like every other dispatch wrapper it pins the switch table and calls through a `d_*` pointer; here it calls `d_poll`, handing the driver a `struct selinfo *` — the kernel's bookkeeping struct for "the set of processes waiting on this object" — plus the event mask. The driver registers the caller in that `selinfo` and returns; when data actually arrives it calls `selwakeup()` on the same structure and the blocked poller is re-evaluated. The tty layer does exactly this: `struct tty` carries `t_inpoll` and `t_outpoll` ("Input poll queue", "Output poll queue") for that purpose, and `sys/sys/ttydisc.h` declares the poll variants of the discipline entry points so that a blocked reader and a poller are woken by the same event.
+
+`kevent(2)` is the newer interface — kqueue is the event-notification interface a process creates with [`kqueue(2)`](../../lib/libsys/kqueue.2) and registers interest with through `kevent(2)`, and each registration is held in the kernel as a `struct knote` — and it does not re-evaluate anything at wake time; the driver is expected to push the event. The path is the same shape as the rest of the dispatch, visible verbatim in `sys/fs/devfs/devfs_vnops.c`:
 
 ```c
-/* sys/kern/subr_uio.c (signature) */
-int
-uiomove(void *buf, size_t len, struct uio *uio)
+static int
+devfs_kqfilter_f(struct file *fp, struct knote *kn)
 {
-	...
+	struct cdev *dev;
+	struct cdevsw *dsw;
+	int error, ref;
+	struct file *fpop;
+	struct thread *td;
+
+	td = curthread;
+	fpop = td->td_fpop;
+	error = devfs_fp_check(fp, &dev, &dsw, &ref);
+	if (error)
+		return (error);
+	error = dsw->d_kqfilter(dev, kn);
+	td->td_fpop = fpop;
+	dev_relthread(dev, ref);
+	return (error);
 }
 ```
 
-`uiomove()` walks the `uio`'s iovec array, copies `len` bytes between the kernel
-buffer `buf` and user space, and updates `uio->uio_resid` and `uio->uio_offset`.
-For a `UIO_READ` it copies kernel→user, for `UIO_WRITE` user→kernel. A driver's
-`d_read` therefore looks like: fill a kernel buffer from the device, then
-`uiomove(kbuf, n, uio)`, returning the number of bytes moved. The same function
-serves `d_write`, and `uiomove_nofault()` is the variant used where page faults must
-be disabled (for example, in interrupt context).
+`devfs_kqfilter_f()` resolves the descriptor to its `struct cdev` and switch table, calls the driver's `d_kqfilter` with the `struct knote` the kqueue layer has allocated, and releases the pin. The driver's `d_kqfilter` is expected to do three things: look at `kn->kn_filter` to see which event is being registered (`EVFILT_READ` or `EVFILT_WRITE`); record the [knote](README_ipc.md#glossary) on the object it is watching, in the same place it would have recorded a `selinfo` for poll; and arrange that the event that later makes the device ready raises the knote rather than merely signalling a condition variable. Concretely, that means the code path that wakes `t_inwait` / `t_outwait` must also call the kqueue's `knote()` helper (in `sys/kern/kern_event.c`) with the appropriate `NOTE_*` reason — `NOTE_LOWAT` when the queue crosses the watermark the caller asked for, `NOTE_FEOF` when the device is out of data — and must set `kn->kn_data` so the kqueue knows how many bytes are available. A driver that only calls `wakeup()` on a condition variable will work correctly under [`poll(2)`](../../lib/libsys/poll.2) and silently never fire under [`kqueue(2)`](../../lib/libsys/kqueue.2).
 
-### devfs: where the /dev entries come from
+The practical difference is where the work happens. [`poll(2)`](../../lib/libsys/poll.2) re-tests readiness each time the caller returns to the loop, so a driver only has to say "something changed, look again." [`kqueue(2)`](../../lib/libsys/kqueue.2) keeps the knote registered across calls, so the driver has to remember it and fire it — which is why the kernel passes a `struct knote` down instead of a one-shot mask, and why edge-triggered registrations (`EV_CLEAR`) need the driver to keep `kn->kn_data` current.
 
-devfs is a kernel-populated filesystem. It has no on-disk data; its "contents" are
-the `cdevp_list` in `devfs_devs.c`. When a process does `lookup(9)` on a path under
-`/dev`, `devfs_lookup()` in `devfs_vnops.c` asks `devfs_find()` to match the name
-against the list and return the owning `cdev_priv`. If the device is a *clone*
-device (one `cdevsw` that backs many instances, like `/dev/pts/*` or
-`/dev/uart/*`), `clone_create()` in `kern_conf.c` instantiates a new `cdev` on
-demand, calls the driver's `clone_setup`/`clone_create` callbacks, and links it as a
-child. This is why you can `open("/dev/pts/123")` for a pty that did not exist a
-moment ago: the lookup creates it.
-
-The per-jail view is applied at this same point. Each devfs mount has a
-`dm_ruleset` (see `struct devfs_mount`). When a dirent is being materialized for a
-particular mount, `devfs_ruleset_applyde()` in `devfs_rule.c` walks the rules and
-lets them rewrite the node's uid/gid/mode or set it to a whiteout. The base system
-mount uses a ruleset that hides nothing; a jail's mount uses a ruleset built from
-its `devfs_rules` that hides, say, all of `/dev` except the console and the pty
-nodes it needs. `devfs_prison_check()` in `devfs_vnops.c` is the gate that decides
-whether a given mount (and thus a given jail) is allowed to see a node at all. The
-net effect: one physical device list, many different `/dev` trees, selected by
-which ruleset the mount carries.
-### The line discipline: bytes to lines
-
-The terminal's `d_read` is `ttydev_read()` in `sys/kern/tty.c`; it pulls bytes out
-of the input queue and hands them to the line discipline. The discipline's input
-entry is `ttydisc_getc()` in `sys/kern/tty_ttydisc.c`, which processes one byte at a
-time according to `t_termios`. In canonical mode (`ICANON` set in `c_lflag`), the
-path is:
-
-1. **Input processing** (`c_iflag`): strip or mark parity errors, translate
-   `
-`→`
-` (`ICRNL`), strip high bit (`ISTRIP`), and honor software flow control
-   (`IXON`/`IXOFF`) — a Ctrl-S stops the output queue, a Ctrl-Q resumes it.
-2. **Canonical accumulation**: the byte is appended to `t_inq` via
-   `ttyinq_write()`. If `ISIG` is set, special characters are intercepted *before*
-   they reach the line buffer: Ctrl-C (`VINTR`) sends `SIGINT`, Ctrl-Z (`VSUSP`)
-   sends `SIGTSTP`, Ctrl-U (`VERASE`) erases. The targets are the processes
-   in `t_pgrp`, the foreground process group.
-3. **Echo** (`ECHO` in `c_lflag`): each printable byte is written back to the
-   output queue so the user sees what they typed; control characters are echoed in
-   `^X` notation by the `CTL_PRINT`/`CTL_ECHO` macros at the top of the file.
-4. **Line completion**: when a newline (or `VEOL`) arrives, the line is
-   "canonicalized" — `ttyinq_canonicalize()` moves `ti_linestart` past it — and the
-   reader's [`read(2)`](../../lib/libsys/read.2) wakes up, returning the line.
-
-The signal generation is the part that connects to the Signals/IPC (inter-process
-communication) chapter: the discipline computes the target process group from
-`t_pgrp` and queues the signal there; the actual delivery is the signal subsystem's
-job. The `CMP_CC` and `CMP_FLAG` macros at the top of `tty_ttydisc.c` are the
-compact way the code tests "does this byte equal the configured `VINTR`?" and "is
-`ICANON` on?":
+The same `dev_refthread()` / `dsw->d_*` / `dev_relthread()` shape appears in every devfs vnode operation. The close path in `sys/fs/devfs/devfs_vnops.c` shows it without any of the descriptor bookkeeping:
 
 ```c
-/* sys/kern/tty_ttydisc.c */
-#define	CMP_CC(v,c) (tp->t_termios.c_cc[v] != _POSIX_VDISABLE && 			tp->t_termios.c_cc[v] == (c))
-#define	CMP_FLAG(field,opt) (tp->t_termios.c_ ## field ## flag & (opt))
+	dsw = dev_refthread(dev, &ref);
+	if (dsw == NULL)
+		return (ENXIO);
+	...
+	error = dsw->d_close(dev, ap->a_fflag | dflags, S_IFCHR, td);
+	dev_relthread(dev, ref);
 ```
 
-In non-canonical mode (`ICANON` clear), step 4 never happens and `ttydisc_getc_poll`
-reports a byte as soon as any is available; this is what `vi`-style editors and
-`raw` mode use. The output side is symmetric: `ttydev_write()` feeds the output
-queue, and the discipline applies `OPOST` output processing (`ONLCR` turns `
-`
-into `
-`) before the bytes are handed to the driver's `tsw_outwakeup`.
+### 5. `destroy_dev()` and the lifetime problem
 
-### Pseudo-terminals: a terminal with no wire
+Destroying a character device is harder than creating one, because a process may hold the file descriptor open across the destroy. `sys/sys/conf.h` offers `destroy_dev()` (the synchronous form), `destroy_dev_sched()` and `destroy_dev_sched_cb()` (deferred to a [taskqueue](README_defer.md#glossary) thread — a taskqueue is the kernel's pool of deferred-work threads, which run work items in process context after the caller has returned — the latter with a completion callback), and `destroy_dev_drain()` (drain every device in one switch table, used at module unload).
 
-A pty is two `struct tty` objects wired back to back. `sys/kern/tty_pts.c`
-registers a `cdevsw` for the *master* side; opening `/dev/pts/N` (or the legacy
-`/dev/ptmx`) creates the pair. The slave side is an ordinary `tty` — it runs the
-standard `termios` line discipline, has a `t_pgrp`, and can be a controlling
-terminal — so a shell opened on it behaves exactly as if a real serial line were
-attached. The master side is what `sshd` or `xterm` holds: it is a raw pipe into
-the slave's queues.
+`destroy_dev()` removes the device from the `cdevsw`'s `d_devs` list — via `delist_dev()` — and waits for the use count to drop to zero. `destroy_dev_sched()` defers that wait, which is what a driver must use from a context where sleeping indefinitely is not allowed, notably from `detach()`, which runs while other locks are held. `destroy_dev_sched_cb()` adds a completion callback so the driver can free its softc only once the last user has gone, which is the correct pattern for a module that must not be unloadable while any descriptor is open.
 
-The wiring is the `pts_softc` pair. When the slave's input queue has room, the
-master's blocking [`write(2)`](../../lib/libsys/write.2) (which sleeps on `pts_inwait`) is woken and the bytes
-are copied into the slave's `t_inq`; the slave's line discipline then processes
-them as if they came from a keyboard. When the slave produces output (echo,
-program stdout), it lands in the slave's `t_outq`, which wakes the master's
-blocking [`read(2)`](../../lib/libsys/read.2) (sleeping on `pts_outwait`) and copies the bytes out. Packet
-mode (`PTS_PKT`, enabled with `TIOCPKT`) prepends a one-byte event header to the
-master's reads so the master can tell normal data apart from window-size changes
-and stop/start events — this is how `xterm` learns the terminal was resized. The
-result is that `sshd`, which has only a network socket, can present a fully
-functional terminal to a shell: the network bytes become master writes, and the
-shell's output comes back as master reads, with the line discipline doing all the
-echo and signal work in between.
+The reference-count fields doing this work are `si_refcount` and `si_usecount` on `struct cdev`, manipulated by `dev_ref()`, `dev_refl()`, `dev_rel()`, `dev_refthread()`, and `dev_relthread()`.
+
+### 6. devfs: where the `/dev` entries come from
+
+devfs is a real filesystem with a `struct mount` and vnodes, but its directory contents are computed. `devfs_populate()` walks the live cdev list and creates a `struct devfs_dirent` for each device visible to the mounting process; `devfs_newdirent()` builds one entry, and `devfs_readdir()` in `sys/fs/devfs/devfs_vnops.c` serves the result to `getdents(2)`. The `de_dirent` field points at the `struct dirent` returned to userland, built on demand rather than read from a block.
+
+The whole population loop is short enough to quote. `devfs_populate()` in `sys/fs/devfs/devfs_devs.c` is just a generation check and a drain loop:
+
+```c
+void
+devfs_populate(struct devfs_mount *dm)
+{
+	unsigned gen;
+
+	sx_assert(&dm->dm_lock, SX_XLOCKED);
+	if (!devfs_populate_needed(dm))
+		return;
+	gen = devfs_generation;
+	while (devfs_populate_loop(dm, 0))
+		continue;
+	dm->dm_generation = gen;
+}
+```
+
+`devfs_populate_loop()` walks the live cdev list one entry at a time — returning 1 each time it makes progress, so a device created concurrently is picked up on the next pass rather than missed — and the tail of the loop is the hand-off to `devfs_newdirent()`:
+
+```c
+	TAILQ_FOREACH(cdp, &cdevp_list, cdp_list) {
+		...
+		de = devfs_newdirent(s, q - s);
+		if (cdp->cdp_c.si_flags & SI_ALIAS) {
+			...
+		} else {
+			de->de_uid = cdp->cdp_c.si_uid;
+			de->de_gid = cdp->cdp_c.si_gid;
+			de->de_mode = cdp->cdp_c.si_mode;
+			de->de_dirent->d_type = DT_CHR;
+		}
+		de->de_flags |= de_flags;
+		de->de_inode = cdp->cdp_inode;
+		de->de_cdp = cdp;
+		de->de_dir = dd;
+		TAILQ_INSERT_TAIL(&dd->de_dlist, de, de_list);
+		devfs_rules_apply(dm, de);
+		...
+	}
+```
+
+Three things are worth noticing. The ownership and permission fields come straight off the cdev, which is why `make_dev()` takes them. The loop splits the cdev's `si_name` on `/` and calls `devfs_vmkdir()` for any missing intermediate directory, so a name like `pts/3` produces the `pts` directory on demand. And `devfs_rules_apply()` runs at the moment the dirent is inserted, not at lookup time — the per-jail filtering is baked into the entry as it is created.
+
+Because entries are derived, devfs solves the problem the FreeBSD System Programming book describes directly: the old static `/dev` "became quite big and contained a lot of unnecessary files … a system with IDE drives will contain device entries for scsi devices in /dev, even though the system does not have a scsi device. Such annoyances are gone with devfs. The only entries in /dev now are for devices that actually exist on the system."
+
+The mount state is `struct devfs_mount` (`sys/fs/devfs/devfs.h:160`):
+
+```c
+struct devfs_mount {
+	u_int			dm_idx;
+	struct mount		*dm_mount;
+	struct devfs_dirent	*dm_rootdir;
+	unsigned		dm_generation;
+	int			dm_holdcnt;
+	struct sx		dm_lock;
+	devfs_rsnum		dm_ruleset;
+};
+```
+
+`dm_ruleset` is the per-mount [ruleset](../netpfil/pf/README.md#glossary) number — the hook that makes per-jail `/dev` possible, because each jail's mount carries its own number. `dm_lock` is a `struct sx`, the kernel's shared/exclusive lock type: readers of the dirent tree take it shared while writers (populate, rule application) take it exclusive, which is why `devfs_populate()` above opens with `sx_assert(&dm->dm_lock, SX_XLOCKED)`.
+
+#### Per-jail visibility
+
+A jail does not get its own copy of the cdev list — the `struct cdev` list is global — but each jail does get its own devfs mount, and therefore its own tree of `struct devfs_dirent`s generated from that list. The filtering is applied as those dirents are built, which is the `devfs_rules_apply(dm, de)` call in the populate loop quoted above: rules are baked into a mount's dirent tree at population time, not re-evaluated on every lookup. `struct devfs_rule` (`sys/fs/devfs/devfs.h`) is shared verbatim between kernel and userland, which is why it contains no pointers:
+
+```c
+struct devfs_rule {
+	uint32_t dr_magic;			/* Magic number. */
+	devfs_rid dr_id;			/* Identifier. */
+
+	/*
+	 * Conditions under which this rule should be applied.  These
+	 * are ANDed together since OR can be simulated by using
+	 * multiple rules.  dr_icond determines which of the other
+	 * variables we should process.
+	 */
+	int	dr_icond;
+#define	DRC_DSWFLAGS	0x001
+#define	DRC_PATHPTRN	0x002
+	int	dr_dswflags;			/* cdevsw flags to match. */
+#define	DEVFS_MAXPTRNLEN	200
+	char	dr_pathptrn[DEVFS_MAXPTRNLEN];	/* Pattern to match path. */
+
+	/*
+	 * Things to change.  dr_iacts determines which of the other
+	 * variables we should process.
+	 */
+	int	dr_iacts;
+#define	DRA_BACTS	0x001
+#define	DRA_UID		0x002
+#define	DRA_GID		0x004
+#define	DRA_MODE	0x008
+#define	DRA_INCSET	0x010
+	int	dr_bacts;			/* Boolean (on/off) action. */
+#define	DRB_HIDE	0x001			/* Hide entry (DE_WHITEOUT). */
+#define	DRB_UNHIDE	0x002			/* Unhide entry. */
+	uid_t	dr_uid;
+	gid_t	dr_gid;
+	mode_t	dr_mode;
+	devfs_rsnum dr_incset;			/* Included ruleset. */
+};
+```
+
+The design point is that a rule *matches on* `d_flags` (so a rule can say "every device whose cdevsw has `D_TTY`") or on a path pattern, and then *acts by* changing uid/gid/mode or hiding the entry. `DRB_HIDE` does not delete anything: it sets `DE_WHITEOUT` on the `struct devfs_dirent` of the mount the rule was applied to, so the entry disappears from that mount's view while remaining present in every other mount. Deletion would be wrong because the cdev is global — the host's mount and any other jail's mount are generated from the same list and must keep their entries. The flip side is that `DE_WHITEOUT` lives on a per-mount dirent, so two jails *can* differ: they simply do so through two dirent trees rather than through one shared tree filtered per-lookup.
+
+Rules are installed and applied through ioctls declared in the same header:
+
+```c
+#define	DEVFSIO_RADD		_IOWR('D', 0, struct devfs_rule)
+#define	DEVFSIO_RDEL		_IOW('D', 1, devfs_rid)
+#define	DEVFSIO_RAPPLY		_IOW('D', 2, struct devfs_rule)
+#define	DEVFSIO_RAPPLYID	_IOW('D', 3, devfs_rid)
+#define	DEVFSIO_RGETNEXT       	_IOWR('D', 4, struct devfs_rule)
+
+#define	DEVFSIO_SUSE		_IOW('D', 10, devfs_rsnum)
+#define	DEVFSIO_SAPPLY		_IOW('D', 11, devfs_rsnum)
+```
+
+A jail setup script uses `DEVFSIO_SUSE` to switch the mount to a ruleset and `DEVFSIO_SAPPLY` to apply it; `devfs_ruleset_apply()`, `devfs_rule_match()`, and `devfs_rule_run()` in `sys/fs/devfs/devfs_rule.c` do the work. The `dr_incset` field lets one ruleset include another, so a base ruleset of "deny everything, allow these" can be shared and extended per-jail.
+
+#### Per-open-fd private data
+
+`sys/fs/devfs/devfs_int.h:41` defines the mechanism behind `devfs_set_cdevpriv()`, which is the sanctioned way for a driver to attach state to *one open descriptor* rather than to the whole device:
+
+```c
+struct cdev_privdata {
+	struct file		*cdpd_fp;
+	void			*cdpd_data;
+	void			(*cdpd_dtr)(void *);
+	LIST_ENTRY(cdev_privdata) cdpd_list;
+};
+```
+
+The problem it solves: `si_drv1` is per-`cdev`, so two processes [opening](../cam/README.md#glossary) the same device share it. A driver that needs per-descriptor state (the current offset of a tape, say) calls `devfs_set_cdevpriv(priv, dtor)` in its `d_open`, and `devfs_get_cdevpriv(&priv)` in every subsequent `d_read`/`d_write`/`d_ioctl` for that descriptor. The destructor runs when the descriptor closes, so the driver does not leak. `devfs_foreach_cdevpriv()` lets a driver walk every open descriptor of its device — needed at detach time to tear down state.
+
+### 7. The TTY input path and canonical editing
+
+A terminal driver implements the `struct ttydevsw` hooks and pushes raw bytes into the input queue. The line discipline is what turns them into lines, and `sys/sys/ttydisc.h` declares the whole API.
+
+The header declares two groups of entry points. The top half — called by the tty core on behalf of a reader or writer — is `ttydisc_open()`, `ttydisc_close()`, `ttydisc_bytesavail()`, `ttydisc_read()`, `ttydisc_write()`, `ttydisc_canonicalize()`, and `ttydisc_optimize()`, plus the poll variants used by [poll(2)](../../lib/libsys/poll.2). The bottom half — called by the driver when bytes arrive — is `ttydisc_modem()`, `ttydisc_rint()`, `ttydisc_rint_simple()`, `ttydisc_rint_bypass()`, `ttydisc_rint_done()`, `ttydisc_rint_poll()`, and the `ttydisc_getc()` / `ttydisc_getc_uio()` / `ttydisc_getc_poll()` family that a reader takes bytes out with.
+
+`ttydisc_rint()` takes one character plus a flags word, and the flags carry the driver's line-error report as `TRE_FRAMING`, `TRE_PARITY`, `TRE_OVERRUN`, and `TRE_BREAK` (all defined in `sys/sys/ttydisc.h`). This is how a framing error on a serial port becomes something the line discipline can act on — dropping the byte, substituting one, or honouring `PARMRK` (a `c_iflag` input flag that, with `INPCK` and `ISTRIP`, marks a byte received with a framing or parity error as the two-byte sequence `0377 0376` followed by the error flag, rather than discarding it silently) — instead of silently losing data. The macro `ttydisc_can_bypass(tp)` tests `TF_BYPASS` in `t_flags`, which selects the fast input path that skips per-character editing when the terminal is in raw mode.
+
+The reader side branches on the mode, from `sys/kern/tty_ttydisc.c`:
+
+```c
+int
+ttydisc_read(struct tty *tp, struct uio *uio, int ioflag)
+{
+	int error;
+
+	tty_assert_locked(tp);
+
+	if (uio->uio_resid == 0)
+		return (0);
+
+	if (CMP_FLAG(l, ICANON))
+		error = ttydisc_read_canonical(tp, uio, ioflag);
+	else if (tp->t_termios.c_cc[VTIME] == 0)
+		error = ttydisc_read_raw_no_timer(tp, uio, ioflag);
+	else if (tp->t_termios.c_cc[VMIN] == 0)
+		error = ttydisc_read_raw_read_timer(tp, uio, ioflag,
+		    uio->uio_resid);
+	else
+		error = ttydisc_read_raw_interbyte_timer(tp, uio, ioflag);
+
+	if (ttyinq_bytesleft(&tp->t_inq) >= tp->t_inlow ||
+	    ttyinq_bytescanonicalized(&tp->t_inq) == 0) {
+		/* Unset the input watermark when we've got enough space. */
+		tty_hiwat_in_unblock(tp);
+	}
+
+	return (error);
+}
+```
+
+Four distinct read behaviours, all selected by `termios` state: canonical (`ICANON`), raw with no timer, raw with a read timer (`VMIN == 0`), and raw with an inter-byte timer. The `VMIN`/`VTIME` pair is the classic POSIX (Portable Operating System Interface, IEEE Std 1003.1) "how long may `read()` block, and how long between bytes" interface, and the kernel implements it as four separate code paths rather than one loop with timers, because the raw-no-timer case is by far the hottest and should not pay for timer bookkeeping.
+
+The tail of the function is flow control: once the reader has drained enough that the queue is back under `t_inlow`, `tty_hiwat_in_unblock()` clears the input watermark so the driver can resume accepting bytes from the wire.
+
+#### What canonical mode does to a byte
+
+In canonical mode each arriving byte goes through editing before it becomes readable. The functions responsible are all in `sys/kern/tty_ttydisc.c`:
+
+- `ttydisc_rint()` inserts the character and, when `ECHO` is set, echoes it.
+- The erase character (`VERASE`) invokes `ttydisc_rubchar()`, which removes the previous character from `t_inq` and, if echo is on, overwrites it on screen.
+- The kill character (`VKILL`) discards from `ti_linestart` forward; word erase discards back to the last word boundary.
+- `ttydisc_reprint()` redraws the edited line, using `ti_reprint` to know how much was already echoed; `ttydisc_reprint_char()` is the per-character hook, and `ttydisc_recalc_linelength()` / `ttydisc_recalc_charlength()` recompute the echoed width after a multi-byte edit.
+- On the newline, `ttydisc_canonicalize()` marks the line complete so that `ttyinq_bytescanonicalized()` reports it and a blocked reader wakes.
+
+The reason the input queue carries `ti_startblock`, `ti_linestart`, and `ti_reprintblock` — pointers the output queue has no equivalent of — is exactly this: editing is a *retroactive* operation on a queue that has already been filled, and the discipline needs to know where the current line began and how much of it was already shown.
+
+The output path is symmetric. `ttydisc_write()` feeds bytes through `ttydisc_write_oproc()`, which implements the `OPOST` transformations. From `sys/kern/tty_ttydisc.c`:
+
+```c
+	case CNL:
+		/* Newline conversion. */
+		if (CMP_FLAG(o, ONLCR)) {
+			/* Convert \n to \r\n. */
+			error = ttyoutq_write_nofrag(&tp->t_outq, "\r\n", 2);
+		} else {
+			error = PRINT_NORMAL();
+		}
+		if (error)
+			return (-1);
+```
+
+and the tab case, which is the reason `t_column` exists at all:
+
+```c
+	case CTAB:
+		/* Tab expansion. */
+		scnt = 8 - (tp->t_column & 7);
+		if (CMP_FLAG(o, TAB3)) {
+			error = ttyoutq_write_nofrag(&tp->t_outq,
+			    "        ", scnt);
+		} else {
+			error = PRINT_NORMAL();
+		}
+		if (error)
+			return (-1);
+
+		tp->t_column += scnt;
+		MPASS((tp->t_column % 8) == 0);
+		return (0);
+```
+
+A tab is expanded to spaces to the next multiple of eight columns, `ONOEOT` drops end-of-text characters, and `OCRNL` maps carriage return to newline. `ttydisc_findchar()` scans an already-built output [fragment](../ufs/README.md#glossary) for the first control character that needs special handling — the discipline processes output in fragments and only re-enters the switch when a fragment contains something interesting.
+
+#### Job control and terminal-generated signals
+
+The terminal layer knows which process group is in the foreground. `struct tty` holds `t_pgrp` ("Foreground process group") and `t_session` ("Associated session"), and the same pair is exposed to userland through `struct xtty`. `sys/sys/tty.h` declares the helpers the line discipline calls to deliver those signals to the session leader or to the foreground group, and the matching helpers that detach the tty from a `struct pgrp` or `struct session` when one of them goes away — without that cleanup the tty would be left pointing at freed memory after a session exits.
+
+`ISIG` appears in the `TTYSUP_LFLAG` mask in `sys/kern/tty.c`, alongside `ICANON`, `ECHO`, `ECHOCTL`, `TOSTOP`, and `IEXTEN`. That mask is the set of local-mode bits the tty core accepts, and `ISIG` is the bit that enables the special-character-to-signal translation. When it is set, the line discipline recognises the interrupt, quit, suspend, and resume characters from `t_termios.c_cc[]` and, rather than queueing them as data, calls into the TTY core's signalling helpers to deliver the corresponding signal to `t_pgrp` (or to the session leader). Which signals those are — SIGINT, SIGQUIT, SIGTSTP, and the `TOSTOP`-induced SIGTTOU for background writers — is covered in the Signals/IPC chapter; what matters here is the *source*: these signals are generated by the line discipline, not by [`kill(2)`](../../lib/libsys/kill.2), and they are directed at the foreground process group recorded in `t_pgrp`.
+
+### 8. Pseudo-terminals: a terminal with no wire
+
+`sys/kern/tty_pts.c` implements ptys. The softc is `struct pts_softc` (quoted in the previous section) and it is small on purpose: there is no hardware, so there are no queues, no baud rate, no modem lines. The driver-facing entry points are the pty allocation functions in `sys/kern/tty_pts.c`, which create the master/slave cdev pair and the `struct tty` behind the slave.
+
+The arrangement is the one *Advanced Programming in the UNIX Environment* describes — UNIX here meaning the family of POSIX operating systems descended from the 1970s PDP-11 UNIX, of which FreeBSD is the BSD-branch descendant: a process opens the *master*, forks, the child establishes a new session, opens the corresponding *slave*, duplicates it onto stdin, stdout, and stderr, and then execs. The slave is backed by a full `struct tty` with its own `t_termios`, `t_inq`, and `t_outq`, so the shell inside cannot tell the difference from a serial port. Writes to the master appear as input on the slave; writes to the slave are echoed and output through the master. The master end's `pts_inwait` / `pts_outwait` condition variables and `pts_inpoll` / `pts_outpoll` select queues are what make blocking `read()` and `write()` on the master work.
+
+Because a pty has no hardware flow control, packet mode exists to carry events that would otherwise be invisible. `PTS_PKT` in `struct pts_softc` enables it, and `pts_pkt` holds the unread packet. APUE (Advanced Programming in the UNIX Environment) explains the purpose: packet mode informs the process reading the PTY master about events at the line discipline module above the PTY slave — when the read queue is flushed, when the write queue is flushed, when output is stopped (e.g. Control-S), when output is restarted, and when XON/XOFF flow control is enabled or disabled. Those events are how a remote-login client tracks terminal state.
+
+`pts_cred` records the credential of the allocating process, which is what enforces the resource limit on how many ptys one user may create.
+
+FreeBSD diverges from POSIX in one way worth knowing: as APUE notes, "FreeBSD does not allocate a controlling terminal as a side effect of opening a terminal device, so the `O_NOCTTY` flag has no effect." A process must explicitly ask for a [controlling terminal](#glossary); opening `/dev/ttyS0` does not silently steal one.
+
 ## Flow / Diagram
 
 ```mermaid
 classDiagram
-  class cdev {
-    +u_int si_flags
-    +mode_t si_mode
-    +uid_t si_uid
-    +gid_t si_gid
-    +int si_drv0
-    +int si_refcount
-    +void si_drv1
-    +cdevsw si_devsw
-    +u_long si_usecount
-    +char si_name
-  }
-  class cdevsw {
-    +int d_version
-    +u_int d_flags
-    +char d_name
-    +d_open_t d_open
-    +d_close_t d_close
-    +d_read_t d_read
-    +d_write_t d_write
-    +d_ioctl_t d_ioctl
-    +d_poll_t d_poll
-    +d_kqfilter_t d_kqfilter
-  }
-  class cdev_priv {
-    +cdev cdp_c
-    +u_int cdp_inode
-    +u_int cdp_flags
-    +u_int cdp_inuse
-    +u_int cdp_maxdirent
-    +devfs_dirent cdp_dirent0
-    +mtx cdp_threadlock
-  }
-  class cdev_privdata {
-    +file cdpd_fp
-    +void cdpd_data
-    +void cdpd_dtr
-  }
-  class devfs_dirent {
-    +cdev_priv de_cdp
-    +u_int de_inode
-    +u_int de_flags
-    +u_int de_holdcnt
-  }
-  class devfs_mount {
-    +int dm_idx
-    +mount dm_mount
-    +devfs_dirent dm_rootdir
-    +u_int dm_generation
-    +sx dm_lock
-    +devfs_ruleset dm_ruleset
-  }
-  class devfs_ruleset {
-    +u_int ds_number
-    +u_int ds_refcount
-    +devfs_rule ds_rules
-  }
-  class devfs_rule {
-    +u_int dr_magic
-    +devfs_rid dr_id
-    +int dr_icond
-    +int dr_dswflags
-    +char dr_pathptrn
-    +int dr_iacts
-    +int dr_bacts
-    +uid_t dr_uid
-    +mode_t dr_mode
-  }
-  class tty {
-    +mtx t_mtx
-    +u_int t_flags
-    +ttyinq t_inq
-    +ttyoutq t_outq
-    +termios t_termios
-    +pgrp t_pgrp
-    +session t_session
-    +ttydevsw t_devsw
-  }
-  class ttyinq {
-    +ttyinq_block ti_firstblock
-    +ttyinq_block ti_startblock
-    +ttyinq_block ti_reprintblock
-    +ttyinq_block ti_lastblock
-    +u_int ti_begin
-    +u_int ti_linestart
-    +u_int ti_end
-    +u_int ti_nblocks
-    +u_int ti_quota
-  }
-  class ttyoutq {
-    +ttyoutq_block to_firstblock
-    +ttyoutq_block to_lastblock
-    +u_int to_begin
-    +u_int to_end
-    +u_int to_nblocks
-    +u_int to_quota
-  }
-  class ttydevsw {
-    +u_int tsw_flags
-    +tsw_open_t tsw_open
-    +tsw_close_t tsw_close
-    +tsw_outwakeup_t tsw_outwakeup
-    +tsw_inwakeup_t tsw_inwakeup
-    +tsw_param_t tsw_param
-    +tsw_modem_t tsw_modem
-    +tsw_free_t tsw_free
-  }
-  class pts_softc {
-    +int pts_unit
-    +u_int pts_flags
-    +char pts_pkt
-    +cv pts_inwait
-    +cv pts_outwait
-    +cdev pts_cdev
-  }
-  cdev_priv --> cdev : embeds
-  cdev --> cdevsw : si_devsw
-  cdev_priv --> cdev_privdata : cdp_fdpriv
-  cdev_priv --> devfs_dirent : cdp_dirents
-  devfs_dirent --> cdev_priv : de_cdp
-  devfs_mount --> devfs_ruleset : dm_ruleset
-  devfs_ruleset --> devfs_rule : ds_rules
-  tty --> ttyinq : t_inq
-  tty --> ttyoutq : t_outq
-  tty --> ttydevsw : t_devsw
-  pts_softc --> tty : pairs
+    class cdevsw {
+        +int d_version
+        +u_int d_flags
+        +char *d_name
+        +d_open_t d_open
+        +d_read_t d_read
+        +d_write_t d_write
+        +d_ioctl_t d_ioctl
+        +d_poll_t d_poll
+        +d_kqfilter_t d_kqfilter
+        +struct cdev *d_devs
+    }
+
+    class cdev {
+        +char *si_name
+        +uid_t si_uid
+        +gid_t si_gid
+        +mode_t si_mode
+        +struct cdevsw *si_devsw
+        +int si_drv0
+        +void si_drv1
+        +void si_drv2
+        +u_long si_usecount
+        +struct cdev *si_parent
+    }
+
+    class uio {
+        +int uio_segflg
+        +size_t uio_resid
+        +off_t uio_offset
+        +iovec uio_iov
+    }
+
+    class tty {
+        +termios t_termios
+        +ttyinq t_inq
+        +ttyoutq t_outq
+        +ttydevsw t_devsw
+        +pgrp t_pgrp
+        +session t_session
+        +cdev t_dev
+        +winsize t_winsize
+    }
+
+    class termios {
+        +tcflag_t c_iflag
+        +tcflag_t c_oflag
+        +tcflag_t c_cflag
+        +tcflag_t c_lflag
+        +cc c_cc
+        +speed_t c_ispeed
+    }
+
+    class ttyinq {
+        +ttyinq_block ti_firstblock
+        +ttyinq_block ti_lastblock
+        +uint ti_begin
+        +uint ti_linestart
+        +uint ti_reprint
+        +uint ti_end
+        +uint ti_quota
+    }
+
+    class ttyoutq {
+        +ttyoutq_block to_firstblock
+        +ttyoutq_block to_lastblock
+        +uint to_begin
+        +uint to_end
+        +uint to_quota
+    }
+
+    class pts_softc {
+        +int pts_unit
+        +uint pts_flags
+        +char pts_pkt
+        +cv pts_inwait
+        +cv pts_outwait
+        +ucred pts_cred
+    }
+
+    class devfs_dirent {
+        +cdev_priv de_cdp
+        +int de_inode
+        +int de_flags
+        +struct dirent *de_dirent
+        +devfs_dirent de_dir
+        +mode_t de_mode
+        +vnode de_vnode
+        +int de_usecount
+    }
+
+    class devfs_mount {
+        +mount dm_mount
+        +devfs_dirent dm_rootdir
+        +sx dm_lock
+        +devfs_rsnum dm_ruleset
+    }
+
+    class devfs_rule {
+        +uint32_t dr_magic
+        +devfs_rid dr_id
+        +int dr_dswflags
+        +char dr_pathptrn
+        +uid_t dr_uid
+        +mode_t dr_mode
+        +devfs_rsnum dr_incset
+    }
+
+    cdevsw --> cdev : d_devs lists instances
+    cdev --> cdevsw : si_devsw back pointer
+    cdev --> devfs_dirent : materialized as
+    devfs_mount --> devfs_dirent : dm_rootdir
+    devfs_rule --> devfs_dirent : filters visibility
+    devfs_dirent --> cdev : de_cdp wraps
+    cdev --> tty : t_dev for D_TTY
+    tty --> termios : t_termios
+    tty --> ttyinq : t_inq
+    tty --> ttyoutq : t_outq
+    cdev --> pts_softc : pts_cdev master node
+    cdevsw ..> uio : d_read/d_write take a struct uio
+```
+
 ## Advanced Notes
 
-**Debugging with DTrace and [DDB](README_kdb.md#glossary) (the kernel's built-in debugger).** The
-character-device path is instrumented with SDT/DTrace probes in several places: the
-`dtrace:syscall` provider fires around `open`/`read`/`write`/`ioctl`, and the
-`dtrace:io` provider can be used to watch `uiomove` traffic. In DDB, the
-`_db_show_devsw()` and `_db_show_termios()` helpers (let the `db_show_print_syinit`
-family) let you dump a `cdevsw` method table and a `termios` state from a live
-kernel — useful when a device is misbehaving and you need to confirm which
-`d_read` is actually installed. The [`devname(3)`](../../lib/libc/gen/devname.3)/ `sysctl kern.devname` path (the
-`sysctl_devname` handler in `devfs_devs.c`) is the reverse lookup from a `dev_t`
-back to a name, which is how [`stat(2)`](../../lib/libsys/stat.2) output gets turned into a human-readable
-device name.
+### Debugging with DDB and the debugger hooks
 
-**Reference counting and the deferred-destroy race.** The single most common
-cdev bug is a use-after-free during `destroy_dev()`. Because a `cdev` can be
-referenced by an open file descriptor on another CPU, `destroy_dev()` does not free
-the structure immediately; it marks the `cdev_priv` (the `CDP_UNREF_DTR`/
-`CDP_SCHED_DTR` flags), schedules a taskqueue callback
-(`destroy_dev_tq`/`destroy_dev_tq_giant`), and only frees it once `si_usecount` and
-`si_threadcount` both reach zero. A driver that frees its softc in `d_close`
-without checking whether another descriptor is still open will corrupt memory. The
-`dev_lock()`/`dev_unlock_and_free()` split in `kern_conf.c` exists because freeing
-under `devmtx` would deadlock with the system map mutex; the free is deferred until
-the lock is dropped.
+The cdev and TTY layers each ship a debugger dump function, and they are the fastest way to answer "what does the kernel think this device is?" The debugger helpers in this area include `_db_show_devsw()`, `_db_show_termios()`, and the tty printer that the comment above `t_flags` in `sys/sys/tty.h` warns about ("Keep flags in sync with db_show_tty and [pstat(8)](../../usr.sbin/pstat/pstat.8)"). At a [DDB](../fs/README.md#glossary) prompt — [DDB](../README.md#glossary) is the in-kernel debugger, reached on a panic or via the break key — the device-dump commands list every live `struct cdev` with its name, ownership, and switch table, and the same for terminals. That comment is a maintenance warning worth taking seriously: if you add a `t_flags` bit, you must update the DDB printer and the [`pstat(8)`](../../usr.sbin/pstat/pstat.8) output or operators will read stale state.
 
-**uiomove and the nofault variants.** `uiomove()` may fault the user address space
-while copying, so it must be called with the thread's VM map in a state that allows
-faults. In interrupt or soft-interrupt context, or when a driver must not block,
-`uiomove_nofault()` (and the lower-level `copyin_nofault`/`copyout_nofault` in the
-same file) disable page faults for the duration of the copy and return an error
-instead of sleeping. Getting this wrong — calling the faulting `uiomove` from an
-interrupt — is a classic source of "sleeping in interrupt" panics.
+`_db_show_devsw()` is the one to reach for when a driver's methods are not being called: it prints the switch table contents, so you can confirm that `d_read` is actually populated and not NULL. A NULL `d_read` is not a crash — the dispatch wrapper tests the pointer before the call and returns `EINVAL` — so the symptom of a missing method is a silent `EINVAL` from [`read(2)`](../../lib/libsys/read.2), not a panic.
 
-**Line-discipline locking.** The whole `tty` is protected by `t_mtx` (the
-`(t)`-annotated fields), and the global `tty_list` by `tty_list_sx` (the `(l)`
-fields). The line discipline runs with `t_mtx` held, so a `d_read` on a terminal
-holds that lock for the duration of byte processing. This means a slow or
-misbehaving discipline can stall every other operation on that terminal, including
-the driver's `tsw_outwakeup`. The `TF_HIWAT_IN`/`TF_HIWAT_OUT` flags and the
-`ti_quota`/`to_quota` watermarks are the back-pressure mechanism: when the input
-queue is full, the driver's `tsw_inwakeup` is not called and the hardware is told
-to stop, which is the kernel-side half of hardware flow control.
+### Tracing with DTrace
 
-**Per-jail devfs and the ruleset depth limit.** Each devfs mount carries its own
-`dm_ruleset`, and rules can include other rulesets (`DRA_INCSET`), so a jail's
-`/dev` is the result of recursively applying a tree of rules to the global
-`cdevp_list`. The `devfs_rule_depth` sysctl (default 1) caps how deep that include
-tree may go, preventing a malicious or misconfigured ruleset from recursing
-forever. `devfs_prison_check()` is the choke point that a mount's ruleset uses to
-decide whether a node is visible at all; a `DRB_HIDE` rule turns the dirent into a
-whiteout so the path does not resolve inside that jail.
+DTrace is FreeBSD's dynamic tracing framework: it lets you attach probes to running kernel and userland code and read out their arguments, without recompiling or rebooting. The `cdev` layer is a natural DTrace target because the dispatch functions are stable, narrow entry points. Probing `devread()`, `devioctl()`, and `devkqfilter()` in `sys/kern/kern_conf.c` gives you per-device I/O latency without touching the driver, and because every character device funnels through them you get system-wide coverage from one script. The same is true one layer down: probing `uiomove()` in `sys/kern/subr_uio.c` tells you how many bytes each device transfers per call, which is how you discover that a driver is doing one-byte-at-a-time copies to userland when it could hand over a whole buffer.
 
-**Textbook connection.** The cdev/devfs split is the FreeBSD realization of the
-classic UNIX "special file" model described in Tanenbaum and in the 4.3BSD
-literature: a device is a vnode whose inode carries a major/minor (here, the
-`dev_t`/`cdp_inode`) and whose I/O is dispatched to a driver via a switch table
-(here, `cdevsw`). What is new in FreeBSD is that the `/dev` tree is not a real
-directory on a real filesystem but a kernel-populated one (devfs), and that the
-tree is per-mount, which is what makes per-jail device visibility possible without
-any driver cooperation. The TTY layer is the same model applied to the most
-important character device: the `ttydevsw` is the driver's switch table, and the
-line discipline is the policy layer that turns a byte stream into lines and
-signals, exactly as the job-control chapters of the UNIX programming books
-describe.
+For the TTY layer, the interesting question is usually *where the bytes are stuck*. `ttydisc_bytesavail()` in `sys/sys/ttydisc.h` reports the queued input volume, so a [probe](../cddl/dev/dtrace/README.md#glossary) on it sampled from the reader's side will show whether the line discipline is holding data (canonical mode waiting for a newline) or whether the driver has not delivered it. The `t_inlow` / `t_outlow` watermarks explain most "terminal froze" reports: the driver has stopped because the queue exceeded its quota, and it will not resume until the reader drains below the low watermark, which `tty_hiwat_in_unblock()` detects.
+
+### Performance: the cost of a byte
+
+Terminal drivers are the worst case for per-byte overhead, and FreeBSD's design reflects that. The input and output queues are block-allocated ring buffers (`struct ttyinq_block` / `struct ttyoutq_block` in `sys/sys/ttyqueue.h`), not `mbuf` chains, because at 9600 baud the cost of allocating and freeing an mbuf per character would exceed the cost of the character itself. `ttyoutq_write_nofrag()` is the primitive the output path uses to append a fragment without splitting it.
+
+Two flags on `struct tty` control the fast paths. `TF_BYPASS` ("Optimized input path") lets the driver skip the per-character editing loop when the terminal is in raw mode, and `ttydisc_can_bypass(tp)` is the test for it. `TF_ASYNC` ("Asynchronous I/O enabled") turns on the `t_sigio` path so that a reader can be notified with SIGIO (the per-process asynchronous-I/O signal, delivered to the process recorded in `t_sigio`) instead of being woken on a condition variable — the mechanism behind POSIX asynchronous I/O on terminals.
+
+`si_iosize_max` on `struct cdev` ("maximum I/O size (for physio &al)") is the advisory that stops a caller from handing a driver an enormous transfer it cannot chunk. Drivers that cannot handle large requests should set it rather than silently splitting.
+
+### Race conditions and lifetime
+
+The single hardest class of bug in this subsystem is use-after-free of a `struct cdev`. The kernel's defence is the reference count: `dev_ref()` / `dev_refl()` increment, `dev_rel()` decrements, and `dev_refthread()` / `dev_relthread()` are the thread-aware pair used by the dispatch layer. When a dispatch function pins the switch table with `dev_refthread()` before calling a `d_*` method, the module cannot be unloaded underneath it. If you write a driver that calls `destroy_dev()` from `detach()`, you will deadlock — `detach()` runs with locks held and `destroy_dev()` waits for open descriptors to close. Use `destroy_dev_sched_cb()` instead, and free your softc from the callback.
+
+The second lifetime trap is per-descriptor state. `si_drv1` is shared by every process that has the device open. If two processes open the same device and each assumes `si_drv1` is private to it, they will corrupt each other. `devfs_set_cdevpriv()` with its destructor is the correct mechanism, and `devfs_clear_cdevpriv()` must be called before returning from `d_close` or the state leaks.
+
+The third is the TTY lock. Every function in `tty_ttydisc.c` that touches a `struct tty` asserts the lock — `ttydisc_read()` opens with `tty_assert_locked(tp)`. Drivers that call `ttydisc_rint()` from an interrupt context must be careful about which lock they hold. `struct tty` records the lock in use in `t_mtx`, and a tty may *borrow* another tty's lock rather than use its own. That is not indirection for its own sake: when two ttys have to be manipulated atomically — a pty master and the slave wired to it, or the two ends of a serial pair — each holding its own lock means two threads can take them in opposite orders and deadlock in the classic AB-BA cycle. Making one tty use the other's lock collapses the pair to a single lock and removes the ordering question.
+
+### Connection to OS theory
+
+Textbooks draw the character-device/block-device line as "no random access." Tanenbaum & Bos, *Modern Operating Systems*, describes the split as seeks and random accesses being allowed on block devices and not on character devices; *Operating System Concepts* makes the same point about character drivers, noting that the kernel performs almost no preprocessing of a file read or write request to a character device and passes the request straight to the device. FreeBSD's implementation shows what that claim costs in practice: because the kernel does no preprocessing, the *driver* must implement everything — buffering, editing, flow control, error reporting.
+
+The tty layer is the counterexample that proves the rule. FreeBSD *does* put a preprocessing layer in front of character devices, and it does so by splitting the driver interface in two. The `cdevsw` methods are the raw interface; `struct ttydevsw` is the terminal-specific interface layered on top, so that a serial driver implements only "move bytes in and out of the queue" and inherits editing, echo, and signal generation from `tty_ttydisc.c`.
+
+The pseudo-terminal is the cleanest illustration of the layering. APUE's diagram of the pty arrangement shows the user process, the line discipline, and the terminal device driver as three separate boxes, with the master and slave as two ends of the same discipline. FreeBSD implements exactly that: `struct tty` holds the discipline state, `struct pts_softc` holds only the wiring, and the shell inside the slave cannot distinguish it from a serial port because it is talking to the same `struct tty`.
+
+### Pitfalls to avoid
+
+- Do not call `uiomove()` with a count larger than the buffer you passed; the function copies from *your* buffer and trusts the length.
+- Do not assume `d_open` is called once per [`open(2)`](../../lib/libsys/open.2). `d_fdopen()` exists for the case where the kernel needs the `struct file *` at open time, and the track-close flag changes when `d_close` runs.
+- Do not create device nodes with [`mknod(2)`](../../lib/libsys/mknod.2) expecting them to work. On a devfs-mounted `/dev`, `devfs_mknod()` is the entry point and it does not create arbitrary character devices — the [node](../netgraph/README.md#glossary) must correspond to a real `struct cdev`.
+- Do not forget that a clone driver's devices are created lazily. Code that enumerates `/dev/pts` expecting to find every possible pty will find only the ones already allocated.
+- Do not implement `d_kqfilter` by only waking a condition variable. A kqueue registration needs the driver to record the `struct knote` and call `knote()` with a `NOTE_*` reason when the device becomes ready; without that the descriptor works under [`poll(2)`](../../lib/libsys/poll.2) and never fires under `kevent(2)`.
+- Do not write a `d_ioctl` that dereferences user pointers directly. The `data` argument is a `caddr_t` — the kernel's typedef for a user-virtual address — that may point into userspace; use the same copyin/copyout discipline as `uiomove`.
 
 ## See Also
 - [Device Driver Framework — newbus and devclass](README_driver.md)
 - [VFS — Virtual File System Layer](../fs/README.md)
 - [Signals, kqueue, and IPC — Process Communication and Notification](README_ipc.md)
 
+- **Device Driver Framework** — newbus attachment, `device_t`, probes and attach. This chapter picks up where that one stops: the hardware is attached, now the driver exposes it.
+- **VFS and the vnode layer** — the generic vnode/VOP contract that devfs implements. Only the cdev-specific vnode ops are covered here.
+- **Signals and IPC** — signal delivery, process groups, and sessions. The terminal layer is a *source* of SIGINT, SIGQUIT, SIGTSTP, and SIGTTOU; how those signals are delivered and masked is that chapter's subject.
+- **Source directories to explore next:**
+  - [`sys/kern/kern_conf.c`](kern_conf.c) — `make_dev()`, `destroy_dev()`, the `dev*()` dispatch wrappers, cloning.
+  - [`sys/kern/subr_uio.c`](subr_uio.c) — `uiomove()`, `uiomove_faultflag()`, `uiomove_step()`, `copyinuio()`.
+  - [`sys/fs/devfs/`](../fs/devfs) — `devfs_devs.c`, `devfs_vnops.c`, `devfs_vfsops.c`, `devfs_dir.c`, `devfs_rule.c`.
+  - [`sys/kern/tty.c`](tty.c), [`sys/kern/tty_ttydisc.c`](tty_ttydisc.c), [`sys/kern/tty_pts.c`](tty_pts.c) — the TTY core, line discipline, and pseudo-terminals.
+  - [`sys/sys/conf.h`](../sys/conf.h), [`sys/sys/tty.h`](../sys/tty.h), [`sys/sys/ttydisc.h`](../sys/ttydisc.h), [`sys/sys/ttyqueue.h`](../sys/ttyqueue.h), [`sys/sys/_termios.h`](../sys/_termios.h) — the headers.
+- **Man pages**: `cdevsw(9)`, [`make_dev(9)`](../../share/man/man9/make_dev.9), `destroy_dev(9)`, `devfs(5)`, `devfs_rules(5)`, [`tty(4)`](../../share/man/man4/tty.4), [`termios(4)`](../../share/man/man4/termios.4), [`pts(4)`](../../share/man/man4/pts.4), [`jail(8)`](../../usr.sbin/jail/jail.8), [`pstat(8)`](../../usr.sbin/pstat/pstat.8).
 
-
-- **Device Driver Framework** — how a driver attaches to hardware via newbus
-  (FreeBSD's bus/device attachment framework) and `device_probe`/`device_attach`;
-  the cdev is what it exposes once attached.
-- **System Calls and Image Activation** — the [`read(2)`](../../lib/libsys/read.2)/[`write(2)`](../../lib/libsys/write.2)/[`open(2)`](../../lib/libsys/open.2)/
-  [`ioctl(2)`](../../lib/libsys/ioctl.2) entry points that ultimately reach the `d_*` methods.
-- **VFS** — the generic vnode/VOP contract; devfs implements only the cdev-specific
-  subset.
-- **Signals/IPC** — how the `SIGINT`/`SIGTSTP`/`SIGTTOU` queued by the line
-  discipline are actually delivered to the foreground process group.
-- **Process Management** — sessions, process groups, and the controlling terminal
-  (`struct session`, `t_pgrp`, `t_session`).
-- Source directories: [`sys/kern/`](.) (`kern_conf.c`, `subr_uio.c`, `tty.c`,
-  `tty_ttydisc.c`, `tty_pts.c`, `tty_inq.c`, `tty_outq.c`), `sys/fs/devfs/`
-  (`devfs_devs.c`, `devfs_vnops.c`, `devfs_rule.c`, `devfs_dir.c`), and
-  `sys/sys/` (`conf.h`, `tty.h`, `ttyqueue.h`, `ttydevsw.h`, `uio.h`).
-- Man pages: `cdevsw(9)`, [`devfs(4)`](../../share/man/man4/devfs.4), `devfs(5)`, [`make_dev(9)`](../../share/man/man9/make_dev.9), `destroy_dev(9)`,
-  `uiomove(9)`, [`tty(4)`](../../share/man/man4/tty.4), [`pts(4)`](../../share/man/man4/pts.4), `termios(3)`, [`kqueue(2)`](../../lib/libsys/kqueue.2), [`devname(3)`](../../lib/libc/gen/devname.3).
+A note on block devices: the `d_strategy` member is still present in `struct cdevsw` for historical and dump-device reasons, but FreeBSD no longer has a block-device layer in the sense older kernels did — there is no `struct buf`-based block device interface to learn here. Character devices are the whole story.
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-08-29 06:33 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-07 16:08 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b13007-8f50b1db9`). AI-generated content — verify against source before relying on it._

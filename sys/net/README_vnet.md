@@ -9,74 +9,124 @@
 ---
 
 
+
+
 ## Quick Summary
 
-VNET is FreeBSD's mechanism for running many independent network stacks inside one kernel. A single kernel image contains one copy of the code for `ip_input()`, the routing tables, the TCP and UDP protocol-control-block (PCB) hash tables, the `ifnet` list, and the `net.*` sysctls. Without VNET those are all one global set, so every process on the machine shares one network world. VNET turns nearly every one of those globals into a per-instance copy: each virtual network stack (a *vnet*) gets its own `ifnet` list, its own routing tables, its own firewall rules, its own socket namespace, and its own `net.*` sysctl values. A process confined to a vnet jail sees a completely separate network — different interfaces, different routes, different socket addresses — while the kernel code that services it is the same shared code.
+FreeBSD's network stack was written as though there were exactly one of
+everything: one list of network interfaces, one routing table, one set of
+`net.inet.tcp` tunables, one hash of TCP connection state. That is fine on a
+laptop and wrong on a server that hosts a hundred tenants. [VNET](README.md#glossary) is the
+machinery that fixes this without rewriting the stack: it takes the globals
+the stack uses and makes them per-instance, then arranges for the *right*
+instance to be the one a running thread sees. The result is that a [jail](#glossary) — an OS-level partition of processes, users
+and resources with its own identifier space — created with the `vnet` flag gets
+its own interfaces, its own routing table, its own firewall rule sets, its own
+TCP/UDP [PCB](#glossary) hashes (PCB = protocol control block, the per-connection TCP/UDP
+state record), and its own copy of every `net.*` [sysctl](../kern/README_cred.md#glossary) — while the code that
+manipulates those things is unchanged.
 
-The central trick is that the code is written once, against a name like `V_link_pfil_head`, but that name is a macro that resolves to "the copy of `link_pfil_head` belonging to the vnet the current thread is servicing." The current vnet is a per-[thread](../kern/README_process.md#glossary) pointer, `curthread->td_vnet` (where `curthread` is a macro that expands to the `struct thread *` of the currently running thread), so resolving `VNET(x)` on the packet path costs a single pointer load with no lock. When a thread must temporarily operate in a different vnet — for example, when a frame is bridged into a jail, or when the host tears a vnet down — it swaps that pointer with `CURVNET_SET()` and puts it back with `CURVNET_RESTORE()`, again with no locking on the fast path.
+The trick that makes this cheap is that a [vnet](../kern/README_jail.md#glossary) is not a lookup table and not
+a hash. Every virtualized global gets a single, fixed byte offset into a
+per-vnet memory block, computed by the linker at build time. Reading a
+virtualized variable is therefore a base-pointer load, an add of a constant,
+and a dereference: two loads and an add, with no lock, no hash, and no
+branch. Switching which vnet is "current" is a write to one field of the
+current thread (`td_vnet`), so entering a jail's network context on a packet
+boundary costs about as much as a store to a local. The price of that design
+is paid elsewhere: memory scales with the number of vnets, because each one
+gets its own copy of every virtualized global, and teardown becomes a real
+problem because in-flight packets and armed timers can still hold pointers
+into a vnet that the jail framework has already decided to destroy. VNET's
+answer is not to defer the free — `vnet_destroy()` releases the block
+immediately — but to make the caller drain those references first and to poison
+the instance so that anything that arrives late is caught rather than
+silently misused.
 
-The relationship to jails is asymmetric. A jail is a process-isolation container (chapter 12); VNET is the network half. A jail only gets its own vnet when it is created with the vnet flag; otherwise its `pr_vnet` is `NULL` and the stack treats it as the host's default vnet, `vnet0`. So a plain jail shares the host's interfaces and routes, while a vnet jail gets a private, fully independent network stack. When the jail is destroyed, its vnet is torn down with a deferred protocol that waits for in-flight mbufs and pending timers to drain before the per-vnet memory is freed.
+VNET is deliberately built as a *framework* rather than a set of one-off
+patches. Subsystems register per-vnet constructors and destructors through a
+pair of registration macros, `VNET_SYSINIT` and `VNET_SYSUNINIT`. In a kernel
+built without virtualization those two look exactly like the ordinary boot-time
+`SYSINIT` macros — `SYSINIT` is the kernel's boot-time ordered constructor
+mechanism, a table of functions that the kernel sorts by subsystem and order and
+then runs in that order while booting; in one that is built with `options VIMAGE` — the build switch
+that turns the whole machinery on — they become per-instance calls. Sysctls opt in to virtualization with a single flag on their entry in
+the sysctl table. Event handlers can be registered once and invoked against
+every vnet. This is why the bridge, LAGG (link aggregation), GRE (Generic Routing
+Encapsulation), `lo`, and dummynet modules each have a small
+`vnet_*_init`/`vnet_*_uninit` pair instead of hand-rolled setup:
+they are plugging into a published interface. The names used in this summary
+are defined in the Glossary and unpacked in the sections that follow.
 
-The cost model is worth understanding up front. Each vnet allocates a block of memory (`vnet_data_mem`) sized to hold one copy of every virtualized global, so the memory footprint grows linearly with the number of vnets. The per-vnet `net.*` sysctls are also instantiated per vnet, which is the source of the sysctl overhead. The payoff is that a host can run many isolated network domains — one per container or per VM guest — without compiling a separate kernel or duplicating the entire network code path.
+Chapter 12 covers jail process isolation — the PID [namespace](../dev/acpica/README.md#glossary), credential
+mapping, filesystem and resource limits. VNET is the network half of the same
+idea, and the two meet at one pointer: a jail's `struct prison` carries a
+field naming the network stack it uses, and a handful of convenience macros
+walk from a thread or a process to that stack. A jail created without the
+`vnet` flag is pointed at `vnet0`, the host's stack; a jail with the flag gets
+a fresh one. Everything else in this chapter is the question of how the stack
+notices which one you meant.
+
+## Glossary
+
+**jail** — an OS-level partition of processes, users and resources with its own
+identifier space; a `struct prison` is the kernel's record of one, and the unit
+VNET virtualizes the network stack for.
+
+**mbuf** — the kernel's clustered packet buffer, [`mbuf(9)`](../../share/man/man9/mbuf.9): a chain of fixed-size
+mbuf clusters and headers that carries one packet through the stack.
+
+**PCB** — protocol control block, the per-connection TCP/UDP state record; the
+"TCP/UDP PCB hashes" are the tables of those records, and VNET gives each vnet
+its own.
+
+**linker set** — a section that the linker collects from every object file at
+build time, so the kernel can iterate over "all the things declared with this
+macro" without a hand-maintained list. VNET's is named `set_vnet` (`VNET_SETNAME`),
+and its size is the size of one vnet's data block; every virtualized global is
+placed in it under the symbol prefix `vnet_entry_` (`VNET_SYMPREFIX`), so
+`VNET_DEFINE(int, foo)` creates a real symbol named `vnet_entry_foo` whose
+*address* is the offset used at run time.
+
+**`vnet0`** — the first, unrestricted network stack instance belonging to the
+base system; `IS_DEFAULT_VNET(v)` is literally `((v) == vnet0)`.
+
+**`curvnet`** — the macro that yields the vnet the current thread is
+operating in, cached in `curthread->td_vnet`, where `curthread` is the
+per-CPU pointer to the thread currently running; nearly every virtualized
+access in the kernel goes through it.
+
+**deferred teardown** — freeing memory later than the point of "free",
+because something still points at it. VNET does *not* solve this with a
+deferred-free list: `vnet_destroy()` frees the per-vnet block synchronously, and
+the responsibility for draining in-flight references falls on the caller. (The
+similarly named `struct vnet_data_free` is unrelated — it is the module-linker
+allocator's free list, not a teardown queue.)
+
+**`options VIMAGE`** — the kernel build option that compiles the network
+stack for virtualization; without it the `VNET_*` macros collapse to plain
+globals and plain `SYSINIT`s.
 
 ## Architecture
 
-The implementation lives in `sys/net/vnet.c` (the allocator, list management, and teardown) and `sys/net/vnet.h` (the `struct vnet` definition and the `VNET_DEFINE` / `VNET` / `CURVNET_SET` macro family). The whole subsystem is compiled in with `options VIMAGE` (Virtual IMAGE — the kernel option that enables per-vnet virtualization of network and other subsystems globals); when VIMAGE is not built, the macros collapse to plain globals and the code degrades to a single network stack, which is why the same source tree builds both a monolithic and a virtualized kernel.
+### Two build configurations, one source tree
 
-**The [linker set](../kern/README_kld.md#glossary) is the layout mechanism.** Every global that should be per-vnet is declared with `VNET_DEFINE(type, name)`. The `vnet.c` header comment states the contract directly:
+VNET is conditional on `options VIMAGE`, which `share/man/man9/VNET.9` lists in
+its synopsis alongside `options VNET_DEBUG`. The man page is explicit about what
+happens in the other configuration: "To the base system the `VNET_SYSINIT` and
+`VNET_SYSUNINIT` macros look exactly as if there were no virtual network stack.
+In fact, if `options VIMAGE` is not compiled in they are compiled to the
+standard `SYSINIT` macros." The same collapsing applies to the accessor macros,
+and `sys/net/vnet.h` shows both variants side by side:
+`#define VNET(n) VNET_VNET(curvnet, n)` under VIMAGE, and
+`#define VNET(n) (n)` without it. That is why you can read stack code that
+mentions `VNET_DEFINE` and still follow it on a kernel built without VNET: the
+call sites are identical, only the expansion changes.
 
-```c
-/*
- * The virtual network stack allocator provides storage for virtualized
- * global variables.  These variables are defined/declared using the
- * VNET_DEFINE()/VNET_DECLARE() macros, which place them in the 'set_vnet'
- * linker set.
- */
-```
+### The per-vnet object
 
-`VNET_DEFINE` does two things at link time: it defines the variable, and it emits an entry into the `set_vnet` [linker set](../README.md#glossary) (the set name is `VNET_SETNAME`, `"set_vnet"`, and each entry is prefixed with `VNET_SYMPREFIX`, `"vnet_entry_"`). The linker collects all of those entries into a contiguous table. When a vnet is created, the allocator carves out a per-vnet block the same size as that table; `VNET_VNET(curvnet, name)` then indexes into the block for `curvnet` at the offset of `name`. This is why the code can be written once against a stable name while the data is per-vnet: the name is stable, the storage is computed from `curvnet` plus a fixed offset. A concrete instance, quoted from `sys/net/if_var.h`, is the pfil [hook](../netgraph/README.md#glossary) list that firewalls and BPF (Berkeley Packet Filter, the kernel tap for userland packet sniffers) observe:
-
-```c
-VNET_DECLARE(struct pfil_head *, link_pfil_head);
-#define	V_link_pfil_head	VNET(link_pfil_head)
-```
-
-**The current vnet is per-thread.** The `curvnet` macro is the heart of the fast path:
-
-```c
-#define curvnet curthread->td_vnet
-```
-
-and the accessor macro is:
-
-```c
-#define VNET(n)			VNET_VNET(curvnet, n)
-```
-
-So `V_link_pfil_head` in the stack is, after preprocessing, an indexed read of the `curvnet` thread's copy of `link_pfil_head`. No lock, no global indirection — just a load of `curthread->td_vnet` and an offset. The vnet a thread is servicing is established from its credentials: `CRED_TO_VNET(cr)` expands to `(cr)->cr_prison->pr_vnet`, and `TD_TO_VNET(td)` / `P_TO_VNET(p)` both funnel through the thread's or process's `ucred`. A process inside a vnet jail therefore carries the correct `td_vnet` by virtue of its `ucred` pointing at a `prison` whose `pr_vnet` is that jail's vnet.
-
-**Crossing a vnet boundary is a pointer swap.** When a thread must operate in a vnet other than its own — the canonical case is a frame arriving on a host interface and being bridged into a jail's vnet, or the host servicing a vnet during teardown — it uses the explicit switch:
-
-```c
-#define CURVNET_SET(arg)	CURVNET_SET_VERBOSE(arg)
-```
-
-`CURVNET_SET(v)` saves the current `td_vnet`, installs `v`, and records the switch on a per-thread recursion guard; `CURVNET_RESTORE()` puts the old pointer back. Because it only touches the per-thread pointer, the switch itself is lock-free. The recursion guard exists to catch a thread that tries to nest a second `CURVNET_SET` without restoring the first, which would silently corrupt which vnet the code is actually operating on.
-
-**The vnet list and its two locks.** All live vnets are chained in a `LIST` rooted at the global `vnet_head`. The list is guarded by two locks, one sleepable and one not, so it can be walked from both process and interrupt contexts:
-
-```c
-struct rwlock		vnet_rwlock;
-struct sx		vnet_sxlock;
-```
-
-Both must be held exclusively to modify the list, but a read lock of either is sufficient to walk it. `VNET_FOREACH(v)` is just `LIST_FOREACH(v, &vnet_head, vnet_le)`, and the read side is `VNET_LIST_RLOCK()` (which takes `sx_slock(&vnet_sxlock)`).
-
-**Startup and teardown are per-vnet sysinits.** Network subsystems register their initialization and cleanup with `VNET_SYSINIT()` / `VNET_SYSUNINIT()` instead of plain `SYSINIT`. Each registration is a `struct vnet_sysinit` (fields `func`, `arg`, `link`) collected into a per-vnet list. When `vnet_alloc()` creates a vnet, it runs that vnet's `VNET_SYSINIT` list in subsystem order; when `vnet_destroy()` tears it down, it runs the `VNET_SYSUNINIT` list in reverse. This is what lets, say, the ARP, routing, and TCP subsystems each build and then dismantle their per-vnet [state](../netpfil/pf/README.md#glossary) in the correct dependency order, once per vnet rather than once per boot.
-
-## Key Data Structures
-
-The [anchor](../netpfil/pf/README.md#glossary) of the whole subsystem is `struct vnet`, quoted verbatim from `sys/net/vnet.h`:
+The VIMAGE definition of `struct vnet` (`sys/net/vnet.h:69`) is small on
+purpose — it is a header describing a block of memory, not the block itself:
 
 ```c
 struct vnet {
@@ -89,184 +139,992 @@ struct vnet {
 	uintptr_t		 vnet_data_base;
 	bool			 vnet_shutdown;	/* Shutdown in progress. */
 } __aligned(CACHE_LINE_SIZE);
-#define	VNET_MAGIC_N	0x5e4a6f28
 ```
 
-- `vnet_le` links the vnet into the global `vnet_head` list.
-- `vnet_magic_n` is a canary set to `VNET_MAGIC_N`; it lets debug and [KDB](../kern/README_kdb.md#glossary) code detect a corrupted or already-freed vnet.
-- `vnet_ifcnt` and `vnet_sockcnt` are the reference counts that drive deferred teardown: interfaces attached to this vnet, and sockets owned by this vnet. `vnet_destroy()` will not free the vnet until both reach zero.
-- `vnet_state` records how far startup has progressed, tagged with the `SI_SUB_*` subsystem levels, so teardown knows which `VNET_SYSUNINIT` handlers still need to run.
-- `vnet_data_mem` is the per-vnet block of virtualized-global storage (the memory carved out to match the `set_vnet` linker table), and `vnet_data_base` is its base address used by `VNET_VNET()` to compute per-vnet addresses.
-- `vnet_shutdown` marks that teardown has begun, so new references can be rejected while in-flight ones drain.
-- The whole struct is `__aligned(CACHE_LINE_SIZE)` so that the hot per-vnet fields do not share a cache line with unrelated data and bounce between CPUs.
+The `LIST_ENTRY(vnet)` field is an instance of the BSD queue macros the kernel
+uses throughout: `LIST_ENTRY(t)`, `SLIST_ENTRY(t)` and `TAILQ_ENTRY(t)` are
+*intrusive* linkage macros — they expand to the pointers of a doubly-linked,
+singly-linked or tail-queued list and are embedded in the struct itself, so a
+`struct vnet` carries its own list link rather than being pointed at from
+somebody else's [node](../netgraph/README.md#glossary). `LIST_HEAD(t, vnet)` and `TAILQ_HEAD(, t)` are the
+matching list handles.
 
-The recursion guard that makes `CURVNET_SET` safe is `struct vnet_recursion` (in `sys/net/vnet.c`):
+`vnet_data_mem` is the allocation and `vnet_data_base` is the same block as an
+address, because the hot [path](../cam/README.md#glossary) only wants the address. `vnet_magic_n` exists so
+that an instance which is *still reachable* — through an interface, or through
+the `saved_vnet` slot a `CURVNET_SET` left on the stack — can be shown to have
+been destroyed while it was still in use, rather than silently misused; it is
+not a defence against a pointer used after the `free()`. `vnet_ifcnt` and
+`vnet_sockcnt` are not conditions the teardown protocol waits on: `vnet_sockcnt`
+is asserted zero by a `KASSERT` on entry to `vnet_destroy()` — `KASSERT` is the
+kernel's assertion macro, and when its condition is false it panics the machine
+rather than returning an error — so it is a bug check on the caller, not a wait;
+`vnet_ifcnt` is decremented as interfaces detach and is diagnostic only, printed
+by [DDB](../README.md#glossary)'s `db_vnet_print()` with nothing branching on it. `vnet_state` records
+which `SI_SUB_*` stage the instance reached so that per-vnet initialization can
+be replayed in the right order; `SI_SUB_*` and `SI_ORDER_*` are the
+subsystem-and-order enumerators that the `SYSINIT` mechanism sorts on, and
+`SI_SUB_VNET` / `SI_SUB_VNET_DONE` bracket the window in which a vnet instance is
+being constructed.
+`vnet_shutdown` marks the instance as being torn down, which is what lets a
+late-arriving request discover that the world it is entering has closed. The
+`__aligned(CACHE_LINE_SIZE)` is not decoration: `curvnet` is read on essentially
+every stack operation, so the struct is padded to a cache line.
+
+### Where the current vnet lives
+
+`share/man/man9/VNET.9` names three places a vnet can be found — "a [prison](../kern/README_jail.md#glossary):
+`(struct prison *)->pr_vnet`", "a socket: `(struct socket *)->so_vnet`", and
+"a interface: `(struct ifnet *)->if_vnet`" — plus the cached copy: "In addition
+the currently active instance is cached in `curthread->td_vnet` which is usually
+only accessed through the `curvnet` macro." The cached copy is a one-line macro
+in `sys/net/vnet.h`:
 
 ```c
-struct vnet_recursion {
-	/* fields: vnr_le, prev_fn, where_fn, where_line, old_vnet, new_vnet */
-};
+#define curvnet curthread->td_vnet
 ```
 
-It records the function that performed the switch (`prev_fn`, `where_fn`, `where_line`) and the two vnets involved (`old_vnet`, `new_vnet`). If a thread attempts a nested switch while a switch is already active, the guard fires and the kernel panics, turning a hard-to-diagnose "wrong vnet" bug into an immediate, locatable crash.
+with the non-VIMAGE variant being `#define curvnet NULL`. The three accessors
+are equally short:
 
-Per-vnet startup/teardown registrations are `struct vnet_sysinit` (in `sys/net/vnet.h`):
+```c
+#define	CRED_TO_VNET(cr)	(cr)->cr_prison->pr_vnet
+#define	TD_TO_VNET(td)		CRED_TO_VNET((td)->td_ucred)
+#define	P_TO_VNET(p)		CRED_TO_VNET((p)->p_ucred)
+```
+
+Note the shape of `TD_TO_VNET`: it does not read `td_vnet`, it walks the thread's
+credentials to the prison and takes the prison's vnet. Those are two different
+answers — `td_vnet` is the vnet a thread is *currently operating in*, which may
+have been pushed temporarily, while `TD_TO_VNET` is the vnet the thread *belongs
+to*. Confusing them is one of the ways vnet bugs are written.
+
+`struct thread` (`sys/sys/proc.h`) carries the pair that makes debugging
+possible:
+
+```c
+	struct vnet	*td_vnet;	/* (k) Effective vnet. */
+	const char	*td_vnet_lpush;	/* (k) Debugging vnet push / pop. */
+```
+
+`td_vnet` is the live pointer; `td_vnet_lpush` is a string left behind so that a
+DDB trace — DDB, the in-kernel debugger — can name the call site that pushed
+the vnet.
+
+### The global list and its two locks
+
+Vnets are not only reachable from threads. Callouts, interface iteration, and
+`VNET_FOREACH`-style loops need to walk *all* of them, and that walk needs a
+lock. `sys/net/vnet.h` provides four macros over two locks, and the reason there
+are two is a constraint from the stack rather than a preference:
+
+```c
+#define	VNET_LIST_RLOCK()		sx_slock(&vnet_sxlock)
+#define	VNET_LIST_RLOCK_NOSLEEP()	rw_rlock(&vnet_rwlock)
+#define	VNET_LIST_RUNLOCK()		sx_sunlock(&vnet_sxlock)
+#define	VNET_LIST_RUNLOCK_NOSLEEP()	rw_runlock(&vnet_rwlock)
+```
+
+An `sx` is a FreeBSD sleepable lock: a thread that blocks on one is put to
+sleep, so it may only be taken where sleeping is allowed. Much of the stack runs
+with a network lock held or at interrupt priority, where sleeping is not allowed,
+so an `sx` may not be taken there. An `rwlock` is the non-sleepable counterpart —
+a read-write lock that spins instead of sleeping — and it is what the `_NOSLEEP`
+variants use, which is why they exist. Picking the wrong one is a correctness
+bug that only shows up under load, not at review time.
+
+The write side is not in the header at all. `VNET_LIST_WLOCK()` and
+`VNET_LIST_WUNLOCK()` are defined in `sys/net/vnet.c`, next to the two lock
+objects, and each one takes *both* locks — `sx_xlock(&vnet_sxlock)` followed by
+`rw_wlock(&vnet_rwlock)`, released in the reverse order (`rw_wunlock()` first,
+then `sx_xunlock()`). The comment above the definitions states the rule: "Both
+must be acquired exclusively to modify the list, but a read lock of either lock
+is sufficient to walk the list." Because a reader may hold only one of the two,
+a writer has to close both doors, or a reader on the other lock could still be
+mid-walk while the list is being modified.
+
+### Per-vnet subsystem registration
+
+VNET reuses the kernel's subsystem-ordering machinery rather than inventing a
+second one. `struct vnet_sysinit` (`sys/net/vnet.h:331`) mirrors the global
+`sysinit` node field for field:
 
 ```c
 struct vnet_sysinit {
-	/* fields: func, arg, link */
+	enum sysinit_sub_id	subsystem;
+	enum sysinit_elem_order	order;
+	sysinit_cfunc_t		func;
+	const void		*arg;
+	TAILQ_ENTRY(vnet_sysinit) link;
 };
 ```
 
-`func` is the `sysinit_cfunc_t` handler, `arg` its opaque argument, and `link` chains the entry into the vnet's init list.
+The point of copying the shape is that the same subsystem-and-order sorting used
+at boot can be replayed per instance, which matters because per-vnet
+initialization has real ordering constraints: routing state must exist before
+anything installs a route, and ARP state must exist before an interface is
+attached. Modules that need per-instance state plug in through `VNET_SYSINIT` /
+`VNET_SYSUNINIT`: `sys/net` exposes `vnet_bridge_init` and `vnet_bridge_uninit`
+(bridge), `vnet_loif_init` (loopback), `vnet_disc_init` (dummynet),
+`vnet_gre_init` / `vnet_gre_uninit` (GRE, Generic Routing Encapsulation),
+and `vnet_lagg_init` / `vnet_lagg_uninit` (LAGG, link aggregation).
 
-Teardown bookkeeping uses `struct vnet_data_free` (in `sys/net/vnet.c`):
+### Sysctls and DDB
+
+Virtualizing a tunable is a flag, not a new handler. `sys/sys/sysctl.h` defines
+
+```c
+#define CTLFLAG_VNET 0x00020000	/* Prisons with vnet can fiddle */
+```
+
+and `VNET.9` states the rule: "A [`sysctl(9)`](../../share/man/man9/sysctl.9) can be virtualized by adding the
+`CTLFLAG_VNET` control flag to the ctlflags bitmask of the macros." For
+inspection, the DDB side is `db_vnet_print()` and `db_show_vnet_print_vs()`.
+`VNET.9` also notes that `VNET_SETNAME` and `VNET_SYMPREFIX` "are shared with
+[`kvm(3)`](../../lib/libkvm/kvm.3) to [access](../fs/nfs/README.md#glossary) internals for debugging reasons", which is how an external
+tool can find a vnet's globals by name without a kernel module.
+
+## Key Data Structures
+
+### `struct vnet` — the handle, not the data
+
+From `sys/net/vnet.h:69`, quoted in the Architecture section above. The fields
+divide into three groups: linkage and identity (`vnet_le`, `vnet_magic_n`),
+the memory block itself (`vnet_data_mem`, `vnet_data_base`), and lifecycle and
+startup (`vnet_state`, `vnet_shutdown`, with `vnet_ifcnt` and `vnet_sockcnt` as
+a bug check and a diagnostic count respectively, not as conditions the teardown
+protocol waits on). `vnet_state` belongs with
+lifecycle rather than with the block, because it records which `SI_SUB_*` stage
+the instance reached — startup state, not block state. Nothing
+in the struct is the virtualized data — that lives in the block those two fields
+point at, and is reached by offset.
+
+### `struct vnet_data_free` — the module allocator's free list
+
+From `sys/net/vnet.c:208`:
 
 ```c
 struct vnet_data_free {
-	/* fields: vnd_start, vnd_len, vnd_link */
+	uintptr_t	vnd_start;
+	int		vnd_len;
+	TAILQ_ENTRY(vnet_data_free) vnd_link;
 };
 ```
 
-It records a memory region (`vnd_start`, `vnd_len`) to be released as part of freeing the vnet, chained by `vnd_link`.
+Do not mistake this for the per-vnet teardown path — it is not. It is three
+fields of the *module linker's* address-space allocator. Because each loadable
+module carries its own `set_vnet` [linker set](#glossary), the module linker needs space for
+the globals that set declares, and that space is carved out of one *global*
+module-data region — not out of any individual instance's block. `struct
+vnet_data_free` records track which parts of that region are still free.
+`vnet_data_alloc()` carves a range out of a record when a module loads,
+`vnet_data_free()` hands one back on unload and coalesces it with adjacent
+records, and the whole list is drained at module load/unload time — never by
+`vnet_destroy()`.
 
-The globals that tie it together, quoted from `sys/net/vnet.c`:
+Note what is *not* here: no pointer to a `struct vnet`. The record remembers
+only an address range (`vnd_start`, `vnd_len`) — the minimum needed to hand the
+space back to the allocator. That is correct for its purpose, and it is only
+correct *because* the region is global: the thing being tracked is a span of
+bytes inside one shared region rather than a per-instance object, so there is no
+owner to point back at, and the list is file-static under its own
+`vnet_data_free_lock`. The per-vnet
+block that `vnet_destroy()` releases is a separate `malloc()` from `M_VNET_DATA`,
+handed straight back with `free()`.
+
+### `struct vnet_recursion` — the debugging record
+
+From `sys/net/vnet.c:687`:
 
 ```c
-static MALLOC_DEFINE(M_VNET, "vnet", "network stack control block");
-
-LIST_HEAD(vnet_list, vnet) vnet_head;
-struct vnet *vnet0;
-
-FEATURE(vimage, "VIMAGE kernel virtualization");
+struct vnet_recursion {
+	SLIST_ENTRY(vnet_recursion)	 vnr_le;
+	const char			*prev_fn;
+	const char			*where_fn;
+	int				 where_line;
+	struct vnet			*old_vnet;
+	struct vnet			*new_vnet;
+};
 ```
 
-`vnet0` is the host's default vnet — the one that exists before any jail is created. `IS_DEFAULT_VNET(v)` is just `((v) == vnet0)`, and a `NULL` vnet (a non-vnet jail) is treated as `vnet0` by the stack.
+`old_vnet` and `new_vnet` are the two ends of a `CURVNET_SET` transition, and
+`prev_fn`, `where_fn`, and `where_line` are the function and source location of
+the push and of the site that noticed the problem. This struct exists because a
+vnet mismatch is not a crash you can debug from a stack trace alone: by the time
+the wrong vnet's data is dereferenced, the frames that set it are long gone.
+Recording the call site at push time is what turns "corruption in a per-vnet
+hash" into a named file and line.
 
-Per-vnet performance counters use a dedicated macro family in `sys/net/vnet.h` that lays out a `counter_u64_t` array sized to the counter struct, so each vnet has its own per-CPU counters:
+### `struct vnet_sysinit` — per-vnet startup ordering
+
+From `sys/net/vnet.h:331`, quoted above. `subsystem` and `order` are the same
+enumerators used by the global `sysinit` mechanism, which is what allows the
+per-vnet constructor list to be sorted the same way the boot-time list is.
+
+### `struct ifnet` — the interface's two vnet pointers
+
+From `struct ifnet` in `sys/net/if_var.h` (the load-bearing lines):
 
 ```c
-#define	VNET_PCPUSTAT_DEFINE(type, name)	\
-    VNET_DEFINE(counter_u64_t, name[sizeof(type) / sizeof(uint64_t)])
-#define	VNET_PCPUSTAT_ALLOC(name, wait)	\
-    COUNTER_ARRAY_ALLOC(VNET(name), \
-	sizeof(VNET(name)) / sizeof(counter_u64_t), (wait))
+	/* Additional features hung off the interface. */
+	u_int	if_fib;			/* interface FIB */
+	struct	vnet *if_vnet;		/* pointer to network stack instance */
+	struct	vnet *if_home_vnet;	/* where this ifnet originates from */
 ```
+
+`if_fib` is the interface's [FIB](../netinet/README_ip.md#glossary) — a Forwarding Information Base, the routing
+table a packet is looked up in — which is why it matters that the interface
+belongs to a vnet at all. The distinction between `if_vnet` and `if_home_vnet`
+is the crux of crossing a vnet boundary. `if_home_vnet` is the vnet that owns the interface; `if_vnet` is
+the vnet the interface is currently serving. When a host interface is bridged or
+cloned into a jail, those two differ, and it is `if_vnet` that decides which
+routing table and PCB hashes a packet arriving on that wire is processed
+against. The same struct also carries `struct bpf_if *if_bpf; /* packet [filter](../kern/README_ipc.md#glossary)
+structure */` and `struct ifaddr *if_addr; /* pointer to link-level address */`,
+both of which are per-interface state that a vnet jail needs its own copy of.
+
+### `struct thread` — the cached current vnet
+
+From `sys/sys/proc.h`, quoted above. `td_vnet` is what `curvnet` reads;
+`td_vnet_lpush` is the debug string pushed alongside it.
+
+### The declaration idiom
+
+`sys/net/if_var.h` shows the pattern every virtualized global follows:
+
+```c
+struct	vnet;
+#include <net/vnet.h>
+
+VNET_DECLARE(struct pfil_head *, link_pfil_head);
+#define	V_link_pfil_head	VNET(link_pfil_head)
+```
+
+`VNET_DECLARE` expands to `extern t VNET_NAME(n)` under VIMAGE and to
+`extern t n` without it, and `VNET_NAME(n)` is `vnet_entry_##n` under VIMAGE and
+plain `n` without it. So the declared symbol really is `vnet_entry_link_pfil_head`
+in a VIMAGE kernel. The `V_`-prefixed macro is what the rest of the file writes,
+and keeping the indirection in a macro rather than in an accessor function means
+the *call sites* do not change between build configurations.
+
+### Per-vnet counters
+
+`sys/net/vnet.h` also provides `VNET_PCPUSTAT_DEFINE`, `VNET_PCPUSTAT_ALLOC`,
+and `VNET_PCPUSTAT_ADD` for per-CPU statistics counters that are themselves
+virtualized. The problem they solve is a multiplication: per-CPU counters are
+already expensive because each CPU needs its own copy to avoid cache-line
+contention, and VNET multiplies that by the number of vnets. The macros size the
+counter array from the counter struct type and allocate it as one unit per vnet
+rather than one allocation per counter, so a vnet with thirty counters costs one
+block instead of thirty.
+
+### `struct prison` — where a jail meets a vnet
+
+From `sys/sys/jail.h:275`, the relevant fields:
+
+```c
+	int		 pr_id;				/* (c) prison id */
+	volatile u_int	 pr_ref;			/* (r) refcount */
+	volatile u_int	 pr_uref;			/* (r) user (alive) refcount */
+	unsigned	 pr_flags;			/* (p) PR_* flags */
+	LIST_HEAD(, prison) pr_children;		/* (a) list of child jails */
+	LIST_HEAD(, proc) pr_proclist;			/* (A) list of jailed processes */
+	LIST_ENTRY(prison) pr_sibling;			/* (a) next in parent's list */
+	struct prison	*pr_parent;			/* (c) containing jail */
+	struct mtx	 pr_mtx;
+	struct task	 pr_task;			/* (c) destroy task */
+	struct osd	 pr_osd;			/* (p) additional data */
+	struct cpuset	*pr_cpuset;			/* (p) cpuset */
+	struct vnet	*pr_vnet;			/* (c) network stack */
+	struct vnode	*pr_root;			/* (c) vnode to rdir */
+```
+
+`pr_vnet` is the single field that connects chapter 12 to this one, and its
+comment — "network stack" — is the whole contract. It is always populated, so
+`CRED_TO_VNET` needs no NULL check: a jail created without the vnet flag has
+its `pr_vnet` set to `vnet0`, the host's stack, and a jail with the flag gets a
+freshly allocated instance. That is why the macro quoted in Architecture can be
+the bare `(cr)->cr_prison->pr_vnet` with no fallback — the substitution to the
+default instance happens at jail setup, not at every accessor call. `pr_task`
+is the destroy task, which matters here because jail destruction is deferred
+work and therefore runs outside the caller's context — one more reason vnet
+teardown cannot be synchronous with the [`jail(8)`](../../usr.sbin/jail/jail.8) system call that requested
+it.
+
+### When a jail gets its own vnet, and when it does not
+
+The rule is a single jail parameter. A jail created with the `vnet` flag gets a
+fresh `struct vnet` allocated into `pr_vnet`; a jail without it inherits `vnet0`.
+The FreeBSD Handbook's jail documentation shows the parameter in
+`/etc/jail.conf` form — a `vnet { ... }` template block that a jail then
+references, with the usual accompanying settings such as `allow.raw_sockets;`,
+`exec.clean;`, and `mount.devfs;`. Note that `allow.raw_sockets` appears in that
+same block, and that it is a permission grant rather than a restriction: it is
+there because raw sockets let a process build its own headers and so bypass the
+stack's own filtering. Leaving the line unset keeps them denied, so the block is
+where an administrator decides, per jail, whether the tenant may open raw
+sockets at all.
+
+The distinction matters when reading the stack. `IS_DEFAULT_VNET(arg)` resolves
+to `((arg) == vnet0)` under VIMAGE and to a constant `1` without it — so code
+that asks "am I the base system?" compiles to a pointer comparison in a VIMAGE
+kernel and to a constant fold otherwise. That is the pattern for every
+"does this need special-casing for the host" decision in the stack, and it is
+why such checks disappear entirely from a non-VIMAGE build.
 
 ## Deep Dive
 
-**Creating a vnet.** `vnet_alloc(void)` (declared in [`VNET(9)`](../../share/man/man9/VNET.9), defined in `sys/net/vnet.c`) is called when a jail with the vnet flag is created. It allocates the `struct vnet`, sets `vnet_magic_n` to `VNET_MAGIC_N`, zero-initializes `vnet_ifcnt` and `vnet_sockcnt`, and allocates `vnet_data_mem` — a block sized to the `set_vnet` linker table so that every `VNET_DEFINE`d global has a slot in this vnet. It then walks the vnet's `VNET_SYSINIT` list in subsystem order, calling each handler so that the ARP, routing, TCP, UDP, and firewall subsystems each build their per-vnet state. The new vnet is inserted into `vnet_head` under the list write lock. The first vnet ever created becomes `vnet0`.
+### Step 1 — What `VNET_DEFINE` produces
 
-**Resolving a virtualized global.** Consider the [pfil hook](../netinet/README_ip.md#glossary) list used by `ether_input()` to run firewalls and BPF. After preprocessing, `V_link_pfil_head` becomes `VNET_VNET(curthread->td_vnet, link_pfil_head)`. `VNET_VNET()` adds the global's fixed offset (computed at link time from the `set_vnet` table) to `curvnet->vnet_data_base`, yielding the address of this vnet's copy. The entire resolution is two loads and an add — there is no lock and no hash lookup. This is the design win: the per-vnet indirection is folded into a base-pointer-plus-offset, so the packet path pays almost nothing.
-
-**Switching context at the boundary.** When a frame arrives on a host interface that is bridged into a jail's vnet, the servicing thread is currently in the host vnet. To run the jail's input path against the jail's routing tables and PCB hashes, it does:
+Two string constants in `sys/net/vnet.h` drive the whole scheme:
 
 ```c
-CURVNET_SET(jail_vnet);
-/* ... run the packet through jail_vnet's stack ... */
+#define VNET_SETNAME "set_vnet"
+#define VNET_SYMPREFIX "vnet_entry_"
+```
+
+`VNET_DEFINE(t, n)` under VIMAGE creates a real variable whose *symbol name* is
+`VNET_SYMPREFIX` concatenated with the user's name — `vnet_entry_` plus `n` — and
+places that symbol in the linker section named by `VNET_SETNAME`. The symbol's
+address inside that section is therefore its offset from the start of the
+section, which is what makes the address usable as a run-time offset. Here is
+the macro that does it, verbatim from the VIMAGE half of `sys/net/vnet.h`:
+
+```c
+#define	VNET_NAME(n)		vnet_entry_##n
+#define	VNET_DECLARE(t, n)	extern t VNET_NAME(n)
+/* struct _hack is to stop this from being used with static data */
+#define	VNET_DEFINE(t, n)	\
+    struct _hack; t VNET_NAME(n) __section(VNET_SETNAME) __used
+```
+
+Three things in those two lines are doing all the work. `VNET_NAME(n)` is the
+`##` token-paste that builds the symbol name `vnet_entry_##n`. `__section(...)`
+is the compiler attribute that puts the variable in the named linker section
+instead of the usual data section, so every `VNET_DEFINE` in the tree ends up
+adjacent in `set_vnet`. `__used` stops the compiler discarding a variable that
+nothing in its own translation unit references — which is common, because the
+only users are other files reached through the `V_` macro. The `struct _hack;`
+[fragment](../ufs/README.md#glossary) is not a struct defined anywhere in the tree — no header declares or
+defines `struct _hack`, and there is nothing to look up. It is a bare forward
+declaration of an incomplete struct *tag*, and it contributes no object and no
+storage; its only purpose is the one the source comment gives: to stop the macro
+being applied to `static` data, so that such an expansion fails at the call site
+instead of quietly producing a file-local symbol no other file could reach.
+
+Why bother with a linker section at all? Because the offset of a virtualized
+global must be a link-time constant for the access path to be cheap — a constant
+the compiler cannot supply, since the offset is only known once the linker has
+laid out every object file. Putting
+all virtualized globals in one named section lets the linker pack them
+contiguously and record the size of the section — which is exactly the size of
+one vnet's data block, and therefore the size of the allocation `vnet_alloc`
+makes. The `vnet_entry_` prefix is what makes each of those symbols uniquely
+findable afterwards by [`kvm(3)`](../../lib/libkvm/kvm.3) or by DDB.
+
+The non-VIMAGE branch is in the same file, in the `#else /* !VIMAGE */` half of
+`sys/net/vnet.h`, alongside the `#define VNET(n) (n)` and `#define curvnet NULL`
+that the Architecture section already cites. There the same macro reads
+
+```c
+#define	VNET_NAME(n)		n
+#define	VNET_DECLARE(t, n)	extern t n
+#define	VNET_DEFINE(t, n)	struct _hack; t n
+```
+
+— one ordinary variable named `n` of type `t`, with no `__section` attribute and
+no `vnet_entry_` prefix, so the name a caller writes is the name the compiler
+emits. Identical source, two builds. (The
+same collapse appears verbatim in out-of-tree-style copies such as
+`sys/netpfil/ipfilter/netinet/ip_rules.c` and `ip_proxy.c`, where those files
+define `#define VNET_DEFINE(_t, _v) _t _v` for their own builds; `sys/net/vnet.h`
+is the authoritative one.)
+
+### Step 2 — Resolving a virtualized global, at run time
+
+`VNET.9` documents `VNET_NAME(name)` as returning "the offset within the memory
+region of the virtual network stack instance", and the three accessor macros in
+`sys/net/vnet.h` chain together:
+
+```c
+#define VNET_NAME(n)		vnet_entry_##n
+#define VNET(n)			VNET_VNET(curvnet, n)
+#define VNET_VNET(vnet, n)		(*VNET_VNET_PTR((vnet), n))
+#define VNET_VNET_PTR(vnet, n)		_VNET_PTR((vnet)->vnet_data_base, n)
+#define _VNET_PTR(b, n)		(__typeof(VNET_NAME(n))*)		\
+				    ((b) + (uintptr_t)&VNET_NAME(n))
+```
+
+That last line is the whole trick. `&VNET_NAME(n)` is the *link-time address*
+of the master copy of the variable — a constant the linker has already
+resolved — and casting it to `uintptr_t` turns it into the plain integer
+offset it stands for. Adding that to `vnet->vnet_data_base` and casting the
+result back to a pointer of the variable's own type (`__typeof(VNET_NAME(n))`)
+yields the run-time address of this vnet's copy. The leading `*` in
+`VNET_VNET` is the dereference.
+
+(the non-VIMAGE counterparts are `#define VNET_NAME(n) n`,
+`#define VNET(n) (n)`, `#define VNET_VNET(vnet, n) (n)`,
+`#define VNET_VNET_PTR(vnet, n) (&(n))`, and `#define _VNET_PTR(b, n)
+&VNET_NAME(n)` — the base argument drops out entirely, because with no
+virtualization there is only one copy of the variable.)
+
+Take the [pfil hook](../netpfil/ipfw/README.md#glossary) chain declared in `sys/net/if_var.h` — pfil, the
+packet-filter [hook](../netgraph/README.md#glossary) framework that splices filter code into the input/output
+paths. A caller writes
+`V_link_pfil_head`, which expands to `VNET(link_pfil_head)`, which expands to
+`VNET_VNET(curvnet, link_pfil_head)`. Mechanically that is:
+
+1. load `curthread->td_vnet` — one memory access;
+2. load `vnet_data_base` from that `struct vnet` — a second access, into a
+   cache-line-aligned struct;
+3. add the link-time constant offset for `vnet_entry_link_pfil_head`;
+4. dereference the result (the leading `*` in `VNET_VNET`).
+
+No hash, no lock, no branch, no per-packet bookkeeping. The `##` token-pasting
+in `VNET_NAME` is the reason the symbol name and the offset are the same fact
+expressed twice: the linker resolves the name, and the run time reuses the
+answer as an integer.
+
+The alternatives are worth naming because they explain the trade. A hash table
+keyed by vnet would put a lookup and a lock on every access. A per-vnet
+function-pointer table would put an indirect call in front of every operation.
+VNET's linker-set approach trades memory for speed: every vnet owns a full copy
+of every virtualized global, and in exchange the access path is a base add.
+
+### Step 3 — Switching vnet context
+
+`VNET.9` documents the `CURVNET_SET` contract precisely, and the constraints are
+unusual enough to quote:
+
+> "Both macros will save the previous state on the stack and it must be restored
+> with the `CURVNET_RESTORE` macro."
+>
+> "As the previous state is saved on the stack, you cannot have multiple
+> `CURVNET_SET` calls in the same block."
+>
+> "As the previous state is saved on the stack, a `CURVNET_RESTORE` call has to
+> be in the same block as the `CURVNET_SET` call or in a subblock with the same
+> idea of the saved instances as the outer block."
+
+The man page then spells out the failure mode that follows from stack-based
+saving. This does not compile correctly:
+
+```c
+if (condition)
+	CURVNET_SET(vnet);
+```
+
+nor does:
+
+```c
+if (condition) {
+	CURVNET_SET(vnet);
+}
 CURVNET_RESTORE();
 ```
 
-`CURVNET_SET` expands to `CURVNET_SET_VERBOSE`, which saves the current `td_vnet` into the per-thread `struct vnet_recursion`, installs `jail_vnet` as `td_vnet`, and records the call site. `CURVNET_RESTORE()` reverses it. Because the switch only rewrites the per-thread pointer, it is lock-free; the recursion guard is what makes it safe to reason about. A thread that calls `CURVNET_SET` twice without an intervening `CURVNET_RESTORE` trips the guard and panics, because the second save would overwrite the first and the restore would put back the wrong vnet.
-
-**Tearing down a vnet.** `vnet_destroy(struct vnet *)` implements a deferred teardown, because at the moment a jail is destroyed, mbufs may still be in flight through the vnet's queues and callouts (timers) may still be armed against its PCB tables. The protocol is:
-
-1. Set `vnet_shutdown` so that new references to the vnet are rejected.
-2. Run the vnet's `VNET_SYSUNINIT` list in reverse subsystem order. Each subsystem handler detaches its per-vnet state: interfaces are detached (decrementing `vnet_ifcnt`), sockets are closed (decrementing `vnet_sockcnt`), routing tables are flushed, and callouts are stopped.
-3. Wait for `vnet_ifcnt` and `vnet_sockcnt` to both reach zero. This is the "deferred" part: the vnet is not freed while any interface or socket still references it, so an in-flight [mbuf](../sys/README_mbuf.md#glossary) that is still walking the vnet's PCB hash cannot dereference freed memory.
-4. Free the per-vnet memory regions recorded in the `struct vnet_data_free` list, free `vnet_data_mem`, and remove the vnet from `vnet_head` under the list write lock.
-
-The two reference counters are the load-bearing detail: they turn "is it safe to free this vnet?" into a simple, lockable check rather than a global scan for outstanding references.
-
-**The jail-to-vnet mapping.** The connection from a process to its vnet is a single pointer chain, all verified in `sys/net/vnet.h`:
+The reason is mechanical rather than stylistic. `CURVNET_SET` is not one
+statement: it declares a local holding the saved vnet and then assigns
+`td_vnet`. Wrapping it in a brace-less `if` puts that declaration in a scope
+that ends before the restore can run, so the restore has nothing to restore
+from. `CURVNET_SET_VERBOSE` is the variant that records the extra push-site
+information, and in a kernel built with `options VNET_DEBUG` it resolves in
+`sys/net/vnet.h` to:
 
 ```c
-#define CRED_TO_VNET(cr)	(cr)->cr_prison->pr_vnet
-#define TD_TO_VNET(td)		CRED_TO_VNET((td)->td_ucred)
-#define P_TO_VNET(p)		CRED_TO_VNET((p)->p_ucred)
+#define	CURVNET_SET_VERBOSE(arg)					\
+	CURVNET_SET_QUIET(arg)						\
+	if (saved_vnet)							\
+		vnet_log_recursion(saved_vnet, saved_vnet_lpush, __LINE__);
 ```
 
-A process's `ucred` points at its `prison` (the jail), and the `prison` carries `pr_vnet`. So the vnet a process is confined to is read straight off its credentials. A jail created without a vnet has `pr_vnet == NULL`, which the stack treats as `vnet0`; a vnet jail has `pr_vnet` pointing at its private `struct vnet`. This is why the same kernel code serves both: `CRED_TO_VNET` is the single point where "which network world is this process in?" is answered.
+So the extra bookkeeping is a call to `vnet_log_recursion()`, which appends a
+`struct vnet_recursion` record (quoted in Key Data Structures) naming the
+vnet being replaced, the `td_vnet_lpush` string of the push that installed it,
+and the line number of this push. In a kernel without `VNET_DEBUG` the same
+macro is just `CURVNET_SET_QUIET(arg)`, so the logging costs nothing unless you
+ask for it. `CURVNET_SET` is defined as `CURVNET_SET_VERBOSE`.
+
+The switch itself is a store to `td_vnet`, and there is no lock, because the
+field is per-thread by construction: two threads in two vnets cannot interfere,
+and one thread is serial with respect to its own `td_vnet`. That is the whole
+answer to "how does this cost nothing" — the context is not shared state, so it
+needs no synchronization.
+
+`CURVNET_SET_QUIET` exists for the cases where nesting is unavoidable. `VNET.9`
+says it "will not record vnet recursions in case the kernel was compiled with
+`options VNET_DEBUG` and should thus only be used in well known cases, where
+recursion is unavoidable." Under `VNET_DEBUG`, each push is recorded in a
+`struct vnet_recursion` (quoted in Key Data Structures), which is what makes
+`td_vnet_lpush` meaningful.
+
+### Step 4 — Where the boundary is crossed
+
+Nothing implicit happens at a vnet boundary; the stack sets the context
+explicitly wherever a packet or a request moves between network worlds.
+`sys/net/if_bridge.c` is the clearest example in this tree: a bridge member may
+belong to a different vnet than the bridge itself, so the bridge input path and
+`bridge_inject()` establish the member's vnet before handing the [mbuf](#glossary) — the
+kernel's clustered packet buffer, [`mbuf(9)`](../../share/man/man9/mbuf.9) — up and restore it afterwards. The
+same pattern appears in the clone-create paths —
+`bridge_clone_create()`, `lo_clone_create()`, `disc_clone_create()` — where a
+new interface is created *in* a vnet chosen by the caller, and in the vnet
+helpers those modules export: `vnet_bridge_init`, `vnet_loif_init`,
+`vnet_disc_init`, `vnet_gre_init`, `vnet_lagg_init`.
+
+The per-interface split (`if_vnet` versus `if_home_vnet`, quoted above) is what
+makes crossing possible at all. The driver keeps operating on an interface whose
+home vnet is the host's, while the stack processes the packet against the jail's
+routing table and PCB hashes. `if_getvnet()` is the accessor for reading
+`if_vnet` back out.
+
+### Step 5 — Startup and teardown ordering
+
+`vnet_alloc()` is called from the jail framework when a jail with the vnet flag
+is created, and `vnet_destroy()` when it goes away. `VNET.9` describes what the
+registration macros do:
+
+> "In addition to that they are run for each virtual network stack when
+> starting or, in reverse order, when shutting down."
+
+Reverse order on shutdown is not a detail. If ARP state is torn down before the
+routing table that references it, the routing teardown walks into freed memory.
+The `subsystem` and `order` fields of `struct vnet_sysinit` are what make
+"reverse order" well defined, reusing the boot-time `SI_SUB_*` / `SI_ORDER_*`
+enumerators rather than a parallel scheme. Those enumerators are the two sort
+keys of the `SYSINIT` mechanism: `SI_SUB_*` names the subsystem a constructor
+belongs to (`SI_SUB_VNET`, `SI_SUB_VNET_DONE`, `SI_SUB_KLD` and so on) and
+`SI_ORDER_*` breaks ties within a subsystem, so "which runs first" is a
+comparison of two enum values rather than a hand-maintained sequence.
+
+Here is the whole of `vnet_destroy()` from `sys/net/vnet.c`, which is worth
+reading end to end because it answers "waits how, and when does the free
+actually happen?" more bluntly than a description would:
+
+```c
+void
+vnet_destroy(struct vnet *vnet)
+{
+
+	SDT_PROBE2(vnet, functions, vnet_destroy, entry, __LINE__, vnet);
+	KASSERT(vnet->vnet_sockcnt == 0,
+	    ("%s: vnet still has sockets", __func__));
+
+	VNET_LIST_WLOCK();
+	LIST_REMOVE(vnet, vnet_le);
+	VNET_LIST_WUNLOCK();
+
+	/* Signal that VNET is being shutdown. */
+	vnet->vnet_shutdown = true;
+
+	CURVNET_SET_QUIET(vnet);
+	sx_xlock(&ifnet_detach_sxlock);
+	vnet_sysuninit();
+	sx_xunlock(&ifnet_detach_sxlock);
+	CURVNET_RESTORE();
+
+	/*
+	 * Release storage for the virtual network stack instance.
+	 */
+	free(vnet->vnet_data_mem, M_VNET_DATA);
+	vnet->vnet_data_mem = NULL;
+	vnet->vnet_data_base = 0;
+	vnet->vnet_magic_n = 0xdeadbeef;
+	free(vnet, M_VNET);
+	SDT_PROBE1(vnet, functions, vnet_destroy, return, __LINE__);
+}
+```
+
+Read it in five moves.
+
+**Sockets are asserted, not awaited.** The first statement after the [probe](../cddl/dev/dtrace/README.md#glossary) is
+`KASSERT(vnet->vnet_sockcnt == 0)`. There is no loop that spins or sleeps on the
+counters, because `vnet_destroy()` does not own the job of closing sockets: the
+caller — the jail framework, tearing the instance down — is expected to have
+already closed them, and a non-zero count here is a bug in that caller rather
+than a state to wait out. This is the honest answer to "waits how": for sockets
+it does not wait, it insists. The word *insists* is doing real work here,
+because `KASSERT` is the kernel's assertion macro and a failing `KASSERT` panics
+the machine; it does not return an error the caller can retry. So the protocol
+is enforced by crashing a box that has a bug in it, not by blocking until the
+condition clears.
+
+**The instance leaves the global list first.** `LIST_REMOVE(vnet, vnet_le)`
+under `VNET_LIST_WLOCK()` takes the vnet off `vnet_head` before anything else
+happens, so a concurrent `VNET_FOREACH` walk can no longer reach it. The readers
+come in two flavours — `VNET_LIST_RLOCK()`, which takes `sx_slock(&vnet_sxlock)`,
+and `VNET_LIST_RLOCK_NOSLEEP()`, which takes `rw_rlock(&vnet_rwlock)` — and
+neither one alone excludes the other, so the write side has to close both.
+`VNET_LIST_WLOCK()`, defined in `sys/net/vnet.c`, is a two-statement macro that
+takes `sx_xlock(&vnet_sxlock)` and then `rw_wlock(&vnet_rwlock)`, and
+`VNET_LIST_WUNLOCK()` releases them in the reverse order. Holding both
+exclusively excludes a walker that took the `sx` read side *and* a walker that
+took the `rwlock` read side, so no `VNET_FOREACH` can be mid-walk when the list
+entry disappears.
+
+**`vnet_shutdown` is the door closing.** It is set immediately after the unlink
+and before any teardown work, which is what `VNET_IS_SHUTTING_DOWN(_vnet)` tests
+— `((_vnet)->vnet_shutdown && (_vnet)->vnet_state < SI_SUB_VNET_DONE)` — so a
+late-arriving request can discover that the world it was about to enter has
+closed. Note that `vnet_ifcnt` is *not* consulted here either; interfaces are
+dealt with by the next step rather than by a counter check.
+
+**Interfaces go through `vnet_sysuninit()` under the detach lock.** The
+`CURVNET_SET_QUIET` / `CURVNET_RESTORE` pair pushes this vnet so that the
+uninit callbacks see their own instance's globals, and
+`ifnet_detach_sxlock` is held across them so that interface detachment — which
+is the thing that decrements `vnet_ifcnt` and pulls interfaces out of the
+per-vnet list — cannot race the uninit sequence. `vnet_sysuninit()` walks the
+registered destructors in reverse order; it is the counterpart of
+`vnet_sysinit()`.
+
+**The data block is freed here, and that is the whole of it.** `free()` on
+`vnet_data_mem`, then `vnet_data_base = 0` and `vnet_magic_n = 0xdeadbeef`.
+The poisoning is not a safety net for stale pointers in general — a pointer used
+after this `free()` is a use-after-free no matter what the magic says. What it
+does is give a *reference that is still held somewhere* a way to identify itself
+as dead. The check is in `CURVNET_RESTORE()` under `options VNET_DEBUG`, which
+asserts `saved_vnet->vnet_magic_n == VNET_MAGIC_N` before restoring: if a thread
+had this instance pushed and the instance was destroyed underneath it, the
+restore is where that is caught, with the push site and the line number in the
+message. Outside a debug build the magic is read by DDB's `db_vnet_print()`,
+which prints `ok` or `mismatch` against `VNET_MAGIC_N` for a `struct vnet *`
+you hand it.
+
+So where do the `struct vnet_data_free` records fit? They are not created by
+`vnet_destroy()` at all. They are created earlier, by `vnet_data_free()` in the
+same file, which is the allocator-side helper that hands a block of module-data
+space back on unload and coalesces it with adjacent records. It appends a record
+holding `vnd_start` and `vnd_len` to `vnet_data_free_head`, a static
+`TAILQ_HEAD(, vnet_data_free)` in `sys/net/vnet.c`, under `vnet_data_free_lock`,
+its own dedicated `struct sx`. The queue and its lock are file-static — no
+`struct vnet` field points at them, and no record points back at a vnet — so
+reclamation is a property of the allocator rather than of any one instance.
+That only works because the space being handed back belongs to one *global*
+module-data region, not to an instance: there is a single region, so a single
+record covering it is unambiguous and needs no owner to disambiguate it. The
+queue is that region's free list, and nothing drains it on jail teardown: it is
+seeded once at boot by `vnet_data_startup()`, a `SYSINIT` at `SI_SUB_KLD`,
+which inserts a single record covering the whole region, and it is then consumed
+and refilled as modules come and go — `vnet_data_alloc()` carves a requested
+size off a record that is large enough (shrinking `vnd_len`, or splitting the
+range) when a module loads, and `vnet_data_free()` returns a range on module
+unload, coalescing it with adjacent records so the list stays sorted. Both run
+under `vnet_data_free_lock`. That is the drain point the reader needs: module
+load and unload, not the per-vnet shutdown path. `vnet_destroy()` never walks
+this queue — the per-vnet block it releases is a separate `malloc()` from
+`M_VNET_DATA`, handed straight back with `free()`.
+
+### Step 6 — Event handlers: per-vnet or global
+
+`VNET.9` lays out the two options for event handlers:
+
+> "save the tags returned in each virtual instance and properly free the
+> eventhandlers on teardown using those, or use one [eventhandler](../kern/README_defer.md#glossary) that will
+> iterate over all virtual network stack instances."
+
+The second option is what `VNET_GLOBAL_EVENTHANDLER_REGISTER` and
+`VNET_GLOBAL_EVENTHANDLER_REGISTER_TAG` provide, and the man page states the
+restriction: "Both macros can only be used for eventhandlers that do not take
+additional arguments, as the variadic arguments from an `EVENTHANDLER_INVOKE`
+call will be ignored." That is the cost of the iterator approach — the handler
+signature must be uniform across all vnets, so per-vnet arguments cannot be
+passed through. Choosing between the two options is a real design decision: the
+per-vnet form gives you the arguments but forces every registrant to track tags
+per instance and free them on teardown.
 
 ## Flow / Diagram
 
 ```mermaid
 classDiagram
-  class thread {
-    +td_vnet vnet
-    +td_ucred ucred
-  }
-  class ucred {
-    +cr_prison prison
-  }
-  class prison {
-    +pr_vnet vnet
-  }
   class vnet {
-    +vnet_le LIST_ENTRY
-    +vnet_magic_n u_int
-    +vnet_ifcnt u_int
-    +vnet_sockcnt u_int
-    +vnet_state u_int
-    +vnet_data_mem void
-    +vnet_data_base uintptr_t
-    +vnet_shutdown bool
-  }
-  class vnet_recursion {
-    +vnr_le LIST_ENTRY
-    +prev_fn void
-    +where_fn void
-    +where_line int
-    +old_vnet vnet
-    +new_vnet vnet
-  }
-  class vnet_sysinit {
-    +func sysinit_cfunc_t
-    +arg void
-    +link LIST_ENTRY
+    +list_entry vnet_le
+    +u_int vnet_magic_n
+    +u_int vnet_ifcnt
+    +u_int vnet_sockcnt
+    +u_int vnet_state
+    +void_ptr vnet_data_mem
+    +uintptr_t vnet_data_base
+    +bool vnet_shutdown
   }
   class vnet_data_free {
-    +vnd_start uintptr_t
-    +vnd_len size_t
-    +vnd_link LIST_ENTRY
+    +uintptr_t vnd_start
+    +int vnd_len
+    +tailq_entry vnd_link
+  }
+  class vnet_recursion {
+    +slist_entry vnr_le
+    +const_char_ptr prev_fn
+    +const_char_ptr where_fn
+    +int where_line
+    +vnet old_vnet
+    +vnet new_vnet
+  }
+  class vnet_sysinit {
+    +enum sysinit_sub_id subsystem
+    +enum sysinit_elem_order order
+    +sysinit_cfunc_t func
+    +const_void_ptr arg
+    +tailq_entry link
+  }
+  class thread {
+    +vnet td_vnet
+    +const_char_ptr td_vnet_lpush
+    +ucred td_ucred
+  }
+  class prison {
+    +int pr_id
+    +u_int pr_ref
+    +u_int pr_flags
+    +prison pr_parent
+    +vnet pr_vnet
+    +vnode pr_root
+  }
+  class ifnet {
+    +u_short if_index
+    +u_int if_fib
+    +vnet if_vnet
+    +vnet if_home_vnet
+    +bpf_if if_bpf
+    +ifaddr if_addr
+  }
+  class ucred {
+    +prison cr_prison
+  }
+  class vnet_file_statics {
+    <<file-static>>
+    +tailq_head vnet_data_free_head
+    +struct sx vnet_data_free_lock
   }
 
-  thread --> ucred : td_ucred
-  thread --> vnet : td_vnet (curvnet)
-  ucred --> prison : cr_prison
-  prison --> vnet : pr_vnet
-  vnet --> vnet_recursion : switch guard
-  vnet --> vnet_sysinit : init list
-  vnet --> vnet_data_free : teardown list
+  vnet_file_statics "1" o-- "many" vnet_data_free : global queue in sys/net/vnet.c, not a vnet field
+  vnet_file_statics "1" o-- "many" vnet_recursion : file-static debug state under VNET_DEBUG
+  vnet "1" o-- "many" vnet_sysinit : conceptual - list is global, replayed per instance
+  thread "1" --> "0..1" vnet : td_vnet is curvnet
+  thread "1" --> "1" ucred : td_ucred
+  ucred "1" --> "1" prison : cr_prison
+  prison "1" --> "1" vnet : pr_vnet, vnet0 unless vnet flag set
+  ifnet "1" --> "1" vnet : if_vnet serving
+  ifnet "1" --> "1" vnet : if_home_vnet owner
+  vnet "1" --> "many" ifnet : vnet_ifcnt counts
 ```
 
-The left side (thread → ucred → [prison](../kern/README_cred.md#glossary) → vnet) is how a process's credentials resolve to the vnet it is confined to, via `P_TO_VNET`/`CRED_TO_VNET`. The `td_vnet` edge is the per-thread pointer that `curvnet` and `VNET()` read on the packet path. The three structs on the right are the vnet's internal machinery: the recursion guard for safe `CURVNET_SET`, the [sysinit](../kern/README_kld.md#glossary) list for per-vnet startup/teardown, and the data-free list for deferred memory release.
+Read the diagram along two paths. The **vertical** path is the identity path: a
+thread reaches its home vnet through `td_ucred` → `cr_prison` → `pr_vnet`, which
+is exactly what `TD_TO_VNET` does. The **horizontal** path is the execution
+path: `td_vnet` is what `curvnet` reads, and it may differ from the home vnet
+because a `CURVNET_SET` pushed something else for the duration of one operation.
+The two `ifnet` edges are the same distinction at the interface level:
+`if_home_vnet` is ownership, `if_vnet` is service, and they diverge exactly when
+an interface is shared across a vnet boundary.
+
+The two small structs are drawn hanging off `vnet_file_statics` rather than off
+`struct vnet`, because that is where they actually live: `vnet_data_free_head`
+and `vnet_data_free_lock` are file-static in `sys/net/vnet.c`, and `struct vnet`
+has no field for either list. `vnet_data_free` records are address ranges queued
+on that global queue for the module linker's allocator, and deliberately hold no
+back-pointer to an owner because they track a span of one global module-data
+region rather than an object; `vnet_recursion` records exist
+only in a `VNET_DEBUG` kernel and are the diagnostic trail behind a mismatched
+`CURVNET_SET` / `CURVNET_RESTORE` pair.
 
 ## Advanced Notes
 
-**Debugging.** The `VNET_DEBUG` kernel option turns on extra assertions in the vnet allocator. The `VNET_ASSERT(exp, msg)` macro (documented in [`VNET(9)`](../../share/man/man9/VNET.9)) checks that the current vnet is in the expected state and panics with `msg` otherwise — use it when adding code that assumes a particular vnet. The `vnet_magic_n` canary (checked against `VNET_MAGIC_N`) is your first line of defense against a use-after-free of a `struct vnet`: if the magic is wrong, the vnet was already destroyed. In [DDB](../kern/README_kdb.md#glossary), the `db_vnet_print` and `db_show_vnet_print_vs` helpers (in `sys/net/vnet.c`) dump a vnet and its virtualized globals, which is invaluable when a panic mentions a vnet. To see the per-vnet `net.*` values, note that the sysctl tree is instantiated per vnet, so `sysctl net.inet.*` inside a vnet jail reads that jail's copy, not the host's.
+### Debugging a vnet mismatch
 
-**Performance and the cost model.** The per-vnet memory is `vnet_data_mem`, sized to the `set_vnet` table, so total network-stack memory scales linearly with the number of vnets. The fast-path cost of virtualization is a single load of `curthread->td_vnet` plus a base-pointer add inside `VNET_VNET()` — effectively free compared to the lock and hash work the packet path already does. The real overheads are elsewhere: (1) the per-vnet `net.*` sysctl instantiation, which multiplies the sysctl [node](../netgraph/README.md#glossary) count by the number of vnets and slows `sysctl` walks and `sysctl`-driven configuration; (2) the per-vnet per-CPU counter arrays (`VNET_PCPUSTAT_*`), which add a block of counters per vnet per CPU; and (3) the list locks (`vnet_sxlock` / `vnet_rwlock`) taken when vnets are created, destroyed, or enumerated. The `__aligned(CACHE_LINE_SIZE)` on `struct vnet` is a deliberate choice to keep the hot per-vnet fields from sharing a cache line with data another CPU is writing, which would otherwise cause false sharing on the counters.
+The single most common VNET bug is an unbalanced or mis-scoped
+`CURVNET_SET`. The symptoms are bad: a route installed in the wrong table, a
+sysctl written to the host's copy, or a use-after-free when a vnet is torn down
+while a stale `curvnet` still points into it. Three things help.
 
-**Race conditions and pitfalls.** The deferred teardown exists precisely because of a use-after-free hazard: an mbuf in flight, or a [callout](../netinet/README_transport.md#glossary) timer, can still be walking a vnet's PCB or routing table at the instant its jail is destroyed. The `vnet_ifcnt` / `vnet_sockcnt` counters are the guard — `vnet_destroy()` blocks until both are zero. A subsystem that adds a per-vnet reference but forgets to increment (and later decrement) the matching counter will cause the vnet to be freed while that reference is live. The recursion guard is the other classic trap: any code path that calls `CURVNET_SET` must be sure it can reach `CURVNET_RESTORE` on every exit (including error paths and panics); a forgotten restore, or a nested set, corrupts `td_vnet` for the rest of that thread's life and produces bizarre "wrong vnet" failures that are far harder to find than the guard's immediate panic.
+First, build with `options VNET_DEBUG`. That is what populates the
+`struct vnet_recursion` records and `td_vnet_lpush`, so a mismatch can be
+reported with the file and line of the offending push rather than as generic
+corruption. `CURVNET_SET_QUIET` exists for the places where nesting is
+legitimate; if you find yourself reaching for it, read why the recursion is
+happening before silencing the check.
 
-**Connection to OS theory.** VNET is the network analogue of the general OS problem of making per-process or per-container state visible to shared kernel code without per-call locking. The textbook approach is an address-space switch (the [MMU](../README.md#glossary)) so that the same kernel code operates on different user memory; VNET applies the same idea to kernel data, using a per-thread base pointer (`curvnet`) plus a fixed offset instead of a page-table walk. The linker-set trick — collecting all virtualizable globals into one table at link time and carving out a per-instance copy — is the same "statically known layout, dynamically chosen base" pattern used by per-CPU data and by VIMAGE's sibling subsystems. The deferred teardown, gated on reference counts, is the standard "RCU-like" discipline of deferring a free until no reader can still hold a reference.
+Second, use the DDB entry points. `db_vnet_print()` and
+`db_show_vnet_print_vs()` are the in-kernel vnet dumpers. From userland,
+`VNET.9` notes that `VNET_SETNAME` and `VNET_SYMPREFIX` "are shared with
+[`kvm(3)`](../../lib/libkvm/kvm.3) to access internals for debugging reasons" — so a crash dump or a
+running kernel can be interrogated for `vnet_entry_<name>` symbols without a
+kernel module, by reading the linker-set symbol and adding the vnet's
+`vnet_data_base`.
+
+Third, remember the two different questions. `TD_TO_VNET(td)` answers "which
+vnet does this thread belong to" by walking `td_ucred` → `cr_prison` →
+`pr_vnet`. `curvnet` answers "which vnet is this thread operating in right now"
+by reading `td_vnet`. Code that logs or asserts should usually want the first;
+code that touches virtualized data must use the second, because a pushed context
+is invisible to the first.
+
+### Cost model
+
+The access path is two loads and an add, so per-packet cost is negligible. The
+real costs are elsewhere.
+
+**Memory.** Every vnet owns a full copy of every virtualized global, because the
+offset scheme requires one contiguous block per instance. A vnet that runs no
+TCP connections still pays for the space its TCP PCB hash occupies. These two fields are *not* that accounting: `vnet_sockcnt` is asserted zero by a
+`KASSERT` on entry to `vnet_destroy()` — a bug check that panics if the caller
+left sockets behind — and `vnet_ifcnt` is diagnostic only, printed by
+`db_vnet_print()` with nothing branching on it. Per-vnet resource limits are the
+natural place to hang real accounting, and neither counter is it.
+
+**Cache.** Each vnet's block is a separate working set. Running fifty vnets
+means fifty copies of the routing tables, PCB hashes, and sysctl values that the
+kernel touches, so the shared L2/L3 footprint grows linearly with tenant count
+even when total traffic is low. `struct vnet` is `__aligned(CACHE_LINE_SIZE)`
+for exactly this reason — the struct that describes a vnet is read far more
+often than the block it describes, and straddling a cache line would make every
+access cost two.
+
+**Sysctls.** A virtualized sysctl cannot be a plain global read, so the handler
+must resolve the calling prison first. That is the meaning of the `CTLFLAG_VNET`
+comment in `sys/sys/sysctl.h`: "Prisons with vnet can fiddle". The cost is a
+credential lookup per sysctl access — irrelevant for `netstat -s`, worth
+thinking about for a monitoring loop that polls hundreds of OIDs — sysctl
+object identifiers — in a tight cycle.
+
+**Locks on the global list.** Walking all vnets needs `VNET_LIST_RLOCK()` or
+`VNET_LIST_RLOCK_NOSLEEP()`. The `_NOSLEEP` variants exist because much of the
+stack runs with a network lock held or at interrupt priority, where an `sx` is
+illegal. Code that iterates vnets from a software-interrupt (`netisr`) context or
+under a locked section must use the `rwlock` pair, and getting this wrong
+produces a panic under load rather than at review time. Note the asymmetry: a
+reader takes one lock, but `VNET_LIST_WLOCK()` takes both, so the exclusive path
+is the more expensive of the two and should not be taken from a context that
+cannot sleep on the `sx`.
+
+### DTrace
+
+VNET is a good DTrace [subject](../kern/README_cred.md#glossary) because the interesting events are all
+transitions, and `sys/net/vnet.c` already ships probes for them. The file
+declares a [provider](../geom/README.md#glossary) named `vnet` and five probes under the module `functions`:
+
+```c
+SDT_PROVIDER_DEFINE(vnet);
+SDT_PROBE_DEFINE1(vnet, functions, vnet_alloc, entry, "int");
+SDT_PROBE_DEFINE2(vnet, functions, vnet_alloc, alloc, "int",
+    "struct vnet *");
+SDT_PROBE_DEFINE2(vnet, functions, vnet_alloc, return,
+    "int", "struct vnet *");
+SDT_PROBE_DEFINE2(vnet, functions, vnet_destroy, entry,
+    "int", "struct vnet *");
+SDT_PROBE_DEFINE1(vnet, functions, vnet_destroy, return,
+    "int");
+```
+
+`dtrace -l -P vnet` lists them under the `functions` module, and a script against the `vnet_destroy` entry probe fires on every jail teardown without any new instrumentation. For the two-argument probes the first argument is the `__LINE__` of the call site and the second is the `struct vnet *` concerned, so a script reads `arg0` for the line number and casts `arg1` to follow the instance — `vnet_magic_n` and `vnet_shutdown` on that pointer say whether you are looking at a live or a dying one. Note which probes carry a pointer: `vnet_alloc-entry` has none because nothing has been allocated yet, and `vnet_destroy-return` has none because the instance is already freed. `vnet_destroy-entry` is the one to watch for teardown work, since it fires before the `KASSERT` on `vnet_sockcnt` and before the unlink from the global list — the last point at which the instance is still visible to a `VNET_FOREACH` walk.
+
+The per-vnet counters exposed through `VNET_PCPUSTAT_*` are the part that
+needs no instrumentation at all: they give you per-tenant traffic
+directly.
+When correlating, be careful about which thread you sample: a D script that
+reads `curvnet` inside a provider fired from a software-interrupt (`netisr`)
+context sees whatever the interrupting thread had pushed, not necessarily the
+vnet the packet belongs to.
+The interface's `if_vnet` is the more stable answer in that context.
+
+### Pitfalls
+
+**Brace-less `if` around `CURVNET_SET`.** `VNET.9` gives the broken forms
+explicitly. The macro declares a local, so scoping it inside an `if` body means
+the matching `CURVNET_RESTORE` cannot see it. Always use a block, and keep the
+set and restore in the same scope.
+
+**Two `CURVNET_SET` in one block.** Also called out in the man page. The saved
+state is a single stack slot, so a nested set in the same block overwrites it and
+the outer restore gets the wrong value. Nesting requires separate blocks.
+
+**Freeing while references remain.** The teardown protocol is not optional, and
+note that it is a *protocol*, not a mechanism the kernel enforces for you. An
+mbuf (the kernel's clustered packet buffer, [`mbuf(9)`](../../share/man/man9/mbuf.9)) in a driver queue, an
+armed [callout](../netinet/README_transport.md#glossary) — a callout, FreeBSD's deferred-work and timer mechanism — or a
+socket in a hash can all hold a pointer into a vnet's block. `vnet_shutdown` is set first to stop new arrivals,
+`vnet_sockcnt` is asserted zero on entry to `vnet_destroy()` while `vnet_ifcnt`
+falls to zero as interfaces detach, and then the block is freed unconditionally.
+Nothing in `vnet_destroy()` waits for or defers a straggler: the caller is
+expected to have cancelled the timers and drained the queues before it gets
+there. Any new per-vnet subsystem that
+arms a timer or publishes a pointer must therefore cancel and unpublish in its
+own `VNET_SYSUNINIT` callback, or it will
+produce a use-after-free that only appears when a jail is destroyed under load.
+
+**Registration outside the vnet window.** `VNET_SYSINIT` is guarded so that the
+subsystem must fall between `SI_SUB_VNET` and `SI_SUB_VNET_DONE`; a
+registration placed earlier is a build error rather than a silent failure, which
+is the intended behaviour.
+
+### Connection to OS theory
+
+Textbooks present virtualization as a layer that multiplexes one physical
+resource into many logical ones — page tables for memory, PID namespaces for
+processes. VNET is the network instance of that pattern, and it makes a
+design choice worth studying: instead of intercepting every access and
+dispatching on an identifier at run time, it *precomputes* the dispatch at link
+time and reduces the run-time cost to an address addition. The general lesson is
+that virtualization overhead is a property of where the mapping is resolved, not
+of virtualization itself. Resolve it once, at link time, and the per-access cost
+is an add; resolve it per access, and it is a hash lookup and a lock.
+
+The teardown half is the other classic lesson, and VNET takes the braver of the
+two standard options. RCU (Read-Copy-Update) grace periods and reference-counted
+object lifetimes both answer the question "once something can be reached by a
+pointer you do not control, when may I delete?" by *deferring* the delete.
+VNET instead declines to defer: it asserts that the count is zero, unlinks the
+instance, and frees. That is a cheaper design — no grace-period machinery, no
+per-block reclamation queue — and it buys its safety by moving the burden onto
+every subsystem, which must unpublish its pointers and cancel its timers in its
+own destructor before `vnet_destroy()` runs. The `struct vnet_data_free` list is
+worth contrasting here, because it looks like the deferred-free answer and is
+not: it defers *address-space* reclamation for module-loaded globals, keyed by
+address range rather than by object, which is the minimum state that lets the
+allocator hand a span of the global module-data region back out again without
+keeping any instance alive.
 
 ## See Also
 - [Network Stack — Architecture and Packet Flow](README.md)
 - [Jails — OS-level Isolation](../kern/README_jail.md)
 - [pf — OpenBSD-derived Packet Filter](../netpfil/pf/README.md)
 
+**Chapters**
+- Chapter 12 — Jail process isolation. VNET is the network half of jail
+  virtualization; the process half (PID namespace, credentials, filesystem and
+  resource limits) lives there. The two meet at `struct prison`'s `pr_vnet`.
+- The mbuf chapter — mbufs, the kernel's clustered packet buffers
+  ([`mbuf(9)`](../../share/man/man9/mbuf.9)), are the packets whose lifetime can outlive a vnet, which is why
+  teardown has to drain them before the block is freed.
+- The sysctl chapter — `CTLFLAG_VNET` in [`sys/sys/sysctl.h`](../sys/sysctl.h) is how a `net.*`
+  tunable becomes per-vnet.
+- The callout and timeout chapters — armed timers are the other reason a vnet
+  cannot be freed on demand.
 
+**Source directories to explore next**
+- [`sys/net/vnet.c`](vnet.c) and [`sys/net/vnet.h`](vnet.h) — the whole mechanism, plus
+  `sys/net/README_vnet.md` for the maintainers' notes.
+- [`sys/net/if.c`](if.c) — `if_alloc()`, `if_attach()`, `if_detach()`, and
+  `if_free_deferred()`, where interface lifetime meets vnet lifetime.
+- [`sys/net/if_var.h`](if_var.h) — the `struct ifnet` definition with `if_vnet` and
+  `if_home_vnet`, and the `VNET_DECLARE` idiom described above.
+- [`sys/net/if_bridge.c`](if_bridge.c) — the clearest worked example of crossing a vnet
+  boundary on the packet path, plus `vnet_bridge_init` / `vnet_bridge_uninit`.
+- [`sys/net/if_loop.c`](if_loop.c), [`sys/net/if_lagg.c`](if_lagg.c), [`sys/net/if_gre.c`](if_gre.c),
+  `sys/net/if_disc.c` — small modules that show the `vnet_*_init` /
+  `vnet_*_uninit` registration pattern.
+- [`sys/kern/kern_jail.c`](../kern/kern_jail.c) — where a jail with the vnet flag gets its instance.
 
-- [`sys/net/vnet.c`](vnet.c) and [`sys/net/vnet.h`](vnet.h) — the allocator, list, macros, and teardown.
-- [`VNET(9)`](../../share/man/man9/VNET.9) — the kernel API man page for the VNET infrastructure.
-- [`jail(8)`](../../usr.sbin/jail/jail.8) and the jail chapter (chapter 12) — process isolation; VNET is the network half.
-- [`sys/net/if.c`](if.c) and [`sys/net/if_var.h`](if_var.h) — the `ifnet` list and pfil heads that VNET virtualizes.
-- [`sys/netinet/tcp_input.c`](../netinet/tcp_input.c) and [`sys/netinet/udp_usrreq.c`](../netinet/udp_usrreq.c) — the TCP/UDP PCB hash tables that are per-vnet.
-- [`sys/netpfil/pf/`](../netpfil/pf) — the pf packet filter, whose rule sets are per-vnet.
-- [`share/man/man9/VNET.9`](../../share/man/man9/VNET.9) — the authoritative interface reference.
+**Man pages**
+- [`VNET(9)`](../../share/man/man9/VNET.9) — the authoritative reference for every macro in this chapter.
+- [`jail(8)`](../../usr.sbin/jail/jail.8) — the `vnet` jail parameter and its interaction with
+  `allow.raw_sockets`.
+- [`sysctl(8)`](../../sbin/sysctl/sysctl.8), [`sysctl(9)`](../../share/man/man9/sysctl.9) — reading and setting virtualized tunables.
+- [`mbuf(9)`](../../share/man/man9/mbuf.9) — the packet buffers whose lifetime can outlive a vnet, which is why teardown has to drain them first.
+- [`kvm(3)`](../../lib/libkvm/kvm.3) — how external tools locate `vnet_entry_*` symbols using
+  `VNET_SETNAME` and `VNET_SYMPREFIX`.
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-08-27 12:15 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-08 23:15 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b1-8f50b1d`). AI-generated content — verify against source before relying on it._

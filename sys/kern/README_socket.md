@@ -9,56 +9,279 @@
 ---
 
 
+
 ## Quick Summary
 
-A socket is the kernel's single endpoint object for every kind of communication a program can have: a TCP connection to a web server, a UDP datagram to a DNS resolver, a pipe between two threads, or a UNIX-domain socket that lets two processes on the same machine pass file descriptors to each other. From userland the difference is invisible — the same [`read(2)`](../../lib/libsys/read.2)/[`write(2)`](../../lib/libsys/write.2)/`recvmsg(2)` calls work on all of them. Inside the kernel, that uniformity is produced by one object, `struct socket` (in `sys/sys/socketvar.h`), which holds two byte buffers (one for data going out, one for data coming in), a pointer to the protocol that actually moves the bytes, and the [state](../netpfil/pf/README.md#glossary) that tells the rest of the system what the socket is doing.
+A socket is the kernel's answer to a question that shaped UNIX from the beginning: how do you make a network connection, a [pipe](../dev/usb/README.md#glossary) between two processes, and a regular file all look like the same thing to a program? The answer is the file descriptor. When a program calls `read()` on descriptor 7, the kernel looks up descriptor 7 in the process's file table and dispatches on what kind of object it refers to. If it is a socket, control ends up in the socket layer, and from that point on `read()` and `write()` are the only verbs that matter. This chapter is about that layer: the object that represents an [endpoint](../dev/usb/README.md#glossary), the two buffers that hold its data, and the table that lets one set of kernel entry points serve TCP, UDP, UNIX-[domain](#glossary) sockets, and any address family a module registers later.
 
-The two buffers are the heart of the layer. They are `struct sockbuf` objects (`sys/sys/sockbuf.h`), implemented in `sys/kern/uipc_sockbuf.c`. Every byte a program sends or receives passes through one of them. The buffer is what implements flow control: when it is full, the sender is told to wait; when it drains, the receiver that was sleeping is woken. The same buffer is what [`select(2)`](../../lib/libsys/select.2), [`poll(2)`](../../lib/libsys/poll.2), and [`kqueue(2)`](../../lib/libsys/kqueue.2) watch, so a single piece of state — "how many bytes are available" — drives all of the kernel's I/O-multiplexing machinery.
+The endpoint object is `struct socket`, defined in `sys/sys/socketvar.h`. It carries the socket's identity — type, options, credentials, sticky error codes — plus a pointer to the protocol that backs it and a pointer to that protocol's private control block. Its most load-bearing members are the two socket buffers, `so_snd` and `so_rcv`. These buffers are not just storage; they are where flow control happens. A sender that outruns its receiver is stopped by the send buffer filling up; a reader that arrives to an empty buffer sleeps until enough data has accumulated (see `sb_lowat`) or the peer closes. Every one of those transitions has to wake up whoever is waiting, and it does so through a `struct selinfo` that holds both a list of sleeping threads and a list of kqueue notes, so `select()`, `poll()`, `kevent()`, and a blocking `read()` all wake from the same signal. kqueue is the kernel's event-notification facility: a process registers interest in a condition on a descriptor — here, “readable” — and blocks until the kernel raises it. A `knote` is the per-registration record the kernel keeps for that interest, and `EVFILT_READ` is the [filter](README_ipc.md#glossary) type that means “data is available to read”.
 
-The reason one `struct socket` can talk to TCP, UDP, or UNIX-domain is a table of function pointers called the protocol switch, `struct protosw` (`sys/sys/protosw.h`). The socket layer never calls a protocol directly; it looks up the right entry in the switch and calls it. A new address family is added by registering a `struct domain` (`sys/sys/domain.h`) that points at a set of `protosw` entries — no change to the socket code itself. UNIX-domain sockets (`sys/kern/uipc_usrreq.c`) are just one such registered family, and they are the one this chapter treats in depth, because they are where the socket layer does something no network protocol can: hand a live file descriptor from one process to another.
+The second half of the design is indirection. `struct domain` describes an address family; each domain owns an array of `struct protosw`, and each `struct protosw` is a row of function pointers — `pr_sosend`, `pr_soreceive`, `pr_connect`, `pr_bind`, `pr_listen`, `pr_accept`, `pr_kqfilter`, and so on. The generic socket code in `sys/kern/uipc_socket.c` never names a protocol. It resolves `(family, type, protocol)` to a `struct protosw` through `pffinddomain()` and `pffindproto()`, then calls through the pointers. Adding a new address family means registering a domain and a [protosw](#glossary); nothing in the socket layer changes.
 
-This chapter owns the socket abstraction: the socket object, its two buffers, the protocol-switch indirection, and the UNIX-domain protocol. It does not re-explain the TCP or UDP state machines, nor the path a network packet takes from the NIC — those are the Transport and Network chapters. The socket buffer is exactly the seam where that network path ends on receive and begins on send.
+Finally, this chapter gives UNIX-domain sockets (`sys/kern/uipc_usrreq.c`) their own treatment, because they do something no network protocol can: they move file descriptors between processes. A control message tagged `SCM_RIGHTS` carries an array of descriptor numbers across the socket, and the kernel installs equivalent descriptors in the receiving process's table. That capability is what makes the socket layer the standard way to hand an open resource to another process — and it forces the implementation to solve a garbage-collection problem, because two processes can pass UNIX-domain sockets to each other and create a cycle of sockets that no longer has any process holding a reference. The chapter closes with accept filters (`sys/kern/uipc_accf.c`), a small extension point that shows how the socket layer lets a module decide *when* an accepted connection should become visible to userland.
+
+## Glossary
+
+**mbuf** — the kernel's packet buffer: a fixed-size chunk of kernel memory with a header describing length and flags, chained together to carry variable-length data.
+**sockbuf** — a socket's buffer, `struct sockbuf` in `sys/sys/sockbuf.h`: a chain of mbufs plus the counters (`sb_ccc`, `sb_mbcnt`) and thresholds (`sb_hiwat`, `sb_lowat`) that govern when a reader or writer must block. Its `sb_sel` points at a `struct selinfo`, which carries both the list of threads asleep in `sbwait()` and the kqueue note list — the `knote` records, one per registered interest, on which `EVFILT_READ` (“data available to read”) events are raised.
+**low-water mark** — `sb_lowat`: the amount of buffered data at which a blocked reader is released, as distinct from the high-water mark `sb_hiwat`, which is the point at which a blocked writer is released.
+**ancillary data / control message** — out-of-band metadata attached to a `sendmsg()`/`recvmsg()` call as an array of `cmsghdr` structures; on AF_UNIX this is how file descriptors and credentials travel with data.
+**SCM_RIGHTS** — the control-message type used to pass open file descriptors between processes over a UNIX-domain socket.
+**protosw** — `struct protosw`, one row of the protocol switch table: the set of entry points a protocol supplies for one `(type, protocol)` combination inside one domain.
+**domain** — `struct domain`, an address family (AF_UNIX, AF_INET, …) that owns an array of protosw entries and is registered with the socket layer at boot or module load.
+**accept filter** — a kernel-side callback attached to a listening socket that inspects the head of the accept queue and withholds a completed connection from `accept()` until some condition (data arriving, a full HTTP request line) is met.
 
 ## Architecture
 
-The socket layer sits between the file-descriptor layer (`sys/kern/kern_descrip.c`, which turns an integer fd into a `struct file`) and the protocol stacks. When a program calls [`socket(2)`](../../lib/libsys/socket.2), the kernel allocates a `struct socket`, picks the right `protosw` entry for the requested family/type/protocol, and calls that protocol's `PRU_ATTACH` routine. From then on, every operation on the socket is dispatched through the same two objects: the socket itself, and the protocol switch it points at.
+Five files in `sys/kern` implement the layer, and they divide the work cleanly.
 
-**The socket object.** `struct socket` is defined in `sys/sys/socketvar.h`. Its first fields are the lock, a reference count, and two `struct selinfo` objects that record which process is blocked waiting for data or for room:
+`sys/kern/uipc_socket.c` is the socket [KPI](README_ipc.md#glossary) — the kernel programming interface, that is, the set of in-kernel entry points this subsystem exports to the rest of the kernel. It owns `struct socket` lifecycle — `socreate()` allocates and initialises one, `sofree()` releases it — and it implements the generic halves of the operations that most protocols share: `sosend_generic()`, `soreceive_generic()`, `sopoll_generic()`, `sonewconn()` for creating the socket that a `listen()`ing socket will later hand out, and `soaccept()`. The man page [`socket(9)`](../../share/man/man9/socket.9) states the contract plainly: protocols supply `pr_sosend`/`pr_soreceive` and may call `sosend_dgram()` and `sosend_generic()` to do the common work, and a protocol that creates a new socket must reserve buffer space for it by calling `soreserve()`.
+
+`sys/kern/uipc_sockbuf.c` implements the buffers. Its public entry points are `sbappend()`/`sbappend_locked()` for putting an [mbuf](#glossary) chain on a buffer, `sbreserve_locked()` (and its `sbreserve_locked_limit()` variant) for claiming buffer space, `sbappendaddr()` for appending data plus a peer address, and `sbwait()` for blocking when the buffer is empty (read side) or full (write side). Note what is absent from the KPI entirely: there is no unlocked reserve entry point — the reserve functions exist only as `bool sbreserve_locked(struct socket *so, sb_which which, u_long cc, struct thread *td)` and its `sbreserve_locked_limit()` variant, so the caller must already hold the buffer lock. They take a `struct thread *td` and return `bool` — `true` meaning the space was claimed, `false` meaning the buffer is already at `sb_hiwat` — and the caller holds the buffer lock across the call, which is also why they cannot sleep. The `_locked` suffix is the header telling you so. The buffer's *shape* is protocol-specific — see the union inside `struct sockbuf` — but the accounting fields and the wait/wake machinery are shared, because [`select(2)`](../../lib/libsys/select.2), `kevent(2)`, and AIO all read those fields. AIO is asynchronous I/O: the interface by which a process issues a read or write that completes in the background, the kernel doing the transfer and then signalling the process, rather than blocking the calling thread until it finishes.
+
+`sys/kern/uipc_domain.c` is the registry. `domain_add()` and `domain_remove()` maintain the list of `struct domain`s; `pffinddomain()` finds a domain by family number and `pffindproto()` finds the protosw row for a `(family, type, protocol)` triple. `protosw_register()` and `protosw_unregister()` attach and detach a protocol from a domain at run time, which is how a loadable module can add a protocol to an existing domain. The header declares the two built-in domains that modules link against: `extern struct domain inetdomain;` and `extern struct domain inet6domain;`.
+
+`sys/kern/uipc_usrreq.c` is the UNIX-domain protocol. It keeps its own control block type, `struct unpcb`, allocated from a [UMA](README_process.md#glossary) zone (`unp_zone`) declared in that file. UMA is the kernel's general allocator, which hands out fixed-size objects from per-size caches rather than from a general-purpose heap. A dedicated zone exists for `unpcb` rather than the general heap because the object is fixed-size, allocated and freed on every UNIX-domain call, and specific to one protocol — a per-size cache with its own free lists is both faster and less fragmenting than a heap for that shape of object. fd passing via `unp_internalize()` (sender side) and `unp_externalize()` (receiver side), plus `unp_gc()` for the cycle problem.
+
+`sys/kern/uipc_accf.c` implements accept filters: the machinery that attaches a filter to a listening socket, runs its callback over queued connections, and exposes the result to userland through `setsockopt()`/`getsockopt()`. The functions `accept_filt_add()`, `accept_filt_del()`, `accept_filt_get()`, `accept_filt_getopt()`, and `accept_filt_setopt()` are the interface; `accept_filt_generic_mod_event()` is the module-load [hook](../netgraph/README.md#glossary) that registers the built-in filters.
+
+The layer sits between the descriptor layer above it and the protocol implementations below it. Above, `sys/kern` file-descriptor code turns a descriptor into a `struct file *` and calls the socket's operation vector. Below, the socket buffer is the boundary: on receive, the [path](../cam/README.md#glossary) that starts at a network interface delivers into `so_rcv` and stops there; on send, `so_snd` is where userland data enters before a protocol drains it. That is why this chapter can talk about the socket layer without talking about packet processing — the buffer is the handoff point.
+
+## Key Data Structures
+
+### `struct socket` — `sys/sys/socketvar.h:109`
+
+The endpoint object. Note that the file splits state across several lock-protected fields rather than one big flags word, and the comment above the `SS_*` definitions explains why:
 
 ```c
-/* From sys/sys/socketvar.h */
-TAILQ_HEAD(accept_queue, socket);
+/*
+ * Socket state bits.
+ *
+ * Historically, these bits were all kept in the so_state field.
+ * They are now split into separate, lock-specific fields.
+ * so_state maintains basic socket state protected by the socket lock.
+ * so_qstate holds information about the socket accept queues.
+ * Each socket buffer also has a state field holding information
+ * relevant to that socket buffer (can't send, rcv).
+ * Many fields will be read without locks to improve performance and avoid
+ * lock order issues.  However, this approach must be used with caution.
+ */
+#define	SS_ISCONNECTED		0x0002	/* socket connected to a peer */
+#define	SS_ISCONNECTING		0x0004	/* in process of connecting to peer */
+#define	SS_ISDISCONNECTING	0x0008	/* in process of disconnecting */
+#define	SS_NBIO			0x0100	/* non-blocking ops */
+#define	SS_ASYNC		0x0200	/* async i/o notify */
+/* was	SS_ISCONFIRMING		0x0400	*/
+#define	SS_ISDISCONNECTED	0x2000	/* socket disconnected from peer */
+```
+
+The head of the structure (quoted from `sys/sys/socketvar.h:109`):
+
+```c
 struct socket {
 	struct mtx	so_lock;
 	volatile u_int	so_count;	/* (b / refcount) */
 	struct selinfo	so_rdsel;	/* (b/cr) for so_rcv/so_comp */
 	struct selinfo	so_wrsel;	/* (b/cs) for so_snd */
-	int	so_options;		/* (b)
+	int	so_options;		/* (b) from socket call, see socket.h */
+	short	so_type;		/* (a) generic type, see socket.h */
+	short	so_state;		/* (b) internal state flags SS_* */
+	void	*so_pcb;		/* protocol control block */
+	struct	vnet *so_vnet;		/* (a) network stack instance */
+	struct	protosw *so_proto;	/* (a) protocol handle */
+	short	so_linger;		/* time to linger close(2) */
+	short	so_timeo;		/* (g) connection timeout */
+	u_short	so_error;		/* (f) error affecting connection */
+	u_short so_rerror;		/* (f) error affecting connection */
+	struct	sigio *so_sigio;	/* [sg] information for async I/O or
+					   out of band data (SIGURG) */
+	struct	ucred *so_cred;		/* (a) user credentials */
+	struct	label *so_label;	/* (b) MAC label for socket */
+	/* NB: generation count must not be first. */
+	so_gen_t so_gencnt;		/* (h) generation count */
+	void	*so_emuldata;		/* (b) private data for emulators */
+	so_dtor_t *so_dtor;		/* (b) optional destructor */
+	struct	osd	osd;		/* Object Specific extensions */
+	...
+	int so_fibnum;		/* routing domain for this socket */
+	uint32_t so_user_cookie;
+
+	int so_ts_clock;	/* type of the clock used for timestamps */
+	uint32_t so_max_pacing_rate;	/* (f) TX rate limit in bytes/s */
+	struct so_splice *so_splice;	/* (b) splice state for sink */
+	struct so_splice *so_splice_back; /* (b) splice state for source */
+	off_t so_splice_sent;	/* (ir) splice bytes sent so far */
+
+	/*
+	 * Mutexes to prevent interleaving of socket I/O.  These have to be
+	 * outside of the socket buffers in order to interlock with listen(2).
+	 */
+	struct sx so_snd_sx __aligned(CACHE_LINE_SIZE);
+	struct mtx so_snd_mtx;
+
+	struct sx so_rcv_sx __aligned(CACHE_LINE_SIZE);
+	struct mtx so_rcv_mtx;
 ```
 
-The locking key in the comment above the struct is the contract every caller must honor. Each field is annotated with the lock that protects it: `(b)` means `SOCK_LOCK(so)` (defined as `mtx_lock(&(so)->so_lock)`), `(cr)` means the receive-buffer lock, `(cs)` means the send-buffer lock, `(e)` means the listening socket's accept-queue lock, `(f)` means no lock is needed because the read/write is an atomic integer, and `(g)` means the field is only ever used as a sleep/wakeup address. Two buffers plus the socket's own mutex is the whole locking story, and it is why the socket layer can be fast: a [thread](README_process.md#glossary) reading from a socket locks only that socket, never a global.
+Three things here are worth pausing on. The quoted comment mentions *[lock order](../vm/README_bcache.md#glossary)* issues, which is worth defining before it recurs: a lock order is the agreed sequence in which nested locks may be taken, and two threads that take the same two locks in opposite orders deadlock, because each waits for a lock the other already holds.
 
-The remaining fields (not shown above, but the load-bearing ones) are `so_proto` (the `struct protosw *` that selects the protocol), `so_pcb` (a `caddr_t` that the protocol uses to keep its own private state — for TCP this is the `tcpcb`, for UNIX-domain the `unpcb`), `so_rcv` and `so_snd` (the two `struct sockbuf` objects), `so_state` (the socket-level state: unconnected, connected, listening, closed), `so_family`, `so_type`, and `so_error`. The accept-queue state is kept in `so_qlen` and `so_incqlen` (the completed and incomplete connection queues on a listening socket). The `xsocket` structure, used to copy a socket out to userland, mirrors these: it carries `xso_protocol`, `xso_family`, `so_qlen`, `so_incqlen`, and `so_oobmark`.
+First, `so_pcb` is `void *`. The socket layer deliberately does not know what a protocol control block looks like. For AF_UNIX it points at a `struct unpcb`; for TCP it points at a `struct tcpcb`-bearing [inpcb](../netinet/README_transport.md#glossary) — an `inpcb` being the kernel's per-connection record for an IP endpoint (local and foreign addresses and ports, options, owning socket), with `tcpcb` the TCP-specific state layered on top of it. Both belong to the Transport chapter; here they are only ever opaque pointers. The socket code only ever passes this pointer back to the protocol through `pr_*` entry points.
 
-**The two buffers.** `struct sockbuf` is defined in `sys/sys/sockbuf.h` and implemented in `sys/kern/uipc_sockbuf.c`. The comment in the header explains the design: the buffer begins with the fields that I/O-multiplexing APIs (select, kqueue, AIO) read, and those are shared across buffer implementations and protected by the owning socket's buffer lock. The first fields are:
+Second, `so_snd_sx`/`so_snd_mtx` and `so_rcv_sx`/`so_rcv_mtx` are *outside* the [sockbuf](#glossary) structures. The `sx` is a sleepable shared/exclusive lock: a holder may sleep while waiting for it, and it is released only by the thread that took it (unlike a plain mutex, which is released by any thread and may never be held across a sleep). That sleepability is what makes an `sx` the right object to wrap an entire blocking `send()`/`recv()` call — the call can block for a long time, and a mutex cannot be held across a block. The comment says why these locks live where they do: they must be held across a whole `send()`/`recv()` call so that two concurrent I/O calls do not interleave their bytes on the wire, and they must also [interlock](../fs/README.md#glossary) with [`listen(2)`](../../lib/libsys/listen.2). A mutex inside the sockbuf could not serve that purpose, because the socket union swaps sockbuf implementations. The accessor macros in `socketvar.h` are `SOCK_RECVBUF_LOCK(so)` / `SOCK_SENDBUF_LOCK(so)`, which expand to `mtx_lock(SOCK_RECVBUF_MTX(so))` where `SOCK_RECVBUF_MTX(so)` is `(&(so)->so_rcv_mtx)`.
+
+(The `so_label` and `so_peerlabel` fields above carry [MAC](README_cred.md#glossary) labels — *mandatory [access](../fs/nfs/README.md#glossary) control* labels, the kernel's representation of a security policy classification attached to a [subject](README_cred.md#glossary) or object, used by policy modules to decide whether the two may communicate.)
+
+Third, `so_rdsel` and `so_wrsel` are `struct selinfo` — one per direction — and these are the objects that `select()`, `poll()`, and kqueue attach to:
 
 ```c
-/* From sys/sys/sockbuf.h */
+struct selinfo {
+	struct selfdlist	si_tdlist;	/* List of sleeping threads. */
+	struct knlist		si_note;	/* kernel note list */
+	struct mtx		*si_mtx;	/* Lock for tdlist. */
+};
+```
+(`sys/sys/selinfo.h:44`)
+
+A single `selinfo` therefore serves three different waiting mechanisms at once. That is the reason a wake-up is a single call rather than three.
+
+### The two halves of a socket: dataflow vs listening
+
+`struct socket` ends in a union, and the union is the single most important thing to understand about the type. A socket is either a *dataflow* socket or a *listening* socket, and the same memory is interpreted differently depending on `so_options & SO_ACCEPTCONN` (tested by the `SOLISTENING(sol)` macro in `socketvar.h`).
+
+The dataflow case:
+
+```c
+	union {
+		/* Regular (data flow) socket. */
+		struct {
+			/* (cr, cs) Receive and send buffers. */
+			struct sockbuf		so_rcv, so_snd;
+
+			/* (e) Our place on accept queue. */
+			TAILQ_ENTRY(socket)	so_list;
+			struct socket		*so_listen;	/* (b) */
+			enum socket_qstate so_qstate;		/* (b) */
+			/* (b) cached MAC label for peer */
+			struct	label		*so_peerlabel;
+			u_long	so_oobmark;	/* chars to oob mark */
+
+			/* (k) Our place on KTLS RX work queue. */
+			STAILQ_ENTRY(socket)	so_ktls_rx_list;
+		};
+```
+
+The `so_ktls_rx_list` field at the end of that layout belongs to KTLS — kernel TLS, meaning TLS (Transport Layer Security, the protocol that encrypts traffic on a connection) performed inside the kernel rather than in a userland process, so that a socket buffer can legitimately hold records that have not been decrypted yet.
+
+The listening case, with its own comment explaining the queueing model. (One habit to pick up before reading either layout: `TAILQ_ENTRY`, `STAILQ_ENTRY`, `SLIST_ENTRY`, and `LIST_ENTRY` are BSD queue macros. Each declares the next/prev links a structure needs in order to sit on a queue — doubly linked and ordered (`TAILQ`), singly linked [FIFO](README_ipc.md#glossary) (`STAILQ`), or unordered (`LIST`, `SLIST`) — without the structure naming the queue it will be linked onto. The same macros appear in `struct sockbuf`, `struct domain`, and `struct unpcb` below.)
+
+```c
+		/*
+		 * Listening socket, where accepts occur, is so_listen in all
+		 * subsidiary sockets.  If so_listen is NULL, socket is not
+		 * related to an accept.  For a listening socket itself
+		 * sol_incomp queues partially completed connections, while
+		 * sol_comp is a queue of connections ready to be accepted.
+		 * If a connection is aborted and it has so_listen set, then
+		 * it has to be pulled out of either sol_incomp or sol_comp.
+		 * We allow connections to queue up based on current queue
+		 * lengths and limit on number of queued connections for this
+		 * socket.
+		 */
+		struct {
+			/* (e) queue of partial unaccepted connections */
+			struct accept_queue	sol_incomp;
+			/* (e) queue of complete unaccepted connections */
+			struct accept_queue	sol_comp;
+			u_int	sol_qlen;    /* (e) sol_comp length */
+			u_int	sol_incqlen; /* (e) sol_incomp length */
+			u_int	sol_qlimit;  /* (e) queue limit */
+
+			/* accept_filter(9) optional data */
+			struct	accept_filter	*sol_accept_filter;
+			void	*sol_accept_filter_arg;	/* saved filter args */
+			char	*sol_accept_filter_str;	/* saved user args */
+
+			/* Optional upcall, for kernel socket. */
+			so_upcall_t	*sol_upcall;	/* (e) */
+			void		*sol_upcallarg;	/* (e) */
+
+			/* Socket buffer parameters, to be copied to
+			 * dataflow sockets, accepted from this one. */
+			int		sol_sbrcv_lowat;
+			int		sol_sbsnd_lowat;
+			u_int		sol_sbrcv_hiwat;
+			u_int		sol_sbsnd_hiwat;
+			short		sol_sbrcv_flags;
+			short		sol_sbsnd_flags;
+			sbintime_t	sol_sbrcv_timeo;
+			sbintime_t	sol_sbsnd_timeo;
+
+			/* Information tracking listen queue overflows. */
+			struct timeval	sol_lastover;	/* (e) */
+			int		sol_overcount;	/* (e) */
+		};
+	};
+};
+```
+
+Both `sol_incomp` and `sol_comp` are `struct accept_queue` values: a queue head, the small [anchor](../netpfil/pf/README.md#glossary) structure a BSD queue macro needs in order to own a list, holding the head/tail links that connect the sockets sitting on that accept queue. The sockets themselves are linked onto it through the `so_list` member of the dataflow half of `struct socket` (quoted above), so a queue head is not a socket and holds no per-connection state. That is also why `sol_qlen` and `sol_incqlen` are separate counters rather than something read off the queue: the head only knows where the list starts and ends, so the lengths are maintained alongside it.
+
+The split into two queues exists because a connection whose handshake is not yet finished cannot be handed to `accept()`. Partial connections are therefore held in `sol_incomp` separately from the ones ready to be returned in `sol_comp`, so they can be bounded and aborted — via `soabort()` — independently of the ready ones. That separation is also what makes `sol_qlen`, `sol_incqlen`, and `sol_qlimit` meaningful as distinct limits, and what makes the `sol_overcount` overflow counter a count of something specific rather than one blended queue length.
+
+The two `sol_sb*` groups answer a question that trips up every new server: a listening socket has no data of its own, so what do `SO_RCVBUF`/`SO_SNDBUF` mean when set on it? They are stored here and copied into each accepted socket. The listening socket is a *template*.
+
+### `struct sockbuf` — `sys/sys/sockbuf.h:88`
+
+```c
+/*
+ * Socket buffer
+ *
+ * A buffer starts with the fields that are accessed by I/O multiplexing
+ * APIs like select(2), kevent(2) or AIO and thus are shared between different
+ * buffer implementations.  They are protected by the SOCK_RECVBUF_LOCK()
+ * or SOCK_SENDBUF_LOCK() of the owning socket.
+ *
+ * XXX: sb_acc, sb_ccc and sb_mbcnt shall become implementation specific
+ * methods.
+ *
+ * Protocol specific implementations follow in a union.
+ */
 struct sockbuf {
 	struct	selinfo *sb_sel;	/* process selecting read/write */
 	short	sb_state;		/* socket state on sockbuf */
 	short	sb_flags;		/* flags, see above */
 	u_int	sb_acc;			/* available chars in buffer */
-	u_int	sb_ccc;		/* claimed chars in buffer */
-	u_int	sb_mbcnt;		/* chars of mbufs used
+	u_int	sb_ccc;			/* claimed chars in buffer */
+	u_int	sb_mbcnt;		/* chars of mbufs used */
+	u_int	sb_ctl;			/* non-data chars in buffer */
+	u_int	sb_hiwat;		/* max actual char count */
+	u_int	sb_lowat;		/* low water mark */
+	u_int	sb_mbmax;		/* max chars of mbufs to use */
+	sbintime_t sb_timeo;		/* timeout for read/write */
+	int	(*sb_upcall)(struct socket *, void *, int);
+	void	*sb_upcallarg;
+	TAILQ_HEAD(, kaiocb) sb_aiojobq;	/* pending AIO ops */
+	struct	task sb_aiotask;	/* AIO task */
+	union {
+		/* ... protocol-specific layouts ... */
+	};
+};
 ```
 
-`sb_acc` is the number of bytes a reader can take; `sb_cc` (just below the truncation point) is the number of bytes actually queued; `sb_ccc` is the number of bytes a writer has *claimed* but not yet appended — this is how a sender reserves room before it has filled it, which is what makes `sbreserve()` possible. `sb_lowat` is the low-water mark: a blocking read does not return until at least this many bytes are available (or an error/EOF). `sb_max` is the hard ceiling, and `sb_hiwat` is the high-water mark used for flow control. The buffer stores its data as a chain of `mbuf`s ([`mbuf(9)`](../../share/man/man9/mbuf.9)), and `sb_mbcnt` tracks how many bytes of [mbuf](../sys/README_mbuf.md#glossary) storage are in use.
+The counters are the flow-control mechanism, and they measure different things:
 
-The `sb_flags` field is a bitmap that records who is interested in the buffer:
+- `sb_ccc` — bytes of *data* claimed by the buffer. This is what a reader consumes and what `sb_hiwat` is compared against.
+- `sb_mbcnt` — bytes of mbuf space in use, including overhead. This is what `sb_mbmax` bounds, so a stream of tiny messages cannot exhaust kernel memory by using only `sb_ccc` bytes.
+- `sb_ctl` — bytes of control data (ancillary data such as passed descriptors) held in the buffer, counted separately because it is not user-visible payload.
+- `sb_acc` — bytes available; the header comment flags these three as candidates for becoming implementation-specific methods.
+
+Two thresholds do the actual work. `sb_hiwat` is the ceiling: a writer that would push the buffer past it blocks. `sb_lowat` is the floor for readers: a reader that is already blocked is released only when the buffer reaches this much, not when it reaches one byte. The one timing field in the shared header, `sb_timeo`, is an `sbintime_t`: the kernel's fixed-point time type, a 64-bit count of seconds scaled by 2^32, which gives sub-tick timeout resolution without floating point. "Tick" here means the periodic timer interrupt the kernel uses as its clock, so a sub-tick timeout is one that can expire between two timer interrupts rather than only on a tick boundary. Having a separate [low-water mark](#glossary) is what prevents the classic thrash — a reader woken by a single byte, consuming it, and immediately sleeping again while the writer produces the rest.
+
+The flags in `sys/sys/sockbuf.h` record who is waiting and what else the buffer is doing. The `SB_TLS_*` flags are the KTLS fields mentioned above — kernel TLS — and they mean the socket buffer can legitimately hold bytes that are not yet plaintext:
 
 ```c
-/* From sys/sys/sockbuf.h */
+#define	SB_TLS_RX	0x01		/* using KTLS on RX */
+#define	SB_TLS_RX_RUNNING 0x02		/* KTLS RX operation running */
 #define	SB_WAIT		0x04		/* someone is waiting for data/space */
 #define	SB_SEL		0x08		/* someone is selecting */
 #define	SB_ASYNC	0x10		/* ASYNC I/O, need signals */
@@ -67,69 +290,147 @@ The `sb_flags` field is a bitmap that records who is interested in the buffer:
 #define	SB_AIO		0x80		/* AIO operations queued */
 #define	SB_KNOTE	0x100		/* kernel note attached */
 #define	SB_NOCOALESCE	0x200		/* don't coalesce new data into existing mbufs */
+#define	SB_IN_TOE	0x400		/* socket buffer is in the middle of an operation */
 #define	SB_AUTOSIZE	0x800		/* automatically size socket buffer */
-```
+/* was	SB_STOP		0x1000		*/
+#define	SB_AIO_RUNNING	0x2000		/* AIO operation running */
+#define	SB_SPLICED	0x4000		/* socket buffer is spliced;
+					   previously used for SB_TLS_IFNET */
+#define	SB_TLS_RX_RESYNC 0x8000		/* KTLS RX lost HW sync */
 
-and the shutdown state bits:
-
-```c
 #define	SBS_CANTSENDMORE	0x0010	/* can't send more data to peer */
 #define	SBS_CANTRCVMORE		0x0020	/* can't receive more data from peer */
 #define	SBS_RCVATMARK		0x0040	/* at mark on input */
 ```
 
-These flags are why one buffer can wake a blocked thread *and* a kqueue note *and* an AIO (asynchronous I/O) callback *and* an upcall at the same time — the buffer does not know or care which consumers exist; it just sets the bits, and the wakeup path checks each one.
+`SB_WAIT` and `SB_SEL` are distinct on purpose: `SB_WAIT` means a thread is asleep in `sbwait()`, `SB_SEL` means someone has registered interest through `select()`/kqueue. A buffer can have either, both, or neither. The default ceiling is defined right above the structure: `#define SB_MAX (8*1024*1024) /* default for max chars in sockbuf */`.
 
-**The protocol switch.** `struct protosw` (`sys/sys/protosw.h`) is the dispatch table. The header's own comment is worth quoting because it states the design intent:
+The union at the bottom holds the protocol-specific layout. Four variants exist, and the comments say which protocol each is for: the classic BSD stream/datagram buffer (with `sb_mb`, `sb_mbtail`, `sb_lastrecord`, `sb_sndptr`, the `sb_mtx` pointer discussed under Lock ordering, and the fields for kernel TLS (KTLS), where record encryption and decryption happen inside the kernel), the `PF_UNIX/SOCK_STREAM` and `PF_UNIX/SOCK_SEQPACKET` layout (`uxst_mbq`, `uxst_fnrdy`, `uxst_peer`), the `PF_UNIX/SOCK_DGRAM` layout (`uxdg_mb`, `uxdg_peeked`, `uxdg_conns`/`uxdg_clist`, `uxdg_cc`), and the Netlink layout (`nl_queue`), Netlink being a datagram socket interface for exchanging structured messages between the kernel and userland processes. The AF_UNIX datagram comment explains the odd design — "in one to many configuration we don't want a single receive buffer to be shared. So we would link send buffers onto receive buffer" — which is why a send buffer on a connected UNIX datagram socket has its own `uxdg_clist` linkage onto the peer's receive buffer.
+
+### `struct protosw` — `sys/sys/protosw.h:106`
+
+The dispatch table row. It is a flat table of individually typed function pointers — one per socket operation, each with its own signature — rather than a single entry point that takes an operation code and dispatches internally. Each row covers one `(pr_type, pr_protocol)` pair inside one domain, and the socket layer picks the row by lookup and then calls the pointer it needs directly:
 
 ```c
-/* From sys/sys/protosw.h */
+struct protosw {
+	short	pr_type;		/* socket type used for */
+	short	pr_protocol;		/* protocol number */
+	short	pr_flags;		/* see below */
+	short	pr_unused;
+	struct	domain	*pr_domain;	/* domain protocol a member of */
+
+	pr_soreceive_t	*pr_soreceive;	/* recv(2) */
+	pr_sosend_t	*pr_sosend;	/* send(2) */
+	pr_send_t	*pr_send;	/* send(2) via sosend_generic() */
+	pr_sendfile_wait_t  *pr_sendfile_wait;	/* sendfile helper */
+	pr_ready_t	*pr_ready;	/* sendfile/ktls readyness */
+	pr_sopoll_t	*pr_sopoll;	/* poll(2) */
+/* Cache line #2 */
+	pr_attach_t	*pr_attach;	/* creation: socreate(), sonewconn() */
+	pr_detach_t	*pr_detach;	/* destruction: sofree() */
+	pr_connect_t	*pr_connect;	/* connect(2) */
+	pr_disconnect_t	*pr_disconnect;	/* sodisconnect() */
+	pr_close_t	*pr_close;	/* soclose(), socket refcount is 0 */
+	pr_fdclose_t	*pr_fdclose;	/* close(2) */
+	pr_rcvd_t	*pr_rcvd;	/* soreceive_generic() if PR_WANTRCVD */
+	pr_aio_queue_t	*pr_aio_queue;	/* aio(9) */
+/* Cache line #3 */
+	pr_bind_t	*pr_bind;	/* bind(2) */
+	pr_bindat_t	*pr_bindat;	/* bindat(2) */
+	pr_listen_t	*pr_listen;	/* listen(2) */
+	pr_accept_t	*pr_accept;	/* accept(2) */
+	pr_connectat_t	*pr_connectat;	/* connectat(2) */
+	pr_connect2_t	*pr_connect2;	/* socketpair(2) */
+	pr_control_t	*pr_control;	/* ioctl(2) */
+	pr_rcvoob_t	*pr_rcvoob;	/* soreceive_rcvoob() */
+/* Cache line #4 */
+	pr_abort_t	*pr_abort;	/* abrupt tear down: soabort() */
+	pr_ctloutput_t	*pr_ctloutput;	/* control output (from above) */
+	pr_peeraddr_t	*pr_peeraddr;	/* getpeername(2) */
+	pr_sockaddr_t	*pr_sockaddr;	/* getsockname(2) */
+	pr_sense_t	*pr_sense;	/* stat(2) */
+	pr_sosetlabel_t	*pr_sosetlabel;	/* MAC, XXXGL: remove */
+	pr_setsbopt_t	*pr_setsbopt;	/* Socket buffer ioctls */
+	pr_chmod_t	*pr_chmod;	/* fchmod(2) */
+/* Cache line #5 */
+	pr_kqfilter_t	*pr_kqfilter;	/* kevent(2) */
+	pr_shutdown_t	*pr_shutdown;	/* shutdown(2) */
+};
+```
+
+The `/* Cache line #N */` comments are load-bearing: these pointers are called on every I/O operation, and the authors grouped them so that a single operation touches as few cache lines as possible. A cache line is the unit of memory the CPU fetches from RAM in one go — typically 64 bytes — so data that is used together should be laid out together; a structure straddling two cache lines costs two fetches where one would do. The comments also name the caller for each entry point, which is the best documentation of the KPI in the tree.
+
+The flags say what a protocol guarantees, and the comment above them states the constraints:
+
+```c
 /*
- * Protocol switch table.
- *
- * Each protocol has a handle initializing one of these structures,
- * which is used for protocol-protocol and system-protocol communication.
- *
- * In retrospect, it would be a lot nicer to use an interface
- * similar to the vnode VOP interface.
+ * Values for pr_flags.
+ * PR_ADDR requires PR_ATOMIC;
+ * PR_ADDR and PR_CONNREQUIRED are mutually exclusive.
+ * PR_IMPLOPCL means that the protocol allows sendto without prior connect,
+ *	and the protocol understands the MSG_EOF flag.  The first property is
+ *	is only relevant if PR_CONNREQUIRED is set (otherwise sendto is allowed
+ *	anyhow).
+ * PR_SOCKBUF requires protocol to initialize and destroy its socket buffers
+ * in its pr_attach and pr_detach.
  */
+#define	PR_ATOMIC	0x01		/* exchange atomic messages only */
+#define	PR_ADDR		0x02		/* addresses given with messages */
+#define	PR_CONNREQUIRED	0x04		/* connection required by protocol */
+#define	PR_WANTRCVD	0x08		/* want PRU_RCVD calls */
+/* was	PR_RIGHTS	0x10		   passes capabilities */
+#define	PR_IMPLOPCL	0x20		/* implied open/close */
+/* was	PR_LASTHDR	0x40		   enforce ipsec policy; last header */
+#define	PR_CAPATTACH	0x80		/* socket can attach in cap mode */
+#define	PR_SOCKBUF	0x100		/* private implementation of buffers */
 ```
 
-Each `protosw` entry carries the protocol number, the address family, the socket type, a flag word, a back-pointer to its `struct domain`, and — the field this chapter is about — `pr_usrreqs`, an array of function pointers indexed by a `PRU_*` request code. The socket KPI (kernel programming interface) in `sys/kern/uipc_socket.c` translates a system call into a `PRU_*` code and calls the right slot. The request codes (verified from `sys/netinet/in_kdtrace.h`) are:
+`PR_SOCKBUF` is the flag that lets a protocol own its sockbuf layout — it is what makes the `struct sockbuf` union legitimate rather than a hack. `PR_WANTRCVD` is why `pr_rcvd` exists: `soreceive_generic()` calls back into the protocol after consuming data so the protocol can release buffer space it had reserved.
+
+#### Why a flat table of typed pointers
+
+`PR_WANTRCVD 0x08 /* want PRU_RCVD calls */` names a request whose name no longer matches anything in
+`struct protosw`, and the mismatch is a clue to a design choice worth understanding, because it explains
+both the file naming in Architecture and the shape of the table quoted above. For cross-reference: the
+aggregate entry point was `pr_usrreq` — cited in the plural as `pr_usrreqs` — and the request codes it
+dispatched on were prefixed `PRU_`. The surface that one pointer used to expose is today the set of
+individual `pr_*` fields quoted above, so `pr_usrreq` maps onto the whole row and `pr_rcvd` onto the one
+operation the `PR_WANTRCVD` flag selects.
+
+An earlier interface reached protocol operations through one aggregate entry point: the socket layer passed
+a request code plus a single generic argument, and the protocol dispatched internally on the code. That
+scheme has a cost the flat table avoids. Funnelling every operation through one signature means each
+operation either ignores arguments it does not need or casts them back out, and the compiler cannot check
+that a protocol supplied the right shape for one operation versus another — a wrong-arity or wrong-type
+pointer becomes a run-time surprise instead of a build failure. The flat table gives every operation its own
+typedef — `pr_bind_t`, `pr_connect_t`, `pr_listen_t`, all declared in `sys/sys/protosw.h` above the struct —
+so a mismatched pointer is a compile error, each call site is a direct indirect call through a known
+signature rather than a switch, and each pointer can be grouped into its own cache line, which is what the
+`/* Cache line #N */` comments in the quoted struct record.
+
+What survives of the older vocabulary is worth recognising, because it is still visible in the tree:
+
+- **`PR_WANTRCVD` still says "PRU_RCVD"** because the flag was never renamed. The operation it selects is now
+  `pr_rcvd`, and the comment on that pointer in the quoted struct names the caller and the condition:
+  `pr_rcvd_t *pr_rcvd; /* soreceive_generic() if PR_WANTRCVD */`. A `PRU_` request is one of the old
+  request codes; reading the flag as "want `pr_rcvd` calls" is the right way to read that flag today.
+- **`sys/kern/uipc_usrreq.c` is named for the old entry point.** "usrreq" is the user request that the
+  aggregate interface used to be reached through. The file is the AF_UNIX protocol implementation, and its
+  name is a fossil of the interface it once exported rather than a description of what it exports now.
+
+AF_UNIX is a good place to see why the residue persists even where the mechanism is gone. It is the one
+protocol in `sys/kern` whose operations are almost all *local* — there is no peer to talk to, so `pr_sosend`
+and `pr_soreceive` are thin wrappers around appending to and cutting from a buffer, and much of what a
+network protocol needs the table for (path MTU, congestion, timer callbacks) does not apply. What AF_UNIX
+does need is the full lifecycle surface: `pr_attach`/`pr_detach` for the `unpcb`, `pr_connect2` for
+[`socketpair(2)`](../../lib/libsys/socketpair.2), `pr_bind`/`pr_listen`/`pr_accept` for the name space, `pr_control` for `fchmod(2)` on an
+unbound socket, `pr_sense` for the fake inode (the kernel's per-file structure holding a file's metadata: its type, permissions, owner, size, and on-disk location), and `pr_fdclose` for the descriptor references the garbage
+collector tracks. Those are exactly the rows an aggregate request interface used to carry, and they are why
+this protocol keeps a `pr_*` surface as broad as a network stack's despite doing far less per call.
+
+### `struct domain` — `sys/sys/domain.h:48`
 
 ```c
-#define PRU_ATTACH 0	/* attach protocol to up */
-#define PRU_DETACH 1	/* detach protocol from up */
-#define PRU_BIND 2	/* bind socket to address */
-#define PRU_LISTEN 3	/* listen for connection */
-#define PRU_CONNECT 4	/* establish connection to peer */
-#define PRU_ACCEPT 5	/* accept connection from peer */
-#define PRU_SHUTDOWN 7	/* won't send any more data */
-#define PRU_RCVD 8	/* have taken data; more room now */
-#define PRU_SEND 9	/* send this data */
-#define PRU_ABORT 10	/* abort (fast DISCONNECT, DETATCH) */
-#define PRU_SENSE 12	/* return status into m */
-```
-
-The send-path flags passed alongside a `PRU_SEND` are a small enum:
-
-```c
-/* From sys/sys/protosw.h */
-typedef enum {
-	PRUS_OOB =		0x1,
-	PRUS_EOF =		0x2,
-	PRUS_MORETOCOME =	0x4,
-	PRUS_NOTREADY =		0x8,
-	PRUS_IPV6 =		0x10,
-} pr_send_flags_t;
-```
-
-`PRUS_NOTREADY` is the one the socket buffer cares about: it lets a protocol (notably TCP with KTLS (Kernel TLS) offload) hand the buffer an mbuf whose data is not yet readable, and the buffer keeps those mbufs from being read until the protocol calls back to ready them.
-
-**The domain.** A `struct domain` (`sys/sys/domain.h`) groups the `protosw` entries for one address family. It is the unit that gets registered at boot:
-
-```c
-/* From sys/sys/domain.h */
 struct domain {
 	SLIST_ENTRY(domain) dom_next;
 	int	dom_family;		/* AF_xxx */
@@ -145,99 +446,435 @@ struct domain {
 };
 ```
 
-Registration is a one-liner macro that hooks into the `SYSINIT` (kernel boot-time initialization) framework the boot chapter described:
+`dom_protosw[]` is a flexible array member sized by `dom_nprotosw`, so a domain and its protocol table are one allocation. `dom_probe()` exists so a domain can refuse to attach when its backing hardware or configuration is absent, and the routing-table hooks are there because routing is a per-family concern.
+
+### `struct unpcb` — `sys/sys/unpcb.h:75`
+
+The AF_UNIX control block, and the place where fd passing leaves its fingerprints:
 
 ```c
-/* From sys/sys/domain.h */
-#define	DOMAIN_SET(name)						\
-	SYSINIT(domain_add_ ## name, SI_SUB_PROTO_DOMAIN,		\
-	    SI_ORDER_FIRST, domain_add, & name ## domain);		\
-	SYSUNINIT(domain_remove_ ## name, SI_SUB_PROTO_DOMAIN,		\
-	    SI_ORDER_FIRST, domain_remove, & name ## domain);
+struct unpcb {
+	/* Cache line 1 */
+	struct	mtx unp_mtx;		/* PCB mutex */
+	struct	unpcb *unp_conn;	/* (p) connected socket */
+	volatile u_int unp_refcount;	/* (a, p) atomic refcount */
+	short	unp_flags;		/* (p) PCB flags */
+	short	unp_gcflag;		/* (g) Garbage collector flags */
+	struct	sockaddr_un *unp_addr;	/* (p) bound address of socket */
+	struct	socket *unp_socket;	/* (c) pointer back to socket */
+	/* Cache line 2 */
+	u_int	unp_pairbusy;		/* (p) threads acquiring peer locks */
+	struct	vnode *unp_vnode;		/* (p) associated file if applicable */
+	struct	xucred unp_peercred;	/* (p) peer credentials if applicable */
+	LIST_ENTRY(unpcb) unp_reflink;	/* (l) link in unp_refs list */
+	LIST_ENTRY(unpcb) unp_link; 	/* (g) glue on list of all PCBs */
+	struct	unp_head unp_refs;	/* (l) referencing socket linked list */
+	unp_gen_t unp_gencnt;		/* (g) generation count of this item */
+	struct	file *unp_file;		/* (g) back-pointer to file for gc */
+	u_int	unp_msgcount;		/* (g) references from message queue */
+	u_int	unp_gcrefs;		/* (g) garbage collector refcount */
+	ino_t	unp_ino;			/* (g) fake inode number */
+	mode_t  unp_mode;		/* (g) initial pre-bind() mode */
+	LIST_ENTRY(unpcb) unp_dead;	/* (g) link in dead list */
+} __aligned(CACHE_LINE_SIZE);
 ```
 
-`domain_add()` (in `sys/kern/uipc_domain.c`) appends the domain to the global `SLIST_HEAD(domainhead, domain) domains` list under `dom_mtx`. That is the entire mechanism by which a new address family becomes usable: build a `protosw` array, wrap it in a `domain`, call `DOMAIN_SET`, and the socket layer will find it. `sys/kern/uipc_domain.c` also provides the `pr_*_notsupp` stubs — `pr_accept_notsupp`, `pr_bind_notsupp`, `pr_connect_notsupp`, `pr_listen_notsupp`, `pr_send_notsupp`, and so on — which a protocol leaves in its `pr_usrreqs` table for operations it does not support, so the socket layer always has a valid function pointer to call and gets `EOPNOTSUPP` back.
+The `(p)`, `(g)`, `(l)`, `(a)`, `(c)` annotations are lock annotations — peer, GC, list, atomic, socket-lock — and they are the only sane way to read this struct, because `unp_refcount` is atomic while `unp_gcrefs` is protected by the file-descriptor list lock and `unp_msgcount` by the socket lock. Three separate reference counts on one object is the direct consequence of fd passing: a socket can be referenced by a process's descriptor table, by another socket's receive queue (a descriptor sitting in an mbuf awaiting pickup), and by the GC's own bookkeeping.
 
-## Key Data Structures
-
-The four structures that define the layer are `struct socket`, `struct sockbuf`, `struct protosw`, and `struct domain`, plus the UNIX-domain private state.
-
-`struct socket` (quoted above from `sys/sys/socketvar.h`) is the per-socket object. The fields the socket KPI touches most are `so_proto` (the protocol switch entry), `so_pcb` (protocol-private state), `so_rcv`/`so_snd` (the two buffers), `so_state` (socket state), and `so_error`. The accept-queue length fields `so_qlen` and `so_incqlen` are what `select()`/`kqueue` test to decide whether an [`accept(2)`](../../lib/libsys/accept.2) would block.
-
-`struct sockbuf` (quoted above from `sys/sys/sockbuf.h`) is the per-direction byte queue. The fields that matter for flow control and wakeup are `sb_acc` (available), `sb_cc` (queued), `sb_ccc` (claimed), `sb_lowat` (low-water mark), `sb_max`/`sb_hiwat` (ceiling and flow-control high-water mark), `sb_flags` (who is waiting), and `sb_sel` (the `selinfo` of the process currently selecting on it). The buffer's data is a chain of `mbuf`s.
-
-`struct protosw` (from `sys/sys/protosw.h`) is the dispatch table. Its user-visible half is `pr_usrreqs`, an array of the `pr_*_t` function-pointer types the header defines — `pr_attach_t`, `pr_bind_t`, `pr_connect_t`, `pr_listen_t`, `pr_accept_t`, `pr_send_t`, `pr_soreceive_t`, `pr_ctloutput_t`, `pr_shutdown_t`, `pr_abort_t`, `pr_detach_t`, and the rest. The kernel packet-path half of the switch (the input and timer routines that handle arriving packets and periodic housekeeping) is where the network path from the NIC terminates; that is the Network chapter's territory, and this chapter only notes that the socket buffer is where it lands.
-
-`struct domain` (quoted above from `sys/sys/domain.h`) is the per-address-family container: `dom_family` (the `AF_xxx` value), `dom_nprotosw` (how many `protosw` entries follow), and the flexible `dom_protosw[]` array.
-
-For UNIX-domain sockets, the protocol-private state is the `unpcb` (referenced through `so_pcb`), and the one auxiliary structure worth naming is `struct unp_defer` (in `sys/kern/uipc_usrreq.c`), which the resolver confirms has fields `ud_link` (a list entry) and `ud_fp` (a `struct file *`). It is used to defer closing a file descriptor that is still referenced by a connected peer — the same reference-counting idea that makes `SCM_RIGHTS` safe.
-
-Accept filters are described by `struct accept_filter` (in `sys/sys/socketvar.h`), whose fields are `accf_name[16]`, an `accf_callback` function pointer, an `accf_create` function pointer, an `accf_destroy` function pointer, and `accf_next`. The user-visible argument is `struct accept_filter_arg` (`af_name[16]`, `af_arg[256-16]`).
-
-Finally, `struct so_splice` (in `sys/sys/socketvar.h`) is the state for a `splice(2)` operation that moves bytes from one socket buffer to another without copying through userland:
+`unp_peercred` is a `struct xucred` (`sys/sys/ucred.h:109`), the "external" credential form that can be copied to userland — the same structure `SCM_CREDENTIALS` control messages carry:
 
 ```c
-/* From sys/sys/socketvar.h */
-struct so_splice {
-	struct socket *src;
-	struct socket *dst;
-	off_t max;		/* maximum bytes to splice, or -1 */
-	struct mtx mtx;
-	unsigned int wq_index;
-	enum so_splice_state {
-		SPLICE_INIT,	/* embryonic state, don't queue work yet */
-		SPLICE_IDLE,	/* waiting for work to arrive */
-		SPLICE_QUEUED,	/* a wakeup has queued some work */
-		SPLICE_RUNNING,	/* currently transferring data */
-		SPLICE_CLOSING,	/* waiting for work to drain */
-		SPLICE_CLOSED,	/* unsplicing, terminal state */
-		SPLICE_EXCEPTION, /* I/O error or limit, implicit unsplice */
-	} state;
-	struct timeout_task timeout;
-	STAILQ_ENTRY(so_splice) next;
+struct xucred {
+	u_int	cr_version;		/* structure layout version */
+	uid_t	cr_uid;			/* effective user id */
+	short	cr_ngroups;		/* number of groups (incl. cr_gid). */
+	union {
+		struct {
+			gid_t	cr_gid;		/* effective group id */
+			gid_t	cr_sgroups[XU_NGROUPS - 1];
+		};
+		gid_t	cr_groups[XU_NGROUPS];	/* groups */
+	};
+	union {
+		void	*_cr_unused1;	/* compatibility with old ucred */
+		pid_t	cr_pid;
+	};
 };
 ```
 
+### `struct accept_filter` — `sys/sys/socketvar.h:415`
+
+```c
+struct accept_filter {
+	char	accf_name[16];
+	int	(*accf_callback)
+		(struct socket *so, void *arg, int waitflag);
+	void *	(*accf_create)
+		(struct socket *so, char *arg);
+	void	(*accf_destroy)
+		(struct socket *so);
+	SLIST_ENTRY(accept_filter) accf_next;
+};
+```
+
+Five members, and that is the whole extension point. `accf_name` is the string userland passes to `setsockopt()`; `accf_create` *returns* the per-socket filter state as an opaque `void *` — it is not a `void` function — and `accf_destroy` is handed that same pointer to release it; `accf_callback` is invoked over queued connections and returns whether the connection is ready to be accepted. The per-listening-socket state lives in the listening half of `struct socket` as `sol_accept_filter`, `sol_accept_filter_arg`, and `sol_accept_filter_str`.
+
 ## Deep Dive
 
-### Creating a socket and choosing a protocol
+### 1. Creating a socket and finding the protocol
 
-[`socket(2)`](../../lib/libsys/socket.2) ends in `socreate()` in `sys/kern/uipc_socket.c`. It allocates a `struct socket`, zero-fills it, and takes `SOCK_LOCK(so)`. It then walks the `domains` list to find the `struct domain` whose `dom_family` matches the requested `AF_xxx`, and within that domain finds the `protosw` entry whose `pr_type` matches the requested socket type (`SOCK_STREAM`, `SOCK_DGRAM`, `SOCK_SEQPACKET`). It stores that entry in `so->so_proto` and calls `so->so_proto->pr_usrreqs[PRU_ATTACH](so, domain, td)`. From that call onward the socket layer does not know whether it is talking to TCP, UDP, or UNIX-domain — it only knows the `protosw` entry it was handed. This is the whole point of the indirection: `socreate` is identical for every family.
+`sys/kern/uipc_socket.c` owns `socreate()`. The userland [`socket(2)`](../../lib/libsys/socket.2) system call reaches it with three integers — domain, type, protocol — and the first thing the socket layer does with them is resolve them to a `struct protosw`. That resolution lives in `sys/kern/uipc_domain.c`:
 
-The reverse lookup is how [`bind(2)`](../../lib/libsys/bind.2), [`connect(2)`](../../lib/libsys/connect.2), and [`listen(2)`](../../lib/libsys/listen.2) work. Each of them is a thin wrapper in `sys/kern/uipc_socket.c` that copies the `sockaddr` from userland and then calls `so->so_proto->pr_usrreqs[PRU_BIND]`, `[PRU_CONNECT]`, or `[PRU_LISTEN]` respectively. For a protocol that does not support the operation, the slot holds the corresponding `pr_*_notsupp` stub from `sys/kern/uipc_domain.c` and the call returns `EOPNOTSUPP` — the socket layer never has to special-case a missing operation.
+- `pffinddomain(int domain)` walks the `struct domain` list and returns the domain whose `dom_family` matches.
+- `pffindproto(struct domain *dp, int proto, int type)` scans that domain's `dom_protosw[]` array for a row whose `pr_protocol` and `pr_type` match.
+- `domain_add()` / `domain_remove()` maintain the list; `protosw_register()` / `protosw_unregister()` attach or detach a protocol row from a domain at run time.
 
-### The send path and flow control
+The result of that lookup is stored in `so_proto`, and the returned pointer is what every later operation dispatches through. This is the whole of the indirection: `struct socket` holds `struct protosw *so_proto`, and the socket layer calls `so_proto->pr_sosend`, `so_proto->pr_connect`, and so on. It never consults `so_type` to decide what to do.
 
-A [`write(2)`](../../lib/libsys/write.2)/[`send(2)`](../../lib/libsys/send.2) on a socket ends in `sosend()` in `sys/kern/uipc_socket.c`. For a stream socket it loops, taking chunks of the user buffer and asking the protocol to send them via `pr_usrreqs[PRU_SEND]`. The protocol (for UNIX-domain, the routine in `sys/kern/uipc_usrreq.c`) appends the data to the *peer's* receive buffer. The buffer-append primitive is `sbappend()` in `sys/kern/uipc_sockbuf.c`, with per-socket-type variants `sbappendstream()`, `sbappendrecord()`, `sbappendaddr()`, and `sbappendcontrol()`.
+That dispatch is visible in the file itself. The generic entry points in `sys/kern/uipc_socket.c` are thin: they set up the per-[vnet](README_jail.md#glossary) (one virtualized instance of the whole network stack, as provided by VIMAGE) context and then call straight through the protocol row, with no protocol-specific branch anywhere in the body (`sys/kern/uipc_socket.c`):
 
-`sbappend()` is where flow control is enforced. It takes the buffer lock and checks whether the new data would push `sb_cc` past `sb_max`; if so it returns `ENOBUFS` (or, for a blocking sender, the caller loops in `sbwait()` until space appears). When it fits, it appends the mbuf chain, increments `sb_cc` and `sb_acc`, and — critically — calls the buffer's wakeup path. That path looks at `sb_flags`: if `SB_WAIT` is set it wakes the thread sleeping in `sbwait()`; if `SB_KNOTE` is set it signals the attached `knote`s; if `SB_ASYNC` is set it posts an AIO completion; if `SB_UPCALL` is set it invokes the socket's upcall. One append, four possible consumers, decided by a bitmap. That is the answer to "how does a socket buffer wake a blocked or kqueue-registered reader": it does not wake a specific reader, it raises the bits and lets the wakeup fan out.
+```c
+int
+soreceive(struct socket *so, struct sockaddr **psa, struct uio *uio,
+    struct mbuf **mp0, struct mbuf **controlp, int *flagsp)
+{
+	int error;
 
-`sbwait()` is the blocking half. A reader with fewer than `sb_lowat` bytes available calls it; it sets `SB_WAIT`, drops the buffer lock, and sleeps on the buffer as the sleep address (the `(g)` locking key). When `sbappend()` on the other side appends data and sees `SB_WAIT`, it wakes exactly that sleeper. The low-water mark is what makes `SB_AUTOLOWAT` meaningful: [`sendfile(2)`](../../lib/libsys/sendfile.2) may raise `sb_lowat` so that a single wake delivers a full burst instead of waking the reader byte by byte.
+	CURVNET_SET(so->so_vnet);
+	error = so->so_proto->pr_soreceive(so, psa, uio, mp0, controlp, flagsp);
+	CURVNET_RESTORE();
+	return (error);
+}
 
-`sbreserve()` is the claim-without-fill primitive. A sender that needs room before it knows how much it will write calls it to bump `sb_ccc` (claimed chars) up to the amount it intends to use, so that no other sender can take that space. If the buffer cannot honor the claim it returns `ENOBUFS`. The buffer's efficiency parameter, `sb_efficiency` (initialized to 8 in `sys/kern/uipc_sockbuf.c`), governs how aggressively the buffer rounds the claim up to whole-mbuf boundaries so that the subsequent append does not fragment.
+int
+soshutdown(struct socket *so, enum shutdown_how how)
+{
+	int error;
 
-The space/availability queries are `sbspace()` (how many more bytes fit) and `sbavail()` (how many bytes are readable), both in `sys/kern/uipc_sockbuf.c`. `soreceive()` in `sys/kern/uipc_socket.c` uses `sbavail()` to decide whether a blocking read must sleep, and the protocol's `pr_soreceive_t` routine pulls the actual bytes out of the buffer.
+	CURVNET_SET(so->so_vnet);
+	error = so->so_proto->pr_shutdown(so, how);
+	CURVNET_RESTORE();
 
-### The receive path and the network seam
+	return (error);
+}
+```
 
-On receive, the network path (NIC → driver → `netisr` → protocol input) is the Network chapter's concern. The socket layer's concern begins at the last hop: the protocol's input routine appends the packet's payload to the socket's `so_rcv` buffer via `sbappend()`. That single call is the seam. Everything the socket layer knows about "data arrived" is the change in `sb_acc` plus the wakeup bits that `sbappend()` raises. `soreceive()` then copies out of the buffer, and when the reader has consumed enough to free space it calls `pr_usrreqs[PRU_RCVD]` so the protocol knows it may send more (for TCP this is the credit that advances the window). `SB_AUTOSIZE` lets the buffer grow `sb_max` under sustained load so a fast sender is not throttled by a small default.
+The same shape appears throughout the file — `so->so_proto->pr_ctloutput(so, sopt)` at the end of the `setsockopt()` path, for instance — and it is what lets a protocol be swapped for a socket after the fact without the socket layer knowing which one it is.
 
-### UNIX-domain sockets and SCM_RIGHTS
+The [`socket(9)`](../../share/man/man9/socket.9) man page states the contract for what a protocol author must supply:
 
-UNIX-domain sockets are registered exactly like any other family: a `struct domain` for `AF_UNIX` whose `dom_protosw[]` points at the `protosw` entries for `SOCK_STREAM`, `SOCK_DGRAM`, and `SOCK_SEQPACKET`, each with its `pr_usrreqs` table filled in by the routines in `sys/kern/uipc_usrreq.c`. The protocol-private state is the `unpcb` in `so_pcb`. Because there is no network, the "send" of a stream segment is a direct copy into the peer's `so_rcv` buffer (the peer is another `struct socket` on the same machine), and there is no address to route to — the peer is found by the connection the `unpcb` already holds. `unp_disconnect()` (verified present in `sys/kern/uipc_usrreq.c`) is the teardown path; it walks the connected peers and, for any file descriptor that is still referenced across the connection, parks it in a `struct unp_defer` (`ud_link`, `ud_fp`) so the close is deferred until the last reference drops.
+> Protocol implementations must supply an implementation for `sopoll`; `sopoll_generic` is provided for the use by protocol implementations.
+>
+> The functions `sosend_dgram` and `sosend_generic` are supplied to assist in protocol implementations of `sosend`.
+>
+> When a protocol creates a new socket structure, it is necessary to reserve socket buffer space for that socket, by calling `soreserve`.
 
-The capability that makes UNIX-domain sockets the unifying IPC (inter-process communication) endpoint is `SCM_RIGHTS`, the control message that passes a file descriptor from one process to another over a `sendmsg(2)`/`recvmsg(2)`. The mechanism is pure reference counting on the file-descriptor table (`sys/kern/kern_descrip.c`):
+That last rule is easy to get wrong when writing a new protocol and is the reason `socreate()` and `soreserve()` are separate calls rather than one: a socket can legitimately exist with no buffer space at all (a kernel-internal socket that only ever receives control messages), so buffer allocation is a separate, explicit step.
 
-1. The sender's `sendmsg(2)` carries a `SCM_RIGHTS` control message listing fd numbers. For each, the kernel calls `fget()` (in `sys/kern/kern_descrip.c`) to look up the `struct file` and *increment its reference count*. The fd number is then copied into a control mbuf that travels with the message. The sender's own fd is untouched — it still owns its descriptor; the kernel has merely guaranteed the underlying open file will not be destroyed.
-2. The message (data mbuf plus control mbuf) is appended to the peer's `so_rcv` buffer by the UNIX-domain send routine, just like any other byte.
-3. The receiver's `recvmsg(2)` pulls the control mbuf out. For each fd number in it, the kernel allocates a *new* fd in the receiver's own file-descriptor table, pointing at the same `struct file` the sender's `fget()` had pinned. The receiver now has its own integer that refers to the shared open file.
-4. The kernel drops the reference the sender's `fget()` had taken. The open file stays alive as long as either process holds a descriptor to it.
+`soabort()` is the other half of the lifecycle, and [`socket(9)`](../../share/man/man9/socket.9) is precise about its constraints:
 
-The net effect: two processes that share no address space now share an open file, each with its own fd number. The socket layer did nothing protocol-specific here — it moved an mbuf from one buffer to another. The file-descriptor magic is entirely in the `SCM_RIGHTS` handling, which is why it is owned by this chapter (the socket/IPC layer) and not by the VFS or the transport. This is the concrete reason a program can `read()`/`write()` the same way on a pipe, a regular file, and a TCP connection: in every case the fd resolves to a `struct file`, and for a socket that `struct file` is a thin wrapper around a `struct socket` whose buffers and protocol switch do the real work.
+> In certain circumstances, it is appropriate to destroy a socket without waiting for it to disconnect, for which `soabort` is used. This is only appropriate for incoming connections which are in a partially connected state. It must be called on an unreferenced socket, by the thread which removed the socket from its listen queue, to prevent races. It will call into protocol code, so no socket locks may be held over the call.
 
-### Accept filters
+The "no socket locks may be held" clause is a direct consequence of the design: `soabort()` calls through `pr_abort`, and the protocol will in turn call back into socket-layer code that wants the same locks.
 
-An accept filter lets a listening socket defer handing a connection to userland until the connection is actually ready — for example, until the first bytes of an HTTP request have arrived, so the server is not woken for a connection that is still mid-handshake. The socket layer supports this through `struct accept_filter` (`sys/sys/socketvar.h`): a name, an `accf_callback` (called as data arrives on the pending connection, returning a flag that says "ready" or "not yet"), an `accf_create` (called when the filter is attached, to set up per-connection state), and an `accf_destroy`. The management routines are in `sys/kern/uipc_accf.c`: `accept_filt_add()` and `accept_filt_del()` register and unregister filters, `accept_filt_get()` looks one up by name, and `accept_filt_getopt()`/`accept_filt_setopt()` read and write the per-socket filter state via [`getsockopt(2)`](../../lib/libsys/getsockopt.2)/`setsockopt(2)`. When a connection completes on a listening socket that has a filter attached, the socket layer calls `accf_callback` instead of immediately queueing the connection as completed; only when the callback reports ready does the connection move from `so_incqlen` to `so_qlen` and wake the [`accept(2)`](../../lib/libsys/accept.2). This is the socket layer's extensibility [hook](../netgraph/README.md#glossary): a new "readiness" policy is added by registering a filter, with no change to the accept path.
+### 2. The socket buffer API
+
+`sys/sys/sockbuf.h` declares the buffer KPI. The declarations, verbatim:
+
+```c
+void	sbappend(struct sockbuf *sb, struct mbuf *m, int flags);
+void	sbappend_locked(struct sockbuf *sb, struct mbuf *m, int flags);
+void	sbappendstream(struct sockbuf *sb, struct mbuf *m, int flags);
+void	sbappendstream_locked(struct sockbuf *sb, struct mbuf *m, int flags);
+int	sbappendaddr(struct sockbuf *sb, const struct sockaddr *asa,
+	    struct mbuf *m0, struct mbuf *control);
+void	sbappendcontrol(struct sockbuf *sb, struct mbuf *m0,
+	    struct mbuf *control, int flags);
+void	sbappendrecord(struct sockbuf *sb, struct mbuf *m0);
+void	sbcompress(struct sockbuf *sb, struct mbuf *m, struct mbuf *n);
+struct mbuf *
+	sbcreatecontrol(const void *p, u_int size, int type, int level,
+	    int wait);
+void	sbdestroy(struct socket *, sb_which);
+void	sbdrop(struct sockbuf *sb, int len);
+struct mbuf *
+	sbcut_locked(struct sockbuf *sb, int len);
+void	sbflush(struct sockbuf *sb);
+void	sbrelease(struct socket *, sb_which);
+int	sbsetopt(struct socket *so, struct sockopt *);
+bool	sbreserve_locked(struct socket *so, sb_which which, u_long cc,
+	    struct thread *td);
+bool	sbreserve_locked_limit(struct socket *so, sb_which which, u_long cc,
+	    u_long buf_max, struct thread *td);
+int	sbwait(struct socket *, sb_which);
+void	sballoc(struct sockbuf *, struct mbuf *);
+void	sbfree(struct sockbuf *, struct mbuf *);
+int	sbready(struct sockbuf *, struct mbuf *, int);
+```
+
+Three naming conventions carry real information:
+
+**The `_locked` suffix.** Many operations have both a plain and a `_locked` variant. The plain form asserts the caller does *not* hold the buffer lock and takes it; the `_locked` form asserts the caller already holds it. Where only the `_locked` form exists — the entry points that exist only in `_locked` form (`sbreserve_locked()`, `sbreserve_locked_limit()`, `sbcut_locked()`) — the caller is required to hold the lock, and there is no unlocked shortcut to reach for; the Architecture section above notes that the KPI has no unlocked reserve entry point at all. This exists because the buffer lock is frequently acquired once and held across a multi-step operation — a protocol that appends data and then updates its own control block needs one critical section, not two. A critical section is a region of code that runs with a lock held, so no other thread can be inside it; splitting the operation in two would leave a window in which another thread could observe the append without the control-block update that goes with it, and taking the lock twice would also be wrong if the intervening step can block.
+
+**The `sb_which` enum.** Operations that act on one of a socket's two buffers take a direction argument:
+
+```c
+/* 'which' values for KPIs that operate on one buffer of a socket. */
+typedef enum { SO_RCV, SO_SND } sb_which;
+```
+
+`sbreserve_locked()`, `sbrelease()`, and `sbwait()` all take it. This is why the same `sbwait()` implementation serves both a blocked reader and a blocked writer: it inspects `which` to decide whether "empty" or "full" is the condition to wait for.
+
+**`sbreserve_locked` vs `sballoc`/`sbfree` vs `sbappend`/`sbdrop`.** The reserve side is owned by the `sbreserve_locked()` family: `bool sbreserve_locked(struct socket *so, sb_which which, u_long cc, struct thread *td)` claims `cc` characters of space on one of the two buffers, and it is where flow control bites: it returns `true` if the space was claimed and `false` if the buffer is already at `sb_hiwat`. It does not sleep. The caller holds the buffer lock across the call, which is exactly what the `_locked` convention above is for, and a mutex cannot be held across a sleep in this design. A caller that wants to wait therefore reads the `false` return as its cue, drops the buffer lock, and blocks in `sbwait()` on `SO_SND` until the peer drains the buffer. That is also why the return type is `bool` rather than `int` or `void`: there is no error to report and nothing to wait for inside the function, only a yes/no answer about whether the space is available. `sballoc()`/`sbfree()` are a different thing and their signature makes it plain — `void sballoc(struct sockbuf *, struct mbuf *)` *takes* an mbuf, it does not return one. They attach and detach a caller-supplied mbuf to the buffer's accounting, and `sbappend()` then puts that already-filled chain on the buffer. Appending never blocks; reserving is the step that can report the buffer is full.
+
+The reserve side is guarded by the counters described above. `sbavail()` is the reader-side accessor, and it is deliberately trivial:
+
+```c
+/*
+ * Return how much data is available to be taken out of socket
+ * buffer right now.
+ */
+static inline u_int
+sbavail(struct sockbuf *sb)
+{
+
+#if 0
+	SOCKBUF_LOCK_ASSERT(sb);
+#endif
+	return (sb->sb_acc);
+}
+```
+
+The lock assertion is compiled out — this function is called from paths that read the counter without holding the lock, and the comment in `sys/sys/socketvar.h` about reading fields "without locks to improve performance and avoid lock order issues" applies here too. A reader that gets a stale value re-checks after taking the lock.
+
+One more flag is defined in the header for the reserve path:
+
+```c
+/*
+ * Socket buffer private mbuf(9) flags.
+ */
+#define	M_NOTREADY	M_PROTO1	/* m_data not populated yet */
+```
+
+`M_NOTREADY` marks an mbuf that is on the buffer but whose data has not been produced yet. This is what makes [`sendfile(2)`](../../lib/libsys/sendfile.2) and KTLS possible: the buffer can hold a placeholder whose payload will be filled later (by a DMA transfer — direct memory access, a device writing into kernel memory without the CPU copying it — or by decrypting a TLS record), and `sb_fnrdy` in the classic sockbuf layout is the pointer to the first such buffer. A reader that reaches an `M_NOTREADY` mbuf must not consume it.
+
+### 3. Blocking, waking, and the select/poll/kqueue connection
+
+`sbwait(struct socket *, sb_which)` is the single place a thread goes to sleep on a socket buffer — including a writer that `sbreserve_locked()` reported full and that has therefore dropped the buffer lock and come back here to wait. The design constraint it has to satisfy is stated in the `struct sockbuf` comment: the leading fields of the structure are "the fields that are accessed by I/O multiplexing APIs like [`select(2)`](../../lib/libsys/select.2), `kevent(2)` or AIO and thus are shared between different buffer implementations."
+
+The mechanism is `struct selinfo`, one per direction (`so_rdsel`, `so_wrsel`), and it holds two independent waiter lists:
+
+```c
+struct selinfo {
+	struct selfdlist	si_tdlist;	/* List of sleeping threads. */
+	struct knlist		si_note;	/* kernel note list */
+	struct mtx		*si_mtx;	/* Lock for tdlist. */
+};
+```
+
+`si_tdlist` is the list of threads asleep in `sbwait()`; `si_note` is the kqueue note list. `si_mtx` is a *pointer* to the mutex protecting the thread list rather than an embedded mutex, because the lock is the owning socket's buffer mutex and `struct selinfo` must not embed a lock that the socket already owns.
+
+The consequence is that a single wake-up call serves all three APIs. When data lands in `so_rcv`, the code checks `SB_SEL`/`SB_KNOTE` on the buffer, wakes any thread on `si_tdlist`, and raises any `EVFILT_READ` note in `si_note`. A program that mixes a blocking `read()` on one thread with `kqueue()` on another gets consistent behaviour because there is only one signal, not three.
+
+`SB_WAIT` versus `SB_SEL` records which of the two happened:
+
+```c
+#define	SB_WAIT		0x04		/* someone is waiting for data/space */
+#define	SB_SEL		0x08		/* someone is selecting */
+```
+
+A buffer with `SB_WAIT` set has a thread asleep and *must* be woken when the condition clears; a buffer with only `SB_SEL` set has registered interest but nobody asleep, so the wake-up is a note notification with no thread to schedule. Put plainly: a kqueue waiter has no sleeping thread at all — only a note sitting on `si_note`. That is exactly why `SB_SEL` and `SB_WAIT` must be distinct flags: one records a thread the scheduler can be told about, the other records interest the kernel must raise a note on. Getting this distinction backwards is the classic way to write a socket layer that either misses wake-ups or burns CPU signalling nobody.
+
+The other wake-up trigger is `sb_upcall`, a function pointer stored in the buffer itself:
+
+```c
+	int	(*sb_upcall)(struct socket *, void *, int);
+	void	*sb_upcallarg;
+```
+
+with `SB_UPCALL 0x20 /* someone wants an upcall */` as its enabling flag. [`socket(9)`](../../share/man/man9/socket.9) describes it as the mechanism for kernel-internal socket owners:
+
+> In order for the owner of a socket to be notified when the socket is ready to send or receive data, an upcall may be registered on the socket. The upcall is a function that will be called by the socket framework when a socket buffer associated with the given socket is ready for reading or writing. `soupcall_set` is used to register a socket upcall.
+
+An upcall runs in kernel context with no userland thread to block — that is, it executes inside the kernel on behalf of whatever subsystem triggered it, not on a thread that came in through a system call and could therefore be put to sleep — so it is the mechanism a kernel subsystem uses to be told "your socket has data" instead of polling.
+
+### 4. AF_UNIX: delivery is direct, so the buffers change shape
+
+`sys/kern/uipc_usrreq.c` implements AF_UNIX, and its control block is `struct unpcb` (`sys/sys/unpcb.h:75`, quoted in Key Data Structures). The protocol's shape falls out of one property: there is no network on the other end. When a process sends on a UNIX-domain socket, the kernel walks directly to the peer socket and appends to the peer's `so_rcv`. The sender's own `so_snd` is used only transiently — for the moment a message is in flight between the two — so for most operations only the receive buffer carries anything.
+
+This is why the sockbuf union has two distinct AF_UNIX layouts rather than one. For `PF_UNIX/SOCK_STREAM` and `PF_UNIX/SOCK_SEQPACKET` the layout is a plain mbuf queue plus a not-ready pointer and a cached peer socket. (`SOCK_SEQPACKET` is the socket type that is message-oriented like a datagram socket but connection-oriented like a stream socket: message boundaries are preserved and delivery is ordered, so the receiver gets each message whole rather than an arbitrary slice of the byte stream.)
+
+```c
+		/*
+		 * PF_UNIX/SOCK_STREAM and PF_UNIX/SOCK_SEQPACKET
+		 * A simple stream buffer with not ready data pointer.
+		 */
+		struct {
+			STAILQ_HEAD(, mbuf)	uxst_mbq;
+			struct mbuf		*uxst_fnrdy;
+			struct socket		*uxst_peer;
+			u_int			uxst_flags;
+#define	UXST_PEER_AIO	0x1
+#define	UXST_PEER_SEL	0x2
+		};
+```
+
+`uxst_peer` is a direct pointer to the peer socket, cached in the buffer so that the send path does not have to chase it through the control block on every message. `UXST_PEER_AIO` and `UXST_PEER_SEL` record whether the peer has an AIO job or a select/kqueue registration pending, which lets the receive path avoid touching the peer's `selinfo` unless something is actually waiting there.
+
+For `PF_UNIX/SOCK_DGRAM` the layout is different, and the comment in `sys/sys/sockbuf.h` explains the reason in one sentence: "Local protocol, thus we should buffer on the receive side only. However, in one to many configuration we don't want a single receive buffer to be shared. So we would link send buffers onto receive buffer." A connected UNIX datagram socket has one sender but potentially many receivers, and if every sender appended into one shared receive buffer, a slow receiver's unread messages would be interleaved with everyone else's. The fix is per-sender isolation:
+
+```c
+		struct {
+			/*
+			 * For receive buffer: own queue of this buffer for
+			 * unconnected sends.  For send buffer: queue lended
+			 * to the peer receive buffer, to isolate ourselves
+			 * from other senders.
+			 */
+			STAILQ_HEAD(, mbuf)	uxdg_mb;
+			/* For receive buffer: datagram seen via MSG_PEEK. */
+			struct mbuf		*uxdg_peeked;
+			/*
+			 * For receive buffer: queue of send buffers of
+			 * connected peers.  For send buffer: linkage on
+			 * connected peer receive buffer queue.
+			 */
+			union {
+				TAILQ_HEAD(, sockbuf)	uxdg_conns;
+				TAILQ_ENTRY(sockbuf)	uxdg_clist;
+			};
+			/* Counters for this buffer uxdg_mb chain + peeked. */
+			u_int uxdg_cc;
+			u_int uxdg_ctl;
+			u_int uxdg_mbcnt;
+		};
+```
+
+The same fields mean opposite things depending on which side of the connection you are looking at. On a *receive* buffer, `uxdg_conns` is a queue of the peer send buffers lending it storage, and `uxdg_mb` holds messages from unconnected senders. On a *send* buffer, `uxdg_clist` is the linkage that hangs this send buffer on the peer's `uxdg_conns` queue. Note also that this buffer keeps its own `uxdg_cc`, `uxdg_ctl`, and `uxdg_mbcnt` counters rather than using the shared `sb_ccc`/`sb_ctl`/`sb_mbcnt` — because a receive buffer is now accounting for memory that belongs to several send buffers.
+
+The fourth layout, for Netlink, is a single `TAILQ_HEAD(, nl_buf) nl_queue` and is not part of AF_UNIX; it is here to show that the union is genuinely open to new protocols, which is what `PR_SOCKBUF` in `pr_flags` authorises.
+
+Because delivery is direct, AF_UNIX has no send-side congestion control in the network sense. There is no path to congest — only a peer's receive buffer, and when that is full the sender blocks in `sbwait()` on `SO_SND`. These two statements describe one situation seen from two sides: the *pressure* is measured on the peer's receive buffer, but the *place the sender sleeps* is its own `SO_SND`. The sender's `so_snd` carries no AF_UNIX payload at all — nothing is ever queued there for the peer to read — but its counters and `sb_hiwat` are what the send path reserves against, so a full peer receive buffer shows up as an exhausted send buffer on the sender, and that is the condition `sbwait()` is then called with. Flow control still applies, but its only source is the receiver.
+
+### 5. Passing a file descriptor with SCM_RIGHTS
+
+This is the operation that makes AF_UNIX more than a local TCP. A process calls `sendmsg()` with a control message whose `cmsg_level` is `SOL_SOCKET` and whose `cmsg_type` is `SCM_RIGHTS`, and the message body is an array of file descriptor *numbers*. The receiving process gets back an array of descriptors that refer to the same open files.
+
+The kernel's job splits into two halves, and the function names say which is which:
+
+- `unp_internalize()` — sender side. It walks the descriptor array, looks each number up in the *sending* process's file descriptor table, and converts each one into a kernel object reference. The user-visible descriptor numbers are discarded at this point; what travels in the mbuf is a kernel reference, not an integer. Concretely, the lookup is the descriptor layer's `_fget()` — the call that turns a per-process descriptor number into a `struct file *` and takes a reference on it — and the numbers themselves are never placed on the wire.
+- `unp_externalize()` — receiver side. It takes those kernel references and installs them in the *receiving* process's descriptor table, producing new descriptor numbers that are meaningful only to the receiver. On the failure path — the receiver's table is full, or the message is discarded — the held references are released with the descriptor layer's `closef()`/`_fdrop()` rather than by touching `struct file` directly.
+
+The asymmetry is the whole point. Descriptor 3 in the sender and descriptor 3 in the receiver are unrelated integers; the kernel does not copy the number, it copies the *referent*. That is why fd passing works across processes with different file descriptor tables, and why it cannot be done with any protocol other than one that can carry control messages and run code on both sides.
+
+`unp_drop()` is the counterpart cleanup: when an mbuf carrying internalised descriptors is freed without ever having been externalised — the receiver closed the socket, or the message was never read — the kernel references held in that mbuf must be released, or the files leak. Every path that discards a queued AF_UNIX message has to route through it.
+
+#### The garbage collector, and why it exists
+
+Consider what happens when two processes each hold a UNIX-domain socket and pass those sockets *to each other*. Process A's descriptor table no longer references socket S1 (it passed it away), and process B's no longer references S2 — but S1's receive queue holds S2, and S2's receive queue holds S1. Neither socket is reachable from any process, yet each has a non-zero reference count because the other holds it. Reference counting alone cannot free them: the cycle is invisible to a refcount.
+
+This is the same structural problem as a reference-counted object graph with cycles, and the solution is the same in outline: a separate collector that finds objects with no *external* references. In `struct unpcb`, the fields carrying that machinery are grouped and annotated `(g)`:
+
+```c
+	LIST_ENTRY(unpcb) unp_link; 	/* (g) glue on list of all PCBs */
+	unp_gen_t unp_gencnt;		/* (g) generation count of this item */
+	struct	file *unp_file;		/* (g) back-pointer to file for gc */
+	u_int	unp_msgcount;		/* (g) references from message queue */
+	u_int	unp_gcrefs;		/* (g) garbage collector refcount */
+	ino_t	unp_ino;			/* (g) fake inode number */
+	mode_t  unp_mode;		/* (g) initial pre-bind() mode */
+	LIST_ENTRY(unpcb) unp_dead;	/* (g) link in dead list */
+```
+
+`unp_msgcount` counts references held *from message queues* — descriptors currently sitting in someone's receive buffer. `unp_gcrefs` is the collector's own count. `unp_ino` is a fake inode number. An inode is the filesystem's per-file metadata object — the thing that holds a file's type, permissions, size, owner, and block pointers — and a `struct vnode` is the kernel's in-memory handle that fronts one. A UNIX-domain [PCB](../net/README_vnet.md#glossary) that has been bound to a pathname has a `struct vnode` and therefore a real inode, but one that has not been bound still has to answer `fstat()` on a descriptor passed to it, and `fstat()` needs an `st_ino`. Rather than allocate an inode for every socket, AF_UNIX hands out a synthetic number from a counter, and `unp_mode` is the matching fake permission word — the initial pre-`bind()` mode, which `fchmod(2)` on an unbound socket (see `uipc_chmod()`) adjusts before the socket is ever named. `unp_gcflag` marks *why* a PCB is in collector-managed state; `UNPGC_DEAD` is the flag `uipc_detach()` tests to decide whether the PCB is also on the dead list, so the collector does not try to remove it twice. A control block whose only remaining references are message-queue references and GC references is a candidate: nothing outside the AF_UNIX subsystem points at it. `unp_dead` links candidates onto a list the collector can walk, and `unp_file` is the back-pointer that lets the collector reach the `struct file` so it can drop the descriptor references it is holding.
+
+`unp_gc()` is the collector. Its existence is the direct price of the fd-passing feature: the cycle problem only arises because descriptors can be sent over a socket, so a protocol that supports fd passing must also support finding sockets that nothing outside the protocol still references.
+
+### 6. Accept filters
+
+`sys/kern/uipc_accf.c` is the smallest complete example of the socket layer's extensibility. The structure is five members (`sys/sys/socketvar.h:415`):
+
+```c
+struct accept_filter {
+	char	accf_name[16];
+	int	(*accf_callback)
+		(struct socket *so, void *arg, int waitflag);
+	void *	(*accf_create)
+		(struct socket *so, char *arg);
+	void	(*accf_destroy)
+		(struct socket *so);
+	SLIST_ENTRY(accept_filter) accf_next;
+};
+```
+
+The problem it solves is one every protocol server hits. A server calls `listen()`, then blocks in `accept()`. A client connects, and the kernel completes the handshake and puts the connection on the listening socket's completion queue (`sol_comp`). The server wakes, calls `accept()`, gets a descriptor — and then discovers the client sent nothing, or sent a malformed request, and the connection is dropped. The server paid a context switch — the kernel saving one thread's registers and loading another's — and a syscall to learn that. Worse, under a connection flood the server can spend all its time accepting connections that carry no work.
+
+An [accept filter](#glossary) defers that handoff. Userland installs one with `setsockopt()` naming the filter; `accept_filt_setopt()` looks up the filter by `accf_name` and calls its `accf_create`, which returns the per-socket filter state as an opaque `void *` (`NULL` meaning the filter declined the arguments), stored in the listening socket's `sol_accept_filter_arg`. The lookup-and-create path is short enough to show in full (`sys/kern/uipc_accf.c`):
+
+```c
+	afp = accept_filt_get(afap->af_name);
+	if (afp == NULL) {
+		free(afap, M_TEMP);
+		return (ENOENT);
+	}
+	if (afp->accf_create != NULL && afap->af_name[0] != '\0') {
+		size_t len = strlen(afap->af_name) + 1;
+		accept_filter_str = malloc(len, M_ACCF, M_WAITOK);
+		strcpy(accept_filter_str, afap->af_name);
+	}
+
+	/*
+	 * Require a listen socket; don't try to replace an existing filter
+	 * without first removing it.
+	 */
+	SOCK_LOCK(so);
+	if (__predict_false(!SOLISTENING(so))) {
+		error = EINVAL;
+		goto out;
+	}
+	if (__predict_false(so->sol_accept_filter != NULL)) {
+		error = EBUSY;
+		goto out;
+	}
+
+	/*
+	 * Invoke the accf_create() method of the filter if required.  The
+	 * socket mutex is held over this call, so create methods for filters
+	 * can't block.
+	 */
+	if (afp->accf_create != NULL) {
+		accept_filter_arg = afp->accf_create(so, afap->af_arg);
+		if (accept_filter_arg == NULL) {
+			error = EINVAL;
+			goto out;
+		}
+	}
+	so->sol_accept_filter = afp;
+	so->sol_accept_filter_arg = accept_filter_arg;
+	so->sol_accept_filter_str = accept_filter_str;
+	accept_filter_str = NULL;
+	so->so_options |= SO_ACCEPTFILTER;
+```
+
+Three details in that body are worth noticing. The name lookup happens *before* the socket lock is taken, so a failed lookup costs nothing to the listener. `EBUSY` means a filter cannot be replaced in place — it must be removed first, which is why `accept_filt_del()` is a separate call rather than an overwrite. And the comment inside that quoted body states the constraint that governs every filter author: "The socket mutex is held over this call, so create methods for filters can't block."
+
+From then on, the filter's `accf_callback` is invoked over queued connections. `accept_filter.9` describes the semantics:
+
+> `accf_callback` — The callback that the kernel will do once the connection is established. It is the same as a socket upcall and will be called when the connection is established and whenever new data arrives on the socket, unless the callback modifies the socket's flags.
+
+The readiness signal is the callback's return value: a non-zero return means the connection is ready and may be handed to `accept()`, and a zero return means "not yet" — the connection stays on the queue and is not returned by `accept()`. The `waitflag` argument runs the other way, from the socket layer into the filter: it tells the callback whether it is permitted to block until its condition is met, or whether it must look at what is buffered right now and return immediately. Reading the two backwards is the classic accept-filter bug — `waitflag` is an input, so writing to it cannot hold a connection back, and only the `int` return can.
+
+The concrete filters make the range of what is possible clear. `accf_data.9`:
+
+> This is a filter to be placed on a socket that will be using `accept` to receive incoming connections. It prevents the application from receiving the connected descriptor via `accept` until data arrives on the connection.
+
+`accf_dns.9` goes further and parses:
+
+> It prevents the application from receiving the connected descriptor via `accept` until a whole DNS request is available on the socket. It does this by reading the first two bytes of the request, to determine its size, and waiting until the required amount of data is available to be read.
+
+Both are loadable modules — `kld_list="accf_data"` in [`rc.conf(5)`](../../share/man/man5/rc.conf.5) — and `accept_filt_generic_mod_event()` in `sys/kern/uipc_accf.c` is the module event handler that registers them. The `SLIST_ENTRY(accept_filter) accf_next` field is the list linkage that lets all registered filters coexist, and `accept_filt_add()` / `accept_filt_del()` maintain that list while `accept_filt_get()` does the name lookup.
+
+Note what the extension point does *not* provide: the filter cannot change what `accept()` returns, only *when*. It is a scheduling hook on the accept queue, not a protocol. That restraint is why the mechanism has stayed stable since it was introduced — `accept_filter.9` records that "The accept filter mechanism was introduced in 4.0."
 
 ## Flow / Diagram
 
@@ -248,13 +885,13 @@ classDiagram
     +u_int so_count
     +selinfo so_rdsel
     +selinfo so_wrsel
-    +int so_options
+    +void so_pcb
     +protosw so_proto
-    +caddr_t so_pcb
+    +ucred so_cred
     +sockbuf so_rcv
     +sockbuf so_snd
-    +short so_state
   }
+
   class sockbuf {
     +selinfo sb_sel
     +short sb_state
@@ -262,83 +899,163 @@ classDiagram
     +u_int sb_acc
     +u_int sb_ccc
     +u_int sb_mbcnt
+    +u_int sb_hiwat
     +u_int sb_lowat
-    +u_int sb_max
-    +mtx sb_mtx
   }
+
+  class selinfo {
+    +selfdlist si_tdlist
+    +knlist si_note
+    +mtx si_mtx
+  }
+
   class protosw {
-    +int pr_protocol
-    +int pr_family
-    +int pr_type
-    +int pr_flags
+    +short pr_type
+    +short pr_protocol
+    +short pr_flags
     +domain pr_domain
-    +pr_usrreqs pr_usrreqs
+    +pr_sosend()
+    +pr_soreceive()
+    +pr_connect()
+    +pr_bind()
+    +pr_listen()
+    +pr_accept()
+    +pr_kqfilter()
   }
+
   class domain {
     +int dom_family
     +u_int dom_nprotosw
     +char dom_name
     +int dom_flags
+    +dom_probe()
     +protosw dom_protosw
   }
-  class unp_defer {
-    +LISTENTRY ud_link
-    +file ud_fp
+
+  class unpcb {
+    +mtx unp_mtx
+    +unpcb unp_conn
+    +u_int unp_refcount
+    +short unp_flags
+    +sockaddr_un unp_addr
+    +socket unp_socket
+    +vnode unp_vnode
+    +xucred unp_peercred
+    +u_int unp_msgcount
+    +u_int unp_gcrefs
   }
+
+  class xucred {
+    +u_int cr_version
+    +uid_t cr_uid
+    +short cr_ngroups
+    +gid_t cr_gid
+    +pid_t cr_pid
+  }
+
   class accept_filter {
     +char accf_name
     +accf_callback()
     +accf_create()
     +accf_destroy()
-    +LISTENTRY accf_next
   }
-  class so_splice {
-    +socket src
-    +socket dst
-    +off_t max
-    +int state
+
+  class mbuf {
+    +int m_len
+    +uint16_t m_flags
+    +mbuf m_next
   }
-  socket --> sockbuf : so_rcv
-  socket --> sockbuf : so_snd
-  socket --> protosw : so_proto
-  protosw --> domain : pr_domain
-  domain --> protosw : dom_protosw
-  socket --> accept_filter : filter
-  socket --> so_splice : splice
+
+  class accept_queue {
+  }
+
+  socket --> "2" sockbuf : so_rcv and so_snd
+  socket --> "1" selinfo : so_rdsel
+  socket --> "1" selinfo : so_wrsel
+  socket --> "1" protosw : so_proto
+  socket --> "0..1" unpcb : so_pcb when AF_UNIX
+  protosw --> "1" domain : pr_domain
+  domain --> "1..*" protosw : dom_protosw
+  sockbuf --> "0..1" selinfo : sb_sel
+  sockbuf --> "1..*" mbuf : chain link
+  unpcb --> "0..1" unpcb : unp_conn peer
+  unpcb --> "1" xucred : unp_peercred
+  unpcb --> "1" socket : unp_socket back pointer
+  accept_filter ..> socket : filters listening socket
+  socket --> "0..1" accept_queue : sol_comp
+  accept_filter ..> accept_queue : gates visibility
 ```
 
-The arrows read as the layer's dependencies: a `socket` owns two `sockbuf`s and points at one `protosw`; that `protosw` points back at its `domain`, and the `domain` points forward at the array of `protosw` entries it registered. `accept_filter` and `so_splice` are the two extensibility objects a socket may carry.
+The diagram shows the two indirections that make the layer work. `socket -> protosw -> domain` is the *outbound* indirection: given an endpoint, find the code that operates on it. `socket -> so_pcb -> unpcb` is the *inbound* indirection: given an endpoint, find the protocol's private state, which the socket layer treats as an opaque `void *`. The `sockbuf` sits between them, holding `mbuf` chains and a `selinfo` that both blocking threads and kqueue notes attach to. The chain pointer is a member of the mbuf's own leading header area, so the edge is drawn from the mbuf rather than from any separate header type.
 
 ## Advanced Notes
 
-**Debugging.** The socket layer is one of the most DTrace-instrumented parts of the kernel. The `socket` provider (declared in `sys/netinet/in_kdtrace.h`) fires a [probe](README_driver.md#glossary) at each `PRU_*` transition, so a one-line script like `dtrace -n 'socket*:pru-*{printf("%s %d", probefunc, arg0)}'` traces every socket operation with its request code. Because the probes are keyed on the `PRU_*` codes listed earlier, the trace reads as a protocol-independent history of what happened to each socket. For buffer pressure, watch `sb_acc` versus `sb_max` and the `SB_WAIT`/`SB_KNOTE` bits: a socket that is constantly full has `SB_WAIT` set on its send buffer and a sleeping sender, which is the signature of a slow reader, not a slow network. The `xsocket` structure exists precisely so that `sockstat(8)`-style tooling can copy a socket's state out to userland without the kernel locking the live object.
+### Reading the counters when something is stuck
 
-**Performance.** The single most important property is that the buffer is a chain of `mbuf`s, not a contiguous array. `sbappend()` coalesces small appends into the trailing mbuf when there is room (controlled by `SB_NOCOALESCE`, which disables it for protocols that need mbuf boundaries preserved), so a burst of small [`write(2)`](../../lib/libsys/write.2)s does not produce a burst of mbufs. `sb_efficiency` (8) rounds reserved space to whole-mbuf boundaries to avoid fragmentation. `SB_AUTOSIZE` grows `sb_max` under sustained load, which is what lets a high-throughput TCP socket exceed the 8 MiB `SB_MAX` default in practice. `splice(2)` (`struct so_splice`) moves bytes between two socket buffers through a kernel workqueue without a userland copy — the `SPLICE_*` state machine in the struct is the lifecycle of that transfer.
+When a socket appears hung, the first question is which side is blocked and why. The counters that answer it are all in the leading, shared part of `struct sockbuf`, so they are readable for any protocol:
 
-**Locking and races.** The locking key in `sys/sys/socketvar.h` is the contract. The classic bug is touching a field under the wrong lock: `so_rcv`'s counters are protected by the receive-buffer lock (`(cr)`), not `SOCK_LOCK`, so a reader that holds only `SOCK_LOCK` and reads `sb_acc` is racing. The `SOCKBUF_LOCK_ASSERT()` macro (defined in `sys/sys/sockbuf.h` as `mtx_assert(SOCKBUF_MTX(_sb), MA_OWNED)`) is the kernel's way of catching exactly that in debug builds. The `(f)` fields — atomic integer reads/writes — are the ones safe to read without any lock, which is how `select()` can test `so_qlen` cheaply. The `so_count` reference count (`(b)`) is what lets a protocol keep a socket alive across an asynchronous callback (a KTLS upcall, a splice workqueue [item](../netgraph/README.md#glossary)) after the last [`close(2)`](../../lib/libsys/close.2) has returned.
+- `sb_ccc` versus `sb_hiwat` on `so_snd` tells you whether the sender is at its ceiling. If `sb_ccc` is pinned near `sb_hiwat` and `sb_flags` has `SB_WAIT` set, the sender is blocked because the receiver is not draining.
+- `sb_ccc` versus `sb_lowat` on `so_rcv` tells you whether a blocked reader should already have been released.
+- `sb_mbcnt` versus `sb_mbmax` catches the case where the byte count looks small but mbuf overhead has exhausted the buffer — many tiny messages, or many small control messages, inflate `sb_mbcnt` relative to `sb_ccc`.
 
-**Pitfalls.** The `PRUS_NOTREADY` flag is the subtler one: a protocol may hand the buffer an mbuf it has not finished producing, and the buffer must not let a reader copy from it until the protocol calls back to ready it. Getting that ordering wrong is a use-after-free on the mbuf. On the `SCM_RIGHTS` side, the pitfall is forgetting that the receiver's new fd and the sender's original fd refer to the *same* open file, so file offsets and locks are shared between the two processes unless the underlying file gives each descriptor its own — a source of surprising behavior when a passed fd is a regular file. And on accept filters, the failure mode is a filter whose `accf_callback` never reports ready: the connection sits in `so_incqlen` forever and the [`accept(2)`](../../lib/libsys/accept.2) never wakes, so a buggy filter looks exactly like a hung server.
+The `SB_WAIT` / `SB_SEL` distinction matters when debugging a program that uses `select()`: `SB_SEL` set without `SB_WAIT` means interest is registered but no thread is asleep, so the wake-up is a note notification. Seeing `SB_WAIT` set on a socket whose thread is not in fact blocked points at a missed wake-up, which is the classic socket-layer bug [class](../geom/README.md#glossary).
 
-**Theory connection.** The socket layer is the textbook "communication subsystem" of an OS (the chapter on communication protocols in the standard OS texts) made concrete. The `protosw` table is the same pattern as the vnode `vop` table the header's comment alludes to — a uniform interface with per-implementation function pointers — which is why the comment wistfully notes it "would be a lot nicer to use an interface similar to the vnode VOP interface." The two-buffer design is the classic full-duplex channel: each direction has its own buffer, its own flow-control high-water mark, and its own set of waiters, which is what makes a socket a true bidirectional endpoint rather than a pair of unidirectional pipes.
+### Lock ordering
+
+There is one lock level, not two, and it is worth stating once and exactly, because the naming invites the opposite reading.
+
+`struct socket` has four I/O locks (`so_snd_sx`, `so_snd_mtx`, `so_rcv_sx`, `so_rcv_mtx`) plus `so_lock`, and the comment on the first two states the constraint that makes them live outside the buffers: they "have to be outside of the socket buffers in order to interlock with [`listen(2)`](../../lib/libsys/listen.2)."
+
+- **A whole `send()`/`recv()` call is serialised by the `sx`** — `so_snd_sx` for the send direction, `so_rcv_sx` for receive. That is the outermost lock, and it is what stops two concurrent I/O calls interleaving their bytes.
+- **The sockbuf's leading counters are protected by the `mtx`** — `so_snd_mtx` and `so_rcv_mtx`, reached through `SOCK_SENDBUF_LOCK(so)` / `SOCK_RECVBUF_LOCK(so)`. These are the "buffer mutexes" the `struct sockbuf` header comment refers to when it says the shared leading fields "are protected by the SOCK_RECVBUF_LOCK() or SOCK_SENDBUF_LOCK() of the owning socket." They are held *inside* the `sx`, and they live in `struct socket`, not in the sockbuf.
+- **`sb_mtx` lives inside the classic sockbuf layout**, in the union at the bottom of `struct sockbuf` — which is why the quoted `struct sockbuf` above does not show it as a leading field, and why `SOCKBUF_LOCK()` only works for that one variant. The header comment says it "currently just references mutexes in the containing socket": it is a pointer to `so_snd_mtx`/`so_rcv_mtx`, kept there so that `SOCKBUF_LOCK(sb)` can expand to something for the classic layout. It is not a second lock level; it is an alias for the same mutex.
+
+`sys/sys/socketvar.h` states the preference directly — the `SOCK_RECVBUF_*` and `SOCK_SENDBUF_*` macros "are strongly preferred over `SOCKBUF_LOCK(sb)` macros, as we are moving towards protocol specific socket buffers." When writing code that touches a socket buffer, use the socket-relative macros; `SOCKBUF_LOCK()` only works for the classic layout that embeds `sb_mtx`.
+
+AF_UNIX adds a second dimension. `struct unpcb`'s field annotations — `(p)` peer, `(g)` GC, `(l)` list, `(a)` atomic, `(c)` socket — are a lock-ordering contract, and `unp_pairbusy` exists precisely because locking both ends of a connected pair invites deadlock: it counts "threads acquiring peer locks" so that a thread holding one side can detect that it must not take the other. `unp_gc()` has to acquire peer locks and GC locks in a defined order, and the generation counter `unp_gencnt` is what lets it distinguish references that predate a collection pass from ones created during it.
+
+### The fd-passing leak paths
+
+`SCM_RIGHTS` is the feature most likely to leak resources, and the leak is always the same shape: a kernel object reference taken by `unp_internalize()` on the send side that `unp_externalize()` never releases on the receive side. Every path that discards a queued message must route through `unp_drop()`. The paths that discard messages are not the ones people think about first:
+
+- The receiver closes the socket while messages with descriptors are still queued.
+- A message exceeds the receiver's buffer and is dropped.
+- `MSG_PEEK` is used — the `recvmsg()` flag that reads from the head of the queue without consuming it, leaving the data there for the next reader — and the peeked copy is later discarded — note the dedicated `uxdg_peeked` field in the AF_UNIX datagram layout, which exists so a peeked message can be distinguished from one consumed.
+- The garbage collector tears down a cycle and finds descriptors still held in the dead socket's queue.
+
+When auditing a change to the receive path, the question to ask is: "if this mbuf is freed here, does anything call `unp_drop()`?"
+
+### Accept filters and the accept queue
+
+An accept filter changes *when* a connection becomes visible in `sol_comp`, not what `accept()` returns. Two consequences follow. First, a filter that never releases a connection causes the completion queue to fill, after which new connections are refused — a misbehaving filter is a denial-of-service vector against its own listener. Second, the locking constraint the source actually states is about `accf_create`, not about the callback: the `setsockopt()` path quoted above comments that "The socket mutex is held over this call, so create methods for filters can't block." The man page tells you *when* the callback runs — "when the connection is established and whenever new data arrives on the socket" — but not what is held around it, so a filter author should confirm the callback's locking context from `sys/kern/uipc_accf.c` and the calling protocol rather than assume it in either direction.
+
+`accf_dns` is the most instructive of the shipped filters because it parses: it reads the first two bytes of the request to determine the datagram size and waits until that many bytes are present. That means the filter has a view of protocol data on a socket the application has not been given yet — the kernel is doing application-level framing on the listener's behalf — framing meaning deciding where one message ends and the next begins in a stream of bytes, which is normally the application's job. This is legitimate for a fixed, cheap, well-understood frame format and would be a mistake for anything more.
+
+### Connection to the textbook model
+
+Standard operating-systems texts present the socket as an endpoint of a communication channel with a send buffer and a receive buffer, and describe flow control as the mechanism that prevents a fast sender from exhausting a slow receiver's memory. FreeBSD's implementation makes the trade-off concrete in three places.
+
+The first is that the buffer is not one structure but a union. Textbooks describe "the socket buffer" as if its layout were fixed; FreeBSD lets a protocol choose, via `PR_SOCKBUF` in `pr_flags`, because AF_UNIX datagrams genuinely need per-sender isolation and a single shared receive buffer would be wrong for them. The shared part is only the accounting and the wait state — precisely the fields that [`select(2)`](../../lib/libsys/select.2), `kevent(2)`, and AIO must agree on.
+
+The second is the low-water mark. A naive design wakes a reader as soon as one byte arrives. `sb_lowat` exists to avoid the resulting thrash: a reader woken by one byte, consuming it, and immediately sleeping again while the rest of the message is still arriving. The cost is latency — a reader may wait for more data than it strictly needs — and the benefit is fewer wake-ups under streaming load.
+
+The third is that the dispatch table is a flat list of typed function pointers rather than one aggregate structure. The `/* Cache line #N */` comments in `sys/sys/protosw.h` group the pointers so that a single operation touches few cache lines. This is a reminder that the socket layer is on the hot path of every I/O call in the system — the hot path being the small stretch of code executed on nearly every operation, as opposed to setup or error paths that run rarely — and its data structures are laid out accordingly: `struct unpcb` is `__aligned(CACHE_LINE_SIZE)` and splits its fields into two annotated cache lines for the same reason.
+
+### Tracing
+
+The socket layer's operations are ordinary kernel functions, so they can be traced with DTrace — the kernel's dynamic tracing framework, which runs small scripts inside the running kernel to observe or measure it without recompiling or rebooting. `fbt(4)` is one of its [probe](../cddl/dev/dtrace/README.md#glossary) types: *function boundary tracing*, which fires automatically at the entry and return of any named kernel function, so no dedicated probe has to exist in the code. That makes `fbt`-based probes on `socreate`, `soabort`, `sofree`, `sbwait`, `sbreserve_locked`, `sbappend`, `unp_internalize`, `unp_externalize`, and `unp_gc` cover the lifecycle and the two hard paths without needing any dedicated SDT [provider](../geom/README.md#glossary). An SDT provider is a set of named probe points compiled into the kernel at chosen locations, which DTrace scripts attach to by name; unlike `fbt`, it must be written into the source, so an SDT probe can report values that are not visible in a function's arguments. Probing `sbwait` with its `sb_which` argument separates reader-side from writer-side blocking in one script; probing `unp_internalize` and `unp_externalize` as a pair counts descriptors in flight and will show a divergence if a drop path misses `unp_drop()`. `sys/sys/sockbuf.h` and `sys/sys/socketvar.h` are the files to read first when writing such a script, because the argument types are all declared there.
 
 ## See Also
 - [Network Stack — Architecture and Packet Flow](../net/README.md)
 - [Transport Protocols — inpcb, tcpcb, TCP State Machine, UDP](../netinet/README_transport.md)
 - [Signals, kqueue, and IPC — Process Communication and Notification](README_ipc.md)
 
-
-
-- [`sys/kern/uipc_socket.c`](uipc_socket.c) — the socket KPI: `socreate`, `soreceive`, `sosend`, and the `PRU_*` dispatch.
-- [`sys/kern/uipc_sockbuf.c`](uipc_sockbuf.c) — `sbappend`, `sbwait`, `sbreserve`, `sbavail`, `sbspace`, and the wakeup path.
-- [`sys/kern/uipc_usrreq.c`](uipc_usrreq.c) — the UNIX-domain protocol, `unp_disconnect`, `struct unp_defer`, and `SCM_RIGHTS` handling.
-- [`sys/kern/uipc_domain.c`](uipc_domain.c) — `domain_add`, the `pr_*_notsupp` stubs, and the `domains` list.
-- [`sys/kern/uipc_accf.c`](uipc_accf.c) — `accept_filt_add`, `accept_filt_get`, and the accept-filter management.
-- [`sys/kern/kern_descrip.c`](kern_descrip.c) — the file-descriptor table that `SCM_RIGHTS` reference-counts.
-- [`sys/sys/socketvar.h`](../sys/socketvar.h), [`sys/sys/sockbuf.h`](../sys/sockbuf.h), [`sys/sys/protosw.h`](../sys/protosw.h), [`sys/sys/domain.h`](../sys/domain.h) — the four defining headers.
-- The Transport chapter for the TCP/UDP state machines and `tcpcb`/`inpcb` that live in `so_pcb`.
-- The Network Stack chapter for the NIC-to-`netisr` path that terminates at the socket buffer.
-- Man pages: [`socket(2)`](../../lib/libsys/socket.2), `sendmsg(2)`, `recvmsg(2)`, [`accept(2)`](../../lib/libsys/accept.2), [`bind(2)`](../../lib/libsys/bind.2), [`connect(2)`](../../lib/libsys/connect.2), [`listen(2)`](../../lib/libsys/listen.2), [`shutdown(2)`](../../lib/libsys/shutdown.2), [`select(2)`](../../lib/libsys/select.2), `kevent(2)`, `splice(2)`, [`socket(9)`](../../share/man/man9/socket.9), `sockbuf(9)`, `protosw(9)`, [`mbuf(9)`](../../share/man/man9/mbuf.9), [`mutex(9)`](../../share/man/man9/mutex.9), `file(9)`, `sdt(9)`.
+- **Transport chapter** — the TCP and UDP state machines, and `inpcb`/`tcpcb`. This chapter stops at the socket buffer; the protocol that drains `so_snd` and fills `so_rcv` on a network socket is covered there. The seam between the two is `pr_sosend` and `pr_soreceive` in `struct protosw`.
+- **Network Stack chapter** — the NIC-to-`netisr` receive path (the NIC, or network interface card, being the network adapter hardware). That path terminates in a socket buffer; this chapter starts there.
+- **File descriptor and VFS chapters** — `struct file`, the per-process descriptor table, and `_fget()`/`_fdrop()`/`closef()`. `SCM_RIGHTS` is an operation on those tables, so understanding `unp_internalize()`/`unp_externalize()` requires the descriptor layer.
+- **Source directories**: [`sys/kern/`](.) (`uipc_socket.c`, `uipc_sockbuf.c`, `uipc_usrreq.c`, `uipc_domain.c`, `uipc_accf.c`), [`sys/sys/`](../sys) (`socketvar.h`, `sockbuf.h`, `protosw.h`, `domain.h`, `unpcb.h`, `selinfo.h`, `ucred.h`).
+- **Man pages**: [`socket(2)`](../../lib/libsys/socket.2), [`bind(2)`](../../lib/libsys/bind.2), [`connect(2)`](../../lib/libsys/connect.2), [`listen(2)`](../../lib/libsys/listen.2), [`accept(2)`](../../lib/libsys/accept.2), `sendmsg(2)`, `recvmsg(2)`, [`shutdown(2)`](../../lib/libsys/shutdown.2), [`socket(9)`](../../share/man/man9/socket.9), [`accept_filter(9)`](../../share/man/man9/accept_filter.9), [`accf_data(9)`](../../share/man/man9/accf_data.9), [`accf_dns(9)`](../../share/man/man9/accf_dns.9), [`accf_http(9)`](../../share/man/man9/accf_http.9), [`mbuf(9)`](../../share/man/man9/mbuf.9), `fbt(4)`.
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-08-27 10:45 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-08 16:08 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b13007-8f50b1db9`). AI-generated content — verify against source before relying on it._

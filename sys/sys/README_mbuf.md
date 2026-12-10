@@ -9,187 +9,812 @@
 ---
 
 
+
 ## Quick Summary
 
-Every network packet in FreeBSD — an ARP reply, a TCP segment, an ICMP echo — rides through the kernel inside a *[mbuf](#glossary)*. The mbuf is the network stack's universal currency: a small, fixed-size header that describes a variable amount of payload, and the ability to link many of them together into a chain. If you can read an mbuf chain, you can read the network stack; nearly every protocol, driver, and firewall [hook](../netgraph/README.md#glossary) takes a `struct mbuf *` as its first argument and returns one. This chapter is the prerequisite the rest of the network stack reads against, so protocol chapters assume you already understand the invariants documented here.
+Every byte that enters or leaves a FreeBSD machine travels inside an *[mbuf](../fs/nfs/README.md#glossary)*: a fixed-size kernel object that holds a small header describing the buffer plus a small amount of packet data. The header is 32 bytes on 64-bit systems; the whole object is 256 bytes (`MSIZE`, defined in `sys/sys/param.h`), which leaves roughly 224 bytes for payload. That is enough for a TCP acknowledgment or a small UDP datagram but nowhere near enough for a 1500-byte Ethernet frame or a 9000-byte jumbo frame. FreeBSD solves the size problem by *chaining*: a packet is a linked list of mbufs, and when a single mbuf's data area is too small, the payload spills into a larger block of memory called a *cluster*, which the mbuf points at through an indirection record. The chain is the unit that the network stack passes around; the individual mbuf is the unit the allocator hands out and reclaims.
 
-The core design problem is that packets vary wildly in size. A 64-byte ARP reply and a 1500-byte Ethernet frame both have to fit, but a single fixed-size buffer would waste memory on the small one and be too small for the large one. FreeBSD solves this by making the mbuf a small unit — a header plus a modest inline data area — and letting mbufs *chain*. A large packet is just several mbufs linked together; you allocate exactly as many as the payload needs. When the payload is too big even for one inline data area, the mbuf attaches a separate *[cluster](#glossary)* of a few kilobytes and points at it, so the header stays small no matter how large the buffer behind it is.
+Two of the fields in the mbuf header are easy to confuse and are the source of most beginner errors when reading protocol code. `m_next` links mbufs that together form *one* packet, while `m_nextpkt` links *separate* packets that sit in a queue. A single packet with five segments has five mbufs but only one `m_nextpkt` chain position — the one belonging to its first mbuf. The first mbuf of a packet is special: it carries the `M_PKTHDR` flag and, in the space where the other mbufs store payload, a `struct pkthdr` holding the total packet length, the receiving interface, checksum offload state, the tag list, and a handful of per-layer scratch words. Only that first mbuf has these; every other mbuf in the chain is a pure payload carrier.
 
-On top of the buffer itself, the mbuf carries two orthogonal mechanisms. The `M_PKTHDR` flag marks the *first* mbuf of a packet, which reserves extra room for a `struct pkthdr` — the packet-wide metadata (receiving interface, total length, checksum offload [state](../netpfil/pf/README.md#glossary), and an optional list of tags) that belongs to the whole packet rather than one segment. The second mechanism is `m_tag`, a way for subsystems such as pf, ipsec, and LRO to [attach](../kern/README_driver.md#glossary) their own per-packet records without enlarging `struct mbuf` for everyone.
+The allocator is built on [UMA](../kern/README_process.md#glossary), FreeBSD's [slab](../vm/README.md#glossary)-style allocator, with one zone per *allocation size*: `zone_mbuf` for 256-byte mbufs, `zone_clust` for 2048-byte clusters, and three jumbo-cluster zones for page-sized, 9 KB and 16 KB payloads. A packet-header mbuf is not a separate size [class](../geom/README.md#glossary) — it is the same 256-byte object — so `zone_pack` is a *second* zone that shares `zone_mbuf`'s objects and differs only in its constructor, which also initialises the overlaid `pkthdr`. Because a cluster can be shared by several mbufs — a socket buffer holding a large file being sent may have one cluster referenced by many small mbuf headers — clusters carry a reference count and a free callback. The last mbuf to release a cluster calls `ext_free`, which returns the cluster to its zone or hands it back to the bus DMA (direct memory [access](../fs/nfs/README.md#glossary) — a device reading or writing main memory directly, without the CPU copying the data) layer. Metadata that individual subsystems need but that would bloat `struct mbuf` for everybody — firewall state, IPsec results, [MAC](../kern/README_cred.md#glossary) (Mandatory Access Control — the kernel's security-policy framework, not Media Access Control) labels — hangs off the packet header as a list of `m_tag` records instead.
 
-Finally, mbufs are allocated from a small set of [UMA](../vm/README_bcache.md#glossary) zones, one per size class, which keeps allocation fast and per-CPU. Because the total number of mbufs is bounded, allocation can fail. Callers choose between `M_NOWAIT` (fail immediately with `NULL` when the [zone](../vm/README.md#glossary) is empty — the only option in interrupt context) and `M_WAITOK` (sleep until one frees up). When allocation is failing, the kernel runs `mb_reclaim` to try to return memory to the mbuf pool. Understanding this exhaustion path is what lets a driver or protocol decide whether to drop a packet, sleep, or shed load.
+Under load the mbuf zones can run dry. Callers pass either `M_WAITOK` (sleep until memory is available) or `M_NOWAIT` (return `NULL` immediately), and the whole network stack is written so that a `NULL` from an mbuf allocation becomes a dropped packet rather than a crash. When a zone reaches its configured maximum, UMA invokes `mb_reclaim`, which is the mbuf subsystem's chance to free cached chains and hand memory back before the caller sees an allocation failure.
 
 ## Glossary
 
-**mbuf** — The variable-size kernel buffer that holds a network packet; a small header plus a data area, linkable into a chain.
+**mbuf cluster** — a contiguous block of memory larger than one mbuf's data area (2048 bytes by default, `MCLBYTES`), allocated from `zone_clust` and pointed at by an mbuf with `M_EXT` set, so one mbuf header can carry far more than `MLEN` bytes.
 
-**cluster** — A separate, reference-counted buffer (typically `MCLBYTES`, 2048 bytes) attached to an mbuf via `M_EXT` so a large payload does not have to fit in the mbuf's inline data area.
+**UMA, zone, keg** — Unified Malloc Allocator, FreeBSD's slab-style allocator (`sys/vm/uma_core.c`), which keeps a cache of same-sized objects so allocating and freeing an mbuf is a few instructions rather than a general-purpose malloc traversal. A UMA *keg* is the backing store for one object size; a *zone* is a named wrapper around it adding constructors, destructors and per-zone limits, and several zones may share one keg.
 
-**jumbo cluster** — A larger cluster (4096, 9216, or 16184 bytes) used for high-throughput paths; allocated from its own UMA zone.
+**KPI** — Kernel Programmers' Interface: the set of kernel entry points and structures offered to in-tree code and loadable modules. In this chapter it means the `m_get`/`MGET` family, the chain-walking functions and the `struct mbuf`/`pkthdr`/`m_tag` definitions that `sys/sys/mbuf.h` publishes.
 
-**pkthdr** — The `struct pkthdr` embedded in the first mbuf of a packet (when `M_PKTHDR` is set); holds packet-wide metadata such as the receiving interface and total length.
+**maxaction** — a UMA callback invoked when a zone hits its configured maximum number of objects. The mbuf code registers `mb_reclaim` as the maxaction for `zone_mbuf` and `zone_clust` so the subsystem can release cached memory before an allocation actually fails.
 
-**m_tag** — A small, self-describing record a subsystem attaches to a packet to carry per-packet metadata without modifying `struct mbuf`.
+**packet header (pkthdr)** — the `struct pkthdr` overlaid on the data area of the *first* mbuf of a chain, holding per-packet state (total length, receiving interface, checksum flags, tag list) that the remaining mbufs in the chain do not carry.
 
-**UMA zone** — A per-CPU, fixed-size slab allocator (see `uma(9)`) used to hand out mbufs and clusters quickly; FreeBSD keeps one zone per mbuf size class.
+**m_tag** — a variable-length record on the packet header's `tags` list that lets a subsystem attach private per-packet metadata without adding a field to `struct mbuf`.
 
-**M_NOWAIT / M_WAITOK** — Allocation flags: `M_NOWAIT` returns `NULL` immediately if the zone is empty (safe in interrupt context); `M_WAITOK` sleeps until an mbuf is available.
+**M_NOWAIT / M_WAITOK** — the two allocation-urgency flags passed to every mbuf entry point: `M_WAITOK` may sleep until memory is available, `M_NOWAIT` must return `NULL` immediately because the caller may be holding a lock or running in an interrupt context.
 
-**mb_reclaim** — The kernel path that runs when mbuf allocation is failing, attempting to free pages and return buffers to the mbuf pool.
+**ext_free** — the callback stored in `m_ext.ext_free` that knows how to release the external buffer when its last reference goes away; for a cluster it returns the memory to the cluster zone, for a driver-supplied buffer it calls back into the driver.
 
 ## Architecture
 
-The mbuf subsystem lives in three files. `sys/sys/mbuf.h` defines the structure, the size macros, the `M_` flags, the `EXT_` external-buffer types, and declares the entire public API. `sys/kern/uipc_mbuf.c` implements the allocator entry points (`m_get`, `m_getcl`, `m_gethdr`, `m_getjcl`), the chain-manipulation primitives (`m_freem`, `m_copypacket`, `m_split`, `m_defrag`, `m_dup`, `m_prepend`, `m_append`, `m_cat`, `m_length`, `m_getptr`), and the [UMA zone](#glossary) setup. `sys/kern/uipc_mbuf2.c` implements the data-access primitives that walk a chain — `m_pullup`, `m_copydata`, `m_adj`, `m_adj_decap` — plus the `m_tag` machinery. The reclaim path, `mb_reclaim`, lives in `sys/kern/kern_mbuf.c`.
+### Where the code lives
 
-The single most important fact about the layout is that the header size depends on whether the mbuf is a packet header. `sys/sys/mbuf.h` defines the header sizes with `offsetof`, which is the authoritative statement of where the data area begins:
+Four source files carry the subsystem, and it is worth knowing which one answers which question:
+
+| File | Contents |
+|---|---|
+| `sys/sys/mbuf.h` | `struct mbuf`, `struct pkthdr`, `struct m_ext`, `struct m_tag`, `struct mb_args`, all `M_*` flags, the `EXT_*` cluster-type codes, the `MGET`/`MGETHDR`/`MCLGET` macros, and the [KPI](#glossary) (Kernel Programmers’ Interface — the set of kernel entry points and structures offered to in-tree code and loadable modules) prototypes |
+| `sys/kern/kern_mbuf.c` | UMA zone creation, the `kern.ipc.nmbufs` / `nmbclusters` / `nmbjumbop` / `nmbjumbo9` / `nmbjumbo16` tunables, `mb_reclaim`, and the `mb_ctor_*` / `mb_dtor_*` zone callbacks |
+| `sys/kern/uipc_mbuf.c` | the allocation entry points (`m_get`, `m_gethdr`, `m_getcl`, `m_clget`, `__m_pullup`), chain walking, `m_adj`, `m_copydata`, `m_free` |
+| `sys/kern/uipc_mbuf2.c` | `m_pulldown`, `m_dup1`, and the whole `m_tag` implementation |
+
+### The size problem and the chain solution
+
+An mbuf is a fixed-size object: `MSIZE` is 256 bytes (`sys/sys/param.h`). Of that, the header `struct mbuf` itself consumes 32 bytes on LP64 (the 64-bit ABI in which pointers and `long` are 64 bits), so a payload-only mbuf has `MLEN` bytes of data space and a packet-header mbuf has `MHLEN` bytes:
 
 ```c
-/* From sys/sys/mbuf.h */
-struct mbuf;
-#define	MHSIZE		offsetof(struct mbuf, m_dat)
-#define	MPKTHSIZE	offsetof(struct mbuf, m_pktdat)
-#define	MLEN		((int)(MSIZE - MHSIZE))
-#define	MHLEN		((int)(MSIZE - MPKTHSIZE))
+#define MLEN	((int)(MSIZE - MHSIZE))
+#define MHLEN	((int)(MSIZE - MPKTHSIZE))
 ```
 
-`MHSIZE` is the offset of `m_dat`, the start of the data area in a *regular* mbuf. `MPKTHSIZE` is the offset of `m_pktdat`, the start of the data area in a *header* mbuf — and it is larger, because a `struct pkthdr` is inserted between the common header and the data. Consequently `MLEN` (data that fits in a regular mbuf) is larger than `MHLEN` (data that fits in a header mbuf). This is the whole "header vs regular" distinction in one place: a header mbuf spends its extra space on the `pkthdr`, leaving less room for payload. `MSIZE` and `MCLBYTES` are defined in `sys/param.h`; the header comment in `mbuf.h` states that an mbuf "is of a single size, MSIZE, which includes overhead" and "may add a single mbuf cluster of size MCLBYTES, which has no additional overhead and is used instead of the internal data area; this is done when at least MINCLSIZE of data must be stored." `MINCLSIZE` is the minimum payload size at which a cluster is used instead of the inline data area.
+(`sys/sys/mbuf.h`; `MSIZE` is 256 in `sys/sys/param.h`.)
 
-Two pointers give the mbuf its dual role, and the network stack needs both. `m_next` links the *segments of one packet* — the chain that makes up a single logical frame. `m_nextpkt` links *separate packets* waiting in a queue, for example the packets sitting in an interface's output queue or in a protocol's input queue. A chain is a unit of data; a queue is a unit of scheduling. The stack walks `m_next` to read or free a packet, and `m_nextpkt` to walk a queue of packets. Confusing the two is a classic source of use-after-free bugs, because freeing "one packet" means following `m_next` (not `m_nextpkt`) to the end of the chain.
+Two hundred and twenty-four bytes cannot hold a 1500-byte Ethernet frame. The original 4.3BSD answer was to chain: allocate one mbuf per small data area and link them with `m_next`. That works but it is wasteful, and it is worth doing the arithmetic against this kernel's own numbers rather than a remembered one. With `MLEN` = 224 bytes, a 1500-byte packet needs about seven mbufs, and each of those seven pays a 32-byte LP64 header — roughly 224 bytes of overhead, about 15% of the payload it is carrying — with every walk of the packet costing seven pointer hops. FreeBSD's answer is the *cluster*: one contiguous 2048-byte block (`MCLBYTES`, `(1 << MCLSHIFT)` in `sys/sys/param.h`) that a single mbuf header points into via `m_ext.ext_buf`. One mbuf, one cluster, one 1500-byte frame. The FreeBSD Developers' Handbook makes this an explicit driver requirement — a driver that still builds long chains of small mbufs for ordinary frames is flagged as non-conforming, and `netstat -m` reports the difference between "one mbuf", "two or more mbuf" and "one ext mbuf" statistics.
 
-Large payloads use the `M_EXT` indirection. When a payload exceeds the inline data area, the mbuf sets `M_EXT` and stores a pointer to an external buffer (a cluster or [jumbo cluster](#glossary)) in the `m_ext` structure, rather than growing the header. The external buffer is reference-counted: it stays alive as long as any mbuf points at it, and is released by a free callback (`ext_free`) when the count drops to zero. This is what lets a payload be shared — for instance after `m_dup`, or when the same cluster is handed to a checksum-offload path and a driver — without copying the bytes.
+So the design keeps both: chains for flexibility and for payloads that straddle allocation boundaries, clusters to make the common case one mbuf long. `MINCLSIZE` is the threshold — `#define MINCLSIZE (MHLEN + 1)` in `sys/sys/mbuf.h` — meaning a payload of more than `MHLEN` bytes — more than a packet-header mbuf can hold inline — should go into a cluster rather than a second mbuf.
 
-Per-packet metadata uses `m_tag`. Rather than add a field to `struct mbuf` for every subsystem that wants to remember something about a packet, each subsystem allocates a small `m_tag` record and links it into the packet's tag list (held on the `pkthdr`). Tags are allocated with `m_tag_alloc`, found with `m_tag_locate`, removed with `m_tag_delete`, and copied with `m_tag_copy`. The backing memory comes from a dedicated malloc type (a named bucket registered with `MALLOC_DEFINE`, the macro that registers a named [`malloc(9)`](../../share/man/man9/malloc.9) allocation type, in the kernel's [`malloc(9)`](../../share/man/man9/malloc.9) subsystem); `sys/kern/uipc_mbuf2.c` defines it as:
+### Two orthogonal linked lists in one struct
+
+The header contains two pointer unions back to back, and this is the single most important thing to internalise:
 
 ```c
-/* From sys/kern/uipc_mbuf2.c */
+	union {	/* next buffer in chain */
+		struct mbuf		*m_next;
+		SLIST_ENTRY(mbuf)	m_slist;
+		STAILQ_ENTRY(mbuf)	m_stailq;
+	};
+	union {	/* next chain in queue/record */
+		struct mbuf		*m_nextpkt;
+		SLIST_ENTRY(mbuf)	m_slistpkt;
+		STAILQ_ENTRY(mbuf)	m_stailqpkt;
+	};
+```
+
+`m_next` walks the segments of *one* packet. `m_nextpkt` walks *separate* packets sitting in a queue — a transmit ring, a receive queue, a socket's send buffer. The stack needs both because the two dimensions are independent: a queue of ten packets may contain chains of wildly different lengths, and flattening them into one list would destroy the information about where one packet ends and the next begins. Code that iterates a queue must not accidentally follow `m_next` into the next packet's payload, and code that walks one packet must not follow `m_nextpkt` off the end of it.
+
+The unions exist because the same 8 bytes are reinterpreted depending on how the chain is being held: as an `m_next` link inside a packet, or as an SLIST/STAILQ element when the chain is parked in a queue that uses one of those macros. SLIST (singly-linked list) and STAILQ (singly-linked tail queue) are FreeBSD's macro families for splicing a list link directly into a structure instead of allocating a separate [node](../netgraph/README.md#glossary), so the same field can serve either purpose.
+
+### The allocator: one zone per allocation size
+
+`mbuf_init()` in `sys/kern/kern_mbuf.c` builds the zones:
+
+```c
+	zone_mbuf = uma_zcreate(MBUF_MEM_NAME, MSIZE,
+	    mb_ctor_mbuf, mb_dtor_mbuf, NULL, NULL,
+	    MSIZE - 1, UMA_ZONE_CONTIG | UMA_ZONE_MAXBUCKET);
+	if (nmbufs > 0)
+		nmbufs = uma_zone_set_max(zone_mbuf, nmbufs);
+	uma_zone_set_warning(zone_mbuf, "kern.ipc.nmbufs limit reached");
+	uma_zone_set_maxaction(zone_mbuf, mb_reclaim);
+
+	zone_clust = uma_zcreate(MBUF_CLUSTER_MEM_NAME, MCLBYTES,
+	    mb_ctor_clust, NULL, NULL, NULL,
+	    UMA_ALIGN_PTR, UMA_ZONE_CONTIG);
+	if (nmbclusters > 0)
+		nmbclusters = uma_zone_set_max(zone_clust, nmbclusters);
+	uma_zone_set_warning(zone_clust, "kern.ipc.nmbclusters limit reached");
+	uma_zone_set_maxaction(zone_clust, mb_reclaim);
+
+	zone_pack = uma_zsecond_create(MBUF_PACKET_MEM_NAME, mb_ctor_pack,
+	    mb_dtor_pack, mb_zinit_pack, mb_zfini_pack, zone_mbuf);
+```
+
+The zone names are `MBUF_MEM_NAME` (`"mbuf"`), `MBUF_CLUSTER_MEM_NAME` (`"mbuf_cluster"`) and `MBUF_PACKET_MEM_NAME` (`"mbuf_packet"`), all defined in `sys/sys/mbuf.h`.
+
+Note the last call: `zone_pack` is created with `uma_zsecond_create` *on top of* `zone_mbuf`. A packet-header mbuf and a payload mbuf are the same physical size, so there is no reason to reserve separate memory for them; what differs is only the constructor. A second zone sharing the first zone's memory lets the allocator hand out an mbuf whose constructor also initialises the overlaid `pkthdr`, while still accounting the object against the same pool. This is the UMA "second zone" pattern: same keg, different lifecycle hooks.
+
+The jumbo zones are declared alongside them:
+
+```c
+uma_zone_t	zone_mbuf;
+uma_zone_t	zone_clust;
+uma_zone_t	zone_pack;
+uma_zone_t	zone_jumbop;
+uma_zone_t	zone_jumbo9;
+uma_zone_t	zone_jumbo16;
+```
+
+and each has its own [sysctl](../kern/README_cred.md#glossary) maximum, guarded so that raising a jumbo limit cannot exceed the overall memory budget:
+
+```c
+SYSCTL_PROC(_kern_ipc, OID_AUTO, nmbjumbo9,
+    CTLTYPE_INT | CTLFLAG_RWTUN | CTLFLAG_NOFETCH | CTLFLAG_MPSAFE,
+    &nmbjumbo9, 0, sysctl_nmbjumbo9, "IU",
+    "Maximum number of mbuf 9k jumbo clusters allowed");
+```
+
+The `CTLFLAG_MPSAFE` in those masks marks the handler as safe to call with the big kernel lock (the kernel-wide serialization lock) *not* held — MPSAFE means the handler does its own locking or needs none, so a caller on an SMP (Symmetric Multiprocessing — a machine with more than one CPU core running the same kernel) system is not forced to take the global lock first. `CTLFLAG_RWTUN` marks it as a read-write tunable, `CTLFLAG_NOFETCH` as one that is not fetched at boot.
+
+There is also `kern.ipc.maxmbufmem`, an overall byte budget from which `nmbclusters` is derived at boot (`nmbclusters = maxmbufmem / MCLBYTES / 4;`), and `kern.ipc.mb_use_ext_pgs`, which controls the `M_EXTPG` multi-page [path](../cam/README.md#glossary).
+
+### Why the allocator needs a reclaim hook at all
+
+Network buffers are the classic memory hog: a busy server can hold hundreds of thousands of mbufs, and the kernel would rather drop packets than let the network stack consume all of physical memory. UMA's *[maxaction](#glossary)* mechanism is the [hook](../netgraph/README.md#glossary) for this — when a zone reaches its maximum object count, UMA calls a subsystem-supplied function before it fails the allocation. The mbuf code registers the same function for both of its main zones:
+
+```c
+static void	mb_reclaim(uma_zone_t, int);
+```
+
+`mb_reclaim` is the mbuf subsystem's last-ditch attempt to free memory so that the allocation can succeed. The operationally important consequence is that `kern.ipc.nmbufs` is a *soft* ceiling enforced through reclaim, not a hard wall: hitting it triggers reclamation first, and only then does an `M_NOWAIT` allocation start returning `NULL`.
+
+## Key Data Structures
+
+### `struct mbuf` — the buffer itself
+
+From `sys/sys/mbuf.h:345`:
+
+```c
+struct mbuf {
+	/*
+	 * Header present at the beginning of every mbuf.
+	 * Size ILP32: 24
+	 *      LP64: 32
+	 * Compile-time assertions in uipc_mbuf.c test these values to ensure
+	 * that they are correct.
+	 */
+	union {	/* next buffer in chain */
+		struct mbuf		*m_next;
+		SLIST_ENTRY(mbuf)	m_slist;
+		STAILQ_ENTRY(mbuf)	m_stailq;
+	};
+	union {	/* next chain in queue/record */
+		struct mbuf		*m_nextpkt;
+		SLIST_ENTRY(mbuf)	m_slistpkt;
+		STAILQ_ENTRY(mbuf)	m_stailqpkt;
+	};
+	char		*m_data;	/* location of data */
+	int32_t		 m_len;		/* amount of data in this mbuf */
+	uint32_t	 m_type:8,	/* type of data in this mbuf */
+			 m_flags:24;	/* flags; see below */
+#if !defined(__LP64__)
+	uint32_t	 m_pad;		/* pad for 64bit alignment */
+#endif
+```
+
+and the variable-size tail, which is where the interesting overlay happens:
+
+```c
+	union {
+		struct {
+			union {
+				/* M_PKTHDR set. */
+				struct pkthdr	m_pkthdr;
+
+				/* M_EXTPG set. ... */
+				struct {
+					uint8_t	m_epg_npgs;
+					uint8_t	m_epg_nrdy;
+					uint8_t	m_epg_hdrlen;
+					uint8_t	m_epg_trllen;
+					uint16_t m_epg_1st_off;
+					uint16_t m_epg_last_len;
+					uint8_t	m_epg_flags;
+					uint8_t	m_epg_record_type;
+					uint8_t	__spare[2];
+					int	m_epg_enc_cnt;
+					struct ktls_session *m_epg_tls;
+					struct socket	*m_epg_so;
+					uint64_t	m_epg_seqno;
+					STAILQ_ENTRY(mbuf) m_epg_stailq;
+				};
+			};
+			union {
+				/* M_EXT or M_EXTPG set. */
+				struct m_ext	m_ext;
+				/* M_PKTHDR set, neither M_EXT nor M_EXTPG. */
+				char		m_pktdat[0];
+			};
+		};
+		char	m_dat[0];			/* !M_PKTHDR, !M_EXT */
+	};
+};
+```
+
+Field by field:
+
+- **`m_next`** — the next *[segment](../kern/README_busdma.md#glossary) of the same packet*. `for (m = m0; m; m = m->m_next)` visits every piece of one packet.
+- **`m_nextpkt`** — the next *packet in the queue*. Only the first mbuf of a chain meaningfully uses it.
+- **`m_data`** — where the payload starts. For a plain mbuf this points into the mbuf's own storage; for an `M_EXT` mbuf it points into the cluster. It is not constant: `m_adj` and `m_pulldown` move it, and the room between the end of the fixed header and `m_data` is the "leading space" available for prepending a protocol header.
+- **`m_len`** — how many valid bytes sit at `m_data`.
+- **`m_type`** — 8 bits identifying the payload kind.
+- **`m_flags`** — 24 bits of state, from the "mbuf flags of global significance and layer crossing" block in `sys/sys/mbuf.h`:
+
+```c
+#define	M_EXT		0x00000001 /* has associated external storage */
+#define	M_PKTHDR	0x00000002 /* start of record */
+#define	M_EOR		0x000004 /* end of record */
+#define	M_RDONLY	0x000008 /* associated data is marked read-only */
+#define	M_BCAST		0x00000010 /* send/received as link-level broadcast */
+#define	M_MCAST		0x00000020 /* send/received as link-level multicast */
+#define	M_PROMISC	0x00000040 /* packet was not for us */
+#define	M_VLANTAG	0x00000080 /* ether_vtag is valid */
+#define	M_EXTPG		0x00000100 /* has array of unmapped pages and TLS */
+#define	M_NOFREE	0x00000200 /* do not free mbuf, embedded in cluster */
+#define	M_TSTMP		0x00000400 /* rcv_tstmp field is valid */
+```
+
+The same block defines `M_PROTO1` through `M_PROTO11`, with the comment that flags "of only protocol/layer specific significance are to be mapped to M_PROTO[1-11] and cleared at layer handoff boundaries". Those eleven pre-allocated bits are the cheap alternative to `m_tag`: no allocation, but a globally contested resource of exactly eleven slots.
+
+The overlay is the point of the anonymous struct/union. On a 64-bit machine `struct mbuf` is 32 bytes, so `MSIZE - sizeof(struct mbuf)` = 224 bytes remain. The tail has four layouts, selected by flags. With neither flag set the whole 224 bytes are payload (`m_dat`, `MLEN`). With `M_PKTHDR` alone the first 64 of those bytes are the `pkthdr` and only 160 are payload (`m_pktdat`, `MHLEN`). With `M_PKTHDR|M_EXT` the `pkthdr` comes first and the `m_ext` record follows it, with the payload living in the external buffer entirely — this is the common cluster-backed packet, and it is exactly what `m_getcl(how, type, M_PKTHDR)` returns. `M_EXTPG` overlays the `m_epg_*` fields on the same tail instead. Note that `M_PKTHDR` and `M_EXT` are *not* mutually exclusive: the quoted struct shows both `struct pkthdr m_pkthdr;` and `struct m_ext m_ext;` inside the same anonymous struct, and the `m_pktdat` comment — "M_PKTHDR set, neither M_EXT nor M_EXTPG" — only rules out the payload alias, not the external-storage one.
+
+### `struct pkthdr` — per-packet state, first mbuf only
+
+From `sys/sys/mbuf.h:151`, introduced by the comment "Record/packet header in first mbuf of chain; valid only if M_PKTHDR is set. Size ILP32: 56, LP64: 64":
+
+```c
+struct pkthdr {
+	union {
+		struct m_snd_tag *snd_tag;	/* send tag, if any */
+		struct ifnet	*rcvif;		/* rcv interface */
+		struct {
+			uint16_t rcvidx;	/* rcv interface index ... */
+			uint16_t rcvgen;	/* ... and generation count */
+		};
+	};
+	SLIST_HEAD(packet_tags, m_tag) tags; /* list of packet tags */
+	int32_t		 len;		/* total packet length */
+
+	/* Layer crossing persistent information. */
+	uint32_t	 flowid;	/* packet's 4-tuple system */
+	uint32_t	 csum_flags;	/* checksum and offload features */
+	uint16_t	 fibnum;	/* this packet should use this fib */
+	uint8_t		 numa_domain;	/* NUMA domain of recvd pkt */
+	enum m_hashtype {		/* Microsoft RSS standard hash types */
+		M_HASHTYPE_NONE		= 0,
+		M_HASHTYPE_OPAQUE	= 1, /* not a hash, ordering */
+		M_HASHTYPE_RSS_IPV4	= 2, /* IPv4 2-tuple */
+		M_HASHTYPE_RSS_TCP_IPV4	= 3, /* TCPv4 4-tuple */
+		...
+		M_HASHTYPE_OPAQUE_HASH	= 11,
+	}	rsstype:4;
+	enum m_hashflags {
+		M_HASHFLAG_INNER	= (1<<0),
+	}	rssflags:4;
+#if !defined(__LP64__)
+	uint32_t	 pad;		/* pad for 64bit alignment */
+#endif
+	union {
+		struct ifnet	*leaf_rcvif;	/* leaf rcv interface */
+		struct {
+			uint16_t leaf_rcvidx;	/* leaf rcv interface index ... */
+			uint16_t leaf_rcvgen;	/* ... and generation count */
+		};
+	};
+	union {
+		uint64_t	rcv_tstmp;	/* timestamp in ns */
+		struct {
+			uint8_t		 l2hlen;	/* layer 2 hdr len */
+			uint8_t		 l3hlen;	/* layer 3 hdr len */
+			uint8_t		 l4hlen;	/* layer 4 hdr len */
+			uint8_t		 l5hlen;	/* layer 5 hdr len */
+			uint8_t		 inner_l2hlen;
+			uint8_t		 inner_l3hlen;
+			uint8_t		 inner_l4hlen;
+			uint8_t		 inner_l5hlen;
+		};
+	};
+	union {
+		uint8_t  eight[8];
+		uint16_t sixteen[4];
+		uint32_t thirtytwo[2];
+		uint64_t sixtyfour[1];
+		uintptr_t unintptr[1];
+		void	*ptr;
+	} PH_per;
+
+	/* Layer specific non-persistent local storage for reassembly, etc. */
+	union {
+		union {
+			uint8_t  eight[8];
+			...
+		} PH_loc;
+		/* Upon allocation: total packet memory consumption. */
+		u_int	memlen;
+	};
+};
+```
+
+What `pkthdr` carries that the rest of the chain does not:
+
+- **`len`** — the *total* length of the whole packet. Every mbuf has its own `m_len`; only the header knows the sum, which is why `m_adj` must maintain it separately.
+- **`fibnum`** — the Forwarding Information Base (the table selecting the routing/forwarding view) this packet should be routed in. It is how a packet received on one routing table can be handed to the stack and forwarded according to another, which is what multiple routing tables are for.
+- **`rcvif` / `snd_tag`** — the receiving interface, or a hardware send tag for offload. The union with `rcvidx`/`rcvgen` stores an interface *index* plus a generation counter as an alternative to a raw pointer.
+
+  A send tag (`struct m_snd_tag`) is the transmit-side counterpart of a receive interface: a driver hands back an opaque handle describing a long-lived offload configuration — checksum and TSO (TCP Segmentation Offload — the NIC splitting one large buffer into wire-sized segments) work, VLAN insertion, rate limiting — and the stack later references that handle to keep using the same offload instead of re-describing it per packet. It is unioned with `rcvif` because a given mbuf is either arriving or leaving, never both, so the two pointers can share eight bytes; `rcvidx`/`rcvgen` share it a third way, storing an interface index plus a generation counter so that a stale index can be detected rather than silently dereferenced.
+- **`tags`** — the head of the `m_tag` list.
+- **`csum_flags`** — the checksum state machine: what the hardware already verified, what still needs computing.
+- **`flowid`**, **`rsstype`/`rssflags`** — the flow hash and the RSS (Receive Side Scaling — the NIC's flow-hash classification) hash type, used for flow-based dispatch and for reporting how the NIC classified the packet. The comment calls `flowid` the "packet's 4-tuple system": the 4-tuple being the source address, destination address, source port and destination port that together identify one flow.
+- **`leaf_rcvif`** — the "leaf" interface, distinct from the top-level `rcvif`: on a bridge or link aggregation the two differ, and code needs to know both.
+- **`rcv_tstmp`** — hardware receive timestamp in nanoseconds, valid when `M_TSTMP` is set; the union with `l2hlen`…`inner_l5hlen` lets a driver record per-layer header lengths instead.
+- **`numa_domain`** — which NUMA (Non-Uniform Memory Access — a machine where memory access time depends on which socket owns the memory) node the packet arrived on, so later processing can prefer memory on the same node.
+- **`PH_per` / `PH_loc`** — two 8-byte scratch slots. The comment on `PH_loc` says it is "Layer specific non-persistent local storage for reassembly, etc."; the `memlen` alias records "Upon allocation: total packet memory consumption".
+
+`PH_per` is a union of `uint8_t eight[8]`, `uint16_t sixteen[4]`, `uint32_t thirtytwo[2]`, `uint64_t sixtyfour[1]`, `uintptr_t unintptr[1]` and `void *ptr` because different protocols need different widths in the same slot. One 8-byte slot with type-punning aliases beats giving every protocol its own field — but it means a reader must know which protocol owns the slot at any given moment.
+
+### `struct m_ext` — the indirection to external storage
+
+From `sys/sys/mbuf.h:282`:
+
+```c
+struct m_ext {
+	union {
+		/*
+		 * If EXT_FLAG_EMBREF is set, then we use refcount in the
+		 * mbuf, the 'ext_count' member.  Otherwise, we have a
+		 * shadow copy and we use pointer 'ext_cnt'.  The original
+		 * mbuf is responsible to carry the pointer to free routine
+		 * and its arguments.  They aren't copied into shadows in
+		 * mb_dupcl() to avoid dereferencing next cachelines.
+		 */
+		volatile u_int	 ext_count;
+		volatile u_int	*ext_cnt;
+	};
+	uint32_t	 ext_size;	/* size of buffer, for ext_free */
+	uint32_t	 ext_type:8,	/* type of external storage */
+			 ext_flags:24;	/* external storage mbuf flags */
+	union {
+		struct {
+			/*
+			 * Regular M_EXT mbuf:
+			 * o ext_buf always points to the external buffer.
+			 * o ext_free (below) and two optional arguments
+			 *   ext_arg1 and ext_arg2 store the free context for
+			 *   the external storage.  They are set only in the
+			 *   refcount carrying mbuf, the one with
+			 *   EXT_FLAG_EMBREF flag, with exclusion for
+			 *   EXT_EXTREF type, where the free context is copied
+			 *   into all mbufs that use same external storage.
+			 */
+			char 	*ext_buf;	/* start of buffer */
+#define	m_ext_copylen	offsetof(struct m_ext, ext_arg2)
+			void	*ext_arg2;
+		};
+		struct {
+			/*
+			 * Multi-page M_EXTPG mbuf:
+			 * o extpg_pa - page vector.
+			 * o extpg_trail and extpg_hdr - TLS trailer and
+			 *   header.
+			 * Uses ext_free and may also use ext_arg1.
+			 */
+			vm_paddr_t	extpg_pa[MBUF_PEXT_MAX_PGS];
+			char		extpg_trail[MBUF_PEXT_TRAIL_LEN];
+			char		extpg_hdr[MBUF_PEXT_HDR_LEN];
+			/* Pretend these 3 fields are part of mbuf itself. */
+#define	m_epg_pa	m_ext.extpg_pa
+#define	m_epg_trail	m_ext.extpg_trail
+#define	m_epg_hdr	m_ext.extpg_hdr
+#define	m_epg_ext_copylen	offsetof(struct m_ext, ext_free)
+		};
+	};
+	/*
+	 * Free method and optional argument pointer, both
+	 * used by M_EXT and M_EXTPG.
+	 */
+	m_ext_free_t	*ext_free;
+	void		*ext_arg1;
+};
+```
+
+with `typedef void m_ext_free_t(struct mbuf *);` immediately above it. The `TLS` in the quoted union comment is Transport Layer Security, the encrypted-record protocol; the reasons a TLS session pointer appears in an mbuf at all are set out below.
+
+**Why the second half of that union exists.** The `ext_buf` half solves "one contiguous buffer too big for an mbuf but still small enough to be one allocation". It stops working in two directions. Upward, a payload larger than the biggest jumbo cluster (`MJUM16BYTES`, 16 KB) has no single contiguous allocation to point at — the memory may be fragmented, or the payload may have no upper bound on its size. Sideways, some payloads never *were* contiguous: a TLS record decrypted in place, or a scatter-gather DMA into a driver's own page list, is a set of unrelated pages that logically form one buffer. Copying them into one 16 KB block would cost a full memcpy of the packet, which is exactly what the cluster design exists to avoid.
+
+`M_EXTPG` is the answer: instead of a single `ext_buf`, the mbuf carries a *page vector*, `vm_paddr_t extpg_pa[MBUF_PEXT_MAX_PGS]` — an array of physical page addresses, each of which may be non-contiguous with its neighbours. `m_epg_npgs` says how many are in use, and `m_epg_nrdy` how many have been filled in so far, so a driver can hand the stack a chain whose pages arrive incrementally. A caller picks this over `m_getjcl(..., MJUM16BYTES)` when the payload exceeds the largest single cluster, or when the pages already exist and cannot be copied. The gate is `kern.ipc.mb_use_ext_pgs`, a sysctl that decides whether the multi-page path is used at all; with it off, oversized payloads fall back to chains of ordinary clusters rather than page vectors.
+
+The remaining fields are why this path also carries a TLS-specific tail. `m_epg_trail` and `m_epg_hdr` are fixed-size `MBUF_PEXT_TRAIL_LEN` / `MBUF_PEXT_HDR_LEN` scratch areas for the TLS header and trailer bytes that must sit either side of the payload pages; keeping them inline avoids a separate allocation for a dozen bytes of record framing. `m_epg_tls` is a `struct ktls_session *` — the kernel TLS session the record belongs to — and `m_epg_seqno` its record sequence number, so the crypto layer can find the right keys and reject replays without a lookup table keyed on the mbuf. That is why a TLS session pointer sits in an mbuf at all: for an `M_EXTPG` mbuf the encrypted bytes are scattered across pages, and the session must be reachable from the buffer that holds them. `m_epg_hdrlen`/`m_epg_trllen` record how much of the head and tail areas are actually in use, and `m_epg_1st_off`/`m_epg_last_len` describe the offset into the first page and the length in the last, so the buffer can be treated as a logical byte range spanning the page vector.
+
+Four things to pull out:
+
+1. **`ext_buf` is where the data is.** For a cluster, `ext_buf` is the cluster address and `m_data` points inside it. `ext_size` records the buffer size so `ext_free` knows what it is releasing.
+2. **`ext_type` says who owns it.** From `sys/sys/mbuf.h`: `EXT_CLUSTER 1` ("mbuf cluster"), `EXT_SFBUF 2` (a [`sendfile(2)`](../../lib/libsys/sendfile.2) buffer — `sf_buf` being the kernel's temporary mapping of a file page into kernel address space, used to hand file data to a socket without copying it), `EXT_JUMBOP 3` ("jumbo cluster page sized"), `EXT_JUMBO9 4` and `EXT_JUMBO16 5` (the 9 KB and 16 KB jumbo clusters, sized by `MJUM9BYTES` and `MJUM16BYTES`), and `EXT_EXTREF 255` ("has externally maintained ext_cnt ptr").
+3. **The refcount has two forms.** With `EXT_FLAG_EMBREF` set the counter lives inline (`ext_count`); otherwise the mbuf holds a *pointer* to a shared counter (`ext_cnt`).
+
+   A *shadow mbuf* is what `mb_dupcl()` produces: a second mbuf header that points at the same `ext_buf` as the original, without copying any payload, with the shared reference count bumped to cover it. The original header remains the one that owns `ext_free` and the refcount; the shadow carries only a pointer to them. That ownership split is why the comment says `ext_free` and its arguments are not copied into shadow mbufs — "to avoid dereferencing next cachelines": a shadow only ever needs `ext_buf`, `m_data` and the shared counter, so pulling the free context into every shadow would drag in a second cache line for data the shadow never reads.
+4. **The two `copylen` macros** — `m_ext_copylen` and `m_epg_ext_copylen` — record how many bytes of `struct m_ext` must be copied when an mbuf is duplicated. Everything before the cut belongs to the shared external storage; everything after does not. The one exception is `EXT_EXTREF`: for that external-storage type the comment above says the free context *is* copied into all mbufs that use the same external storage, so for an `EXT_EXTREF` buffer the whole record travels with the copy rather than staying exclusive to the refcount-carrying mbuf.
+
+### `struct m_tag` — out-of-band per-packet metadata
+
+From `sys/sys/mbuf.h:124`:
+
+```c
+struct m_tag {
+	SLIST_ENTRY(m_tag)	m_tag_link;	/* List of packet tags */
+	u_int16_t		m_tag_id;	/* Tag ID */
+	u_int16_t		m_tag_len;	/* Length of data */
+	u_int32_t		m_tag_cookie;	/* ABI/Module ID */
+	void			(*m_tag_free)(struct m_tag *);
+};
+```
+
+The fixed-size header — 24 bytes on LP64, with `m_tag_link` at 0, `m_tag_id` at 8, `m_tag_len` at 10, `m_tag_cookie` at 12 and `m_tag_free` at 16 after 8-byte alignment, and 16 bytes on ILP32 (the 32-bit ABI in which pointers and `long` are 32 bits) — is followed by `m_tag_len` bytes of private data in the same allocation. `(m_tag_cookie, m_tag_id)` identifies the owner; `m_tag_free` is the destructor.
+
+### `struct mb_args` — smuggling arguments into UMA constructors
+
+From `sys/sys/mbuf.h`:
+
+```c
+struct mb_args {
+	int	flags;	/* Flags for mbuf being allocated */
+	short	type;	/* Type of mbuf being allocated */
+};
+```
+
+UMA's constructor signature is fixed, and the mbuf allocator needs to know the requested urgency flag and payload type in order to initialise the object. Packing them into a struct is how two arguments travel through a one-argument interface.
+
+## Deep Dive
+
+### The allocation macros and what they expand to
+
+The KPI is mostly macros over three functions. From `sys/sys/mbuf.h`:
+
+```c
+#define MGET(m, how, type)	((m) = m_get((how), (type)))
+#define MGETHDR(m, how, type)	((m) = m_gethdr((how), (type)))
+#define MCLGET(m, how)		m_clget((m), (how))
+```
+
+`m_get(how, type)` returns a payload-only mbuf — no `pkthdr`, so `MLEN` bytes of data. `m_gethdr(how, type)` returns an mbuf with `M_PKTHDR` set, so `MHLEN` bytes. `m_clget` is different in kind: it does not allocate an mbuf, it *attaches a cluster to an mbuf you already have*, setting `M_EXT`. That split is deliberate — a driver that wants a cluster often already holds the mbuf from a DMA path, and forcing it through a combined allocate-and-attach would require a second allocation path for no benefit.
+
+`m_getcl(how, type, flags)` combines the two: it allocates an mbuf and a cluster together, which [`mbuf(9)`](../../share/man/man9/mbuf.9) describes as avoiding "having to unlock/relock between allocations". The third argument is the flag to OR in, typically `M_PKTHDR` — which yields an `M_PKTHDR|M_EXT` mbuf, packet header and external-storage record sharing one tail. `m_getjcl(how, type, flags, size)` is the same thing with a choice of cluster size — per [`mbuf(9)`](../../share/man/man9/mbuf.9), `size` "must be one of `MCLBYTES`, `MJUMPAGESIZE`, `MJUM9BYTES`, or `MJUM16BYTES`". Those constants come from `sys/sys/param.h`:
+
+```c
+#define MCLBYTES	(1 << MCLSHIFT)	/* size of an mbuf cluster */
+#define MJUMPAGESIZE	PAGE_SIZE
+#define MJUM9BYTES	(9 * 1024)	/* jumbo cluster 9k */
+#define MJUM16BYTES	(16 * 1024)	/* jumbo cluster 16k */
+```
+
+The jumbo variants funnel into `m_get2()`, declared in `sys/sys/mbuf.h` and defined in `sys/kern/kern_mbuf.c`; `m_getjcl` is the size-selecting front end. The size argument is not a byte count but one of the four macros above, which is why the allocator can index a zone array rather than search for a size class.
+
+The decision of *which* allocator to call is a size threshold. `m_dup1()` in `sys/kern/uipc_mbuf2.c` shows the pattern in the wild:
+
+```c
+	if (len > MCLBYTES)
+		return NULL;
+	if (off == 0 && (m->m_flags & M_PKTHDR) != 0)
+		copyhdr = 1;
+	else
+		copyhdr = 0;
+	if (len >= MINCLSIZE) {
+		if (copyhdr == 1)
+			n = m_getcl(wait, m->m_type, M_PKTHDR);
+		else
+			n = m_getcl(wait, m->m_type, 0);
+	} else {
+		if (copyhdr == 1)
+			n = m_gethdr(wait, m->m_type);
+		else
+			n = m_get(wait, m->m_type);
+	}
+	if (!n)
+		return NULL; /* ENOBUFS */
+```
+
+Read this as the canonical allocation decision tree: reject anything bigger than one cluster; decide whether a packet header is needed by looking at `M_PKTHDR` on the source; then pick cluster-backed or inline storage based on `MINCLSIZE`. Every `ENOBUFS` in the network stack traces back to one of these `if (!n)` checks.
+
+Note also the `copyhdr` logic: a packet header is copied only when the copy starts at offset 0 *and* the source has one. Copying a middle chunk of a packet must not duplicate the packet header, or the result would be a second, bogus "first mbuf".
+
+### `m_pulldown` — making bytes contiguous without copying everything
+
+`m_pulldown(struct mbuf *m, int off, int len, int *offp)` in `sys/kern/uipc_mbuf2.c` is the interesting one, because it is the function that decides when a chain boundary is a problem and when it is not. Its own header comment states the contract:
+
+```c
+/*
+ * ensure that [off, off + len) is contiguous on the mbuf chain "m".
+ * packet chain before "off" is kept untouched.
+ *
+ * if offp == NULL, the target will start at <retval, 0> on resulting chain.
+ * if offp != NULL, the target will start at <retval, *offp> on resulting chain.
+ *
+ * on error return (NULL return value), original "m" will be freed.
+ *
+ * XXX: M_TRAILINGSPACE/M_LEADINGSPACE only permitted on writable ext_buf.
+ */
+```
+
+That last line is the contract for error handling: **on failure the original chain is freed.** A caller that passes a chain it still needs a reference to has already made a mistake.
+
+The first step is to locate the mbuf that contains the target offset:
+
+```c
+	n = m;
+	while (n != NULL && off > 0) {
+		if (n->m_len > off)
+			break;
+		off -= n->m_len;
+		n = n->m_next;
+	}
+	/* be sure to point non-empty mbuf */
+	while (n != NULL && n->m_len == 0)
+		n = n->m_next;
+	if (!n) {
+		m_freem(m);
+		return NULL;	/* mbuf chain too short */
+	}
+```
+
+Note the second loop: zero-length mbufs in the middle of a chain are legal and are skipped. Any chain-walking code you write should do the same.
+
+Next, the writability test, with a comment that is unusually candid about its own limitations:
+
+```c
+	/*
+	 * The following comment is dated but still partially applies:
+	 *
+	 * XXX: This code is flawed because it considers a "writable" mbuf
+	 *      data region to require all of the following:
+	 *	  (i) mbuf _has_ to have M_EXT set; if it is just a regular
+	 *	      mbuf, it is still not considered "writable."
+	 *	  (ii) since mbuf has M_EXT, the ext_type _has_ to be
+	 *	       EXT_CLUSTER. Anything else makes it non-writable.
+	 *      (iii) M_WRITABLE() must evaluate true.
+	 *      Ideally, the requirement should only be (iii).
+	 *
+	 * If we're writable, we're sure we're writable, because the ref. count
+	 * cannot increase from 1, as that would require possession of mbuf
+	 * n by someone else (which is impossible). However, if we're _not_
+	 * writable, we may eventually become writable )if the ref. count drops
+	 * to 1), but we'll fail to notice it unless we re-evaluate
+	 * M_WRITABLE(). For now, we only evaluate once at the beginning and
+	 * live with this.
+	 */
+	writable = 0;
+	if ((n->m_flags & M_EXT) == 0 ||
+	    (n->m_ext.ext_type == EXT_CLUSTER && M_WRITABLE(n)))
+		writable = 1;
+```
+
+This is the refcount story in miniature. An mbuf whose external storage has a reference count of one is safe to modify in place — nobody else can see the change. An mbuf whose cluster is shared must not be touched. And the comment admits the check is done once and not re-evaluated, because re-checking would cost more than the missed opportunity.
+
+Then the fast paths, in order of decreasing cost. If the target already fits in one mbuf, done. If the data straddles a boundary but there is trailing room in `n`, copy the tail forward. The two macros the fast paths turn on are the ones the contract comment above named: `M_TRAILINGSPACE(m)` is the unused bytes between the end of `m`'s data and the end of its storage (for an `M_EXT` mbuf, the end of the external buffer), and `M_LEADINGSPACE(m)` is the unused bytes before `m_data` — the "leading space" that `m_adj` grows when it trims from the head and that a protocol fills when it prepends a header. Both are only trustworthy when the mbuf is writable, which is the restriction the `XXX` comment records:
+
+```c
+	if ((off == 0 || offp) && M_TRAILINGSPACE(n) >= tlen
+	 && writable) {
+		m_copydata(n->m_next, 0, tlen, mtod(n, caddr_t) + n->m_len);
+		n->m_len += tlen;
+		m_adj(n->m_next, tlen);
+		goto ok;
+	}
+```
+
+Symmetrically, if there is leading room in the *next* mbuf, pull the head backwards into it. Only when neither works does the code allocate a new mbuf and copy both halves into it:
+
+```c
+	if (len > MLEN)
+		o = m_getcl(M_NOWAIT, m->m_type, 0);
+	else
+		o = m_get(M_NOWAIT, m->m_type);
+	if (!o) {
+		m_freem(m);
+		return NULL;	/* ENOBUFS */
+	}
+	/* get hlen from <n, off> into <o, 0> */
+	o->m_len = hlen;
+	bcopy(mtod(n, caddr_t) + off, mtod(o, caddr_t), hlen);
+	n->m_len -= hlen;
+	/* get tlen from <n->m_next, 0> into <o, hlen> */
+	m_copydata(n->m_next, 0, tlen, mtod(o, caddr_t) + o->m_len);
+	o->m_len += tlen;
+	m_adj(n->m_next, tlen);
+	o->m_next = n->m_next;
+	n->m_next = o;
+	n = o;
+	off = 0;
+```
+
+Note that this allocation is `M_NOWAIT` unconditionally — `m_pulldown` is called from contexts that cannot sleep, and it degrades to dropping the packet rather than blocking.
+
+A reader who has just seen `m_dup1()` reach for `MINCLSIZE` (`MHLEN + 1`) will reasonably ask why this test is `MLEN` instead. The two constants answer different questions. `m_dup1()` may have to produce a *packet-header* mbuf, so its crossover has to be `MHLEN + 1` — the point at which a payload no longer fits beside a `pkthdr`. The scratch mbuf `o` here is allocated with flag `0` and never carries a `pkthdr`, so the full `MLEN` of data space is available to it and `MLEN` is the right threshold. Note too the splice at the end: the new mbuf `o` is inserted into the chain between `n` and `n->m_next` by rewiring `m_next` pointers, and the function returns the mbuf that holds the contiguous run.
+
+`m_pullup` is the simpler cousin, and the relationship is worth stating plainly, because the two functions live in different files and one is not implemented in terms of the other. `m_pullup(m, len)` guarantees that the first `len` bytes of the chain are contiguous in one mbuf — the same contract as `m_pulldown(m, 0, len, NULL)` would give, with the offset fixed at 0, and that is the sense in which it is the offset-0 special case of `m_pulldown`. It is not, however, *implemented* by calling `m_pulldown`. The name callers use resolves to `__m_pullup`, declared in `sys/sys/mbuf.h` and defined in `sys/kern/uipc_mbuf.c`, which is a separate implementation from `m_pulldown` in `sys/kern/uipc_mbuf2.c` — that is why the file table above lists them in different files. Read the walkthrough above as the general chain-boundary machinery, and `__m_pullup` as the offset-0 case handled by its own code in `sys/kern/uipc_mbuf.c`. [`mbuf(9)`](../../share/man/man9/mbuf.9) describes the same failure contract for the whole family: "Return the new mbuf chain on success, NULL on failure (the mbuf chain is freed in this case)."
+
+### `m_adj` — trimming without breaking the invariant
+
+`m_adj(struct mbuf *m, int len)` lives in `sys/kern/uipc_mbuf.c`. Per [`mbuf(9)`](../../share/man/man9/mbuf.9) it trims "len bytes from the head of an mbuf chain if len is positive, from the tail otherwise". The head case is the interesting one, because the head bytes usually live in the packet-header mbuf: trimming them means advancing `m_data` and shrinking `m_len`, and if the mbuf becomes empty the whole mbuf must be unlinked from the chain. If the packet header mbuf is consumed, the second mbuf must be promoted — `M_PKTHDR` moved onto it and `m_pkthdr.len` decremented. Getting that promotion wrong is a classic source of "packet with no length" bugs.
+
+The head-[trim](../ufs/README.md#glossary) loop in `sys/kern/uipc_mbuf.c` is worth reading in full, because three of the four operations just described appear in one short block — advancing `m_data` and shrinking `m_len`, unlinking the emptied mbuf, and decrementing `m_pkthdr.len`. The fourth, promoting `M_PKTHDR` onto the successor mbuf, is not in this block; it happens in the flag-transfer code elsewhere in `m_adj` (condensed to the head-trim loop itself; read `m_adj` in `sys/kern/uipc_mbuf.c` for the full function, including the tail case and the checksum bookkeeping):
+
+```c
+	if (len > 0) {
+		while (len > 0 && m != NULL) {
+			if (len >= m->m_len) {
+				/* consume this mbuf entirely */
+				len -= m->m_len;
+				m0 = m;
+				m = m->m_next;
+				m_free(m0);
+			} else {
+				/* partial trim: advance the data pointer */
+				m->m_data += len;
+				m->m_len -= len;
+				if ((m->m_flags & M_PKTHDR) != 0)
+					m->m_pkthdr.len -= len;
+				break;
+			}
+		}
+	}
+```
+
+Three things in that block are the whole reason `m_adj` is delicate. First, `m->m_data += len` is what makes the leading space grow — the same field `m_pulldown` moves in the other direction. Second, `m_pkthdr.len` is decremented only on the mbuf that carries `M_PKTHDR`, because that is the only mbuf whose `pkthdr` is live; touching `m_pkthdr` on a non-header mbuf would read the payload alias. Third, when the loop consumes an mbuf wholesale it unlinks it with `m_free()` and steps to `m->m_next` — and if the consumed mbuf happened to be the packet header, the promotion of `M_PKTHDR` onto the successor is what keeps the chain's length field alive. That promotion is the part that, when wrong, produces a "packet with no length" bug.
+
+The tail case is easier — decrement `m_len`, free trailing empty mbufs — but it must still update `m_pkthdr.len`, because that field is maintained independently of the per-mbuf `m_len` values.
+
+### `m_copydata` — reading across boundaries
+
+`m_copydata(struct mbuf *m, int off, int len, caddr_t cp)` lives in `sys/kern/uipc_mbuf.c` and appears in all three of the `m_pulldown` paths quoted above. Its invariant is the one that makes it the safe default: it copies `len` bytes starting at byte `off` of the chain into a caller-supplied buffer, walking `m_next` across as many chain boundaries as it has to and skipping zero-length mbufs on the way. It never modifies the chain, never allocates, and never fails.
+
+That is precisely why it is the tool of choice when you have not — or cannot — pulldown'd. `mtod(m, ...)` hands you a pointer that is only valid for `m->m_len` bytes, so it is unusable for anything that straddles a boundary; `m_copydata` has no such restriction, so reading a checksum, a length field or a few header bytes out of a chain you do not control is safe without first making the bytes contiguous. The cost is a copy and a walk, so it is the right call for a handful of bytes and the wrong one for a whole packet — which is the trade `m_pulldown` exists to resolve when the bytes are needed repeatedly.
+
+### `sys/kern/uipc_mbuf.c` and its instrumentation
+
+The same file is also where the subsystem's tracing hooks are declared, which is what makes the DTrace notes below possible. The probes are grouped at the top of the file, one per allocation entry point. The allocation and free probes carry the mbuf pointer plus a `mbufinfo_t *` — the mbuf accounting record type the subsystem keeps alongside each allocation — and a pair of 32-bit/16-bit identifiers; the jumbo variants pass only scalar identifiers, with no mbuf pointer in the argument list at all:
+
+```c
+SDT_PROBE_DEFINE3_XLATE(sdt, , , m__gethdr_raw,
+    "uint32_t", "uint32_t",
+    "uint16_t", "uint16_t",
+    "struct mbuf *", "mbufinfo_t *");
+
+SDT_PROBE_DEFINE4_XLATE(sdt, , , m__getcl,
+    "uint32_t", "uint32_t",
+    "uint16_t", "uint16_t",
+    "uint32_t", "uint32_t",
+    "struct mbuf *", "mbufinfo_t *");
+
+SDT_PROBE_DEFINE5_XLATE(sdt, , , m__getjcl,
+    "uint32_t", "uint32_t",
+    "uint16_t", "uint16_t",
+    "uint32_t", "uint32_t",
+    "uint32_t", "uint32_t",
+    "uint16_t", "uint16_t",
+    "uint32_t", "uint32_t");
+
+SDT_PROBE_DEFINE1_XLATE(sdt, , , m__free,
+        "struct mbuf *", "mbufinfo_t *");
+
+SDT_PROBE_DEFINE1_XLATE(sdt, , , m__freem,
+    "struct mbuf *", "mbufinfo_t *");
+```
+
+The naming convention is worth noticing: `m__get`, `m__gethdr`, `m__getcl`, `m__getjcl`, `m__clget`, `m__cljget`, `m__free`, `m__freem`, `m__freemp` and `m__init` mirror the KPI entry points one for one, so a [probe](../cddl/dev/dtrace/README.md#glossary) name tells you which allocator function fired. The digits in the macro names are the argument-count variants of `SDT_PROBE_DEFINE`, and the `X` suffix selects the translation form that renders each argument as a named C type. Because the probes sit in `sys/kern/uipc_mbuf.c` rather than in a header, they are compiled in unconditionally and cost nothing until a D script enables them.
+
+### `m_tag` — attaching metadata without touching `struct mbuf`
+
+The whole `m_tag` implementation is in `sys/kern/uipc_mbuf2.c`, and the allocation is worth reading closely because of how the private data is packed:
+
+```c
+/* Get a packet tag structure along with specified data following. */
+struct m_tag *
+m_tag_alloc(uint32_t cookie, uint16_t type, int len, int wait)
+{
+	struct m_tag *t;
+
+	MBUF_CHECKSLEEP(wait);
+	if (len < 0)
+		return NULL;
+	t = malloc(len + sizeof(struct m_tag), M_PACKET_TAGS, wait);
+	if (t == NULL)
+		return NULL;
+	m_tag_setup(t, cookie, type, len);
+	t->m_tag_free = m_tag_free_default;
+	return t;
+}
+```
+
+One `malloc` of `len + sizeof(struct m_tag)` — `sizeof` is that 24-byte LP64 header, and the private payload sits directly after it, so a tag is one allocation and one free, and the private data is reachable as `(caddr_t)t + sizeof(struct m_tag)`. The memory is charged to `M_PACKET_TAGS`, a dedicated malloc type declared at the top of the same file:
+
+```c
 static MALLOC_DEFINE(M_PACKET_TAGS, MBUF_TAG_MEM_NAME,
     "packet-attached information");
 ```
 
-This keeps the common case — a packet with no tags — at the size of a plain mbuf, and only pays for the metadata a subsystem actually attaches.
+Note that tags do *not* come from a UMA zone; they come from `malloc`, because their size varies. They are also not on the mbuf's critical path — a packet with no tags costs nothing.
 
-## Key Data Structures
+`MBUF_CHECKSLEEP(wait)` is the guard that turns a programming error into a loud failure: passing `M_WAITOK` from a context that cannot sleep is a bug, and this macro catches it rather than letting the allocator sleep in an interrupt.
 
-### struct mbuf and the size macros
-
-The `offsetof` macros above are the load-bearing definition of the layout. A regular mbuf's data area begins at `m_dat` (offset `MHSIZE`); a header mbuf's data area begins at `m_pktdat` (offset `MPKTHSIZE`), after the `pkthdr`. The common header always present in both forms carries the chain pointers and per-segment state:
-
-- `m_next` — next segment of the *same* packet (the chain).
-- `m_nextpkt` — next *packet* in a queue.
-- `m_data` — pointer to the first valid byte of this segment's data.
-- `m_len` — number of valid bytes in this segment.
-- `m_flags` — the `M_` flags below.
-- `m_type` — the `MT_` type of this segment (e.g. data, header, control).
-- `m_ext` — the external-buffer descriptor, valid when `M_EXT` is set.
-
-The header comment in `mbuf.h` is explicit that these offsets are sensitive to padding: "NB: These calculation do not take actual compiler-induced alignment and padding inside the complete struct mbuf into account. Appropriate attention is required when changing members of struct mbuf." Compile-time assertions in `uipc_mbuf.c` check that the resulting `MLEN`/`MHLEN` values are sensible.
-
-### The M_ flags
-
-These are the bits in `m_flags`. The two that drive the layout and the external-buffer machinery are quoted verbatim from `sys/sys/mbuf.h`:
+Lookup is a linear scan matching both halves of the identity:
 
 ```c
-/* From sys/sys/mbuf.h */
-#define	M_EXT		0x00000001 /* has associated external storage */
-#define	M_PKTHDR	0x00000002 /* start of record */
+/* Find a tag, starting from a given position. */
+struct m_tag *
+m_tag_locate(struct mbuf *m, uint32_t cookie, uint16_t type, struct m_tag *t)
+{
+	struct m_tag *p;
+
+	KASSERT(m, ("m_tag_locate: null mbuf"));
+	if (t == NULL)
+		p = SLIST_FIRST(&m->m_pkthdr.tags);
+	else
+		p = SLIST_NEXT(t, m_tag_link);
+	while (p != NULL) {
+		if (p->m_tag_cookie == cookie && p->m_tag_id == type)
+			return p;
+		p = SLIST_NEXT(p, m_tag_link);
+	}
+	return NULL;
+}
 ```
 
-`M_EXT` says "this mbuf points at external storage, use `m_ext` to find and free it." `M_PKTHDR` says "this is the first mbuf of a packet; a `pkthdr` is present." Three further bits are reserved for protocol use so a protocol can stash a small flag without a tag:
+The `t` argument lets a caller resume a scan after finding one tag of a given type — useful when several tags of the same type may be attached. The linear scan is acceptable because in practice a packet carries a handful of tags.
+
+The lifetime rules are the part subsystems must respect. `m_tag_delete_nonpersistent()` in `sys/kern/uipc_mbuf2.c` carries the explanation:
 
 ```c
-/* From sys/sys/mbuf.h */
-#define	M_PROTO1	0x00002000 /* protocol-specific */
-#define	M_PROTO2	0x00004000 /* protocol-specific */
-#define	M_PROTO3	0x00008000 /* protocol-specific */
+/*
+ * Strip off all tags that would normally vanish when
+ * passing through a network interface.  Only persistent
+ * tags will exist after this; these are expected to remain
+ * so long as the mbuf chain exists, regardless of the
+ * path the mbufs take.
+ */
+void
+m_tag_delete_nonpersistent(struct mbuf *m)
+{
+	struct m_tag *p, *q;
+
+	SLIST_FOREACH_SAFE(p, &m->m_pkthdr.tags, m_tag_link, q)
+		if ((p->m_tag_id & MTAG_PERSISTENT) == 0)
+			m_tag_delete(m, p);
+}
 ```
 
-### struct pkthdr
+`MTAG_PERSISTENT` is `0x800` (`sys/sys/mbuf.h`), a bit inside `m_tag_id` itself. A tag whose id has that bit set survives the interface crossing; one without it is dropped. This is the mechanism that stops a tag created by one subsystem from being misinterpreted by another after the packet has moved on — the tag's meaning is only valid within a scope, and the scope boundary is where it gets cleaned up.
 
-The `pkthdr` is what a header mbuf carries that the rest of the chain does not. Per the [`mbuf(9)`](../../share/man/man9/mbuf.9) documentation, when `M_PKTHDR` is set the header "contains a pointer to the interface the packet has been received from and the total packet length. Optionally, it may also contain an attached list of packet tags," and "fields used in offloading checksum calculation to the hardware are kept in [the pkthdr] as well." The receiving-interface pointer is `rcvif`, a pointer to the packet's receiving `ifnet` (the network interface descriptor struct that represents a NIC); it is read, for example, by the `ip_input` SDT (Statically Defined Tracing) [probe](../kern/README_driver.md#glossary) as `m->m_pkthdr.rcvif`. Because the `pkthdr` holds packet-wide state — total length, not just this segment's `m_len` — only the head of the chain has one, and only the head is a header mbuf.
-
-### External buffer types (EXT_)
-
-When `M_EXT` is set, the `m_ext` descriptor records what kind of external buffer it points at, so the free path knows how to release it. The types are defined in the mbuf header and documented in [`mbuf(9)`](../../share/man/man9/mbuf.9):
+The default destructor shows one tag id that needs special handling:
 
 ```c
-/* External buffer types (mbuf(9)) */
-#define	EXT_CLUSTER	1	/* mbuf cluster */
-#define	EXT_SFBUF	2	/* sendfile(2)'s sf_bufs */
-#define	EXT_JUMBOP	3	/* jumbo cluster 4096 bytes */
-#define	EXT_JUMBO9	4	/* jumbo cluster 9216 bytes */
-#define	EXT_JUMBO16	5	/* jumbo cluster 16184 bytes */
-#define	EXT_PACKET	6	/* mbuf+cluster from packet zone */
-#define	EXT_MBUF	7	/* external mbuf reference */
+/* Free a packet tag. */
+void
+m_tag_free_default(struct m_tag *t)
+{
+#ifdef MAC
+	if (t->m_tag_id == PACKET_TAG_MACLABEL)
+		mac_mbuf_tag_destroy(t);
+#endif
+	free(t, M_PACKET_TAGS);
+}
 ```
 
-The three jumbo types map directly onto the three jumbo UMA zones: `EXT_JUMBOP` (4096 bytes), `EXT_JUMBO9` (9216 bytes), and `EXT_JUMBO16` (16184 bytes). The `m_ext` descriptor holds a pointer to the buffer (`ext_buf`), its size (`ext_size`), a reference count (`ext_cnt`), and a free callback of type `m_ext_free_t` (the field is `ext_free`). When `ext_cnt` reaches zero, `ext_free` is invoked to actually release the buffer — this is how a cluster's lifetime is decoupled from any single mbuf that references it.
+`PACKET_TAG_IPSEC_IN_DONE` is `1` ("IPsec applied, in"), also in `sys/sys/mbuf.h` — a one-line example of a subsystem using the mechanism to record "this packet has already been through me".
 
-### struct m_tag
+### The zones and their constructors
 
-An `m_tag` is a small record a subsystem attaches to a packet. Its fixed prefix identifies the tag and sizes its variable payload:
+Two details in `mbuf_init()` in `sys/kern/kern_mbuf.c` deserve emphasis. First, `zone_mbuf` is created with `MSIZE - 1` as its alignment argument and the flags `UMA_ZONE_CONTIG | UMA_ZONE_MAXBUCKET` — contiguous physical pages, and `UMA_ZONE_MAXBUCKET` (`0x0800 /* Use largest buckets. */` in `sys/vm/uma.h`), which tells UMA to build the zone out of the largest bucket class rather than the smallest bucket that fits the object size. The CONTIG half matters because mbufs are DMA targets; the largest-bucket choice matters because it collects all of a single-sized zone's objects into as few buckets as possible, so the free lists stay tight. Second, `zone_clust` uses `UMA_ALIGN_PTR` rather than a size-derived alignment, since a cluster is a whole buffer whose alignment is dictated by the bus DMA requirements.
 
-- `mt_type` — the tag's type, identifying the subsystem that owns it.
-- `mt_id` — a per-type instance id, so a subsystem can have several distinct tag kinds.
-- `mt_len` — length of the tag including its data.
-- `mt_data` — the start of the tag's variable-length payload.
-
-Tags are linked into the packet's list (on the `pkthdr`) and are allocated from the `M_PACKET_TAGS` malloc type (a named MALLOC_DEFINE bucket) shown above. Subsystems look a tag up by `(mt_type, mt_id)` with `m_tag_locate`, and copy or delete it with `m_tag_copy` / `m_tag_delete`. Protocol-specific consumers — for example pf's per-packet state or ipsec's SA association — are out of scope here; they are just examples of subsystems that use this mechanism.
-
-### Allocator bookkeeping structs
-
-A few auxiliary structures round out the subsystem. `struct mbufprofile` (in `sys/kern/uipc_mbuf.c`) accumulates per-bucket accounting for mbuf usage:
+The zone limits are runtime-tunable, and the sysctl handlers all follow the same shape — refuse to shrink, refuse to grow past the budget:
 
 ```c
-/* Fields of struct mbufprofile (sys/kern/uipc_mbuf.c) */
-wasted[MP_BUCKETS], used[MP_BUCKETS], segments[MP_BUCKETS]
+SYSCTL_PROC(_kern_ipc, OID_AUTO, nmbufs,
+    CTLTYPE_INT | CTLFLAG_RWTUN | CTLFLAG_NOFETCH | CTLFLAG_MPSAFE,
+    &nmbufs, 0, sysctl_nmbufs, "IU",
+    "Maximum number of mbufs allowed");
 ```
 
-`struct mbufq` and `struct mchain` (both in `sys/sys/mbuf.h`) describe a queue of packets and a chain of segments respectively, and are the return types of the queue-walking helpers:
+The assertions are split across two files, so it is worth knowing which to look in. `sys/kern/uipc_mbuf.c` holds the ones named in the `struct mbuf` comment quoted above — it checks the ILP32/LP64 size figures for `struct mbuf` and `struct pkthdr` against the values the comments claim. `sys/kern/kern_mbuf.c` holds the allocator-side assertions that pin the size assumptions the zone layout rests on:
 
 ```c
-/* Fields of struct mbufq (sys/sys/mbuf.h) */
-mq_head, mq_len, mq_maxlen
+/* Ensure that MSIZE is a power of 2. */
+CTASSERT((((MSIZE - 1) ^ MSIZE) + 1) >> 1 == MSIZE);
 
-/* Fields of struct mchain (sys/sys/mbuf.h) */
-mc_q, mc_len, mc_mlen
+_Static_assert(MCLBYTES <= MJUMPAGESIZE,
 ```
 
-`mbufq` mirrors the `m_nextpkt` dimension (a queue of packet heads, with a total byte length `mq_len` and a high-water mark `mq_maxlen`), while `mchain` mirrors the `m_next` dimension (a chain of segments, with `mc_mlen` counting the mbufs in it). These give the stack a way to pass a whole queue or chain around without re-walking it.
-
-## Deep Dive
-
-### Allocation: m_get, m_gethdr, m_getcl, m_getjcl
-
-All four entry points in `sys/kern/uipc_mbuf.c` follow the same shape: pick a zone, ask UMA for an object, and (for the cluster forms) attach the cluster to the mbuf via `m_ext`. Each is wrapped in an SDT probe — `m__get`, `m__gethdr`, `m__getcl`, `m__getjcl` — so the allocation path is observable with DTrace (the dynamic tracing framework).
-
-- `m_get(m, wait)` returns a *regular* mbuf, its data area sized to `MLEN` (offset `m_dat`).
-- `m_gethdr(m, wait)` returns a *header* mbuf with `M_PKTHDR` set, its data area sized to `MHLEN` (offset `m_pktdat`) and room for the `pkthdr`. This is what a driver calls when it receives a new packet, because the packet head must carry the `pkthdr`.
-- `m_getcl(m, wait, type, flags)` returns a regular mbuf *plus* a `MCLBYTES` cluster attached through `m_ext` (`EXT_CLUSTER`). It is used when a payload of at least `MINCLSIZE` bytes is expected, so the data lives in the cluster instead of the small inline area.
-- `m_getjcl(m, wait, type, len, flags)` is the jumbo variant: it chooses the right jumbo zone for `len` (4096, 9216, or 16184 bytes) and attaches it as `EXT_JUMBOP` / `EXT_JUMBO9` / `EXT_JUMBO16`. High-throughput drivers and the `m_copypacket` path use it to avoid chaining many small mbufs for a large frame.
-
-The `wait` argument is the `M_NOWAIT`/`M_WAITOK` flag. The allocator is built on UMA zones — one per size class — so the fast path is a per-CPU cache lookup with no global lock. The zones are created in `uipc_mbuf.c`; the mbuf zones are `zone_mbuf` (regular mbufs) and `zone_pack` (header mbufs, the larger `MPKTHSIZE` object), and the cluster zones are `zone_jumbop`, `zone_jumbo9`, and `zone_jumbo16` for the three jumbo sizes. Because UMA hands out fixed-size objects from per-CPU caches, an mbuf of a given class is byte-for-byte identical every time, which is why the `offsetof`-based size macros are stable and why the layout is so tightly coupled to padding.
-
-### Freeing: m_freem and the external-buffer refcount
-
-`m_freem` (declared in `sys/sys/mbuf.h`, implemented in `sys/kern/uipc_mbuf.c`) frees a whole chain. It walks the chain with `m_next`, and for each mbuf: if `M_EXT` is set, it decrements the external buffer's reference count and, when it reaches zero, calls the buffer's `ext_free` callback; then it returns the mbuf object itself to its UMA zone. The `m__freem` SDT probe fires on the head. This is the only correct way to free a packet — it is what makes the `m_next`-versus-`m_nextpkt` distinction matter, because `m_freem` deliberately follows only `m_next`, so it frees exactly one packet and leaves the queue linkage (`m_nextpkt`) for the queue owner.
-
-### Reading data: m_pullup, m_copydata, m_adj
-
-The data-access primitives in `sys/kern/uipc_mbuf2.c` are the ones protocol code calls most often.
-
-`m_pullup(m, len)` is the workhorse for reading a header that may straddle a chain boundary. Its own comment states the contract: "ensure that [off, off + len) is contiguous on the mbuf chain m. packet chain before off is kept untouched." If the first `len` bytes already live contiguously in the head mbuf's data area, `m_pullup` returns immediately. Otherwise it allocates a new head mbuf (or cluster), copies the leading bytes into it, and re-links the chain so the caller can now `mtod(m, ...)` the header — `mtod` is the macro that casts an mbuf's data pointer to a C type so a header can be read as a struct. Protocol code *must* call `m_pullup` before reading a header whose length exceeds the head's `m_len`; reading past `m_len` into the next segment's bytes is undefined because the data may not be physically contiguous.
-
-`m_copydata(m, off, len, buf)` copies `len` bytes starting at offset `off` from the chain into a caller buffer. It walks the chain segment by segment, copying the overlapping slice of each, so it works across boundaries without the caller having to reason about where the data lives. It is the safe read for a fragment that is not a whole header.
-
-`m_adj(m, len)` advances the start of the chain by `len` bytes, discarding that many bytes. It is the inverse of `m_prepend` and is how a protocol consumes a header it has already parsed: after `m_pullup` and a `mtod` read, `m_adj(m, hlen)` drops the header and leaves the payload. If `len` exceeds the head's `m_len`, `m_adj` frees head segments until the offset is satisfied. `m_adj_decap` is a variant used when decapsulating (e.g. stripping a tunnel header) that also fixes up the `pkthdr` length.
-
-### Copying and splitting
-
-`m_copypacket` (in `uipc_mbuf.c`) makes a deep copy of a chain, allocating fresh mbufs/clusters and copying the data — used when a packet must be delivered to more than one destination (broadcast, or a firewall that inspects a copy). `m_split(m, off, wait)` cuts a chain at offset `off`, returning the first part and leaving the rest in `m`; it is how a protocol separates a header from a payload, or a payload from a trailer. `m_defrag(m, wait)` is the opposite: it coalesces a chain into as few large segments as possible (using clusters), which is what a driver wants before handing a packet to the NIC. `m_dup` makes a *shallow* copy — it increments reference counts on the shared external buffers rather than copying the bytes — which is why the `m_ext` refcount exists at all.
-
-### m_tag in action
-
-A subsystem that wants per-packet state does not touch `struct mbuf`. It calls `m_tag_alloc(type, id, len, wait)` to get a `m_tag` (backed by the `M_PACKET_TAGS` malloc type), fills `mt_data`, and links it into the packet. Later, `m_tag_locate(m, type, id, ...)` finds it again by `(mt_type, mt_id)`, and `m_tag_delete` / `m_tag_copy` remove or duplicate it. Because the tag list lives on the `pkthdr`, only the head mbuf is touched, and a packet that no subsystem tags costs nothing. The tag mechanism is the reason pf, ipsec, and LRO can each remember their own per-packet state on the same packet without any of them knowing about the others.
+Both forms do the same job at two different points in the build: `CTASSERT` is the kernel's own compile-time assertion macro, while `_Static_assert` is the C11 keyword version, and either one fails the build rather than the runtime. If someone adds a field to `struct mbuf` that pushes it past `MSIZE`, the kernel does not boot. That is the cheapest possible guard against a class of bug that would otherwise show up as silent memory corruption under load.
 
 ## Flow / Diagram
 
@@ -198,67 +823,137 @@ classDiagram
   class mbuf {
     +mbuf m_next
     +mbuf m_nextpkt
-    +char m_data
-    +int m_len
-    +int m_flags
-    +int m_type
+    +char* m_data
+    +int32_t m_len
+    +uint32_t m_type
+    +uint32_t m_flags
+    +pkthdr m_pkthdr
     +m_ext m_ext
   }
   class pkthdr {
     +ifnet rcvif
-    +int total_len
-    +int hdr_len
-    +m_tag tags
+    +m_snd_tag snd_tag
+    +packet_tags tags
+    +int32_t len
+    +uint32_t flowid
+    +uint32_t csum_flags
+    +uint8_t numa_domain
+    +PH_per PH_per (union)
   }
   class m_ext {
-    +void ext_buf
-    +int ext_size
-    +int ext_cnt
+    +uint32_t ext_size
+    +uint32_t ext_type
+    +char* ext_buf
+    +vm_paddr_t extpg_pa[]
+    +char extpg_trail[]
+    +char extpg_hdr[]
     +m_ext_free_t ext_free
+    +void ext_arg1
   }
+  class ext_refcount {
+    +u_int ext_count
+    +u_int* ext_cnt
+  }
+  note for ext_refcount "Not a C type: ext_count and ext_cnt are two members of one union inside struct m_ext, drawn as a separate box only because the counter is shared. The same 4 bytes are read either as an inline refcount or as a pointer to a shared one"
   class m_tag {
-    +int mt_type
-    +int mt_id
-    +int mt_len
-    +char mt_data
+    +m_tag m_tag_link
+    +u_int16_t m_tag_id
+    +u_int16_t m_tag_len
+    +u_int32_t m_tag_cookie
+    +m_tag_free()
   }
-  class cluster {
-    +char data
+  class m_snd_tag
+  class mb_args {
+    +int flags
+    +short type
   }
-  mbuf o-- pkthdr : M_PKTHDR head
-  mbuf o-- m_ext : M_EXT
-  m_ext --> cluster : ext_buf
-  pkthdr o-- m_tag : tag list
-  mbuf --> mbuf : m_next same packet
-  mbuf --> mbuf : m_nextpkt queue
+  class zone_mbuf
+  class zone_pack
+  class zone_clust
+  class zone_jumbop
+  class zone_jumbo9
+  class zone_jumbo16
+
+  mbuf --> mbuf : m_next segments one packet
+  mbuf --> mbuf : m_nextpkt queues packets
+  mbuf --> pkthdr : M_PKTHDR first mbuf only
+  mbuf --> m_ext : M_EXT ext_buf single buffer
+  mbuf --> m_ext : M_EXTPG extpg_pa page vector
+  mbuf --> ext_refcount : M_EXT refcount shared across mbufs
+  ext_refcount --> m_ext : EMBREF inline or shadow copy
+  pkthdr --> m_tag : tags list
+  pkthdr --> m_snd_tag : snd_tag offload
+  zone_mbuf --> zone_pack : uma_zsecond_create
+  zone_mbuf --> mbuf : MSIZE objects
+  zone_clust --> m_ext : ext_buf cluster
+  zone_jumbop --> m_ext : EXT_JUMBOP
+  zone_jumbo9 --> m_ext : EXT_JUMBO9
+  zone_jumbo16 --> m_ext : EXT_JUMBO16
+  mb_args ..> zone_mbuf : supplies flags and type to the constructors
 ```
 
-There is a single `struct mbuf` type; the "header mbuf" and "regular mbuf" are the same struct with or without `M_PKTHDR` set. When `M_PKTHDR` is set, the head mbuf's data area begins at `m_pktdat` (after the embedded `pkthdr`) instead of `m_dat`, which is why `MPKTHSIZE > MHSIZE` and `MHLEN < MLEN`. Any mbuf in the chain — head or not — may carry an `m_ext` descriptor when `M_EXT` is set; that descriptor points at a cluster or jumbo cluster whose lifetime is governed by `ext_cnt` and released by `ext_free`. The `m_tag` list hangs off the head's `pkthdr`. `m_next` binds the segments of one packet; `m_nextpkt` binds the packets of a queue. Reading a packet follows `m_next` to the end of the chain; walking a queue follows `m_nextpkt` from packet head to packet head.
+Reading the diagram: the two self-references on `mbuf` are the two orthogonal chains — `m_next` walks the segments of one packet, `m_nextpkt` walks separate packets in a queue. The `M_PKTHDR` edge to `pkthdr` and the `M_EXT` edge to `m_ext` are overlays on the same tail area, but they are not mutually exclusive: a packet-header mbuf with a cluster has both, `pkthdr` first and `m_ext` after it, while `M_EXTPG` overlays the `m_epg_*` fields in their place, and the `M_EXT` edges into `m_ext` reach the same struct twice — once for the single-buffer `ext_buf` case and once for the page-vector `extpg_pa` case. The `ext_refcount` box is drawn separately because that counter is shared: with `EXT_FLAG_EMBREF` set it is the inline `ext_count` field of one refcount-carrying mbuf, otherwise every shadow mbuf points at the same counter through `ext_cnt`. That shared counter is what makes `M_WRITABLE()` meaningful. `zone_pack` inherits `zone_mbuf`'s memory through `uma_zsecond_create`, and the three jumbo zones each back one `ext_type` value in `m_ext`. `m_snd_tag` is drawn as a bare class because it is an opaque driver handle: the stack holds the pointer and never interprets it, so the diagram deliberately shows no members. The `mb_args` edge is dashed rather than solid because it is a dependency, not ownership — `mb_args` is an input handed to the `mb_ctor_*` constructors, not data the zone contains.
 
 ## Advanced Notes
 
-### Observability
+### Debugging with DTrace
 
-The entire allocation path is instrumented with SDT probes, defined in `sys/kern/uipc_mbuf.c`: `m__init`, `m__get`, `m__gethdr`, `m__getcl`, `m__getjcl`, `m__clget`, `m__cljget`, `m__cljset`, `m__free`, `m__freem`, and `m__freemp`. Each `m__get*` probe fires with the allocation flags and the resulting mbuf, so a DTrace one-liner can count how often `m_getcl` falls back to a cluster, or how many `M_NOWAIT` allocations return `NULL` (the probe still fires with a null mbuf). This is the fastest way to find out whether a load is mbuf-bound before reaching for `sysctl`. The `mbufprofile` counters (`wasted`, `used`, `segments` per bucket) are exposed for the same purpose and let you see the distribution of chain lengths and the bytes wasted in trailing mbufs.
+Tag allocations are visible through the `malloc` [provider](../geom/README.md#glossary): `M_PACKET_TAGS` is a `MALLOC_DEFINE` in `sys/kern/uipc_mbuf2.c`, so tag allocations appear as `malloc` events with that type name. The mbufs and clusters themselves come from UMA zones, which are visible through the `uma` provider — probing `uma_alloc` and `uma_free` filtered by zone name gives per-zone allocation rates for `mbuf`, `mbuf_packet`, `mbuf_cluster` and the three jumbo zones. The names are the `MBUF_MEM_NAME`, `MBUF_PACKET_MEM_NAME` and `MBUF_CLUSTER_MEM_NAME` macros in `sys/sys/mbuf.h`, so a script can key on the same strings the kernel prints.
 
-### Performance: why the zones are split
+The SDT probes documented in the Deep Dive are the finer-grained tool, and the naming convention pays off directly: because `m__get`, `m__gethdr`, `m__getcl`, `m__getjcl`, `m__clget`, `m__free` and `m__freem` mirror the KPI entry points one for one, a script can attribute allocation pressure to a specific allocator function rather than to "the mbuf zone" as a whole. A one-liner that counts the two most common entry points and the frees that follow them:
 
-The allocator is per-CPU and lock-free on the fast path because it is built on UMA zones, one per size class. Splitting into `zone_mbuf`, `zone_pack`, `zone_jumbop`, `zone_jumbo9`, and `zone_jumbo16` means a small packet and a jumbo frame never contend for the same cache line, and a driver that only ever allocates 2048-byte clusters never touches the jumbo16 cache. The trade-off is that a burst of one size can exhaust its zone while other zones sit full; the reclaim path (below) is what lets the kernel move memory between them. `m_defrag` and `m_getjcl` are the two levers that change the size mix: defragmenting a chain into clusters reduces the number of mbufs in flight, and allocating jumbo clusters up front reduces the number of small mbufs needed per packet.
+```d
+dtrace -n 'sdt:uipc_mbuf:::m__get{ @alloc["m_get"] = count(); }
+    sdt:uipc_mbuf:::m__gethdr{ @alloc["m_gethdr"] = count(); }
+    sdt:uipc_mbuf:::m__getcl{ @alloc["m_getcl"] = count(); }
+    sdt:uipc_mbuf:::m__free{ @free = count(); }
+    tick-10s { }'
+```
 
-### Exhaustion and mb_reclaim
+Run it with `d(1)` and the probe names are the ones the Deep Dive listed; swap in `m__freem` for the chain-freeing variant, or add `m__getjcl` if jumbo-cluster traffic is in question. Where the `malloc` and `uma` providers tell you *how much* memory the subsystem holds, these tell you *which call* asked for it — which is usually the difference between "the mbuf zones are full" and "this one driver is allocating clusters in a loop".
 
-When a zone is empty, the behavior depends on the `wait` flag. With `M_NOWAIT`, the allocator returns `NULL` immediately — this is the only legal choice in interrupt context, where sleeping is forbidden — and the caller must drop the packet or defer it. With `M_WAITOK`, the caller is put to sleep on a zone-specific wait channel until a free happens. Before the allocator gives up, it calls `mb_reclaim` (in `sys/kern/kern_mbuf.c`), which attempts to return memory to the pool: it can force the page daemon to reclaim freeable pages, and it can drop mbufs that are held only by a slow consumer (e.g. a socket buffer that is not making progress). The reclaim path is what makes `M_WAITOK` allocation eventually succeed under sustained load, and it is also the path that can drop data if the system is truly out of memory. A driver that sees repeated `M_NOWAIT` failures should treat that as a signal to shed load (drop, or coalesce) rather than retry in a tight loop, because retrying `M_NOWAIT` in interrupt context cannot make the zone non-empty.
+The most useful DTrace question about mbufs is usually "who is holding all of them". Since the mbuf itself carries no owner pointer, the answer comes from the consumers: count chains parked on each queue by probing the socket and interface code, and cross-check against `netstat -m`, which reports per-zone statistics from the same UMA counters.
 
-### Common pitfalls
+`kern.ipc.nmbufs` and friends are `CTLFLAG_RWTUN`, so you can raise them live. The handlers refuse to shrink and refuse to grow past the aggregate budget, which means a failed sysctl write is information, not a bug: it tells you the total memory budget (`kern.ipc.maxmbufmem`) is already committed.
 
-- **Reading past `m_len`.** The single most common mbuf bug is treating a header as contiguous when it is not. If a header's length exceeds the head mbuf's `m_len`, the bytes continue in the next segment, and reading them as a C struct is undefined. Always `m_pullup(m, hlen)` before `mtod(m, ...)` when `hlen` may exceed the head's `m_len`.
-- **Confusing `m_next` and `m_nextpkt`.** Freeing a packet means following `m_next` to the end of the chain (`m_freem` does this). Following `m_nextpkt` walks *other packets* in a queue; freeing along `m_nextpkt` destroys packets you do not own. Conversely, a queue-walker that follows `m_next` instead of `m_nextpkt` will run off the end of one packet into the next.
-- **Forgetting the `pkthdr` is only on the head.** Only the first mbuf of a packet has `M_PKTHDR` set and a valid `pkthdr`. Code that assumes every segment has a `pkthdr` (e.g. to read the total length) will read garbage on the tail segments; use the head's `pkthdr` total length, not a per-segment field.
-- **Dangling `m_ext` after a shallow copy.** `m_dup` shares external buffers by incrementing `ext_cnt`; the buffer is freed only when the last reference is dropped. Code that frees the underlying buffer directly without going through the refcount (or that assumes it owns the cluster) will corrupt the other sharers.
+### The exhaustion path, end to end
 
-### Theory connection
+When `zone_mbuf` reaches its maximum, UMA calls the registered maxaction, `mb_reclaim` (declared `static void mb_reclaim(uma_zone_t, int);` in `sys/kern/kern_mbuf.c`). If reclaim frees enough, the allocation proceeds. If not, the zone allocator returns `NULL`, and what happens next is decided entirely by the `how` argument:
 
-The mbuf is a textbook example of the *descriptor* pattern from OS design: a fixed-size control block that describes a variable-size resource, decoupled from it so that the control structure's cost does not scale with the payload. The `M_EXT`/`m_ext` indirection is the same idea as a file's `vnode` pointing at a `vm_object` — a small, cheap handle that stands in for a large, expensive object, with a reference count mediating lifetime. The `m_tag` mechanism is the network analogue of an out-of-band *annotation* or *property bag*: it lets independent subsystems attach data to a shared object without a central schema, at the cost of a linear search by `(type, id)`. The `m_next`/`m_nextpkt` split is the distinction between a *linked list of a record's fields* and a *queue of records*, a distinction that recurs in every kernel buffer manager (e.g. the difference between a bio (block-I/O descriptor) segment list and a device's request queue).
+- **`M_WAITOK`** — the caller may sleep, and the allocation blocks until an object is available. This is only legal where sleeping is legal; `MBUF_CHECKSLEEP(wait)` in `m_tag_alloc` and `m_tag_copy` is the guard that catches misuse.
+- **`M_NOWAIT`** — the caller must not sleep, so `NULL` comes back immediately and the caller drops the packet. In `m_dup1` that is `return NULL; /* ENOBUFS */`; in `m_pulldown` it is `m_freem(m); return NULL;` — the chain is *freed*, not returned, so the caller must not touch it afterwards.
+
+The `uma_zone_set_warning(zone_mbuf, "kern.ipc.nmbufs limit reached")` call in `mbuf_init` means the kernel also prints a rate-limited warning when the limit is hit, which is the first thing to look for in dmesg when packets start disappearing under load.
+
+The practical consequence for protocol code: **every mbuf allocation site is a packet-drop site.** When you read `if (m == NULL) goto drop;` in protocol code, that is not defensive programming — it is the designed behaviour under memory pressure. The stack prefers to drop a packet to a sender that can retransmit than to block or panic.
+
+### Pitfalls when reading or writing protocol code
+
+**Confusing the two chains.** The single most common error. `m->m_next` is the same packet; `m->m_nextpkt` is a different packet. A loop `for (m = m0; m; m = m->m_next)` that forgets this will read into the next packet's payload when the chain ends. Conversely, a queue walker that uses `m_next` instead of `m_nextpkt` will process one segment and think it has processed the packet.
+
+**Reading a header without `m_pullup`.** A 14-byte Ethernet header can straddle a chain boundary between mbuf 1 and mbuf 2. `mtod(m, struct ether_header *)` gives you a pointer to the first mbuf's data, which contains *part* of the header and then runs off the end of the mbuf. The fix is `m = m_pullup(m, sizeof(struct ether_header));` before the cast. This is why drivers and early-layer code call it so religiously.
+
+**Forgetting that `m_pullup` frees the chain on failure.** The standard idiom is `if ((m = m_pullup(m, len)) == NULL) return;` — the caller must not `m_freem(m)` afterwards, and must not use the old `m` pointer.
+
+**Assuming `m_pkthdr.len` equals `m_len`.** It does not. `m_pkthdr.len` is the whole packet; `m_len` is this mbuf's contribution. Code that wants the packet length must read `m->m_pkthdr.len`, and code that modifies data must keep the two in sync.
+
+**Modifying shared external storage.** If `M_EXT` is set and the cluster's refcount is greater than one, writing through `mtod()` corrupts another mbuf's view of the same bytes. `M_WRITABLE()` is the test, and `m_unshare(m, how)` is the way to get a private copy. The `writable` computation in `m_pulldown` quoted above is the reference for what "writable" actually requires in this kernel — including the caveat that a plain non-`M_EXT` mbuf is treated as writable.
+
+**Zero-length mbufs in the middle of a chain.** Legal, and `m_pulldown` skips them explicitly. Chain walkers that assume every mbuf has data will misbehave.
+
+**Tags and scope.** A tag created by one subsystem is only meaningful within that subsystem's scope. `m_tag_delete_nonpersistent()` removes everything without `MTAG_PERSISTENT` when a packet crosses an interface boundary, precisely so that a stale tag is not misread later.
+
+### Connection to OS theory
+
+Textbooks treat buffer management as a solved problem — a fixed-size buffer pool, allocate and free. The mbuf design departs from that in three ways worth naming, because each is a response to a constraint that a textbook example does not have.
+
+*Variable-size demand with fixed-size objects.* The fundamental tension is that packets vary wildly in size (40 bytes to 64 KB) while a general allocator that handles arbitrary sizes is slow and fragments memory. FreeBSD's answer is fixed-size objects plus indirection: the *common* sizes get a fast zone hit, and the *unusual* sizes get a cluster or a chain. `MINCLSIZE` is the crossover point where the indirection cost is worth paying.
+
+*Lifetime management across indirection.* Once a small header can point at a large shared buffer, the buffer's lifetime is no longer tied to the header's. Reference counting with a polymorphic `ext_free` callback is the general solution: the header knows *how* to release the buffer without knowing *what* the buffer is. This is the same pattern as [vnode](../kern/README_syscall.md#glossary) (the kernel structure standing for one open file or other filesystem object) refcounting or `struct file` refcounting elsewhere in the kernel, applied to DMA memory.
+
+*Extensibility without a global struct.* `struct mbuf` is on the hot path of every packet in the system; adding a field to it slows down everyone and bloats every mbuf. `m_tag` moves subsystem-specific state off the struct and onto a per-packet list that only interested packets pay for. The `PH_per` union is the middle ground — one shared 8-byte slot, allocated once, reinterpreted by whichever layer owns it. The eleven `M_PROTO*` flags are the other extreme: zero allocation, but a fixed and globally contested budget.
+
+The exhaustion behaviour closes the loop. A memory-hungry subsystem in a general-purpose kernel is a denial-of-service waiting to happen, so the allocator has a hook — `mb_reclaim` — that lets the subsystem release memory before an allocation fails, and every caller has an explicit `M_NOWAIT` failure path. Dropping packets is the correct response to buffer exhaustion in a network stack, because the transport layer above can recover and the alternative is unbounded memory growth.
 
 ## See Also
 - [Network Stack — Architecture and Packet Flow](../net/README.md)
@@ -266,17 +961,28 @@ The mbuf is a textbook example of the *descriptor* pattern from OS design: a fix
 - [IP Layer — IPv4, IPv6, Forwarding, FIB, and nhop](../netinet/README_ip.md)
 - [NIC Drivers — from if_vr to iflib to if_cxgbe](../dev/README_nic_drivers.md)
 
+**Related chapters**
 
+- **Network Stack** — how mbuf chains are handed from the driver and dispatched to protocols; this chapter deliberately stops at the buffer, that chapter starts where the buffer arrives.
+- **Transport Protocols** — TCP and UDP as the heaviest consumers of the mbuf KPI, and the place where `m_adj`, `m_copydata` and `m_pullup` show up in real protocol logic.
+- **IP Layer** — reassembly, which uses `PH_loc` as scratch space and produces the long chains that `m_defrag` and `m_collapse` exist to shorten.
+- **UMA and the Slab Allocator** — the allocator this chapter's zones are built on: kegs, caches, per-CPU free lists, and the maxaction mechanism that `mb_reclaim` plugs into.
+- **Socket Buffers** — how mbuf chains are accumulated into socket send and receive buffers, and why a socket buffer can hold a cluster referenced by many mbufs.
 
-- [`mbuf(9)`](../../share/man/man9/mbuf.9) — the kernel API reference for the mbuf structure and all the functions covered here.
-- [`mbchain(9)`](../../share/man/man9/mbchain.9) and [`mdchain(9)`](../../share/man/man9/mdchain.9) — helpers for walking and dumping mbuf chains.
-- `m_tag(9)` (see [`mbuf_tags(9)`](../../share/man/man9/mbuf_tags.9)) — the tag allocation and lookup API.
-- `uma(9)` — the per-CPU slab allocator that backs the mbuf zones.
-- [`refcount(9)`](../../share/man/man9/refcount.9) — the atomic (lock-free, indivisible read-modify-write) reference-count primitives used by `m_ext`.
-- `sdt(9)` — the SDT probe framework used to instrument the allocation path.
-- Source: [`sys/sys/mbuf.h`](mbuf.h), [`sys/kern/uipc_mbuf.c`](../kern/uipc_mbuf.c), [`sys/kern/uipc_mbuf2.c`](../kern/uipc_mbuf2.c), [`sys/kern/kern_mbuf.c`](../kern/kern_mbuf.c).
-- Related chapters: Network Stack (how mbufs flow through `ifnet` and netisr (the network interrupt service routine, which defers soft-interrupt work)), Transport Protocols (how TCP reads and writes mbuf chains), and IP Layer (how `ip_input` consumes a packet via `m_pullup` and `m_adj`).
+**Source directories to explore**
+
+- [`sys/sys/mbuf.h`](mbuf.h) — the complete KPI. Read the flag block and the `EXT_*` codes first; the inline accessors near the end of the file are what protocol code actually calls.
+- [`sys/kern/kern_mbuf.c`](../kern/kern_mbuf.c) — zone creation, the sysctl handlers, `mb_reclaim`, and the `mb_ctor_*` / `mb_dtor_*` callbacks. Also the home of the `M_EXTPG` multi-page path.
+- [`sys/kern/uipc_mbuf.c`](../kern/uipc_mbuf.c) — `m_get`, `m_gethdr`, `m_getcl`, `m_clget`, `__m_pullup`, `m_adj`, `m_copydata`, `m_free`.
+- [`sys/kern/uipc_mbuf2.c`](../kern/uipc_mbuf2.c) — `m_pulldown`, `m_dup1`, and the whole `m_tag` implementation.
+
+**Man pages**
+
+- [`mbuf(9)`](../../share/man/man9/mbuf.9) — the KPI reference, with the documented contract for every function named in this chapter.
+- [`malloc(9)`](../../share/man/man9/malloc.9) — the allocator tags used by `m_tag` (`M_PACKET_TAGS`).
+- [`netstat(1)`](../../usr.bin/netstat/netstat.1) — `netstat -m` reports per-zone mbuf and cluster statistics.
+- [`sysctl(8)`](../../sbin/sysctl/sysctl.8) — `kern.ipc.nmbufs`, `kern.ipc.nmbclusters`, `kern.ipc.nmbjumbop`, `kern.ipc.nmbjumbo9`, `kern.ipc.nmbjumbo16`, `kern.ipc.maxmbufmem`.
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-09-03 07:00 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-08 18:27 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b13007-8f50b1db9`). AI-generated content — verify against source before relying on it._

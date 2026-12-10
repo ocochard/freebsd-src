@@ -11,48 +11,276 @@
 
 ## Quick Summary
 
-FreeBSD's netgraph is a user-composable graph of *typed nodes* connected by *named hooks*, in which data items (mbufs) and control messages travel along the edges. Where the IP stack's [`pfil(9)`](../../share/man/man9/pfil.9) hooks are a fixed sequence of filtering points baked into well-known spots in the input/output path, netgraph lets an administrator or an application assemble an arbitrary pipeline at runtime: a tunnel, a protocol stack, a traffic shaper, a packet inspector, or a bridge. The framework itself — the node/[hook](#glossary)/[item](#glossary) machinery, the dispatch logic, and the message codec — lives in a handful of files under `sys/netgraph/`, and every individual node that ships in the tree is just a small module that plugs into that machinery.
+netgraph is a framework for building protocol processing out of small pieces
+that can be wired together at run time. A *graph* is a set of *nodes*; every
+[node](#glossary) is an instance of a *node type*; nodes are joined at points called
+*hooks*; and along each edge between two hooks the framework moves two kinds
+of things: *data items*, which carry an [`mbuf(9)`](../../share/man/man9/mbuf.9) packet, and *control
+messages*, which carry a typed struct used for configuration, status, and
+flow control. The framework core lives in `sys/netgraph/ng_base.c`; each node
+type is a separate module that registers a `struct ng_type` with the core and
+implements a handful of callbacks. The framework knows nothing about Ethernet,
+bridging, PPP, or shaping — it only knows nodes, hooks, and messages.
 
-The unit of computation is the *node*. A node is an instance of a *[node type](#glossary)* — a `struct ng_type` that names the node, carries a version cookie, and holds function pointers for the lifecycle callbacks the framework invokes: `constructor`, `newhook`, `rcvdata`, `rcvmsg`, `disconnect`, and `shutdown`. A node connects to its neighbours through *hooks*, which are named, bidirectional edges: two nodes share a hook pair, and data or messages sent out one hook arrive at the peer's matching hook. The framework wires the two ends together, routes the items, and tears the graph down cleanly when a hook is removed.
+The reason to build it this way is that it turns the protocol stack from a
+compile-time object into a run-time object. In a monolithic design, adding a
+new tunnel or framing protocol means editing the kernel and rebuilding. In
+netgraph, a new protocol is a new node *type*, and once that type is loaded
+the graph can be reshaped by a userland program without touching the kernel:
+create a node, give it a name, connect two nodes, send it a message, read its
+counters, tear it down. That is what lets a set of node types that ship in the
+tree — `ng_ether`, `ng_bridge`, `ng_pppoe`, `ng_eiface`, `ng_bpf`, and many others — compose into a working bridge, a PPPoE
+(PPP over Ethernet, the dial-up-style tunnelling protocol used by DSL
+concentrators) [access](../fs/nfs/README.md#glossary) concentrator, or a traffic shaper without any of them
+knowing about the others.
 
-Control traffic in netgraph is *typed*. Rather than passing raw byte blobs, each node type declares the structure of its command arguments with `ng_parse_type` descriptors (defined in `ng_parse.h`). The framework can then convert a message's argument field between its native binary form and a machine-independent ASCII form. That ASCII form is what [`ngctl(8)`](../../usr.sbin/ngctl/ngctl.8) prints, and it is why the same control message can be described and reproduced on a host of a different endianness. Data traffic, by contrast, is passed as ordinary mbufs and is never interpreted by the framework — it is just forwarded.
+netgraph is a different kind of thing from the packet-[filter](../kern/README_ipc.md#glossary) framework
+described in the netpfil/pfil chapters; the comparison is made in full in
+"Contrast with pfil" under Architecture.
 
-Userland reaches the kernel graph through the `ng_socket` interface: a control socket owns a netgraph node, a data socket is parasitic on a control socket, and the pair is addressed by a `sockaddr_ng` that names a node (and optionally a hook or a path of hooks). The [`ngctl(8)`](../../usr.sbin/ngctl/ngctl.8) utility and the `libnetgraph` library are thin clients over that socket interface, and a `/dev/ngd%d` character device (`ng_device.c`) offers a second, file-descriptor-based way to talk to a single node. Because the graph is a live, reference-counted structure protected by a reader-writer [topology lock](#glossary), a running graph can be introspected and reconfigured — nodes added, hooks attached, statistics read — without stopping the system.
+Finally, netgraph is unusual among kernel networking subsystems in how much of
+it is *self-describing*. Every command a node understands can be declared as
+a `struct ng_parse_type`, and the framework can then convert that command
+between binary and a readable ASCII form on demand (`NGM_BINARY2ASCII` and
+`NGM_ASCII2BINARY` in `sys/netgraph/ng_message.h`). A userland tool can ask
+the kernel to enumerate every node, every [hook](#glossary), and every installed type, and
+can ask the kernel to translate a raw message into text it can print. The
+alternative to a `ng_parse_type` descriptor is a raw byte buffer: the node
+type declares only the argument length, and userland casts the bytes itself.
+That works, but it moves every piece of knowledge outward. Userland would have
+to know each node type's argument layout by hand, would have to keep that
+layout in step with every kernel version, could not render the arguments as
+text because it would only have undifferentiated bytes, and would have to
+handle padding and alignment on the wire itself. A descriptor moves that
+knowledge into the kernel, where it already lives, so that one generic
+`NGM_BINARY2ASCII` handler works for every node type in the tree — including
+node types that were not written when the tool was built. The result is that a
+running graph is inspectable and reconfigurable from outside the kernel with
+no special knowledge of the node types involved.
 
 ## Glossary
 
-**node type** — A `struct ng_type` descriptor that names a kind of node and supplies its lifecycle callbacks; one type can have many node instances.
+**node** — a live instance of a node type in the kernel graph, represented by
+`struct ng_node` (`sys/netgraph/netgraph.h:372`); it owns zero or more hooks
+and a private data area the node type allocates itself.
 
-**type cookie** — A per-type magic number (e.g. `NGM_ECHO_COOKIE`) placed in every message's `typecookie` field so the framework and the node can confirm the message is meant for that type.
+**hook** — one endpoint of an edge in the graph, represented by `struct
+ng_hook` (`sys/netgraph/netgraph.h:123`); a hook belongs to exactly one node
+and points at its `hk_peer`, the hook on the node at the other end.
 
-**hook** — A named, bidirectional edge connecting two nodes; items (data or messages) sent out one hook are delivered to the peer node through its matching hook.
+**type cookie** — a 32-bit number in `ng_mesg.header.typecookie` that names
+the family a control command belongs to, so that command number 3 from one
+cookie is unrelated to command number 3 from another.
 
-**item** — The unit that travels along a hook; a `struct ng_item` that carries either an mbuf (data) or a `struct ng_mesg` (control message).
+**item** — the envelope the framework actually moves, `struct ng_item`
+(`sys/netgraph/netgraph.h:636`); its union body holds either an mbuf, a
+control message plus a return address, or a deferred function call.
 
-**topology lock** — The reader-writer lock (`ng_topo_lock`) in `ng_base.c` that serializes structural changes to the graph while allowing concurrent data flow.
+**ASCII encoding** — the `ng_parse` text form of a control message, in which
+structs appear as `{ name=value ... }` and arrays as `[ ... ]`, defined by the
+comment block at the top of `sys/netgraph/ng_parse.h`.
 
-**typed message** — A control message whose argument field is described by an `ng_parse_type`, so it can be converted between binary and a machine-independent ASCII form.
+**HK_QUEUE** — a flag on a receiving hook telling the framework to defer
+delivery of data to that hook by queueing it instead of calling `rcvdata()`
+directly; see the comment above `struct ng_type` in `sys/netgraph/netgraph.h`.
 
-**`ng_cmdlist`** — A per-type table mapping a command number and its ASCII name to the `ng_parse_type` that converts its argument field; it is what lets [`ngctl(8)`](../../usr.sbin/ngctl/ngctl.8) encode and decode a node's control commands.
+**vnet** — a network-stack instance; `struct ng_node` carries an `nd_vnet`
+pointer so that nodes created in one vnet are not visible in another.
 
-**`sockaddr_ng`** — The socket address that names a node and, optionally, a hook or a path of hooks; it is how userland addresses a specific point in the graph.
+**NETISR** (network interrupt service routine) — FreeBSD's network software-interrupt dispatch mechanism; the
+`struct ng_type` comment notes that queued data "will be redelivered as soon
+as the NETISR code runs".
+
+**BSD container macros** — the queue.h macros that appear in every struct
+listing below: `LIST_ENTRY(t)` splices `t` into a singly-linked list,
+`STAILQ_ENTRY(t)` into a singly-linked tail queue (FIFO, append at the tail,
+remove from the head), `TAILQ_ENTRY(t)` into a doubly-linked tail queue
+(insert and remove at either end), and `SLIST_ENTRY(t)` into a
+singly-linked list that supports only push/pop at the head.
+
 
 ## Architecture
 
-The framework is split into three layers, all under `sys/netgraph/`. The *type registry* is the set of `struct ng_type` descriptors, one per node kind, registered at module load with the `NETGRAPH_INIT(name, &type)` macro (see `ng_echo.c` and `ng_device.c`). Each descriptor carries a `.version` (the `NG_ABI_VERSION` from `netgraph.h`, currently `_NG_ABI_VERSION 12`), a `.name`, pointers to the lifecycle methods, and optionally a `.cmdlist` that describes the node's typed control commands. `ng_base.c` keeps these in a hash table keyed by name and by versioned cookie; `ng_newtype()` and `ng_rmtype()` add and remove entries, and `ng_findtype()` looks one up.
+### The layers
 
-The *instance layer* is the live graph. `ng_base.c` allocates nodes with `ng_alloc_node()` / `ng_make_node()` and hooks with `ng_alloc_hook()`, and connects them with `ng_add_hook()`. A node is a `struct ng_node` that holds its type pointer, its 32-bit ID, an optional name, a list of its hooks, and a per-node private-data pointer (`NG_NODE_PRIVATE`). A hook is a `struct ng_hook` that names the edge and points at its peer. All of this [state](../netpfil/pf/README.md#glossary) is protected by the topology lock, declared in `ng_base.c` as `static struct rwlock ng_topo_lock` and accessed through the `TOPOLOGY_RLOCK()` / `TOPOLOGY_WLOCK()` macros. Structural operations (add node, add hook, remove hook, remove node) take the write lock; reading the graph and forwarding data take the read lock or no lock at all, so a busy data path does not block on administration.
+netgraph is built from five layers, spread over six files:
 
-The *codec layer* is `ng_parse.c` and `ng_parse.h`. It converts a control message's argument field between its native binary layout and a human-readable ASCII string, driven by a `ng_parse_type` schema. The schema is what a node type publishes in its `ng_cmdlist`; [`ngctl(8)`](../../usr.sbin/ngctl/ngctl.8) and `libnetgraph` use it to turn `ngctl msg node "cmd {field=value}"` into a binary `ng_mesg` and back. Because the ASCII form is endianness-independent, the same command text works on any host.
+| Layer | File | Responsibility |
+|---|---|---|
+| [KPI](../kern/README_ipc.md#glossary) | `sys/netgraph/netgraph.h` | `struct ng_type`, `struct ng_node`, `struct ng_hook`, `struct ng_item`, the `NG_*` and `NGI_*` macros |
+| Core | `sys/netgraph/ng_base.c` | node/hook lifetime, name and ID lookup, [item](#glossary) allocation, delivery, the input queue |
+| Messages | `sys/netgraph/ng_message.h` | `struct ng_mesg`, the generic `NGM_*` commands, `NG_MKMESSAGE`/`NG_MKRESPONSE` |
+| Typing | `sys/netgraph/ng_parse.h`, `ng_parse.c` | ASCII<->binary conversion for control messages |
+| Socket | `sys/netgraph/ng_socket.c` | `/dev/ng*` character device, kqueue (FreeBSD's kernel event-notification facility: a process registers filters against it and then blocks waiting to be told something happened) filters, bridging `read()`/`write()` to graph messages |
 
-The node *lifecycle* is the contract a node author implements. When the framework creates a node of a type it calls `constructor`; when a hook is attached it calls `newhook`; data arriving on a hook is delivered to `rcvdata`; control messages to `rcvmsg`; when a hook is removed it calls `disconnect`; and when the node is torn down it calls `shutdown`. The minimal `ng_echo.c` node shows the whole contract in under a hundred lines: it registers a `struct ng_type` with four methods and a `NETGRAPH_INIT`, and its `disconnect` removes the node once the last hook is gone.
+The **KPI** row's header stands for *kernel programming interface*: the
+header a node type includes and implements. It is the whole contract between a
+node and the framework.
 
-## Key Data Structures
+The core (`ng_base.c`) is deliberately ignorant of protocols. It maintains a
+linked list of installed types (`ng_type.types`, `ng_findtype()`,
+`ng_newtype()`, `ng_rmtype()`), a name hash (`ng_name_node()`,
+`ng_unname()`, `ng_name_rehash()`) and an ID hash (`ng_node2ID()`,
+`ng_ID_rehash()`, `ng_ID2noderef()`). Everything else — bridging, PPP,
+shaping — is a node type in its own file.
 
-The control message is `struct ng_mesg` from `sys/netgraph/ng_message.h`. The fixed header plus a flexible `data[]` tail is the whole wire format; `arglen` tells the receiver how much of `data[]` is present:
+### What a node type is
+
+A node type is a `struct ng_type` (`sys/netgraph/netgraph.h:1077`), quoted
+verbatim from the header:
 
 ```c
-/* From sys/netgraph/ng_message.h */
+/*
+ * Structure of a node type
+ * If data is sent to the "rcvdata()" entrypoint then the system
+ * may decide to defer it until later by queing it with the normal netgraph
+ * input queuing system.  This is decidde by the HK_QUEUE flag being set in
+ * the flags word of the peer (receiving) hook. The dequeuing mechanism will
+ * ensure it is not requeued again.
+ * Note the input queueing system is to allow modules
+ * to 'release the stack' or to pass data across spl layers.
+ * The data will be redelivered as soon as the NETISR code runs
+ * which may be almost immediately.  A node may also do it's own queueing
+ * for other reasons (e.g. device output queuing).
+ */
+struct ng_type {
+	u_int32_t	version; 	/* must equal NG_API_VERSION */
+	const char	*name;		/* Unique type name */
+	modeventhand_t	mod_event;	/* Module event handler (optional) */
+	ng_constructor_t *constructor;	/* Node constructor */
+	ng_rcvmsg_t	*rcvmsg;	/* control messages come here */
+	ng_close_t	*close;		/* warn about forthcoming shutdown */
+	ng_shutdown_t	*shutdown;	/* reset, and free resources */
+	ng_newhook_t	*newhook;	/* first notification of new hook */
+	ng_findhook_t	*findhook;	/* only if you have lots of hooks */
+	ng_connect_t	*connect;	/* final notification of new hook */
+	ng_rcvdata_t	*rcvdata;	/* data comes here */
+	ng_disconnect_t	*disconnect;	/* notify on disconnect */
+
+	const struct	ng_cmdlist *cmdlist;	/* commands we can convert */
+
+	/* R/W data private to the base netgraph code DON'T TOUCH! */
+	LIST_ENTRY(ng_type) types;		/* linked list of all types */
+	int		    refs;		/* number of instances */
+};
+```
+
+The quoted comment refers to *spl* — the kernel's historical
+interrupt-priority masking layers, in which code running at one level may not
+be interrupted by code at a lower one. Escaping that constraint is what the
+input queue is for.
+
+Everything except `version`, `name`, and the two trailing bookkeeping fields
+is a function pointer the author fills in. The typedefs are one-liners in
+`netgraph.h`; the data entrypoint is declared at `sys/netgraph/netgraph.h:113`:
+
+```c
+typedef	int	ng_rcvdata_t(hook_p hook, item_p item);
+```
+
+`hook_p` is the hook the data arrived on and `item_p` is the envelope being
+delivered. Returning non-zero tells the framework the node did not accept it.
+
+### The lifecycle
+
+The callbacks split into two groups: *setup* and *teardown*, which run in
+mirror order, and *steady state*, which runs on every packet or message.
+
+```
+node created ──► constructor()          allocate private state
+                 newhook()   (per hook) first notification a hook appeared
+                 connect()   (per hook) the hook now has a peer; go
+teardown     ──► disconnect() (per hook) peer is going away
+                 shutdown()            reset node, free resources
+```
+
+The `newhook`/`connect` split exists because a hook can be created before its
+peer is known. `ng_add_hook()` creates the hook and calls the node's `newhook`
+method; `ng_con_nodes()` (with `ng_con_part2()` and `ng_con_part3()` doing the
+later stages) then joins two hooks and calls `connect`. A node that needs to
+allocate per-hook state can do it in `newhook` and finish initialising in
+`connect` once `hk_peer` is non-NULL. On the way down, `disconnect` is called
+per hook before the single `shutdown`.
+
+`close` is a separate, optional notification that a shutdown is *forthcoming*
+— the comment in `ng_type` says "warn about forthcoming shutdown". It lets a
+node stop accepting new work before its resources are actually reclaimed.
+
+### Data flow: the item envelope
+
+Every packet and every control message travels as a `struct ng_item`
+(`sys/netgraph/netgraph.h:636`). The union body is the interesting part: one
+envelope type carries all three things the framework can move, so queueing and
+reference counting need only one code [path](../cam/README.md#glossary).
+
+```c
+struct ng_item {
+	u_long	el_flags;
+	STAILQ_ENTRY(ng_item)	el_next;
+	node_p	el_dest; /* The node it will be applied against (or NULL) */
+	hook_p	el_hook; /* Entering hook. Optional in Control messages */
+	union {
+		struct mbuf	*da_m;
+		struct {
+			struct ng_mesg	*msg_msg;
+			ng_ID_t		msg_retaddr;
+		} msg;
+		struct {
+			union {
+				ng_item_fn	*fn_fn;
+				ng_item_fn2	*fn_fn2;
+			} fn_fn;
+			void 		*fn_arg1;
+			int		fn_arg2;
+		} fn;
+	} body;
+	/*
+	 * Optional callback called when item is being applied,
+	 * and its context.
+	 */
+	struct ng_apply_info	*apply;
+	u_int	depth;
+```
+
+The `fn` member is why `ng_send_fn()`, `ng_send_fn1()` and `ng_send_fn2()`
+exist: a node that must run code at a lower *softirq* level — a context reached
+from the kernel's software-interrupt dispatch, where sleeping is not allowed —
+or in a different thread context can hand the framework a function pointer and
+two arguments instead of a packet. `el_flags` says which union member is live, using the
+masks defined just above the struct in `netgraph.h`:
+
+```c
+#define NGQF_TYPE	0x03		/* MASK of content definition */
+#define NGQF_MESG	0x00		/* the queue element is a message */
+#define NGQF_DATA	0x01		/* the queue element is data */
+#define NGQF_FN		0x02		/* the queue element is a function */
+#define NGQF_FN2	0x03		/* the queue element is a new function */
+
+#define NGQF_RW		0x04		/* MASK for wanted queue mode */
+#define NGQF_READER	0x04		/* wants to be a reader */
+#define NGQF_WRITER	0x00		/* wants to be a writer */
+
+#define NGQF_QMODE	0x08		/* MASK for how it was queued */
+#define NGQF_QREADER	0x08		/* was queued as a reader */
+#define NGQF_QWRITER	0x00		/* was queued as a writer */
+```
+
+The `NGQF_RW` / `NGQF_QMODE` masks are a pair of one-bit flags encoding a
+classic reader/writer-queue problem: a control message that is a *reply* to something
+already queued must jump ahead of it, or the requester can deadlock waiting
+for its own answer. `NGI_SET_READER(i)` sets the wanted mode and
+`NGI_QUEUED_READER(i)` tests what actually happened.
+
+### Control flow: the message envelope
+
+Control messages are `struct ng_mesg` (`sys/netgraph/ng_message.h:58`). Note
+that the header is a named struct (`struct ng_msghdr`) embedded by value, not a
+pointer to a separately allocated header: a fixed-size header followed by the
+flexible `char data[]` tail means the whole message is one allocation and one
+free, with no pointer to chase and no second allocation that can fail on the
+send path.
+
+```c
 struct ng_mesg {
 	struct	ng_msghdr {
 		u_char		version;		/*  == NGM_VERSION */
@@ -69,194 +297,1096 @@ struct ng_mesg {
 };
 ```
 
-`cmd` and `typecookie` together identify the command; `token` is echoed back in a reply so the sender can match it; `flags` carries status bits such as `NGF_RESP` (set by a node when it sends a reply, as `ng_echo.c` does) and the command modifiers `NGM_READONLY` and `NGM_HASREPLY`. The size limits `NG_TYPESIZ`, `NG_HOOKSIZ`, `NG_NODESIZ`, and `NG_PATHSIZ` (32/32/32/512) bound the strings that go into a `sockaddr_ng`.
+The `/* == NGM_VERSION */` comment on `version` is stale: no symbol called
+`NGM_VERSION` is defined anywhere in the tree. The constant that actually goes
+on the wire is `NG_VERSION`, which is 8 and is defined in `ng_message.h`;
+`NG_MKMESSAGE` (Step 8) writes exactly that value into `header.version`. Keep
+both of those distinct from `NG_ABI_VERSION`, the kernel-internal number in
+`netgraph.h` that `ng_type.version` must match — it describes the kernel's own
+layout, not the message header.
 
-A node type is a `struct ng_type`. The most complete initializer in the tree is in `sys/netgraph/ng_device.c`, which shows the full set of lifecycle slots plus the optional `cmdlist`:
+`typecookie` plus `cmd` together identify a command; `NGM_GENERIC_COOKIE`
+(1137070366) is reserved for the commands every node understands, and each
+node type defines its own cookie. `token` lets a userland caller match a
+reply to its request. `cmdstr` is a 32-byte NUL-terminated field
+holding the command identifier (31 chars + `\0`), filled in by `NG_MKMESSAGE`
+from the `#cmdid` stringification — which is what makes a raw message
+printable without any type information at all.
 
-```c
-/* From sys/netgraph/ng_device.c */
-static struct ng_type ngd_typestruct = {
-	.version =	NG_ABI_VERSION,
-	.name =		NG_DEVICE_NODE_TYPE,
-	.mod_event =	ng_device_mod_event,
-	.constructor =	ng_device_constructor,
-	.rcvmsg	=	ng_device_rcvmsg,
-	.shutdown = 	ng_device_shutdown,
-	.newhook =	ng_device_newhook,
-	.rcvdata =	ng_device_rcvdata,
-	.disconnect =	ng_device_disconnect,
-	.cmdlist =	ng_device_cmds,
-};
-NETGRAPH_INIT(device, &ngd_typestruct);
-```
+### Userland: the socket
 
-Each `.method` is one of the `ng_*_t` typedefs declared in `netgraph.h` (`ng_constructor_t`, `ng_newhook_t`, `ng_rcvdata_t`, `ng_rcvmsg_t`, `ng_disconnect_t`, `ng_shutdown_t`, `ng_close_t`, `ng_findhook_t`). A node that does not need a given callback leaves that slot NULL and the framework skips it. `NETGRAPH_INIT(device, &ngd_typestruct)` registers the descriptor with the base layer at module load.
+`sys/netgraph/ng_socket.c` implements a character device per graph. The
+functions in the tree are `ngdopen()`, `ngdclose()`, `ngdioctl()`, `ngdread()`,
+`ngdwrite()`, `ngdpoll()`, `ngdkqfilter()`, and the kqueue note handlers
+`ngd_kqread_event()` / `ngd_kqwrite_event()` with their detach counterparts.
+Writing a `struct ng_mesg` to the socket delivers it into the graph; reading
+one back collects a reply or an async message. `struct ngd_private` and
+`struct ngd_param_s` hold the per-descriptor state. [`ngctl(8)`](../../usr.sbin/ngctl/ngctl.8) and
+`libnetgraph(3)` are thin wrappers over exactly this: `ngctl` builds messages
+with the same `NG_MKMESSAGE` convention and pushes them through [`write(2)`](../../lib/libsys/write.2).
 
-The typed-command table is `struct ng_cmdlist`; `ng_device.c` uses it to expose two commands, each bound to a `ng_parse_type` that knows how to convert the argument:
+### Contrast with pfil
 
-```c
-/* From sys/netgraph/ng_device.c */
-static const struct ng_cmdlist ng_device_cmds[] = {
-	{
-	  NGM_DEVICE_COOKIE,
-	  NGM_DEVICE_GET_DEVNAME,
-	  "getdevname",
-	  NULL,
-	  &ng_parse_string_type
-	},
-	{
-	  NGM_DEVICE_COOKIE,
-	  NGM_DEVICE_ETHERALIGN,
-	  "etheralign",
-	  NULL,
-	  NULL
-	},
-	{ 0 }
-};
-```
+The `pfil` framework is a linked list of filter functions consulted at fixed
+points in the IP path. A registration is a function pointer plus a priority;
+the caller walks the list and asks each filter about one packet. There is no
+identity, no per-flow state, and no way for a filter to talk to another
+filter. netgraph inverts this: nodes have names and IDs, hooks are edges, and
+nodes exchange control messages with each other as well as packets. The
+practical consequence is that pfil answers "should this packet pass?" while
+netgraph answers "what path should this packet take, and what should happen
+to it along the way?" A node that wants to feed the IP stack uses the same
+entry points the network stack chapter describes; netgraph does not replace
+them.
 
-Each row pairs a [type cookie](#glossary) and a command number with the ASCII command name and a pointer to the `ng_parse_type` used to encode/decode the argument (NULL means the command takes no typed argument). The `{ 0 }` row terminates the table.
 
-Per-node private data is just a `void *` owned by the node; the node casts it to its own type. `ng_device.c` shows the pattern with `struct ngd_private`, which parks the node's socket queue, its cdev, and its selection structures:
+## Key Data Structures
+
+### `struct ng_node` — `sys/netgraph/netgraph.h:372`
 
 ```c
-/* From sys/netgraph/ng_device.c */
-struct ngd_private {
-	struct	ifqueue	readq;
-	struct	ng_node	*node;
-	struct	ng_hook	*hook;
-	struct	cdev	*ngddev;
-	struct  selinfo rsel;
-	struct  selinfo wsel;
-	struct	mtx	ngd_mtx;
-	int 		unit;
-	int		ether_align;
-	uint16_t	flags;
-#define	NGDF_OPEN	0x0001
-#define	NGDF_RWAIT	0x0002
-#define	NGDF_DYING	0x0004
+struct ng_node {
+	char	nd_name[NG_NODESIZ];	/* optional globally unique name */
+	struct	ng_type *nd_type;	/* the installed 'type' */
+	int	nd_flags;		/* see below for bit definitions */
+	int	nd_numhooks;		/* number of hooks */
+	void   *nd_private;		/* node type dependent node ID */
+	ng_ID_t	nd_ID;			/* Unique per node */
+	LIST_HEAD(hooks, ng_hook) nd_hooks;	/* linked list of node hooks */
+	LIST_ENTRY(ng_node)	  nd_nodes;	/* name hash collision list */
+	LIST_ENTRY(ng_node)	  nd_idnodes;	/* ID hash collision list */
+	struct	ng_queue	  nd_input_queue; /* input queue for locking */
+	int	nd_refs;		/* # of references to this node */
+	struct	vnet		 *nd_vnet;	/* network stack instance */
+#ifdef	NETGRAPH_DEBUG /*----------------------------------------------*/
+#define ND_MAGIC 0x59264837
+	int	nd_magic;
+	char	*lastfile;
+	int	lastline;
+	SLIST_ENTRY(ng_node)	  nd_all;	/* all existing nodes */
+#endif	/* NETGRAPH_DEBUG */ /*----------------------------------------------*/
 };
 ```
 
-The item that travels a hook is `struct ng_item`. It carries either a data [mbuf](../sys/README_mbuf.md#glossary) or a control message, plus the bookkeeping the base layer needs to queue and free it: an `el_flags` field, an `el_next` pointer for the input queue, and a union holding the mbuf (`da_m`) or, for a message, the `ng_mesg` pointer (`msg_msg`) together with the reply address (`msg_retaddr`). `ng_alloc_item()` and `ng_free_item()` manage these, and the `NGI_*` accessor macros (`NGI_GET_MSG`, `NGI_M`, `NGI_HOOK`, `NGI_NODE`) let a node reach the payload without touching the union directly.
+Three design points are visible here. First, `nd_private` is `void *`: the
+framework allocates the node, the node type allocates its own state and hangs
+it off that pointer. This is the standard "framework owns the object, driver
+owns the payload" split. Second, there are *two* collision lists —
+`nd_nodes` for the name hash and `nd_idnodes` for the ID hash — because nodes
+are looked up two different ways: by name (what `ngctl` uses, via
+`ng_name2noderef()` and `ng_path2noderef()`) and by numeric ID (what the
+fast path uses, via `ng_ID2noderef()`). A single list cannot serve both.
+Third, `nd_refs` is a reference count, not a lock: `_ng_node_ref()` and
+`_ng_node_unref()` manage it, and `_ng_node_really_die()` is what actually
+frees the node when the count reaches zero. Deferred freeing is necessary
+because a node can be referenced by an item that is already in flight.
+
+### `struct ng_hook` — `sys/netgraph/netgraph.h:123`
+
+```c
+struct ng_hook {
+	char	hk_name[NG_HOOKSIZ];	/* what this node knows this link as */
+	void   *hk_private;		/* node dependent ID for this hook */
+	int	hk_flags;		/* info about this hook/link */
+	int	hk_type;		/* tbd: hook data link type */
+	struct	ng_hook *hk_peer;	/* the other end of this link */
+	struct	ng_node *hk_node;	/* The node this hook is attached to */
+	LIST_ENTRY(ng_hook) hk_hooks;	/* linked list of all hooks on node */
+	ng_rcvmsg_t	*hk_rcvmsg;	/* control messages come here */
+	ng_rcvdata_t	*hk_rcvdata;	/* data comes here */
+	int	hk_refs;		/* dont actually free this till 0 */
+```
+
+The `hk_rcvdata` and `hk_rcvmsg` function pointers are the reason a node can
+override delivery per hook rather than per node. The framework sets them from
+the node type's methods when the hook is created — see `_ng_hook_set_rcvdata()`
+and `_ng_hook_set_rcvmsg()` in `ng_base.c` — but a node that wants different
+behaviour on different hooks (a bridge's "upper" and "lower" hooks, say) can
+replace them itself. `hk_peer` is the other end of the edge; `_ng_hook_peer()`
+reads it and `_ng_hook_node()` walks to the owning node.
+
+### `struct ng_queue` — `sys/netgraph/netgraph.h:364`
+
+```c
+struct ng_queue {
+	u_int		q_flags;	/* Current r/w/q lock flags */
+	u_int		q_flags2;	/* Other queue flags */
+	struct mtx	q_mtx;
+	STAILQ_ENTRY(ng_node)	q_work;	/* nodes with work to do */
+	STAILQ_HEAD(, ng_item)	queue;	/* actually items queue */
+};
+```
+
+This is embedded in `ng_node` as `nd_input_queue`. The `q_work` link is the
+trick that keeps the queue cheap: rather than having the framework scan every
+node's queue looking for work, a node that queues an item also puts itself on
+a global [worklist](../ufs/README.md#glossary), and the drain loop only visits nodes that are actually on
+it. The `q_flags`/`q_flags2` pair records the reader/writer state used by
+`ng_queue_rw()`, `ng_acquire_read()`, `ng_acquire_write()`, `ng_leave_read()`
+and `ng_leave_write()` — the primitives a node uses when it must guarantee
+that no further data arrives while it tears something down.
+
+### `struct ng_cmdlist` — the ASCII bridge
+
+```c
+/*
+ * Command list -- each node type specifies the command that it knows
+ * how to convert between ASCII and binary using an array of these.
+ * The last element in the array must be a terminator with cookie=0.
+ */
+
+struct ng_cmdlist {
+	u_int32_t			cookie;		/* command typecookie */
+	int				cmd;		/* command number */
+	const char			*name;		/* command name */
+	const struct ng_parse_type	*mesgType;	/* args if !NGF_RESP */
+	const struct ng_parse_type	*respType;	/* args if NGF_RESP */
+};
+```
+
+This is the field in `ng_type` called `cmdlist`. It is what makes a node's
+commands translatable: given a [type cookie](#glossary) and command number, the framework
+finds the entry and uses `mesgType` to decode the arguments or `respType` to
+decode the reply. `NGM_BINARY2ASCII` and `NGM_ASCII2BINARY` in
+`sys/netgraph/ng_message.h` drive this; the helpers `ng_parse()`,
+`ng_unparse()`, `ng_parse_get_token()`, `ng_unparse_composite()` and
+`ng_get_string_token()` in `ng_parse.c` do the actual work.
+
+### `struct ng_parse_type` — `sys/netgraph/ng_parse.h:278`
+
+```c
+struct ng_parse_type {
+	const struct ng_parse_type *supertype;	/* super-type, if any */
+	const void		*info;		/* type-specific info */
+	void			*private;	/* client private info */
+	ng_parse_t		*parse;		/* parse method */
+	ng_unparse_t		*unparse;	/* unparse method */
+	ng_getDefault_t		*getDefault;	/* get default value method */
+	ng_getAlign_t		*getAlign;	/* get alignment */
+};
+```
+
+and the descriptor used to build a struct type:
+
+```c
+struct ng_parse_struct_field {
+	const char			*name;		/* field name */
+	const struct ng_parse_type	*type;		/* field type */
+	int				alignment;	/* override alignment */
+};
+```
+
+The `supertype` pointer is what lets `ng_parse.h` define a family of
+concrete types that share behaviour: `ng_parse_int32_type` and
+`ng_parse_hint32_type` are both 32-bit values but print differently, and each
+concrete type carries its own `info` blob interpreted by its own `parse` and
+`unparse` methods. The method signatures are at `sys/netgraph/ng_parse.h:224`
+and `:239`:
+
+```c
+typedef	int	ng_parse_t(const struct ng_parse_type *type, const char *string,
+			int *off, const u_char *start,
+			u_char *buf, int *buflen);
+
+typedef	int	ng_unparse_t(const struct ng_parse_type *type,
+			const u_char *data, int *off, char *buf, int buflen);
+```
+
+Note the `int *off` cursor passed by pointer: parsing is a *compositional*
+operation, so `ng_struct_parse()` calls the field type's parse method with the
+shared cursor and each field advances it. That is how a nested struct type
+works without any special-casing — `ng_parse_composite()` and
+`ng_unparse_composite()` recurse the same way.
+
+`ng_parse.c` makes the mechanism explicit. The public entry points are one
+line each, because all the dispatch is done by a macro that walks the
+`supertype` chain — `ng_get_parse_method()` and `ng_get_unparse_method()` are
+consulted there, and a type that leaves a method NULL inherits its parent's:
+
+```c
+/* Poor man's virtual method calls */
+#define METHOD(t,m)	(ng_get_ ## m ## _method(t))
+#define INVOKE(t,m)	(*METHOD(t,m))
+
+int
+ng_parse(const struct ng_parse_type *type,
+	const char *string, int *off, u_char *buf, int *buflen)
+{
+	return INVOKE(type, parse)(type, string, off, buf, buf, buflen);
+}
+
+static int
+ng_struct_parse(const struct ng_parse_type *type,
+	const char *s, int *off, const u_char *const start,
+	u_char *const buf, int *buflen)
+{
+	return ng_parse_composite(type, s, off, start, buf, buflen, CT_STRUCT);
+}
+```
+
+The cursor is the only state, and a leaf type advances it by exactly the width
+of the field it consumed — `ng_int8_parse()` reads at `s + *off`, records the
+end pointer, and writes it back:
+
+```c
+	val = strtol(s + *off, &eptr, 0);
+	if (val < (int8_t)0x80 || val > (u_int8_t)0xff || eptr == s + *off)
+		return (EINVAL);
+	*off = eptr - s;
+	val8 = (int8_t)val;
+	bcopy(&val8, buf, sizeof(int8_t));
+	*buflen = sizeof(int8_t);
+```
+
+`ng_parse_composite()` runs the same loop over the `ng_parse_struct_field`
+array, so a struct of structs is just a struct of structs. Array element types
+carry their own metadata, as in:
+
+```c
+struct ng_parse_fixedarray_info {
+	const struct ng_parse_type	*elementType;
+	int				length;
+	ng_parse_array_getDefault_t	*getDefault;
+};
+```
+
+The concrete types exported by `ng_parse.h` cover the primitives a node needs:
+`ng_parse_int8_type` through `ng_parse_int64_type`, the unsigned variants, the
+`ng_parse_hint8_type`…`ng_parse_hint64_type` family (hex-printing integers,
+used for IDs and cookies), `ng_parse_ipaddr_type`, `ng_parse_enaddr_type`,
+`ng_parse_bytearray_type`, `ng_parse_string_type`, `ng_parse_fixedstring_type`,
+`ng_parse_sizedstring_type`, `ng_parse_array_type`, and the fixed-size
+character buffers `ng_parse_nodebuf_type`, `ng_parse_hookbuf_type`,
+`ng_parse_pathbuf_type`, `ng_parse_typebuf_type`, `ng_parse_cmdbuf_type` —
+sized to `NG_NODESIZ`, `NG_HOOKSIZ`, `NG_PATHSIZ`, `NG_TYPESIZ` and
+`NG_CMDSTRSIZ` respectively. There is also `ng_parse_ng_mesg_type`, the type
+of a `struct ng_mesg` itself, which is what lets a message carry another
+message.
+
 
 ## Deep Dive
 
-**Registering a type.** A node module defines its methods, fills in a `struct ng_type`, and calls `NETGRAPH_INIT`. In `ng_echo.c` the descriptor wires four methods and the macro registers it under the name `NG_ECHO_NODE_TYPE` (`"echo"`):
+### Step 1: creating a node — `ng_make_node()`
+
+A `NGM_MKPEER` arriving from userland, or a request from a node via
+`ng_mkpeer()`, ends up in `ng_make_node_common()` in
+`sys/netgraph/ng_base.c`, which looks the type up with `ng_findtype()`, bumps
+`ng_type.refs`, and calls
+`ng_alloc_node()` to allocate and initialise a `struct ng_node`. The node's
+`nd_type` is set, `nd_ID` is assigned, and the node is inserted into the name
+and ID hashes. Only then is the type's `constructor` called, with
+`node->nd_private` left for the node to fill in.
+
+The `refs` counter on `ng_type` matters for module unload: a type cannot be
+removed while `ng_rmtype()` finds instances alive. This is the same
+"drain before free" pattern used everywhere in the kernel — the framework
+refuses to pull the rug out from under a running node.
+
+### Step 2: connecting two nodes — `ng_con_nodes()`
+
+`ng_con_nodes()` is the entry point; `ng_con_part2()` and `ng_con_part3()`
+carry out the later stages. The sequence is:
+
+1. `ng_add_hook()` allocates the hook on the target node, copies the hook
+   name into `hk_name`, sets `hk_node`, and increments `nd_numhooks`.
+2. The receiving node's `newhook` method is called. At this point the hook
+   exists but `hk_peer` is still NULL.
+3. `hk_peer` is assigned on both hooks.
+4. The `connect` method is called on each node, now with a valid peer.
+
+The two-phase notification is not decoration. A node type that maintains a
+per-hook table (a bridge's FDB (forwarding database) entries, a classifier's
+rule set) can allocate
+in `newhook` and refuse the connection by returning an error from `connect`
+if the peer is not the kind of node it expected. The framework then unwinds
+the hook.
+
+### Step 3: sending data — what `NG_SEND_DATA` actually does
+
+This is the question every node author asks. `NG_SEND_DATA` is defined in
+`sys/netgraph/netgraph.h` as a thin wrapper:
 
 ```c
-/* From sys/netgraph/ng_echo.c */
-static struct ng_type typestruct = {
-	.version =	NG_ABI_VERSION,
-	.name =		NG_ECHO_NODE_TYPE,
-	.constructor =	nge_cons,
-	.rcvmsg =	nge_rcvmsg,
-	.rcvdata =	nge_rcvdata,
-	.disconnect =	nge_disconnect,
+/* Send a previously unpackaged mbuf. XXX: The NG_SEND_DATA() name
+ * is kept for compatibility reasons; the macro defined here is
+ * NG_SEND_DATA_FLAGS().
+ */
+#define NG_SEND_DATA_FLAGS(error, hook, m, flags)			\
+	do {								\
+		item_p _item;						\
+		if ((_item = ng_package_data((m), flags))) {		\
+			NG_FWD_ITEM_HOOK_FLAGS(error, _item, hook, flags);\
+		} else {						\
+			(error) = ENOMEM;				\
+		}							\
+		(m) = NULL;						\
+	} while (0)
+
+#define NG_SEND_DATA_ONLY(error, hook, m)	\
+		NG_SEND_DATA_FLAGS(error, hook, m, NG_NOFLAGS)
+/* NG_SEND_DATA() compat for meta-data times */
+#define	NG_SEND_DATA(error, hook, m, x)	\
+		NG_SEND_DATA_FLAGS(error, hook, m, NG_NOFLAGS)
+```
+
+So `NG_SEND_DATA` is two operations: **package**, then **forward**.
+
+`ng_package_data()` allocates an item (`ng_alloc_item()`) and puts the [mbuf](../fs/nfs/README.md#glossary)
+into `item->body.da_m`, setting `el_flags` to `NGQF_DATA`. If the node already
+has an item in hand — it received one and is merely re-addressing it — it uses
+the forward half directly instead:
+
+```c
+#define NG_FWD_ITEM_HOOK_FLAGS(error, item, hook, flags)		\
+	do {								\
+		(error) =						\
+		    ng_address_hook(NULL, (item), (hook), NG_NOFLAGS);	\
+		if (error == 0) {					\
+			SAVE_LINE(item);				\
+			(error) = ng_snd_item((item), (flags));		\
+		}							\
+		(item) = NULL;						\
+	} while (0)
+#define	NG_FWD_ITEM_HOOK(error, item, hook)	\
+		NG_FWD_ITEM_HOOK_FLAGS(error, item, hook, NG_NOFLAGS)
+```
+
+`ng_address_hook()` is the step people overlook. It resolves the destination
+hook into the item: it sets `el_dest` to the hook's node and `el_hook` to the
+hook, taking references on both (`_ng_hook_ref()`, `_ng_node_ref()`). Until
+that call succeeds the item has no destination and cannot be sent. Note that
+the `NG_NOFLAGS` passed here lands in `ng_address_hook()`'s fourth parameter,
+which is a return-address node ID rather than a flags word — Step 6 explains
+why zero is the right value on the data path. The
+`NG_FWD_NEW_DATA()` variant exists for the common case where a node replaced
+the mbuf entirely:
+
+```c
+#define NG_FWD_NEW_DATA_FLAGS(error, item, hook, m, flags)		\
+	do {								\
+		NGI_M(item) = (m);					\
+		(m) = NULL;						\
+		NG_FWD_ITEM_HOOK_FLAGS(error, item, hook, flags);	\
+	} while (0)
+```
+
+Note the ownership transfer: the macro assigns your mbuf pointer into the
+item and then sets your local pointer to NULL. From that point the framework
+owns the mbuf. This is why the comment above the macro warns "We presume you
+dealt with the old one when you update it to the new one".
+
+### Step 4: inside `ng_snd_item()`
+
+`ng_snd_item()` in `sys/netgraph/ng_base.c` is where the framework makes its
+one important decision: deliver now, or queue.
+
+The rule, stated in the comment above `struct ng_type` in `netgraph.h`, is
+that if the *receiving* hook has the `HK_QUEUE` flag set, the framework
+defers delivery:
+
+> If data is sent to the "rcvdata()" entrypoint then the system may decide to
+> defer it until later by queing it with the normal netgraph input queuing
+> system. This is decidde by the [HK_QUEUE](#glossary) flag being set in the flags word of
+> the peer (receiving) hook. The dequeuing mechanism will ensure it is not
+> requeued again. Note the input queueing system is to allow modules to
+> 'release the stack' or to pass data across spl layers. The data will be
+> redelivered as soon as the [NETISR](../net/README.md#glossary) code runs which may be almost
+> immediately.
+
+That is the whole reason the queue exists. A node running in a context where
+it cannot safely do work — for example, called from a driver's interrupt
+handler — sets `HK_QUEUE` on the hook it will send to, and the framework
+moves the item onto the target node's `nd_input_queue` and arranges for
+`ngthread()` to deliver it later at a safe point. The functions
+`ng_worklist_add()`, `ng_dequeue()`, `ng_flush_input_queue()` and
+`_ng_hook_force_queue()` implement this path.
+
+If the flag is not set, `ng_snd_item()` calls the receiving hook's
+`hk_rcvdata` directly — a function-pointer call, no allocation, no queueing.
+This is the fast path, and it is why a netgraph graph is not inherently
+slower than hand-written code: the common case is one indirect call.
+
+### Step 5: receiving and taking ownership — the `NGI_*` macros
+
+Inside `rcvdata(hook, item)` the node must extract what it needs without
+leaking or double-freeing. The accessors in `sys/netgraph/netgraph.h` are
+deliberately written to NULL out the item's slot as they hand it over:
+
+```c
+#define NGI_GET_M(i,m)							\
+	do {								\
+		(m) = NGI_M(i);						\
+		_NGI_M(i) = NULL;					\
+	} while (0)
+
+#define NGI_GET_MSG(i,m)						\
+	do {								\
+		(m) = NGI_MSG(i);					\
+		_NGI_MSG(i) = NULL;					\
+	} while (0)
+
+#define NGI_GET_NODE(i,n)	/* YOU NOW HAVE THE REFERENCE */	\
+	do {								\
+		(n) = NGI_NODE(i);					\
+		_NGI_NODE(i) = NULL;					\
+	} while (0)
+
+#define NGI_GET_HOOK(i,h)						\
+	do {								\
+		(h) = NGI_HOOK(i);					\
+		_NGI_HOOK(i) = NULL;					\
+	} while (0)
+```
+
+The comment above the underlying `_NGI_*` macros in `netgraph.h` states the
+rule plainly: these "set the value in the item to NULL in case we need to call
+`NG_FREE_ITEM()` with it, (to avoid freeing the things twice)". Ownership
+moves from the item to the caller in one assignment, and a later `NG_FREE_ITEM`
+is then a no-op rather than a double free. `NG_FREE_M()` and `NG_FREE_MSG()`
+follow the same pattern — free and NULL:
+
+```c
+#define NG_FREE_MSG(msg)						\
+	do {								\
+		if ((msg)) {						\
+			free((msg), M_NETGRAPH_MSG);			\
+			(msg) = NULL;					\
+		}	 						\
+	} while (0)
+```
+
+Note the malloc type (the kernel's named allocation category, registered with `MALLOC_DEFINE` and used for accounting and leak tracking): `M_NETGRAPH_MSG`. *[UMA](../kern/README_process.md#glossary)* is FreeBSD's universal memory
+allocator, which hands out kernel memory from per-type caches; a `MALLOC_DEFINE`
+registers one such type. A dedicated type for control messages earns its keep
+for two reasons. First, attribution: `M_NETGRAPH_MSG` is declared separately
+from `M_NETGRAPH` and the item and node types, so `vmstat -z` reports message
+memory on its own line and a leak hunt can tell whether netgraph is hoarding
+messages or something else. Second, `NG_FREE_MSG()` can free a message without
+being told its size, because the allocator records the type (and therefore the
+size) at allocation time — which matters here, since a message is a header
+plus a flexible tail of arbitrary length and the caller has no length argument
+to pass.
+
+### Step 6: sending a control message
+
+Messages use the parallel set of macros. `NG_SEND_MSG_HOOK()` packages the
+message with `ng_package_msg()`, addresses it with `ng_address_hook()`, and
+sends it:
+
+```c
+#define NG_SEND_MSG_HOOK(error, here, msg, hook, retaddr)		\
+	do {								\
+		item_p _item;						\
+		if ((_item = ng_package_msg(msg, NG_NOFLAGS)) == NULL) {	\
+			(msg) = NULL;					\
+			(error) = ENOMEM;				\
+			break;						\
+		}							\
+		if (((error) = ng_address_hook((here), (_item),		\
+				(hook), (retaddr))) == 0) {		\
+			SAVE_LINE(_item);				\
+			(error) = ng_snd_item((_item), 0);		\
+		}							\
+		(msg) = NULL;						\
+	} while (0)
+```
+
+There is also
+`ng_address_path()`, used by `NG_SEND_MSG_PATH()`, which resolves a textual
+graph path (the `NG_PATHSIZ`-sized strings) instead of a single hook — this is
+how a node sends a message to a node several hops away by name.
+
+That fourth argument needs untangling, because the two macros above pass
+different things into the same position. The prototype in
+`sys/netgraph/netgraph.h` is:
+
+```c
+int	ng_address_hook(node_p here, item_p item, hook_p hook, ng_ID_t retaddr);
+```
+
+So the fourth parameter is `retaddr`, of type `ng_ID_t` — a node ID, not a
+flags word. `ng_address_hook()` stores it in `item->body.msg.msg_retaddr`,
+which is the field `NGI_RETADDR(item)` reads. `NG_SEND_MSG_HOOK()` passes the
+sender's own node ID there, so that the receiver can build a reply addressed
+back to it; `NG_RESPOND_MSG()` then takes that stored ID and calls
+`ng_address_ID()` with it to send the response home. That is the whole reply
+mechanism: the return address rides inside the item, not in the message header.
+
+`NG_NOFLAGS` is a legal value for that position only because it is
+`0x00000000`, and a node ID of 0 means "no return address". The data path
+passes it because data items are one-way — nothing is ever replied to an
+mbuf — so there is no address to record. Note that `NG_NOFLAGS` is a
+general "no special options" constant (defined next to `NG_QUEUE`, `NG_WAITOK`
+and `NG_REUSE_ITEM` in `netgraph.h`) that is used as a flags argument
+elsewhere; here it happens to double as a zero return address. When you write a
+node that wants an answer, pass the sender's own `nd_ID` and not the constant.
+
+### Step 7: the generic commands
+
+`sys/netgraph/ng_message.h` defines the commands every node understands, under
+`NGM_GENERIC_COOKIE`. From the enum in that file:
+
+```c
+enum {
+	NGM_SHUTDOWN	= 1,	/* Shut down node. */
+	NGM_MKPEER	= 2,	/* Create and attach a peer node. */
+	NGM_CONNECT	= 3,	/* Connect two nodes. */
+	NGM_NAME	= 4,	/* Give a node a name. */
+	NGM_RMHOOK	= 5,	/* Break a connection between two nodes. */
+
+	/* Get nodeinfo for target. */
+	NGM_NODEINFO	= (6|NGM_READONLY|NGM_HASREPLY),
+	/* Get list of hooks on node. */
+	NGM_LISTHOOKS	= (7|NGM_READONLY|NGM_HASREPLY),
+	/* List globally named nodes. */
+	NGM_LISTNAMES	= (8|NGM_READONLY|NGM_HASREPLY),
+	/* List all nodes. */
+	NGM_LISTNODES	= (9|NGM_READONLY|NGM_HASREPLY),
+	/* List installed node types. */
+	NGM_LISTTYPES	= (10|NGM_READONLY|NGM_HASREPLY),
+	/* (optional) Get text status. */
+	NGM_TEXT_STATUS	= (11|NGM_READONLY|NGM_HASREPLY),
+	/* Convert struct ng_mesg to ASCII. */
+	NGM_BINARY2ASCII= (12|NGM_READONLY|NGM_HASREPLY),
+	/* Convert ASCII to struct ng_mesg. */
+	NGM_ASCII2BINARY= (13|NGM_READONLY|NGM_HASREPLY),
+	/* (optional) Get/set text config. */
+	NGM_TEXT_CONFIG	= 14,
 };
-NETGRAPH_INIT(echo, &typestruct);
 ```
 
-The base layer stores the descriptor in its type table (guarded by the topology lock) so that `ng_make_node()` can later instantiate it and so that `ng_findtype()` / cookie lookups can resolve an incoming message to the right type.
+Two of these are worth dwelling on. `NGM_READONLY` marks a command that
+cannot mutate the graph, and `NGM_HASREPLY` marks one that must answer — the
+flags are ORed into the command number itself, which is why they read as
+expressions rather than plain integers. And `NGM_BINARY2ASCII` /
+`NGM_ASCII2BINARY` are the framework's own introspection commands: they are
+handled by `ng_base.c`, not by the node, and they are what `ngctl` uses to
+turn a raw message into something a human can read.
 
-**Data flow.** When a node receives data it is handed a `hook_p` and an `item_p` in `rcvdata`. To forward it, the node calls `NG_FWD_ITEM_HOOK(error, item, hook)` (as `nge_rcvdata` does). The macro expands into `ng_base.c`, which resolves the *peer* hook on the far end of the edge (`_ng_hook_peer`), takes a reference on the peer node so it cannot be freed mid-delivery (`_ng_node_ref`), and invokes the peer's `rcvdata`. The item itself is reference-counted; once the receiver has consumed it, the base layer releases it with `ng_free_item()`. The internal send path is built from `ng_snd_item()` and the `ng_send_fn*` helpers, and `ng_package_data()` wraps a raw mbuf into an item. Because forwarding only needs the (read-protected) hook-to-peer mapping, it does not take the write lock, which is what keeps the data path fast.
+The reply structs are declared alongside their type descriptors, with a
+comment insisting the two stay in step — for example
+`struct nodeinfo` with `NG_GENERIC_NODEINFO_INFO()`, `struct linkinfo` with
+`NG_GENERIC_LINKINFO_INFO(nitype)`, `struct typeinfo` with
+`NG_GENERIC_TYPEINFO_INFO()`, and the flexible-array containers `struct
+hooklist`, `struct namelist` and `struct typelist` with their matching
+`NG_GENERIC_*_INFO()` macros. The `ng_parse_array_info` and
+`ng_parse_fixedarray_info` types are how the variable-length tail of those
+containers is described.
 
-**Control flow.** A node receives a message in `rcvmsg(node, item, lasthook)`. It pulls the `ng_mesg` out with `NGI_GET_MSG(item, msg)`, inspects `msg->header.cmd` against its own command set, and acts. To answer, it sets the response flag and calls `NG_RESPOND_MSG`, which copies `token`, marks the message as a reply, and sends it back to the originator recorded in the item's return address (`ng_replace_retaddr()` handles rewriting that address when a message is relayed). `ng_echo.c` is the canonical minimal handler:
+### Step 8: building a message from userland
+
+`NG_MKMESSAGE` in `ng_message.h` shows the exact layout userland must
+reproduce:
 
 ```c
-/* From sys/netgraph/ng_echo.c */
-static int
-nge_rcvmsg(node_p node, item_p item, hook_p lasthook)
-{
-	struct ng_mesg *msg;
-	int error = 0;
-
-	NGI_GET_MSG(item, msg);
-	msg->header.flags |= NGF_RESP;
-	NG_RESPOND_MSG(error, node, item, msg);
-	return (error);
-}
+#define NG_MKMESSAGE(msg, cookie, cmdid, len, how)			\
+	do {											\
+	  (msg) = malloc(sizeof(struct ng_mesg)				\
+		    + (len), M_NETGRAPH_MSG, (how) | M_ZERO);		\
+	  if ((msg) == NULL)							\
+	    break;										\
+	  (msg)->header.version = NG_VERSION;				\
+	  (msg)->header.typecookie = (cookie);				\
+	  (msg)->header.cmd = (cmdid);						\
+	  (msg)->header.arglen = (len);						\
+	  strncpy((msg)->header.cmdstr, #cmdid,				\
+		    sizeof((msg)->header.cmdstr) - 1);			\
+	} while (0)
 ```
 
-To *create* a message (rather than reply), a node uses `ng_package_msg()` / `ng_package_msg_self()`, filling in `cmd`, `typecookie`, and the argument bytes. The argument bytes are what the `ng_cmdlist` / `ng_parse_type` machinery turns into and out of ASCII for userland.
+`NG_MKRESPONSE(rsp, msg, len, how)` copies `token`, `typecookie`, `cmd` and
+`cmdstr` from the request and sets `NGF_RESP` in `flags`. The `NGF_ORIG` /
+`NGF_RESP` pair is the only thing in `flags` that matters to the framework:
+it distinguishes a request from an answer, and it is what lets the socket
+deliver a reply back to the waiting [`read(2)`](../../lib/libsys/read.2) rather than into the graph.
 
-**Tearing down.** `disconnect` is called when a hook is removed; a node decides what that means. `ng_echo.c`'s rule is "if this was my last hook, remove myself":
+`NG_VERSION` is 8, and the comment in `ng_message.h` is explicit that this
+number covers the *userland ABI*: interfaces within the kernel use a separate
+`NG_ABI_VERSION` in `netgraph.h`. Keeping the two apart means a kernel can
+change its internal layout without breaking `ngctl`.
+
+### Step 9: the socket
+
+`sys/netgraph/ng_socket.c` turns a graph into a file. `ngdopen()` creates the
+descriptor and its `struct ngd_private` state; `ngdwrite()` takes a
+`struct ng_mesg` off the user's buffer and injects it; `ngdread()` collects a
+message that arrived for this descriptor; `ngdioctl()` handles the `NGIOCGINFO`
+and `NGIOCSETNAME` ioctls declared in `ng_message.h`; `ngdpoll()` and
+`ngdkqfilter()` let a program wait for messages without polling. The kqueue
+side is `ngd_kqread_event()` and `ngd_kqwrite_event()`, with
+`ngd_kqread_detach()` and `ngd_kqwrite_detach()` for teardown.
+
+The `struct ng_UI_private` and the `ng_UI_*` functions — `ng_UI_constructor()`,
+`ng_UI_newhook()`, `ng_UI_rcvdata()`, `ng_UI_rcvmsg()`, `ng_UI_shutdown()`,
+`ng_UI_disconnect()` — are the node type that gives a graph a userland
+[endpoint](../dev/usb/README.md#glossary). Everything a `ngctl` session does goes through them.
+
+The bridge is worth spelling out, because it is the part that makes a graph
+look like a file. [Opening](../cam/README.md#glossary) the device does not create an empty descriptor: it
+creates a *UI node* in the graph, one per open descriptor, and hangs the
+descriptor's `struct ngd_private` state off it. That node is the descriptor's
+identity inside the graph — it has a node ID like any other node, and it is
+what the framework addresses when it has something to tell this particular
+process.
+
+Writes go the other way. `ngdwrite()` takes the `struct ng_mesg` off the
+user's buffer and packages it with `ng_package_msg_self()`, which addresses the
+item to the descriptor's *own* UI node rather than to some node in the graph;
+the message therefore arrives at `ng_UI_rcvmsg()` with the descriptor as its
+recipient. `ng_UI_rcvdata()` is the mirror image for data: an mbuf arriving at
+the UI node is turned into something the descriptor can read rather than being
+forwarded anywhere, because there is no next hop — the next hop is a [`read(2)`](../../lib/libsys/read.2).
+
+In both directions the message is parked on the queue belonging to that
+descriptor, and the descriptor is put on the kqueue (FreeBSD's kernel
+event-notification facility: a process registers filters against it and then
+blocks until told something happened) so that a blocked [`read(2)`](../../lib/libsys/read.2) or [`poll(2)`](../../lib/libsys/poll.2)
+wakes up. `ngdread()` then drains that queue, copying one message into the
+user's buffer at a time and leaving the rest for the next call. Because each
+descriptor has its own UI node, a reply is routed back to the specific `fd`
+that sent the request: the requester's node ID travels as the item's return
+address (Step 6), the answer comes back to that UI node, and other descriptors
+reading the same graph never see it. `NGF_RESP` in the message flags is what
+marks a message as an answer rather than an asynchronous notification.
+
+Closing the descriptor tears the whole thing down. `ngdclose()` removes the
+descriptor's UI node, which runs `ng_UI_shutdown()`; `ng_UI_disconnect()`
+handles the case where an edge to the UI node is cut first. Items still in
+flight for that descriptor are released rather than delivered, since there is
+no longer a descriptor to deliver them to — the same deferred-free reasoning
+as `nd_refs` in Step 11, applied to the userland endpoint.
+
+### Step 10: teardown
+
+`ng_rmnode_self()` and `ng_rmnode()` remove a node. The order is: each hook's
+`disconnect` is called, then the node's `shutdown`, then the hooks and the
+node are freed — but only when `nd_refs` and `hk_refs` reach zero, which is
+what `_ng_node_really_die()` checks. `ng_rmhook_self()` and `ng_rmhook_part2()`
+do the same for a single edge. `ng_unref_hook()` and `ng_unref_node()` are the
+reference-dropping primitives, and `_ng_node_revive()` exists for the case
+where a node is referenced again after its removal was requested.
+
+### Step 11: the dead objects, and why they exist
+
+`ng_base.c` defines three sentinel objects near the top of the file —
+`ng_deadtype`, `ng_deadnode` and `ng_deadhook` — under a comment that ends
+`END DEAD STRUCTURES`. The node sentinel is worth quoting because it shows
+exactly which fields are populated and why:
 
 ```c
-/* From sys/netgraph/ng_echo.c */
-static int
-nge_disconnect(hook_p hook)
-{
-	if ((NG_NODE_NUMHOOKS(NG_HOOK_NODE(hook)) == 0)
-	&& (NG_NODE_IS_VALID(NG_HOOK_NODE(hook)))) {
-		ng_rmnode_self(NG_HOOK_NODE(hook));
-	}
-	return (0);
-}
+struct ng_node ng_deadnode = {
+	"dead",
+	&ng_deadtype,	
+	NGF_INVALID,
+	0,	/* numhooks */
+	NULL,	/* private */
+	0,	/* ID */
+	LIST_HEAD_INITIALIZER(ng_deadnode.nd_hooks),
+	{},	/* all_nodes list entry */
+	{},	/* id hashtable list entry */
+	{	0,
+		0,
+		{}, /* should never use! (should hang) */
+		{}, /* workqueue entry */
+		STAILQ_HEAD_INITIALIZER(ng_deadnode.nd_input_queue.queue),
+	},
+	1,	/* refs */
+	NULL,	/* vnet */
 ```
 
-`ng_rmnode_self()` (and the peer-side `ng_rmnode()`) walk the node's hooks, call each neighbour's `disconnect`, drop the node's name, and finally free the node once its reference count hits zero (`_ng_node_really_die()`). Hook removal is split into `ng_rmhook_part2()` / `ng_rmhook_self()` so that both ends of an edge are taken down in a defined order under the topology write lock.
+and the matching hook sentinel points at itself and at the dead node:
 
-**The typed codec.** `ng_parse.c` implements the binary<->ASCII conversion. A `ng_parse_type` describes one C type — a primitive (`ng_parse_uint32_type`, `ng_parse_string_type`, `ng_parse_ipaddr_type`, ...), a fixed or variable array, a fixed or variable-length string, or a composite `struct`. The composite case is the interesting one: `ng_parse_composite()` and `ng_unparse_composite()` walk a `struct` field-by-field using the `enum comptype` (`CT_STRUCT`, `CT_ARRAY`, `CT_FIXEDARRAY`) and emit the ASCII grammar from `ng_parse.h` — `{ name=value ... }` for structs, `[ value ... ]` for arrays, `"..."` for strings, with omitted fields taking defaults. Alignment is computed at build time from the `int16_temp`/`int32_temp`/`int64_temp` [probe](../kern/README_driver.md#glossary) structs so the binary layout matches the C compiler's. The `NG_GENERIC_NG_MESG_INFO(dtype)` macro in `ng_message.h` shows how the message header itself is described as a composite, with the trailing `data` field bound to a per-command `dtype`.
+```c
+struct ng_hook ng_deadhook = {
+	"dead",
+	NULL,		/* private */
+	HK_INVALID | HK_DEAD,
+	0,		/* undefined data link type */
+	&ng_deadhook,	/* Peer is self */
+	&ng_deadnode,	/* attached to deadnode */
+	{},		/* hooks list */
+	NULL,		/* override rcvmsg() */
+	NULL,		/* override rcvdata() */
+	1,		/* refs always >= 1 */
+```
 
-**Userland bridge.** `libnetgraph` (`lib/libnetgraph/`) is the library both [`ngctl(8)`](../../usr.sbin/ngctl/ngctl.8) and application code use. Its `sock.c` opens the netgraph socket pair and binds it to a `sockaddr_ng` naming a node (and optionally a hook or a path of hooks, bounded by `NG_PATHSIZ`); its `msg.c` builds `ng_mesg` structures and runs the argument through the parse types so a command can be typed as ASCII. [`ngctl(8)`](../../usr.sbin/ngctl/ngctl.8) (`usr.sbin/ngctl/`) is a CLI over that library: `list` dumps the node/hook graph, `mkpeer` creates a peer node and connects a hook, `msg` sends a typed control command, and `name`, `connect`, `rmhook`, `show`, `status`, `config`, `write`, and `dot` (Graphviz output) cover the rest of the administration surface. As an alternative to sockets, `ng_device.c` exposes a `/dev/ngd%d` character device (`NG_DEVICE_DEVNAME "ngd"`) bound to a single node, with the file operations `ngdopen`, `ngdclose`, `ngdread`, `ngdwrite`, `ngdioctl`, `ngdpoll`, and `ngdkqfilter`; its `ifqueue readq` and `selinfo` fields back the blocking-read and `poll`/kqueue behaviour.
+The problem these solve is a race between teardown and in-flight work. A node
+that has been removed can still be named by an item that is queued or held by
+another node; dereferencing a freed pointer crashes the kernel, and returning
+NULL forces every caller to check. The framework instead substitutes the
+sentinels, whose `nd_refs` and `hk_refs` are initialised to 1 so they are
+never freed, and whose validity flags (`NGF_INVALID`, `HK_INVALID`) are
+checked by `_ng_node_is_valid()` / `NG_NODE_IS_VALID()` and
+`_ng_hook_is_valid()`. A caller that gets a dead object sees an invalid one
+and unwinds instead of dereferencing garbage. The comment above the block
+says these must be used "to avoid these races".
+
+### Step 12: locking and vnet scoping
+
+The core's global state is small and explicitly locked. From `ng_base.c`:
+
+```c
+/* List nodes with unallocated work */
+static STAILQ_HEAD(, ng_node) ng_worklist = STAILQ_HEAD_INITIALIZER(ng_worklist);
+static struct mtx	ng_worklist_mtx;   /* MUST LOCK NODE FIRST */
+
+/* List of installed types */
+static LIST_HEAD(, ng_type) ng_typelist;
+static struct rwlock	ng_typelist_lock;
+```
+
+and the node lookups are [vnet](#glossary)-scoped hash tables:
+
+```c
+LIST_HEAD(nodehash, ng_node);
+VNET_DEFINE_STATIC(struct nodehash *, ng_ID_hash);
+VNET_DEFINE_STATIC(u_long, ng_ID_hmask);
+VNET_DEFINE_STATIC(u_long, ng_nodes);
+VNET_DEFINE_STATIC(struct nodehash *, ng_name_hash);
+VNET_DEFINE_STATIC(u_long, ng_name_hmask);
+VNET_DEFINE_STATIC(u_long, ng_named_nodes);
+```
+
+The lock over those hashes is declared just below them, alongside its
+accessor macros:
+
+```c
+static struct rwlock	ng_idhash_lock;
+#define	IDHASH_RLOCK()		rw_rlock(&ng_idhash_lock)
+#define	IDHASH_RUNLOCK()	rw_runlock(&ng_idhash_lock)
+#define	IDHASH_WLOCK()		rw_wlock(&ng_idhash_lock)
+#define	IDHASH_WUNLOCK()	rw_wunlock(&ng_idhash_lock)
+```
+
+The ID hash is indexed by a simple modulo — `#define NG_IDHASH_FN(ID) ((ID) %
+(V_ng_ID_hmask + 1))` — with `NG_IDHASH_FIND()` asserting the lock is held via
+`rw_assert(&ng_idhash_lock, RA_LOCKED)` before walking the collision list.
+
+Note the mismatch between that lock and the tables it guards, because it
+matters when you reason about concurrency. `ng_idhash_lock` is a *single*
+`static struct rwlock` — one global lock, not a per-vnet one — while the
+hash buckets it protects are `VNET_DEFINE_STATIC`, i.e. one array of buckets
+per network-stack instance. So the ID hash is a global lock over per-vnet
+storage: two vnets looking up nodes in their own tables still serialise
+against each other on that one lock. The name hash has its own separate
+`static struct rwlock ng_namehash_lock` with the matching `NAMEHASH_*` macros,
+so the two lookups do not contend with each other.
+
+Because the hashes are `VNET_DEFINE_STATIC`, a node created inside one [jail](../fs/README.md#glossary)'s
+network stack is invisible from another; `vnet_netgraph_init()` and
+`vnet_netgraph_uninit()` set the tables up and tear them down per instance.
+This is the mechanism that makes netgraph usable from inside a [`jail(8)`](../../usr.sbin/jail/jail.8).
+
+Note the comment on `ng_worklist_mtx`: "MUST LOCK NODE FIRST". That ordering
+rule is the whole concurrency contract of the queue — take the node's lock,
+then the worklist lock, never the reverse. Getting it backwards deadlocks
+against the drain path.
+
 
 ## Flow / Diagram
+
+The diagram below traces one packet through a three-node graph and shows where
+the control path diverges. The left-hand column is what userland sees; the
+middle is the framework core; the right is a node's own code.
 
 ```mermaid
 flowchart TD
   subgraph UserlandGroup ["Userland"]
-    NGCTL["ngctl(8)"]
-    LIBNG["libnetgraph (lib/libnetgraph)"]
+    NGCTL["ngctl(8) / libnetgraph(3)"]
+    APP["user process"]
   end
 
-  NGCTL --> LIBNG
-  LIBNG --> SOCK["ng_socket via sockaddr_ng"]
-  LIBNG --> NGD["/dev/ngd%d character device"]
-
-  subgraph KernelGroup ["Kernel — sys/netgraph"]
-    SOCK --> BASE["ng_base.c: ng_topo_lock, node/hook tables"]
-    NGD --> BASE
-    BASE --> REG["type registry (NETGRAPH_INIT / ng_newtype)"]
-    REG --> NODE["struct ng_node (one instance)"]
-    NODE --> HOOK["struct ng_hook (named edge)"]
-    HOOK -- "item: mbuf (data)" --> PEER["peer node via _ng_hook_peer"]
-    HOOK -- "item: ng_mesg (control)" --> PEER
-    PEER --> NODE
-    BASE --> PARSE["ng_parse.c: typed message codec"]
+  subgraph SocketGroup ["sys/netgraph/ng_socket.c"]
+    NGDOPEN["ngdopen()"]
+    NGDWRITE["ngdwrite()"]
+    NGDREAD["ngdread()"]
+    KQ["ngdkqfilter()<br/>ngd_kqread_event()"]
   end
+
+  subgraph CoreGroup ["sys/netgraph/ng_base.c"]
+    MAKE["ng_make_node_common()<br/>ng_findtype() / ng_alloc_node()"]
+    CONN["ng_con_nodes()<br/>ng_add_hook()"]
+    PKGD["ng_package_data()<br/>ng_alloc_item()"]
+    PKGM["ng_package_msg()<br/>ng_package_msg_self()"]
+    ADDR["ng_address_hook()<br/>ng_address_path()<br/>ng_address_ID()"]
+    SND["ng_snd_item()"]
+    CHK{"receiving hook<br/>has HK_QUEUE ?"}
+    QUE["nd_input_queue<br/>ng_worklist_add()<br/>ng_dequeue()"]
+    NGTHREAD["ngthread()"]
+    APPLY["ng_apply_item()<br/>(queued / redelivered path)"]
+    GEN["generic NGM_* handler<br/>NGM_MKPEER NGM_CONNECT<br/>NGM_LISTNODES NGM_BINARY2ASCII"]
+    PARSE["ng_parse() / ng_unparse()<br/>ng_parse.c"]
+  end
+
+  subgraph NodeGroup ["a node type, e.g. ng_ether.c"]
+    CTOR["constructor()"]
+    NH["newhook()"]
+    CON["connect()"]
+    RCVDATA["rcvdata(hook, item)"]
+    RCVMSG["rcvmsg(hook, item)"]
+    FWD["NG_FWD_ITEM_HOOK()<br/>NG_SEND_DATA()"]
+    DISC["disconnect()"]
+    SHUT["shutdown()"]
+  end
+
+  NGCTL --> NGDOPEN
+  APP --> NGCTL
+  NGDOPEN --> MAKE
+  NGCTL --> NGDWRITE
+  NGDWRITE -->|"struct ng_mesg"| GEN
+  NGDWRITE -->|"struct ng_mesg"| ADDR
+  GEN --> CONN
+  GEN --> PARSE
+  PARSE -->|"NGM_ASCII2BINARY"| GEN
+  GEN -->|"NGM_BINARY2ASCII"| PARSE
+  CONN --> NH
+  CONN --> CON
+  MAKE --> CTOR
+
+  ADDR --> SND
+  PKGD --> ADDR
+  FWD --> PKGD
+  FWD --> ADDR
+  RCVMSG --> PKGM
+  PKGM --> ADDR
+
+  SND --> CHK
+  SND -->|"HK_QUEUE clear: direct call"| RCVDATA
+  SND -->|"HK_QUEUE clear: direct call"| RCVMSG
+  CHK -->|"yes: defer"| QUE
+  QUE --> NGTHREAD
+  NGTHREAD -->|"queued / redelivered"| APPLY
+  KQ -.->|"wakes reader"| NGDREAD
+  NGDREAD --> APP
+
+  APPLY --> DISPATCH{"el_flags == ?"}
+  DISPATCH -->|"NGQF_DATA"| RCVDATA
+  DISPATCH -->|"NGQF_MESG"| RCVMSG
+  DISPATCH -->|"NGQF_FN"| FN["ng_send_fn() target<br/>ng_send_fn1() / ng_send_fn2()"]
+
+  RCVDATA --> FWD
+  RCVMSG --> FWD
+  RCVMSG -->|"NG_MKRESPONSE()"| PKGM
+
+  UNREF["_ng_node_unref()<br/>_ng_hook_unref()"] -->|"ng_rmnode_self()<br/>ng_rmhook_self()"| DISC
+  DISC --> SHUT
+  SHUT --> UNREF2["_ng_node_really_die()"]
 ```
+
+Read the diagram top to bottom as three separate journeys that share one
+pipeline. **Creation** runs down the left: `ngctl` opens the socket, the
+socket calls `ng_make_node_common()`, and the type's `constructor` runs; then
+`ng_con_nodes()` creates hooks and fires `newhook` and `connect`. **Data**
+runs down the middle: a node calls `NG_SEND_DATA`, which packages the mbuf
+into an item, addresses it at a hook, and hands it to `ng_snd_item()`; the
+`HK_QUEUE` test then decides between two exits: with the flag clear the
+item is handed straight to the receiving hook's `hk_rcvdata`/`hk_rcvmsg` by a
+function-pointer call, and with the flag set it is parked on the target's
+`nd_input_queue` for `ngthread()`, after which `ng_apply_item()` picks the
+entrypoint by looking at `el_flags`. **Control** runs through the same
+`ng_snd_item()` but arrives at `rcvmsg` instead, and the generic commands are
+intercepted by the core before any node sees them.
+
+The two decision diamonds are the only branching in the framework. The
+`HK_QUEUE` test is a per-hook flag, so a graph can mix synchronous and
+deferred edges without any node knowing. The `el_flags` test in
+`ng_apply_item()` is what makes one queue serve three different payload types.
+
 
 ## Advanced Notes
 
-**Debugging a live graph.** Build the kernel with `NETGRAPH_DEBUG` and `ng_base.c` keeps global `SLIST`s of every node and hook (`ng_allnodes`, `ng_allhooks`) plus free lists, and exposes `ng_dumpnodes()`, `ng_dumphooks()`, and `ng_dumpitems()` (with per-object `dumpnode`/`dumphook`/`dumpitem` helpers). The `sysctl_debug_ng_dump_items` sysctl gates the item dumps. These are the first things to reach for when a graph is in an unexpected state: they show the actual node/hook topology and the items sitting in input queues without needing to [attach](../kern/README_driver.md#glossary) a tracer to every callback.
+### Reading a live graph
 
-**Locking and the data path.** The whole design hinges on the `ng_topo_lock` reader-writer lock. Structural changes — `ng_add_hook`, `ng_rmhook_part2`, `ng_rmnode`, name changes — take the write lock; reads and data forwarding take the read lock or none. That is why a heavy `rcvdata` stream does not stall while an administrator runs `ngctl mkpeer`. The cost is that any operation that both reads the topology and might change it must be careful not to upgrade in place; the base layer provides `ng_acquire_read()` / `ng_acquire_write()` / `ng_upgrade_write()` / `ng_leave_read()` / `ng_leave_write()` and `ng_queue_rw()` precisely to manage that hand-off.
+The core ships dump routines that walk the graph from the debugger or a
+*[sysctl](../kern/README_cred.md#glossary)* — the kernel's runtime-tunable parameter interface, reachable from
+userland as well, which is why it is useful for inspection and not just for
+tuning.
+`ng_dumpnodes()`, `ng_dumphooks()` and `ng_dumpitems()` are the top-level
+walkers, and `dumpnode()`, `dumphook()` and `dumpitem()` print one object each.
+There is a sysctl entry point, `sysctl_debug_ng_dump_items()`, so a running
+kernel can be asked what items are outstanding without a debugger attached.
+Under `NETGRAPH_DEBUG` the objects carry more: `struct ng_node` gains
+`nd_magic` (checked against `ND_MAGIC`, 0x59264837), `lastfile` and `lastline`
+recording where the object was last touched, and an `nd_all` list of every
+live node. `struct ng_hook` gains `hk_magic` (`HK_MAGIC`, 0x78573011) and the
+same file/line pair, and `struct ng_item` gains a `lastfile`/`lastline` pair
+and a TAILQ of all existing items. If you are chasing a leak, the file/line
+fields are the fastest route: they tell you which node type allocated the
+object that never went away.
 
-**Use-after-free and the "DEAD" structures.** The header comment in `ng_base.c` is worth quoting because it states the central race: *"In order to avoid races, it is sometimes necessary to point at SOMETHING even though theoretically, the current entity is INVALID."* Nodes and hooks are reference-counted (`_ng_node_ref`/`_ng_node_unref`, `_ng_hook_ref`/`_ng_hook_unref`), and a dying object is not freed the instant its last hook goes — it is marked invalid and freed only when the reference count drops (`_ng_node_really_die()`), with `_ng_node_revive()` on the other end for the debug free-lists. A node author who drops a reference early, or who assumes a `hook_p` it was handed is still valid after returning from a callback, will read a freed object. The `NG_NODE_IS_VALID` / `_ng_hook_is_valid` checks exist for exactly this reason, and `ng_echo.c`'s `disconnect` demonstrates the correct pattern (re-check validity before acting).
+### Where the cost actually is
 
-**Deferring work.** Netgraph callbacks can run in contexts where sleeping or taking a heavy lock is wrong. The base layer offers a worklist and [callout](../netinet/README_transport.md#glossary) facility — `ng_worklist_add()`, `ng_callout()` / `ng_callout_trampoline()`, and `ng_uncallout()` / `ng_uncallout_drain()` — and a dedicated `ngthread()` that drains the worklist, so a node can schedule a deferred action (a timeout, an async reply, a statistics flush) instead of doing it inline. `ng_flush_input_queue()` drains a node's queued items, which matters during teardown so no item is lost or leaked.
+Two things dominate netgraph's per-packet cost, and both are avoidable.
 
-**Framing against `pfil`.** Both mechanisms are "hooks in a packet path," but they solve different problems and the two coexist. [`pfil(9)`](../../share/man/man9/pfil.9) (netpfil) is a *fixed* sequence of filter points at well-known locations in the IP input/output path: the kernel decides where the hooks are, and a filter is attached to a point to inspect or drop packets in place. Netgraph is a *user-composable* graph: the administrator chooses the nodes, the edges, and the order, and the result can be a full protocol stack, a tunnel, or a shaper, not just a filter. A `pfil` hook sees one well-defined packet at one well-defined point; a netgraph node sees whatever the node before it on the graph produced, on a hook the administrator named. The network-stack chapter covers how packets reach the IP path in the first place; netgraph is the layer that can be built *on top of* or *instead of* that path for the parts an operator wants to reconfigure at runtime.
+The first is the item allocation. Every packet that crosses an edge needs a
+`struct ng_item`, allocated by `ng_alloc_item()` and released by
+`ng_free_item()`; `ng_realloc_item()` exists for the case where an item's
+attached data has grown. A node that receives an item, modifies the mbuf in
+place, and forwards it should use `NG_FWD_ITEM_HOOK()` rather than
+`NG_SEND_DATA()`, because the latter allocates a fresh item and packages a new
+mbuf pointer. On a graph with many hops this is the difference between one
+allocation per packet and one per hop per packet.
 
-**OS-theory connection.** Netgraph is essentially a message-passing pipeline model made into a kernel subsystem: nodes are processes, hooks are channels, and items are messages. The `ng_parse` codec is a schema-driven serializer in the same spirit as ASN.1 or an IDL — the schema (`ng_parse_type`) is the single source of truth from which both the binary layout and the human-readable text are derived, which is what buys the endianness independence. The topology lock is a textbook reader-writer lock applied to a mutable graph, trading a write barrier for a lock-free-ish data path; the reference counts are the same technique the inode (the kernel's per-file metadata structure) and `vm_object` (the kernel's per-mapping virtual-memory object) layers use to defer reclamation until no reference remains.
+The second is the queue. `HK_QUEUE` is a convenience, not a free pass: setting
+it means the item is parked, the target node is put on `ng_worklist`, a lock is
+taken (`ng_worklist_mtx`, under the rule "MUST LOCK NODE FIRST"), and delivery
+waits for `ngthread()` to run. A node on the fast path that sets `HK_QUEUE`
+without needing to will pay a context switch (the kernel's
+switching the CPU from one thread to another, saving one thread's state and
+loading another's) per packet for nothing. The
+comment in `netgraph.h` is explicit that the deferred delivery "may be almost
+immediately" — but "almost" is still a thread handoff.
+
+### The ownership rules, stated as invariants
+
+Most netgraph bugs are ownership bugs. The rules the macros enforce are:
+
+1. **An item owns everything in its union.** When you `NGI_GET_M()` the mbuf
+   becomes yours and the item's slot is NULLed. If you then call `NG_FREE_ITEM`
+   the item frees nothing extra.
+2. **`NG_SEND_DATA()` and `NG_FWD_*()` take ownership of what you hand them**
+   and NULL your local pointer, whether they succeed or fail. Do not free on
+   the error path — the macro already did, or never took it.
+3. **A reply must carry the request's token.** `NG_MKRESPONSE()` copies it for
+   you. A hand-built reply with the wrong token will be delivered to the wrong
+   waiter or dropped.
+4. **`NGI_GET_NODE()` and `NGI_GET_HOOK()` give you a reference.** The comment
+   in `netgraph.h` says so in caps: "YOU NOW HAVE THE REFERENCE". You must
+   balance it with `_ng_node_unref()` / `ng_unref_hook()`.
+
+### Race conditions to worry about
+
+The interesting races are all in teardown, because a node can be removed while
+items referencing it are in flight. Three mechanisms handle this and a node
+author must respect all three:
+
+- **Reference counting.** `nd_refs` and `hk_refs` mean the object outlives the
+  remove request. `_ng_node_really_die()` does the actual free.
+- **The dead sentinels.** `ng_deadnode` and `ng_deadhook` stand in for objects
+  that are gone, with `refs` initialised to 1 so they are never freed.
+  `_ng_node_is_valid()` and `_ng_hook_is_valid()` are how you test.
+- **The reader/writer queue modes.** `ng_acquire_read()`, `ng_acquire_write()`,
+  `ng_leave_read()`, `ng_leave_write()` and `ng_queue_rw()` let a node block
+  further delivery while it changes something. `NGI_SET_READER()` marks an item
+  as wanting to jump the queue, and `NGI_QUEUED_READER()` tells you whether it
+  got the priority — a reply that cannot overtake the request it answers is a
+  deadlock waiting to happen.
+
+There is also `_ng_node_revive()`, which exists for the case where a node's
+removal was requested but a reference arrived before the free. If you write a
+node that holds a node pointer across an operation, you are relying on this.
+
+### DTrace and the graph
+
+netgraph's hot path is a small number of function pointers, which makes it
+amenable to [`dtrace(1)`](../../cddl/contrib/opensolaris/cmd/dtrace/dtrace.1)'s `fbt` [provider](../geom/README.md#glossary) — *function boundaries*, the provider
+that fires a [probe](../cddl/dev/dtrace/README.md#glossary) on entry to and on exit from any named kernel function:
+probe `ng_snd_item`, `ng_apply_item`,
+`ng_address_hook` and the individual `rcvdata` implementations to get per-node
+packet rates and to find which edge is the bottleneck. Because `struct ng_item`
+records `el_dest` and `el_hook`, and because `el_flags` distinguishes data from
+message from function, a single probe on `ng_snd_item` can separate the control
+plane from the data plane — useful when a graph looks slow but the packet rate
+is fine and the real problem is a node spamming messages at itself.
+
+### Pitfalls that bite new node authors
+
+**Forgetting `shutdown` symmetry.** If `constructor` allocated something,
+`shutdown` must free it, and `newhook`/`disconnect` must be symmetric per hook.
+A node that allocates in `newhook` but only frees in `shutdown` leaks per-hook
+state on every reconnect.
+
+**Using `hk_peer` in `newhook`.** It is NULL there. That is precisely why
+`connect` exists as a separate method.
+
+**Trusting a hook across a call.** Between sending a message and getting a
+reply, the peer may have been removed. Check validity with
+`_ng_hook_is_valid()` / `_ng_node_is_valid()` rather than assuming.
+
+**Confusing `NG_VERSION` with `NG_ABI_VERSION`.** `NG_VERSION` (8) is the
+userland ABI version in `ng_message.h`; the kernel-internal one is
+`NG_ABI_VERSION` in `netgraph.h`, and `struct ng_type.version` must equal it.
+A node that sets `NG_VERSION` in `ng_type.version` will be rejected.
+
+**Building `cmdlist` wrong.** The comment on `struct ng_cmdlist` says the last
+element must be a terminator with `cookie=0`. Omit it and the ASCII conversion
+search runs off the end of the array.
+
+### Textbook connection
+
+netgraph is a concrete instance of a design argument that recurs throughout
+operating systems: *mechanism versus policy*, and the related question of where
+to put a layer boundary. `pfil` is policy-heavy and mechanism-light — the
+kernel supplies fixed call points and modules supply the decision. netgraph
+supplies mechanism only (nodes, hooks, items, messages) and pushes all policy
+into user-composable graphs. The classic objection to layering is that
+strict layering adds overhead at each boundary; netgraph's answer is that the
+boundary is one function pointer on the fast path, and the expensive parts
+(allocation, queueing) are opt-in. The cost of that flexibility is that the
+graph's shape is not visible at compile time, which is why the framework goes
+to the trouble of making itself introspectable through `ng_parse` and the
+generic `NGM_LIST*` commands — a design that is only necessary *because* the
+topology is dynamic.
+
+The reference-counted, deferred-free pattern is the same one used by file
+descriptors and `vm_object`s: an object cannot be freed while anyone else holds
+a pointer to it, so the last release does the free rather than the delete
+request. The dead sentinels are a variant of the null-object pattern, chosen
+here over NULL because a sentinel lets the framework return a usable pointer
+that fails a validity check instead of forcing every caller to test for NULL.
+
 
 ## See Also
 - [Network Stack — Architecture and Packet Flow](../net/README.md)
 - [VNET — Virtual Network Stacks](../net/README_vnet.md)
 
+**Source directories**
 
+- [`sys/netgraph/`](.) — the framework and every node type. The files that matter
+  for the framework itself are `netgraph.h` (KPI), `ng_base.c` (core),
+  `ng_message.h` (generic commands), `ng_parse.h` / `ng_parse.c` (typing), and
+  `ng_socket.c` (the character device).
+- [`sys/netgraph/ng_base.c`](ng_base.c) — read the top of the file for the dead sentinels
+  and the global locks, then `ng_snd_item()`, `ng_apply_item()`,
+  `ng_con_nodes()`, `ng_make_node_common()` and the `ng_rmnode*()` family.
+- [`sys/netgraph/ng_socket.c`](ng_socket.c) — `ngdopen()`, `ngdread()`, `ngdwrite()`,
+  `ngdioctl()`, `ngdkqfilter()` and the `ngd_kq*` note handlers.
+- [`sys/netgraph/ng_parse.c`](ng_parse.c) — `ng_parse()`, `ng_unparse()`,
+  `ng_struct_parse()`, `ng_parse_composite()`, `ng_array_parse()`,
+  `ng_get_parse_method()`, `ng_get_unparse_method()`.
 
-- [`sys/netgraph/ng_base.c`](ng_base.c) — the instance layer: node/hook allocation, the topology lock, and data/control dispatch.
-- [`sys/netgraph/netgraph.h`](netgraph.h) — the KPI: `struct ng_type`, the `ng_*_t` method typedefs, the `NG_*` accessor macros, and `NG_ABI_VERSION`.
-- [`sys/netgraph/ng_message.h`](ng_message.h) — `struct ng_mesg`, the size limits, and the command flag bits.
-- [`sys/netgraph/ng_parse.h`](ng_parse.h) / `ng_parse.c` — the typed-message codec and the ASCII grammar.
-- [`sys/netgraph/ng_echo.c`](ng_echo.c) — the minimal node, showing the full lifecycle in one file.
-- [`sys/netgraph/ng_device.c`](ng_device.c) — the `/dev/ngd%d` character-device interface and a complete `ng_cmdlist`.
-- [`lib/libnetgraph/`](../../lib/libnetgraph) (`sock.c`, `msg.c`) and [`usr.sbin/ngctl/`](../../usr.sbin/ngctl) — the userland clients.
-- `ng(4)`, [`ngctl(8)`](../../usr.sbin/ngctl/ngctl.8), [`netgraph(3)`](../../lib/libnetgraph/netgraph.3), [`pfil(9)`](../../share/man/man9/pfil.9), [`mbuf(9)`](../../share/man/man9/mbuf.9), [`rwlock(9)`](../../share/man/man9/rwlock.9) — the man pages.
-- Network Stack chapter — how packets enter the IP path that netgraph can sit beside or replace.
+**Node types as examples only**
+
+The tree contains many node types, each in its own file: `ng_ether.c` attaches
+a graph to an `ifnet` (the kernel's per-network-interface structure — the
+object every interface in the stack is represented by), `ng_bridge.c` implements learning bridging,
+`ng_eiface.c` creates a TAP-style interface (a virtual device whose endpoints
+are read and written from userland, so a program looks to the kernel like an
+Ethernet interface), `ng_pppoe.c` and `ng_ppp.c` build
+PPP, `ng_bpf.c` gives a graph a BPF endpoint (BPF, the *Berkeley packet
+filter*, is the mechanism behind `tcpdump(1)`: a capture descriptor that
+receives copies of packets), `ng_car.c` does packet scheduling, `ng_deflate.c` compresses, and
+`ng_checksum.c` and `ng_device.c` round out the set. Each is
+an instance of the same `struct ng_type` contract described above; reading one
+as a worked example is the fastest way to learn the KPI.
+
+**Related chapters**
+
+- The Network Stack chapter covers [`mbuf(9)`](../../share/man/man9/mbuf.9), the IP input and output path, and
+  the `ifnet` layer. netgraph does not re-explain any of that — nodes use the
+  same entry points to hand a packet to the stack or take one from a device.
+- The netpfil / pfil chapters cover the packet-filter framework; the
+  comparison with netgraph is in "Contrast with pfil" under Architecture.
+
+**Man pages**
+
+- [`ngctl(8)`](../../usr.sbin/ngctl/ngctl.8) — the command-line tool for building and inspecting graphs.
+- [`netgraph(4)`](../../share/man/man4/netgraph.4) — the framework overview and the node-type list.
+- [`ng_ether(4)`](../../share/man/man4/ng_ether.4), [`ng_bridge(4)`](../../share/man/man4/ng_bridge.4), [`ng_pppoe(4)`](../../share/man/man4/ng_pppoe.4) — individual node types.
+- [`mbuf(9)`](../../share/man/man9/mbuf.9) — the packet buffer netgraph moves inside an item.
+- [`jail(8)`](../../usr.sbin/jail/jail.8) — netgraph's ID and name hashes are vnet-scoped, which is what
+  confines a graph to one jail's network stack.
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-09-01 03:48 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-07 23:14 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b13007-8f50b1db9`). AI-generated content — verify against source before relying on it._

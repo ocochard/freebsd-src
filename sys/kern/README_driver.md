@@ -4,121 +4,287 @@
 ---
 **Navigation:**
   **Up:** [Kernel Core — Structure and Entry Point](../README.md) ▸ [Source Tree — Layout and Conventions](../../README_internals.md)
-  **Related:** [CAM — Common Access Method Storage Stack](../cam/README.md) | [Interrupt Handling — Threads, Filters, and Dispatch](README_intr.md) | [NIC Drivers — from if_vr to iflib to if_cxgbe](../dev/README_nic_drivers.md)
+  **Related:** [CAM — Common Access Method Storage Stack](../cam/README.md) | [Interrupt Handling — Threads, Filters, and Dispatch](README_intr.md) | [NIC Drivers — from if_vr to iflib to if_cxgbe](../dev/README_nic_drivers.md) | [PCI and PCI Express — Enumeration, BARs, MSI, and Bridges](../dev/pci/README.md) | [ACPI — Namespace, Device Discovery, and Power States](../dev/acpica/README.md)
   **All chapters:** [Source Tree — Layout and Conventions](../../README_internals.md) | [Boot Process — UEFI Bootloader to Kernel Handoff](../../stand/efi/loader/README.md) | [Kernel Core — Structure and Entry Point](../README.md) | [Build System — buildworld and buildkernel](../../share/mk/README.md) | [System Calls and Image Activation — Entry, sysent, and exec](README_syscall.md) | [Kernel Modules and the Linker — KLD, SYSINIT, and linker sets](README_kld.md) | [Virtual Memory Subsystem — vm_page, UMA, and Pagers](../vm/README.md) | [Process Management — Scheduling and Lifecycle](README_process.md) ...
 ---
 
 
+
 ## Quick Summary
 
-FreeBSD does not hand every piece of hardware its own bespoke bookkeeping. Instead it hangs every device it knows about off a single, uniform tree — a hierarchy of *devices* (a `device_t`, really a `struct _device`) linked to their parent, their siblings, and their children. The top of that tree is a *[nexus](#glossary)* device; below it sit bus devices (PCI, ISA, USB, …) and, beneath those, the end-point drivers that actually move data. This tree is the thing the kernel walks to discover hardware, and it is the thing `dmesg` prints when the machine boots. Understanding it explains why a driver for a network card and a driver for a serial port can be written against the same small set of entry points.
+FreeBSD does not hard-code the list of machines it runs on. Instead it
+builds a tree of objects at boot time — a *bus* object at the root, which
+creates *device* children, each of which is handed to a *driver* that knows
+how to talk to that particular piece of hardware. The machinery that builds
+this tree, matches drivers to devices, and keeps track of who owns which IRQ,
+I/O port, and memory window lives mostly in `sys/kern/subr_bus.c`, with the
+interfaces it implements declared in `sys/kern/bus_if.m` and
+`sys/kern/device_if.m`. The subsystem is known as **[newbus](#glossary)**; the older
+pre-newbus autoconfiguration code it replaced is gone; PCI, USB, ACPI,
+FireWire and the device-tree buses on arm64 and riscv are all expressed in
+these terms.
 
-A second structure runs alongside the tree: the *[devclass](#glossary)*. A devclass is a named collection of all devices of one kind — every `uart` on the system belongs to the `uart` devclass, every `em` to the `em` devclass. It is not the same as a driver, although the two are tightly coupled. The devclass owns the unit numbers (so that two UARTs become `uart0` and `uart1`), it keeps an array of the live devices indexed by unit, and it is the object that a loaded driver module registers itself against. When a [KLD](../../share/mk/README.md#glossary) (kernel loadable module) is loaded or unloaded, the devclass is what decides which devices get probed again or detached.
+Three nouns carry most of the weight. A **device** (`device_t`) is a [node](../netgraph/README.md#glossary) in
+the tree: it has a parent, a name, a unit number, and a pointer to whatever
+driver is currently bound to it. A **[devclass](#glossary)** is a name-and-unit [namespace](../dev/acpica/README.md#glossary):
+all the `bnxt` devices, all the `tun` devices, all the `ahci` controllers. It
+is the thing that hands out unit numbers and that a driver registers itself
+against, and it is also the object that gets a `sysctl` subtree — `sysctl` being the
+kernel's runtime configuration and monitoring namespace, the tree of named
+values read and written with the `sysctl` command — so that
+`sysctl dev.ahci.0` works. A **driver** is a [class](../geom/README.md#glossary) of behaviour: in the kernel
+object system used by newbus, a driver is literally a `kobj_class` (`driver_t`
+is a typedef for it), which is how a driver can be a module that comes and
+goes while devices remain.
 
-The third pillar is *resources*. A device is useless unless the kernel hands it the IRQ line, the I/O port range, or the memory-mapped register window it needs to talk to the hardware. That hand-off is done through the resource manager (`rman`) and the `bus_space`/`bus_tag` accessors, and it is deliberately mediated: an end-driver never pokes a physical address directly. It asks its parent bus to allocate a resource and to give it a `bus_space_handle`, and the parent is the one that knows how to reach that address on the real bus. This indirection is what lets the same driver code run unmodified on a machine where the device sits behind a PCI bridge, a memory-mapped window, or an IOMMU.
-
-Together these three pieces — the device tree, the devclass, and the resource manager — implement the *[newbus](#glossary)* framework. A driver author writes a `probe` method (does this hardware match me?), an `attach` method (claim my resources and start working), and a `detach` method (give it all back), declares them in a method table, and registers the whole thing with a single `DRIVER_MODULE` macro. The framework does the [enumeration](../dev/usb/README.md#glossary), the unit allocation, the driver election, and the resource bookkeeping around those three callbacks.
+The lifecycle is a loop rather than a single pass. Buses are visited in
+ordered *passes*; in each pass a bus is asked to identify its children, each
+child is probed against the drivers registered for its devclass, and the
+winner's `attach` method is called. Because a driver may be loaded after
+boot — or unloaded — the framework can re-run the matching later, which is why
+there is a device generation counter and a "no driver matched" callback rather
+than a one-shot [enumeration](../dev/usb/README.md#glossary). Hardware resources, finally, are not owned by
+drivers. They are owned by the bus, which manages them through a **resource
+manager** (`struct rman`,
+implemented in `sys/kern/subr_rman.c` and declared in `sys/sys/rman.h`). A
+driver asks the bus for a resource with `bus_alloc_resource()` and gives it
+back with `bus_release_resource()`; the bus decides whether the request can be
+satisfied and, if so, whether the range is already mapped into kernel address
+space. This indirection is what allows two devices to be told they conflict,
+what allows `devctl` to report resource usage to userland, and what makes
+suspend/resume able to move a device's resources without touching the driver.
 
 ## Glossary
 
-**newbus** — The FreeBSD bus/device/driver framework: the combination of the device tree, the devclass registry, and the `bus_space`/`rman` resource machinery introduced to replace the older, per-bus device registration schemes.
+**devclass** — the namespace of device names of one kind (e.g. all `ahci`
+devices); it hands out unit numbers, holds the list of drivers that can bind
+to it, and owns the sysctl subtree for that device class.
 
-**devclass** — A named collection of all devices of one type (e.g. `uart`, `em`); it allocates unit numbers, keeps an array of live devices indexed by unit, and is the object a driver module registers against.
+**newbus** — the FreeBSD bus/device/driver framework in `sys/kern/subr_bus.c`,
+which builds the device tree and matches drivers to devices.
 
-**device_t** — The kernel's handle to a single device node in the tree; it is a pointer to the private `struct _device`, accessed only through accessor functions so the layout can change without breaking drivers.
+**kobj_class / kobj_method** — the kernel object system used by newbus: a
+class is a table of named method pointers, so a driver can supply only the
+methods it implements and inherit defaults for the rest.
 
-**probe** — The driver method that decides whether a given device matches this driver; several drivers may probe the same device and the one returning the largest non-error value wins.
+**bus pass** — an ordered stage of boot at which a class of buses is visited
+(`BUS_PASS_DEFAULT` is `__INT_MAX`, i.e. "everything else", from
+`sys/sys/bus.h`); passes exist so that a bus can be probed only after the bus
+it depends on is already usable.
 
-**attach** — The driver method called once probe succeeds; it is where the driver claims its resources, registers its interrupt, and starts doing real work.
+**rman** — resource manager, `struct rman` in `sys/sys/rman.h`: an owned
+address range from which `struct resource` objects are carved and tracked.
 
-**softc** — The driver's private per-device state structure, allocated by the framework to the size the driver declared; the driver reaches it with `device_get_softc()`.
+**bus_space** — the abstraction over register access; a `bus_space_tag_t` says
+*how* to reach a device (memory-mapped, port-mapped, with what byte order and
+bus-width quirks) and a `bus_space_handle_t` identifies *which* window.
 
-**bus_space / bus_tag** — The machine- and bus-dependent access layer through which a driver reads and writes device registers; a `bus_space_tag_t` selects the access method and a `bus_space_handle_t` names the specific resource within it.
+**ivar** — instance variable: a bus-specific attribute of a device (an ISA
+IRQ, a PCI function number) stored out-of-line in the device's `ivars` blob
+and read through the accessors declared in `sys/sys/bus.h`.
 
-**rman** — The resource manager that tracks which IRQs, I/O ports, and memory windows are free and hands them out to drivers on behalf of their parent bus.
-
-**nexus** — The root device of the tree on a given architecture; it represents the machine itself and is the parent of the top-level bus devices.
+**softc** — "software context", the driver-private state per attached device,
+reached through `device_get_softc()`; newbus stores it in the device's `softc`
+field.
 
 ## Architecture
 
-The framework is split across a small number of files in `sys/kern` and `sys/sys`. The device tree, the devclass registry, the driver-link lists, and the generic (default) method implementations all live in `sys/kern/subr_bus.c`. The public API — the `device_t` accessors, the `bus_*` resource functions, the `bus_space` prototypes, the `DRIVER_MODULE` macro, and the `u_device`/`u_businfo` structures exported to userland — is declared in `sys/sys/bus.h`. The resource manager itself, with `struct rman` and `struct resource_i`, is in `sys/kern/subr_rman.c` and declared in `sys/sys/rman.h`. The machine-specific `bus_space` implementations and the `bus_space_tag_t`/`bus_space_handle_t` typedefs live under each architecture, for example `sys/amd64/include/_bus.h` and `sys/x86/include/bus.h`.
+The subsystem is spread over a handful of files, and the split is deliberate:
 
-Two generated interface files define the method tables a driver can implement. `sys/kern/device_if.m` declares the `device` interface — the methods every driver may provide: `probe`, `attach`, `detach`, `shutdown`, `suspend`, `resume`, `quiesce`, and so on. `sys/kern/bus_if.m` declares the `bus` interface — the methods a driver provides *because it has children*: `print_child`, `read_ivar`/`write_ivar`, `alloc_resource`, `map_resource`, `setup_intr`, `get_rman`, and `add_child`. The `.m` files are preprocessed into C by the build into `*_if.h` headers, which is why a driver source includes `<dev/uart/if_uart.h>`-style generated headers. Each interface provides a `bus_generic_*` or `device` default implementation, so a driver only overrides the methods it actually cares about.
+| File | Role |
+| --- | --- |
+| `sys/kern/subr_bus.c` | The implementation: device tree, devclasses, attach/detach, resource wrappers, sysctls. 6385 lines. |
+| `sys/kern/bus_if.m` | The `bus` interface: methods a *bus* driver must implement (`probe`, `attach`, `add_child`, `alloc_resource`, …). 973 lines. |
+| `sys/kern/device_if.m` | The `device` interface: methods a *device* driver implements (`attach`, `detach`, `shutdown`, `suspend`, `resume`, `quiesce`, `register`). 360 lines. |
+| `sys/sys/bus.h` | Public types, `DRIVER_MODULE`, [probe](../cddl/dev/dtrace/README.md#glossary) priorities, pass constants, `struct driver_module_data`. |
+| `sys/sys/rman.h` | Resource manager types, `RF_*` flags, `rman_*()` prototypes. |
+| `sys/kern/subr_rman.c` | Resource manager implementation. |
 
-Enumeration is pull-based and top-down. At boot, the machine-specific `nexus` device attaches, and `device_probe_and_attach()` is called on it. That function first invokes the device's `identify` method, which discovers the physical children (by reading PCI config space, scanning an ISA I/O port, walking a USB descriptor, etc.) and calls `device_add_child()` for each one it finds. `device_add_child()` (in `sys/kern/subr_bus.c`) allocates a `struct _device`, asks the parent's devclass for a free unit number, links the new node into both the parent's child list and its devclass's device array, and then schedules a [probe](#glossary). The probe/[attach](#glossary) pass is driven by `device_probe_and_attach()`, which walks the candidate drivers registered against the devclass, calls each driver's `probe`, and attaches the winner. Once a bus has attached, `device_probe_and_attach()` recurses into its new children (each child's `identify` runs first, then its probe and attach), so the whole tree is built and probed in a single depth-first walk.
+The `.m` files are not compiled directly. They are input to the device
+interface compiler. From the two framework interfaces it emits `bus_if.h`
+and `device_if.h`, which hold the framework-wide `BUS_*()` and `DEVICE_*()`
+inline wrappers — `BUS_ALLOC_RESOURCE()` is one of these, generated from
+`bus_if.m`. Separately, any bus that ships its own interface source file,
+such as `sys/dev/spibus/spibus_if.m`, gets a matching generated header of
+bus-specific wrappers for the methods that file declares. This is why a driver's source includes
+`"bus_if.h"` and then calls `BUS_ALLOC_RESOURCE()`: the macro is a generated
+inline that dispatches through the parent's method table. The design solves a
+real problem — newbus predates C vtables, and the framework wants a bus to be
+able to override any method with a default that itself delegates upward
+(`bus_generic_*`), without every bus author writing that [delegation](../fs/nfs/README.md#glossary) by hand.
 
-Resource management is deliberately indirect. When a driver's `attach` method needs its IRQ or register window, it calls `bus_alloc_resource_any()` (or the ranged `bus_alloc_resource()`). That is a KObj upcall: it invokes the *parent's* `BUS_ALLOC_RESOURCE()` method, which for a PCI bridge means reaching into the bridge's `rman` for that bus and reserving a range, then returning a `struct resource *` to the child. The child never sees a physical address at this point. To actually read the registers it then calls `bus_map_resource()`, which asks the parent to translate the resource into a `bus_space_handle` and a `bus_space_tag`, and only then does it use `bus_space_read_4(tag, handle, offset)`-style accessors. The `rman` (`sys/kern/subr_rman.c`) is the accounting engine behind the bus methods: it maintains, per resource type, a linked list of allocated ranges (`struct resource_i`) and answers "is this range free, and can I share it?" The source file `sys/kern/subr_rman.c` spells out the two resource kinds it models — `RMAN_ARRAY` (numbered, individually-allocatable objects like IRQs and port ranges) and `RMAN_GAUGE` (fungible budgets, e.g. power) — and notes that sharing is only permitted for identical ranges, a constraint that keeps the bookkeeping a simple list rather than a bitmap.
+Two lists drive boot. `sys/sys/kernel.h:230` defines the [sysinit](../README.md#glossary) mechanism:
 
-The devclass layer is what makes the framework dynamic. `struct devclass` (defined at line 103 of `sys/kern/subr_bus.c`) holds the devclass's name, its parent in the devclass hierarchy, a `driver_list_t` of the drivers registered against it, and a `device_t *devices` array indexed by unit with a `maxunit` bound. When a driver module is loaded, `devclass_add_driver()` links it into that list and `devclass_driver_added()` triggers a re-probe of any devices in the class that had not yet matched. When the module is unloaded, `devclass_quiesce_driver()` and `devclass_delete_driver()` detach the affected devices. This is the mechanism that lets `kldload` bring a whole class of hardware online without a reboot.
+```c
+struct sysinit {
+	enum sysinit_sub_id	subsystem;	/* subsystem identifier */
+	enum sysinit_elem_order	order;		/* init order within subsystem */
+	STAILQ_ENTRY(sysinit)	next;		/* singly-linked list */
+	sysinit_cfunc_t func;			/* function */
+	const void	*udata;			/* multiplexer/argument */
+};
+```
+
+`STAILQ_ENTRY(sysinit)` is one of the BSD queue macros rather than a real
+field: it expands to the link fields of a *singly-linked* tail queue (a
+head, a tail, and a next pointer) and names the list it belongs to. The
+`_s` is the distinction — a `TAILQ` is doubly linked and can be removed
+from the middle, a `STAILQ` cannot.
+
+A **sysinit** entry is a slot on the kernel's boot-time init list: an ordered
+set of functions the kernel calls during startup. `DRIVER_MODULE` in
+`sys/sys/bus.h` expands into a `struct driver_module_data` plus one such
+entry, so that "load this driver" and "run this function at boot" are the
+same mechanism:
+
+```c
+struct driver_module_data {
+	int		(*dmd_chainevh)(struct module *, int, void *);
+	void		*dmd_chainarg;
+	const char	*dmd_busname;
+	kobj_class_t	dmd_driver;
+	devclass_t	*dmd_devclass;
+	int		dmd_pass;
+};
+```
+
+The two ordering fields are what make that list safe to run. `subsystem`
+groups entries by the subsystem they belong to, so that everything a
+subsystem needs before it can work is up first; `order` sequences the
+functions *within* one subsystem, because some of them depend on each other
+(a bus driver must be registered before the devices that use it). Without
+those two fields the list would be an arbitrary sequence and every driver
+would have to poll for its dependencies.
+
+`dmd_busname` is the bus the driver claims to serve, `dmd_driver` is the
+`kobj_class` holding its methods, `dmd_devclass` is a pointer to the devclass
+pointer that `devclass_create()`/`devclass_find()` will fill in, and
+`dmd_pass` says at which pass the driver becomes visible. Probe priority is a
+plain integer, ordered so that more specific drivers win:
+
+```c
+#define BUS_PROBE_SPECIFIC 0	/* Only I can use this device */
+#define BUS_PROBE_DEFAULT (-20)	/* Base OS default driver */
+#define BUS_PASS_DEFAULT __INT_MAX /* Everything else. */
+```
+
+(all from `sys/sys/bus.h`). A driver returning `BUS_PROBE_SPECIFIC` beats one
+returning `BUS_PROBE_DEFAULT`, which is how a vendor-specific driver can win
+over the generic one without either knowing about the other.
 
 ## Key Data Structures
 
-The devclass, defined verbatim at line 103 of `sys/kern/subr_bus.c`:
+### `struct _device` — the node
+
+From `sys/kern/subr_bus.c:134`, quoted verbatim. Several names in this
+listing are queue plumbing rather than fields, so read them as macros:
+`KOBJ_FIELDS` expands to the kernel-object type and method pointers that
+must come first in any kernel object; `TAILQ_ENTRY(x)` expands to the two
+pointers placing `x` in a doubly-linked tail queue (removable from either
+end, or the middle); `LIST_ENTRY(x)` does the same for a singly-linked
+list that is only appended to and walked. Their repeated use below is why
+one device can sit in two lists at once.
 
 ```c
-struct devclass {
-	TAILQ_ENTRY(devclass) link;
-	devclass_t	parent;		/* parent in devclass hierarchy */
-	driver_list_t	drivers;	/* bus devclasses store drivers for bus */
-	char		*name;
-	device_t	*devices;	/* array of devices indexed by unit */
-	int		maxunit;	/* size of devices array */
-	int		flags;
-#define DC_HAS_CHILDREN		1
-
-	struct sysctl_ctx_list sysctl_ctx;
-	struct sysctl_oid *sysctl_tree;
-};
-```
-
-The `devices` array is the reason a devclass can answer "give me `uart3`" in O(1): the unit number is the index, and `maxunit` is the array's high-water mark. The `drivers` list is what `DRIVER_MODULE` appends to. The `sysctl_tree` is the `/dev/<class>` sysctl node that userland tools read to enumerate a class.
-
-Drivers are linked into a devclass through `struct driverlink`, also in `sys/kern/subr_bus.c`:
-
-```c
-struct driverlink {
-	kobj_class_t	driver;
-	TAILQ_ENTRY(driverlink) link;	/* list of drivers in devclass */
-	int		pass;
-	int		flags;
-#define DL_DEFERRED_PROBE	1	/* Probe deferred on this */
-	TAILQ_ENTRY(driverlink) passlink;
-};
-```
-
-The `pass` field is the ordering knob: drivers are probed in increasing `pass`, and a lower `pass` driver is tried first. The `passlink` entry lets the same driver appear in a per-pass list so that a deferred probe (the `DL_DEFERRED_PROBE` flag) can be retried later without rescanning the whole class.
-
-The device node itself is `struct _device`, whose implementation begins at line 135 of `sys/kern/subr_bus.c`. It is named with a leading underscore, as the source comment explains, to avoid colliding with a `struct device` that some other subsystem (notably the USB and ACPI code) defines:
-
-```c
-/**
- * @brief Implementation of _device.
- *
- * The structure is named "_device" instead of "device" to avoid type confusion
- * caused by other subsystems defining a (struct device).
- */
 struct _device {
 	/*
-	 * A device
-... (fields continue; see sys/kern/subr_bus.c)
+	 * A device is a kernel object. The first field must be the
+	 * current ops table for the object.
+	 */
+	KOBJ_FIELDS;
+
+	/*
+	 * Device hierarchy.
+	 */
+	TAILQ_ENTRY(_device)	link;	/**< list of devices in parent */
+	TAILQ_ENTRY(_device)	devlink; /**< global device list membership */
+	device_t	parent;		/**< parent of this device  */
+	device_list_t	children;	/**< list of child devices */
+
+	/*
+	 * Details of this device.
+	 */
+	driver_t	*driver;	/**< current driver */
+	devclass_t	devclass;	/**< current device class */
+	int		unit;		/**< current unit number */
+	char*		nameunit;	/**< name+unit e.g. foodev0 */
+	char*		desc;		/**< driver specific description */
+	u_int		busy;		/**< count of calls to device_busy() */
+	device_state_t	state;		/**< current device state  */
+	uint32_t	devflags;	/**< api level flags for device_get_flags() */
+	u_int		flags;		/**< internal device flags  */
+	u_int		order;		/**< order from device_add_child_ordered() */
+	void		*ivars;		/**< instance variables  */
+	void		*softc;		/**< current driver's variables  */
+	LIST_HEAD(, device_prop_elm) props;
+
+	struct sysctl_ctx_list sysctl_ctx; /**< state for sysctl variables  */
+	struct sysctl_oid *sysctl_tree;	/**< state for sysctl variables */
+};
 ```
 
-The structure opens with the `KOBJ_FIELDS` block (the method pointer table inherited from the kobj object system — this is how `device_probe()` becomes a virtual call) and then carries the tree and identity [state](../netpfil/pf/README.md#glossary): the parent pointer, the `device_list_t` of children, the sibling links, the `unit` number, the `device_state_t` state, the `desc` string, the attached `driver`, the owning `devclass`, the `softc` pointer, and a reference count. All of these are reached only through the accessor functions declared in `sys/sys/bus.h` (`device_get_unit()`, `device_get_state()`, `device_get_softc()`, `device_get_children()`, etc.), which is what keeps the field layout a private detail.
+Several fields exist to solve a specific problem rather than to describe the
+device:
 
-The state machine is small and is the `device_state_t` enum in `sys/sys/bus.h`:
+- Two `TAILQ_ENTRY` links. `link` places the device in its parent's child
+  list; `devlink` places it in a global list. The global list exists because
+  several framework operations — printing all devices, walking for suspend,
+  the `devclass_get_devices()` family — need to enumerate devices without
+  recursing the tree, and maintaining a second list is cheaper than teaching
+  every [consumer](../geom/README.md#glossary) to walk.
+- `ivars` and `softc` are `void *`. `ivars` is written by the *bus* (via
+  `BUS_WRITE_IVAR`) before attach; `softc` is written by the *driver* during
+  attach. Keeping them separate is what lets a generic bus describe a device
+  that the driver has never heard of.
+- `busy` is a counter, not a flag: `device_busy()`/`device_unbusy()` can be
+  entered recursively by nested callers, and detach refuses to proceed while
+  the count is non-zero. `device_attach()` asserts `dev->busy == 0` on the
+  failure [path](../cam/README.md#glossary), which tells you the invariant the framework relies on.
+- `order` records the argument to `device_add_child_ordered()` so that
+  children can be attached in dependency order rather than discovery order —
+  a device whose resources come from a parent must not be attached first.
+- `sysctl_ctx`/`sysctl_tree` hang off the device itself, which is why the
+  [sysctl](README_cred.md#glossary) namespace follows the device namespace without a separate registry.
+
+`device_t` is just a pointer to this (`sys/sys/types.h:275`):
 
 ```c
-typedef enum device_state {
-	DS_NOTPRESENT = 10,		/**< @brief not probed or probe failed */
-	DS_ALIVE = 20,			/**< @brief probe succeeded */
-	DS_ATTACHING = 25,		/**< @brief currently attaching */
-	DS_ATTACHED = 30,		/**< @brief attach method called */
-} device_state_t;
+typedef	struct _device	*device_t;
 ```
 
-The gap between the values (10, 20, 25, 30) is deliberate: it leaves room to insert new states without renumbering, and it lets code test "is this at least alive?" with a single comparison.
+### `struct device_prop_elm` — properties
 
-The resource side is split between a public, ABI-stable header and a private implementation. The public `struct resource` in `sys/sys/rman.h` is deliberately tiny and is marked as a frozen ABI:
+From `sys/kern/subr_bus.c:116`:
+
+```c
+struct device_prop_elm {
+	const char *name;
+	void *val;
+	void *dtr_ctx;
+	device_prop_dtr_t dtr;
+	LIST_ENTRY(device_prop_elm) link;
+};
+```
+
+The `dtr` callback plus `dtr_ctx` exist because a property value may own
+memory the framework knows nothing about; when `device_destroy_props()` runs,
+each element's destructor is called so the driver can free what it attached.
+Without it, properties would leak on detach.
+
+### `driver_t`
+
+```c
+typedef struct kobj_class	driver_t;
+```
+
+(`sys/sys/bus.h:184`.) A driver is a class, not a struct with fixed fields.
+That single choice is what makes drivers loadable: `devclass_add_driver()`
+links a `kobj_class` onto the devclass's driver list, and `devclass_delete_driver()`
+unlinks it, with no per-driver struct layout to maintain.
+
+### The resource manager
+
+`sys/sys/rman.h` keeps the public `struct resource` deliberately tiny:
 
 ```c
 struct resource {
@@ -128,7 +294,337 @@ struct resource {
 };
 ```
 
-The comment above it in the header warns that changing the offset, size, or type of these fields breaks the device-driver ABI and is "strongly FORBIDDEN." The real per-range state — start, end, flags, the sharing list — lives in the private `struct resource_i` in `sys/kern/subr_rman.c`, which `struct resource` points to through `__r_i`. The flags are the `RF_*` bits in `sys/sys/rman.h` (`RF_ALLOCATED`, `RF_ACTIVE`, `RF_SHAREABLE`, `RF_PREFETCHABLE`, `RF_OPTIONAL`, `RF_UNMAPPED`, and the `RF_ALIGNMENT_LOG2()` packing), and the resource *types* are architecture-defined in `sys/amd64/include/resource.h`:
+with the comment above it in the header stating that changing the offset,
+size, or type of an existing field "breaks the device driver ABI and is
+strongly FORBIDDEN". The reason for the split is ABI stability: `struct
+resource` is embedded in driver-visible structures and returned by
+`bus_alloc_resource()`, so it is frozen, while the bookkeeping grows in the
+private `struct resource_i` at `sys/kern/subr_rman.c:81`:
+
+```c
+struct resource_i {
+	struct resource		r_r;
+	TAILQ_ENTRY(resource_i)	r_link;
+	LIST_ENTRY(resource_i)	r_sharelink;
+	LIST_HEAD(, resource_i)	*r_sharehead;
+	rman_res_t	r_start;	/* index of the first entry in this resource */
+	rman_res_t	r_end;		/* index of the last entry (inclusive) */
+	u_int	r_flags;
+	void	*r_virtual;	/* virtual address of this resource */
+	void	*r_irq_cookie;	/* interrupt cookie for this (interrupt) resource */
+	device_t r_dev;	/* device which has allocated this resource */
+	struct rman *r_rm;	/* resource manager from whence this came */
+	int	r_rid;		/* optional rid for this resource. */
+	int	r_type;		/* optional type for this resource. */
+};
+```
+
+`r_sharelink`/`r_sharehead` implement sharing: several devices can be given
+the same interrupt, and the head of that list is the one that owns the
+underlying allocation. `r_virtual` is why the framework can tell a driver
+"this range is already mapped, here is the kernel address" instead of mapping
+it twice.
+
+The manager itself, from `sys/sys/rman.h`:
+
+```c
+struct rman {
+	struct	resource_head 	rm_list;
+	struct	mtx rm_mtx;	/* mutex used to protect rm_list */
+	TAILQ_ENTRY(rman)	rm_link; /* link in list of all rmans */
+	rman_res_t	rm_start;	/* index of globally first entry */
+	rman_res_t	rm_end;		/* index of globally last entry */
+	enum	rman_type rm_type; /* what type of resource this is */
+	const	char *rm_descr;	/* text descripion of this resource */
+};
+```
+
+Note `rm_mtx`: the [resource list](../dev/pci/README.md#glossary) is mutated by drivers during attach and by
+`devctl` when reporting, so it needs its own lock rather than relying on a
+global one. Flags describing each entry are in `sys/sys/rman.h`:
+
+```c
+#define	RF_ALLOCATED	0x0001	/* resource has been reserved */
+#define	RF_ACTIVE	0x0002	/* resource allocation has been activated */
+#define	RF_SHAREABLE	0x0004	/* resource permits contemporaneous sharing */
+#define	RF_SPARE1	0x0008
+#define	RF_SPARE2	0x0010
+#define	RF_FIRSTSHARE	0x0020	/* first in sharing list */
+#define	RF_PREFETCHABLE	0x0040	/* resource is prefetchable */
+#define	RF_OPTIONAL	0x0080	/* for bus_alloc_resources() */
+#define	RF_UNMAPPED	0x0100	/* don't map resource when activating */
+```
+
+The distinction between `RF_ALLOCATED` and `RF_ACTIVE` is the interesting
+one: a resource can be reserved (nobody else may have it) without being
+mapped or enabled. `bus_activate_resource()` performs the second half, and
+`bus_deactivate_resource()` reverses it — which is exactly what suspend needs,
+since a suspended device must keep its resources but stop using them.
+
+## Deep Dive
+
+### Registration: `DRIVER_MODULE` to `devclass_add_driver`
+
+A driver file ends with a `DRIVER_MODULE(name, busname, driver, evh, arg)`
+invocation (documented in [`DRIVER_MODULE(9)`](../../share/man/man9/DRIVER_MODULE.9), defined in `sys/sys/bus.h`).
+It builds a `struct driver_module_data` and registers a sysinit function that
+runs at the driver's pass. When that function runs it finds or creates the
+devclass named by `busname` and calls `devclass_add_driver()`, which appends
+the driver's `kobj_class` to the devclass's driver list. From that moment the
+driver is a candidate for every device in that devclass.
+
+The devclass side of the API, all declared in `sys/sys/bus.h` and defined in
+`sys/kern/subr_bus.c`, is `devclass_create()`, `devclass_find()`,
+`devclass_find_internal()`, `devclass_alloc_unit()`,
+`devclass_find_free_unit()`, `devclass_get_maxunit()`,
+`devclass_get_count()`, `devclass_get_device()`, `devclass_get_devices()`,
+`devclass_get_drivers()`, `devclass_get_name()`, `devclass_get_parent()`,
+`devclass_get_softc()`, `devclass_driver_added()`, and
+`devclass_quiesce_driver()`. The unit-number functions are the reason a
+devclass exists at all: `devclass_alloc_unit()` picks the lowest free unit and
+grows the device array, which is why unit numbers are dense and why two
+devices of the same name never collide.
+
+### Enumeration: identification, then probe
+
+`bus_identify_children()` asks a bus to create its children;
+`bus_enumerate_hinted_children()` is the variant that also honours user
+hints — entries the operator typed at the loader prompt or wrote into
+`/boot/device.hints`, which let a device be named, disabled, or reordered
+before the bus is enumerated. Each child created by `device_add_child()` (or
+`device_add_child_ordered()`) is queued for attachment. `bus_attach_children()`
+then walks the queue and calls `device_probe_and_attach()` on each device.
+
+`device_probe_and_attach()` is short enough to quote in full
+(`sys/kern/subr_bus.c`):
+
+```c
+int
+device_probe_and_attach(device_t dev)
+{
+	int error;
+
+	bus_topo_assert();
+
+	error = device_probe(dev);
+	if (error == -1)
+		return (0);
+	else if (error != 0)
+		return (error);
+
+	return (device_attach(dev));
+}
+```
+
+`bus_topo_assert()` is a debugging aid: it checks that the caller holds the
+[topology lock](../geom/README.md#glossary), because the device tree is being mutated and a concurrent
+traversal would race. Note the three-valued convention — `-1` means "no driver
+wants this, and that is fine", `0` means "probed, go attach", other values are
+real errors.
+
+`device_probe()` walks the drivers registered for the device's devclass,
+calling each driver's `probe` method and keeping the highest priority. If
+nobody matches, the framework calls `device_handle_nomatch()`, which invokes
+the bus's `probe_nomatch` method declared in `sys/kern/bus_if.m`:
+
+```c
+METHOD void probe_nomatch {
+        device_t _dev;
+        device_t _child;
+};
+```
+
+That indirection lets a bus print a useful message ("no driver for this PCI
+device 8086:100e") rather than the framework printing a generic one.
+
+### Attach: `device_attach()`
+
+`device_attach()` is where the driver's `attach` method is actually invoked.
+The [opening](../cam/README.md#glossary) of it, from `sys/kern/subr_bus.c`:
+
+```c
+	if (resource_disabled(dev->driver->name, dev->unit)) {
+		/*
+		 * Mostly detach the device, but leave it attached to
+		 * the devclass to reserve the name and unit.
+		 */
+		device_disable(dev);
+		(void)device_set_driver(dev, NULL);
+		dev->state = DS_NOTPRESENT;
+		if (bootverbose)
+			 device_printf(dev, "disabled via hints entry\n");
+		return (ENXIO);
+	}
+
+	KASSERT(IS_DEFAULT_VNET(TD_TO_VNET(curthread)),
+	    ("device_attach: curthread is not in default vnet"));
+	CURVNET_SET_QUIET(TD_TO_VNET(curthread));
+
+	device_sysctl_init(dev);
+	if (!device_is_quiet(dev))
+		device_print_child(dev->parent, dev);
+	attachtime = get_cyclecount();
+	dev->state = DS_ATTACHING;
+```
+
+Three things are worth pulling out. First, the hint check — the loader/boot
+hint entry described above — happens *before* anything is allocated: a
+disabled device keeps its name and unit reserved in
+the devclass so that unit numbers stay stable across reboots. Second,
+attachment is forced into the default [VNET](../net/README.md#glossary) — a virtualized network stack, so
+that a [jail](../fs/README.md#glossary) can have its own — because a device is a global object and so
+cannot be attached inside the [VNET](README_jail.md#glossary) of a jail (FreeBSD's OS-level container).
+Third, `device_sysctl_init()`
+runs before the driver's `attach` method is dispatched, so that `attach` can
+immediately create sysctls under the device's own subtree.
+
+The failure path is equally instructive:
+
+```c
+		if (disable_failed_devs) {
+			/*
+			 * When the user has asked to disable failed devices, we
+			 * directly disable the device, but leave it in the
+			 * attaching state. It will not try to probe/attach the
+			 * device further. This leaves the device numbering
+			 * intact for other similar devices in the system. It
+			 * can be removed from this state with devctl.
+			 */
+			device_disable(dev);
+		} else {
+			/*
+			 * Otherwise, when attach fails, tear down the state
+			 * around that so we can retry when, for example, new
+			 * drivers are loaded.
+			 */
+			if (!(dev->flags & DF_FIXEDCLASS))
+				devclass_delete_device(dev->devclass, dev);
+			(void)device_set_driver(dev, NULL);
+			device_sysctl_fini(dev);
+			KASSERT(dev->busy == 0, ("attach failed but busy"));
+			dev->state = DS_NOTPRESENT;
+		}
+```
+
+The default path deliberately undoes the attach so the device can be retried
+later; the alternative path pins it. That is the mechanism behind "this device
+failed, stop trying" without disturbing the unit numbers of its siblings.
+
+### The method tables
+
+`sys/kern/device_if.m` declares what a device driver may implement. The two
+mandatory-looking ones, quoted from that file:
+
+```c
+METHOD int attach {
+	device_t dev;
+};
+
+/**
+ * @brief Detach a driver from a device.
+ ...
+METHOD int detach {
+	device_t dev;
+};
+```
+
+and the optional ones carry defaults:
+
+```c
+METHOD int shutdown {
+	device_t dev;
+} DEFAULT null_shutdown;
+
+METHOD int suspend {
+	device_t dev;
+} DEFAULT null_suspend;
+
+METHOD int resume {
+	device_t dev;
+} DEFAULT null_resume;
+
+METHOD int quiesce {
+	device_t dev;
+} DEFAULT null_quiesce;
+```
+
+A driver fills one slot of that table with its own implementation function by
+assigning its `kobj_method` entry, using the `DEVMETHOD(name, function)`
+macro (defined as `KOBJMETHOD` in `sys/sys/bus.h`) together with the
+`DECLARE_CLASS`/`DECLARE_MODULE` family to declare the class itself; anything
+it omits falls through to the `null_*` default. This is the
+practical payoff of drivers being `kobj_class`es: there is no "fill in this
+struct of 40 function pointers" boilerplate, and adding a method to the
+framework does not break out-of-tree drivers.
+
+`sys/kern/bus_if.m` does the same for buses, and shows the default-implementation
+pattern in its `CODE` block:
+
+```c
+	static struct resource *
+	null_alloc_resource(device_t dev, device_t child,
+	    int type, int rid, rman_res_t start, rman_res_t end,
+	    rman_res_t count, u_int flags)
+	{
+	    return (0);
+	}
+```
+
+and, for a method that genuinely cannot be defaulted:
+
+```c
+	static device_t
+	null_add_child(device_t bus, int order, const char *name,
+	    int unit)
+	{
+
+		panic("%s: bus_add_child is not implemented, name '%s', "
+		    "unit %d", device_get_nameunit(bus), name, unit);
+	}
+```
+
+A bus that does not implement `add_child` is broken in a way that will
+corrupt the tree silently, so the framework panics instead. Other bus methods
+default to `bus_generic_*` functions — `bus_generic_attach`,
+`bus_generic_detach`, `bus_generic_probe`, `bus_generic_alloc_resource`,
+`bus_generic_add_child`, `bus_generic_setup_intr` — which delegate to the
+parent. That is how a nested bus (a PCI bridge, a USB hub) gets correct
+behaviour for free: it overrides only what is special about it.
+
+### Resources: `bus_alloc_resource` and the rman
+
+A driver never touches `struct rman` directly. It calls
+`bus_alloc_resource()` (or `bus_alloc_resource_any()` when the exact range
+does not matter), which dispatches to the parent bus's `alloc_resource`
+method. The generic implementations in `sys/kern/subr_bus.c` —
+`bus_generic_alloc_resource()`, `bus_generic_rl_alloc_resource()`,
+`bus_generic_rman_alloc_resource()` — end up in `rman_reserve_resource()`:
+
+```c
+struct resource *rman_reserve_resource(struct rman *rm, rman_res_t start,
+					rman_res_t end, rman_res_t count,
+					u_int flags, device_t dev);
+```
+
+(from `sys/sys/rman.h`). Note the `device_t dev` argument: the manager records
+which device owns each resource, which is what makes `devctl` reporting and
+`bus_release_resources()` on detach possible. Once reserved, the driver calls
+`bus_activate_resource()` to map and enable it; the accessors
+`rman_get_bustag()`/`rman_get_bushandle()`/`rman_get_start()`/
+`rman_get_size()`/`rman_get_rid()`/`rman_get_flags()` read the result, and
+`rman_set_bustag()`/`rman_set_bushandle()`/`rman_set_virtual()`/
+`rman_set_irq_cookie()` let a bus record how to reach what it handed out.
+
+Interrupts follow the same shape one level up: `bus_setup_intr()` and
+`bus_teardown_intr()` are the driver-facing calls, with `bus_bind_intr()`,
+`bus_describe_intr()`, and `bus_generic_bind_intr()`/
+`bus_generic_describe_intr()` handling the bus-specific parts of wiring an
+interrupt handler to a line.
+
+What the request is *for* is a separate argument. `bus_alloc_resource()` takes
+an `int type` that selects which resource manager on the bus to draw from; the
+constants are declared in `sys/sys/rman.h` (via `machine/resource.h`, e.g.
+`sys/amd64/include/resource.h`):
 
 ```c
 #define	SYS_RES_IRQ	1	/* interrupt lines */
@@ -138,131 +634,311 @@ The comment above it in the header warns that changing the offset, size, or type
 #define	PCI_RES_BUS	5	/* PCI bus numbers */
 ```
 
-The `bus_space` types are likewise thin, machine-defined typedefs. In `sys/amd64/include/_bus.h` they are both 64-bit integers:
+So the same call shape means very different things depending on that one
+integer:
 
 ```c
-typedef uint64_t bus_addr_t;
-typedef uint64_t bus_size_t;
+	/* an interrupt line */
+	res = bus_alloc_resource_any(dev, SYS_RES_IRQ, &rid, RF_SHAREABLE);
+
+	/* a window of I/O ports */
+	res = bus_alloc_resource(dev, SYS_RES_IOPORT, &rid, 0x0300, 0x031f, 0x20,
+	    RF_ACTIVE);
+
+	/* a window of memory-mapped registers */
+	res = bus_alloc_resource(dev, SYS_RES_MEMORY, &rid, 0, ~0, 0x1000,
+	    RF_ACTIVE);
+```
+
+The `rid` (resource id) argument disambiguates several resources of the same
+type on one device — an ISA card with two I/O port ranges passes `0` and `1`.
+Note that a DMA *line* (`SYS_RES_DRQ`) is not the same thing as DMA-able
+memory; the legacy case is a resource, the general case is not.
+
+### DMA: bus_dma and the transfer map
+
+A device that performs DMA — direct memory [access](../fs/nfs/README.md#glossary): the device reads and writes
+main memory itself, without the CPU copying each byte — needs memory the
+device can actually reach, and the `rman` machinery above does not provide it.
+`struct rman` carves up an address space the *bus* owns; ordinary `malloc()`
+memory may be at a physical address the device cannot address, may be paged
+out, or may not be contiguous. That is the job of [`bus_dma(9)`](../../share/man/man9/bus_dma.9), declared in
+`machine/bus_dma.h` and implemented per bus.
+
+The sequence has four steps, and the reason each one exists is worth stating:
+
+```c
+	/* 1. a tag: the constraints this device imposes */
+	bus_dma_tag_create(parent_tag, alignment, boundary, lowaddr, highaddr,
+	    filter, f_arg, maxsegsize, maxalign, maxcount, maxsize, &dmat);
+
+	/* 2. DMA-safe memory, described by a map */
+	bus_dmamem_alloc(dmat, (void **)&buf, BUS_DMA_WAITOK | BUS_DMA_ALLOCNOW,
+	    &seg);
+	bus_dmamem_map(dmat, &seg, nseg, size, (void **)&kva, BUS_DMA_WAITOK);
+	bus_dmamap_create(dmat, 0, &map);
+
+	/* 3. load the buffer: build the device-visible mapping */
+	bus_dmamap_load(dmat, map, kva, size, callback, arg, BUS_DMA_NOWAIT);
+
+	/* 4. hand the bus addresses to the hardware, then start it */
+	bus_dmamap_sync(dmat, map, 0, size, BUS_DMASYNC_PREWRITE);
+	/* program the device with bus_dmamap_load's segment list */
+```
+
+The **[DMA tag](README_busdma.md#glossary)** (`bus_dma_tag_t`) is the constraint object: maximum [segment](README_busdma.md#glossary)
+size, alignment, the boundary a segment may not cross, an address range the
+device can reach, and a [filter](README_ipc.md#glossary) callback that vetoes pages the tag may not use. A driver
+usually inherits its tag from the parent bus and only tightens what its own
+hardware requires, which is why a bus creates a tag for each child rather than
+a driver guessing.
+
+The **[DMA map](README_busdma.md#glossary)** (`bus_dmamap_t`) is the per-buffer bookkeeping: which physical
+segments the buffer is split into, what bus addresses those segments have, and
+whether the mapping is current. `bus_dmamap_load()` is where the kernel
+actually builds that list — it may have to split a buffer, and it calls the
+driver's callback so the driver can program the
+scatter-gather list — the array of (address, length) pairs describing where
+the buffer pieces live in memory — into the device. The split between steps 2 and 3 is deliberate: the memory is long-lived
+and the mapping is per-transfer.
+
+`bus_dmamem_alloc()` allocates memory that satisfies the tag's constraints;
+`bus_dmamap_sync()` is the cache-coherency fence, and it is the DMA counterpart
+of the `bs_barrier` entry in `struct bus_space` — after the CPU writes the
+buffer and before the device reads it, and again after the device writes it.
+`bus_dmamap_unload()` and `bus_dmamap_destroy()` release the mapping, and
+`bus_dmamem_free()` releases the backing memory; a driver must do so on
+failed attach for the same reason it must release an `rman` resource: otherwise the mapping
+leaks and the transfer cannot be retried.
+
+[`bus_dma(9)`](../../share/man/man9/bus_dma.9) distinguishes *static* transactions — long-lived regions reused
+for many transfers, such as a [descriptor ring](../dev/README_nic_drivers.md#glossary) — a ring of
+fixed-size records in memory that the device reads to find its next unit of
+work — allocated with `bus_dmamem_alloc()` and loaded once — from *dynamic* ones, per-transfer
+buffers such as a network packet, which use the load/unload pair on each
+transfer. The same API has 64-bit variants, used when the device needs to
+address memory above the 4 GiB boundary.
+
+How this relates to the [rman](#glossary) resources above: they are independent
+mechanisms with one shared discipline. A driver asks the bus for the
+device's *registers* through `bus_alloc_resource()` and for the device's
+*data buffers* through [`bus_dma(9)`](../../share/man/man9/bus_dma.9); neither is ever allocated by the driver
+itself, and in both cases the bus decides whether the request can be
+satisfied.
+
+### bus_space: the tag/handle pair
+
+The tag/handle split exists because "read a register" is not one operation.
+On one machine a register is a kernel virtual address; on another it is an
+offset into a window that must be mapped first; on a third it needs a
+bus-specific delay or byte-swap. The types are per-architecture, and the
+definitions differ in shape:
+
+```c
+sys/amd64/include/_bus.h:25:
 typedef	uint64_t bus_space_tag_t;
-typedef	uint64_t bus_space_handle_t;
+sys/arm/include/_bus.h:25:
+typedef struct bus_space *bus_space_tag_t;
+sys/i386/include/_bus.h:29:
+typedef	int bus_space_tag_t;
 ```
 
-On a bus where a tag is a pointer to a per-bus context (a PCI bridge, a memory window), the same typedef is instead a pointer type — the driver code does not change, because it only ever passes the tag and handle opaquely to the `bus_space_*` accessors.
-
-Finally, the structures exported to userland, in `sys/sys/bus.h`, mirror the kernel objects so that tools like `devinfo` and the `/dev` sysctl tree can describe the tree without a kernel copy:
+and, from `sys/arm/include/bus.h:89`, the vtable the tag points at:
 
 ```c
-struct u_businfo {
-	int	ub_version;		/**< @brief interface version */
-#define BUS_USER_VERSION	2
-	int	ub_generation;		/**< @brief generation count */
-};
+struct bus_space {
+	/* Read/write single and barrier: the most commonly used functions. */
+	uint8_t	 (*bs_r_1)(bus_space_tag_t, bus_space_handle_t, bus_size_t);
+	uint32_t (*bs_r_4)(bus_space_tag_t, bus_space_handle_t, bus_size_t);
+	void	 (*bs_w_1)(bus_space_tag_t, bus_space_handle_t,
+			   bus_size_t, uint8_t);
+	void	 (*bs_w_4)(bus_space_tag_t, bus_space_handle_t,
+			   bus_size_t, uint32_t);
+	void	 (*bs_barrier)(bus_space_tag_t, bus_space_handle_t,
+			       bus_size_t, bus_size_t, int);
 
-struct u_device {
-	uintptr_t	dv_handle;
-	uintptr_t	dv_parent;
-	uint32_t	dv_devflags;		/**< @brief API Flags for device */
-	uint16_t	dv_flags;		/**< @brief flags for dev state */
-	device_state_t	dv_state;		/**< @brief State of attachment */
-	char		dv_fields[BUS_USER_BUFFER]; /**< @brief NUL terminated fields */
-};
+	/* Backlink to parent (if copied), and implementation private data. */
+	struct bus_space *bs_parent;
+	void		 *bs_privdata;
+
+	/* mapping/unmapping */
+	int		(*bs_map) (bus_space_tag_t, bus_addr_t, bus_size_t,
+			    int, bus_space_handle_t *);
+	void		(*bs_unmap) (bus_space_tag_t, bus_space_handle_t, bus_size_t);
+	int		(*bs_subregion) (bus_space_tag_t, bus_space_handle_t,
+			    bus_size_t, bus_size_t, bus_space_handle_t *);
 ```
 
-## Deep Dive
-
-**Registration.** A driver ends with a `DRIVER_MODULE` call. The macro is defined in `sys/sys/bus.h` and takes the driver name, the bus name, the driver object, a [module event](README_kld.md#glossary) handler, and an argument:
-
-```c
-#define DRIVER_MODULE(name, busname, driver, evh, arg)
-```
-
-It wraps the driver in a `struct driver_module_data` (also in `sys/sys/bus.h`, whose fields are `dmd_driver`, `dmd_busname`, `dmd_devclass`, `dmd_pass`, and the module event [hook](../netgraph/README.md#glossary)) and registers it as a loadable module. When the module is loaded — at boot for a built-in driver, or on `kldload` for a [KLD](README_kld.md#glossary) — the framework calls `devclass_add_driver()`, which links a `struct driverlink` into the target devclass's `drivers` list and then calls `devclass_driver_added()`. That callback is the trigger that says "a new candidate just appeared; go re-probe every device in this class that is still `DS_NOTPRESENT`." This is why loading a driver module can bring hardware online without touching the device tree by hand.
-
-**Enumeration and unit allocation.** When a bus driver wants to add a child, it calls `device_add_child()` (or the ordered variant `device_add_child_ordered()`), both in `sys/kern/subr_bus.c`. The function allocates a `struct _device`, then asks the parent's devclass for a unit number. That is `devclass_alloc_unit()` (with `devclass_find_free_unit()` doing the scan of the `devices` array up to `maxunit`), which grows the array if the requested unit is past `maxunit`. The new node is linked into the parent's child list, its `devclass` pointer is set, its `state` is initialized, and it is registered with the `devctl` event system (`devctl_attach_handler()` in `sys/kern/kern_devctl.c`) so that userland sees the new node appear. Only after the node is fully linked does the framework schedule the probe.
-
-**Probe and attach.** The actual matching is `device_probe_and_attach()` in `sys/kern/subr_bus.c`. It takes the device, walks the devclass's driver list in `pass` order, and calls each driver's `DEVICE_PROBE()` method. The election rule (documented in `sys/kern/device_if.m`) is that the driver returning the largest non-error value wins; a return of zero short-circuits the election and attaches that driver immediately. The losing drivers are expected to have freed anything they allocated during probe, because probe is allowed to be called on hardware that will not end up theirs. Once a winner is chosen, its `DEVICE_ATTACH()` method runs, the device's `state` moves from `DS_ALIVE` through `DS_ATTACHING` to `DS_ATTACHED`, and the attach message is printed. If the bus has children of its own, `device_probe_and_attach()` recurses into them.
-
-**Resource allocation.** Inside `attach`, a typical driver does this:
-
-```c
-error = bus_alloc_resource_any(dev, SYS_RES_MEMORY, 0, &res);
-if (error != 0)
-    return (error);
-mem = bus_space_map(bus_get_bus_tag(dev),
-    bus_space_handle_of(res), bus_space_size_of(res), 0, &map);
-```
-
-`bus_alloc_resource_any()` is a macro in `sys/sys/bus.h` that expands into a KObj upcall to the parent's `BUS_ALLOC_RESOURCE()` method. For a PCI device, that method reaches the bridge's `rman` and reserves a range, returning a `struct resource *`. The driver then calls `bus_map_resource()` (or the convenience `bus_space_map` path) to get a `bus_space_handle` it can pass to the accessors. The accessors themselves — `bus_space_read_1/2/4/8`, `bus_space_write_1/2/4/8`, `bus_space_read_multi_*`, and friends — are implemented per architecture (e.g. `sys/x86/include/bus.h` for x86) and dispatch on the tag. This is the layer that turns "read offset 0x10 of my BAR 0 (Base Address Register)" into the right physical-memory or I/O-port access for whatever bus the device is actually behind.
-
-**Interrupts.** Interrupts follow the same upcall pattern. `bus_setup_intr()` (declared in `sys/sys/bus.h`, with a default `bus_generic_setup_intr()` in `sys/kern/subr_bus.c`) asks the parent to allocate an IRQ resource and to register the handler with the interrupt subsystem (`sys/kern/kern_intr.c`). The parent is the one that knows the interrupt's routing, so the end-driver stays bus-agnostic. Tearing down is symmetric: `bus_teardown_intr()` and, at the end of `detach`, `bus_release_resource()` for each resource the driver claimed.
-
-**DMA (Direct Memory Access).** DMA — the mechanism by which a device reads or writes system memory directly, without CPU intervention — is not the register-access path above; that path is only how a driver talks to a device's control registers, not how it obtains memory that the device will move in bulk. For that, the driver uses the `bus_dma` layer (declared in `sys/sys/bus_dma.h`, with per-architecture implementations). First it calls `bus_dma_tag_create()` to set up a [DMA tag](../dev/README_nic_drivers.md#glossary) that captures the device's constraints — the alignment, the alignment offset, the boundary (the largest contiguous transfer the device can issue), and whether addresses must be power-of-two aligned. It then calls `bus_dmamem_alloc()` to allocate DMA-coherent memory — a buffer the CPU and the device can both touch without cache-coherency juggling — which hands back a kernel virtual address together with a `bus_dmamap_t`; it then loads that map (via the `bus_dmamem_load_*()` / `bus_dmamap_load_*()` family) to translate the buffer into the device's address space, yielding the `bus_dmamap_t` that the device is told to use. The reason this is a separate mechanism from `bus_space` is that DMA requires physically contiguous, or IOMMU-mapped, memory that the device can address directly; `bus_space` merely mediates register reads and writes and says nothing about the bulk memory the device will move.
-
-**Detach.** The reverse path is `device_detach()` in `sys/kern/subr_bus.c`. It first calls the driver's `DEVICE_DETACH()` method (the driver releases its resources and unregisters its interrupt), then removes the node from its parent's child list and from its devclass's `devices` array, and finally frees the `struct _device`. A bus that is being detached calls `device_detach()` on each of its children first (from its own `detach` method), so the tree is torn down bottom-up.
+The tag is the *how*, the handle is the *where*, and a driver gets both from
+the resource it allocated: `rman_get_bustag()` returns the tag and
+`rman_get_bushandle()` the handle. The bus fills those two fields of
+`struct resource` when it hands the resource out, through
+`rman_set_bustag()`/`rman_set_bushandle()`. `bs_parent` and `bs_privdata`
+exist so that a subregion's [bus_space](#glossary) can be derived from its parent's
+without duplicating the whole table — `bs_subregion` produces a handle into
+the same underlying window. The `bs_barrier` entry is there because on many
+architectures a device register write is not ordered with respect to DMA
+(direct memory access: the device reads and writes main memory itself,
+without the CPU copying each byte), and the driver needs an explicit fence.
 
 ## Flow / Diagram
 
 ```mermaid
 sequenceDiagram
-    participant HW as Hardware (PCI/ISA/USB)
-    participant Bus as Bus driver (pcib/isa/usb)
-    participant Tree as device tree (subr_bus.c)
-    participant DC as devclass (subr_bus.c)
-    participant DRV as Driver (probe/attach)
+    participant SY as sysinit / DRIVER_MODULE
+    participant DC as devclass
+    participant BUS as Bus driver (bus_if.m)
+    participant DEV as device_t
+    participant DRV as Device driver (device_if.m)
     participant RM as rman (subr_rman.c)
-    participant BS as bus_space (arch bus.h)
 
-    Bus->>Tree: identify (discover children)
-    Bus->>Tree: device_add_child(name, unit)
-    Tree->>DC: devclass_alloc_unit()
-    DC-->>Tree: unit N, devices[N] linked
-    Tree->>DRV: device_probe_and_attach()
-    DRV-->>Tree: probe returns priority
-    Tree->>DRV: DEVICE_ATTACH()
-    DRV->>Tree: bus_alloc_resource_any(MEMORY, 0)
-    Tree->>RM: BUS_ALLOC_RESOURCE() (upcall)
-    RM-->>Tree: struct resource *
-    Tree-->>DRV: resource
-    DRV->>Tree: bus_map_resource()
-    Tree->>BS: translate to bus_space_handle
-    BS-->>DRV: tag + handle
-    DRV->>BS: bus_space_read_4 / write_4
-    DRV->>Tree: bus_setup_intr(IRQ, handler)
-    Tree->>RM: reserve IRQ resource
-    RM-->>Tree: IRQ resource
-    Tree-->>DRV: interrupt registered
-    Bus->>Tree: device_probe_and_attach() (recurse)
+    SY->>DC: devclass_find / devclass_create(busname)
+    SY->>DC: devclass_add_driver(driver kobj_class)
+    Note over DC: driver now a candidate for<br/>every device in this devclass
+
+    BUS->>BUS: bus_identify_children()
+    BUS->>DEV: device_add_child() / device_add_child_ordered()
+    BUS->>DEV: bus_attach_children() -> device_probe_and_attach()
+
+    DEV->>DRV: device_probe(): each driver's probe()
+    DRV-->>DEV: BUS_PROBE_SPECIFIC / BUS_PROBE_DEFAULT / -1
+    alt no driver matched
+        DEV->>BUS: probe_nomatch()
+        DEV-->>BUS: device_probe_and_attach() returns 0
+    else driver chosen
+        DEV->>DEV: device_sysctl_init(), state = DS_ATTACHING
+        DEV->>DRV: dispatch the driver's attach method
+        DRV->>BUS: bus_alloc_resource() / bus_alloc_resource_any()
+        BUS->>RM: rman_reserve_resource()
+        RM-->>BUS: struct resource *
+        DRV->>BUS: bus_activate_resource()
+        BUS->>RM: rman_activate_resource()
+        DRV->>BUS: bus_setup_intr()
+        DRV-->>DEV: 0 (softc populated)
+        DEV->>DEV: devctl_notify(attach)
+    end
+
+    Note over DEV,DRV: later: unload or hot-unplug
+    DEV->>DRV: device_detach() -> driver's detach method
+    DRV->>BUS: bus_teardown_intr(), bus_release_resource()
+    BUS->>RM: rman_release_resource()
+    DEV->>DC: devclass_delete_device()
 ```
 
 ## Advanced Notes
 
-**Locking.** The whole tree is protected by the bus [topology lock](../netgraph/README.md#glossary), `bus_topo_mtx()` in `sys/kern/subr_bus.c`, taken with `bus_topo_lock()` / released with `bus_topo_unlock()`. The `bus_topo_assert()` helper is for debugging: it verifies the caller already holds the lock. Any operation that can add, remove, or re-probe a device — `device_add_child()`, `device_detach()`, `devclass_add_driver()` — must hold it. A common driver bug is calling a tree-mutating accessor from an interrupt handler or from a context that has not taken the topo lock; the [witness](README_kdb.md#glossary) and lockdebug facilities will flag the mismatch, and in the worst case the tree is corrupted silently.
+**Locking and the topology lock.** The device tree is mutated by
+`device_add_child()`, `device_delete_child()`, and the attach/detach paths,
+and read by everything from `sysctl` to `devctl`. `sys/kern/subr_bus.c`
+exposes `bus_topo_lock()`, `bus_topo_mtx()`, `bus_topo_unlock()`, and
+`bus_topo_assert()`; the assert at the top of `device_probe_and_attach()` is
+the visible tip of that discipline. If you add a newbus call from a path that
+does not already hold the topology lock, expect the assert to fire under a
+debug kernel rather than a subtle corruption under a production one.
 
-**Debugging with DTrace and dmesg.** The framework emits a `devctl` event for every attach, detach, and nomatch (`devctl_notify()` in `sys/kern/kern_devctl.c`), which is what `devinfo` and the `/dev` sysctl tree consume. The same events are the raw material for a DTrace provider that lets you trace device attach/detach in userland without recompiling. For a first look, `dmesg` is the cheapest tool: every successful attach prints a line in the form `name@bus: <desc>` produced by the bus's `print_child` method, and every failure to match a driver produces a `device_probe` nomatch line. The `device_state_t` of each node is readable through the `u_device` export, so a stuck device (one that is `DS_ALIVE` but never reached `DS_ATTACHED`) is visible without a debugger.
+**Generation counters.** `bus_data_generation_check()` and
+`bus_data_generation_update()` exist because a consumer that walks the device
+tree cannot hold it locked for the whole walk. The pattern is: read the
+generation, walk, read the generation again, and restart if it changed. Code
+that walks devices without this check will occasionally see a half-built tree.
 
-**Probe discipline.** The probe contract is easy to violate and hard to debug. Because several drivers may probe the same device, a probe that allocates memory, opens a resource, or sets a bit in a hardware register must undo all of it before returning, since the driver that loses the election may never be asked to clean up. The `disable_failed_devices` sysctl (defined in `sys/kern/subr_bus.c` under `hw.bus`) changes the retry behavior: when set, a device whose `attach` returned an error is not retried, which is useful when a flaky driver is spamming the console at boot.
+**Passes are not cosmetic.** `bus_get_pass()`/`bus_set_pass()` and the
+`dmd_pass` field in `struct driver_module_data` implement the rule that a bus
+is probed only after its dependencies are up. Getting a pass wrong produces
+the classic symptom: a device attaches, its driver asks for a resource from a
+bus that has not been identified yet, and the resource allocation fails with
+no obvious cause. `EARLY_DRIVER_MODULE` exists for drivers that must be
+registered before the ordinary driver pass.
 
-**Resource sharing and the array-vs-gauge distinction.** The `rman` only permits sharing of *identical* ranges, as the header comment in `sys/kern/subr_rman.c` states. This is a deliberate simplification: it means the allocator can keep a per-range linked list (`struct resource_i` with `r_sharelink` and `r_sharehead`) instead of a bitmap, and it means two drivers that want overlapping-but-different windows of the same BAR will not silently alias each other. The `RMAN_GAUGE` type, reserved for fungible budgets like power, is declared but not implemented, so a driver should not assume a gauge resource will behave like an array.
+**Attach failure is retryable by design.** As the `device_attach()` failure
+path shows, the framework tears state back down unless `disable_failed_devs`
+is set, specifically so that loading a new driver can retry. The corollary is
+that a driver's `attach` must be idempotent with respect to partial failure:
+if it allocates a resource and then fails, it must release that resource
+before returning non-zero, or the rman will report the range as in use
+forever.
 
-**Connection to OS theory.** Textbook I/O chapters (e.g. the device-driver layer in Silberschatz, Galvin, and Gagne, or Tanenbaum and Bos) describe the device-independent layer as the thing that hides hardware specifics behind a uniform interface and that mediates resource allocation. newbus is a concrete realization of that layer: the device tree is the uniform interface, the `devclass` is the device-independent registry, and the `bus_space`/`rman` pair is the resource mediator. The one place FreeBSD goes further than the textbook picture is the *dynamic* devclass: because drivers are modules and the devclass re-probes on load, the set of recognized devices is not fixed at boot, which is what makes hot-pluggable buses (USB, Thunderbolt) and field-upgradable drivers possible without a reboot.
+**Detach ordering.** `device_busy()`/`device_unbusy()` gate detach: while the
+count is non-zero the framework will not run `detach`. Drivers with
+outstanding work — a pending timeout, a request in flight — must either drain
+it or refuse to detach. `devclass_quiesce_driver()` is the bulk form: it
+quiesces every device served by a driver, which is what module unload does
+before `devclass_delete_driver()`.
+
+**Observability.** The sysctl subtree per device (`sysctl_ctx`, `sysctl_tree`
+in `struct _device`, initialised by `device_sysctl_init()` and exposed through
+`devclass_get_sysctl_ctx()`/`devclass_get_sysctl_tree()`) is the first place
+to look: `devclass_sysctl_handler()` and `devclass_sysctl_init()` in
+`sys/kern/subr_bus.c` wire up the per-class nodes. For event-driven
+observation, `devctl_notify()` and `devctl_queue()` feed the kernel side of a
+notification queue that the userland `devd` daemon reads, which is how
+`/etc/devd.conf` rules react to attach and detach events;
+`devctl_set_notify_hook()` lets an in-kernel consumer register instead. For
+ad-hoc tracing, [`SDT(9)`](../../share/man/man9/SDT.9) documents the `sdt` [provider](../geom/README.md#glossary). SDT means static DTrace
+probes: named instrumentation points compiled into the kernel that a tracing
+tool can enable or disable at run time. `sdt` is the recommended place to add
+probes you are not committing to keep stable — add a probe to `sdt` rather
+than defining a new provider when you are debugging one driver.
+
+**Resource conflicts are reported, not resolved.** When `rman_reserve_resource()`
+cannot satisfy a request, the failure is the driver's to handle; the framework
+does not shuffle ranges around. `bus_adjust_resource()` and
+`rman_adjust_resource()` exist for the case where a driver needs to move a
+range (typically during resume), and `bus_adjust_resource_old()`/
+`bus_map_resource_old()`/`bus_unmap_resource_old()` are the compatibility
+wrappers for buses still using the pre-`rman` calling convention — you will
+meet them when reading older out-of-tree or vendor drivers.
+
+**Textbook connection.** Operating-systems texts present I/O as a layered
+stack — Tanenbaum & Bos, *Modern Operating Systems*, chapter 13 on I/O
+systems, and Silberschatz, *Operating System Concepts*, figure 13.6 both draw
+the kernel I/O subsystem sitting above device drivers and buses, with the
+driver layer insulating the kernel from hardware. newbus is a working
+implementation of that argument taken one step further: the insulation is not
+just "drivers hide hardware", it is "the *tree* of hardware is a data
+structure the kernel owns, and binding drivers to nodes is a matching
+problem". The `bus_space` tag/handle pair is the same idea at the register
+level — a vtable standing between a driver's register read (the `bs_r_4`
+entry of `struct bus_space`) and whatever the memory system does on that
+architecture.
+
+**Pitfalls to avoid.** Do not call `device_get_softc()` outside `attach` — the
+`softc` pointer is only meaningful once the driver has claimed it. Do not
+store a `device_t` past detach without a reference; `dev_ref()`/`dev_rel()`
+and `dev_refthread()`/`dev_relthread()` exist for that. Do not assume a
+resource stays mapped: `bus_deactivate_resource()` during suspend can unmap
+it, and touching the `rman_get_virtual()` address afterwards faults. And do
+not add fields to `struct resource` — the header comment in `sys/sys/rman.h`
+is explicit that doing so breaks the driver ABI.
 
 ## See Also
 - [Interrupt Handling — Threads, Filters, and Dispatch](README_intr.md)
 - [NIC Drivers — from if_vr to iflib to if_cxgbe](../dev/README_nic_drivers.md)
 - [CAM — Common Access Method Storage Stack](../cam/README.md)
+- [PCI and PCI Express — Enumeration, BARs, MSI, and Bridges](../dev/pci/README.md)
+- [ACPI — Namespace, Device Discovery, and Power States](../dev/acpica/README.md)
+- [LinuxKPI — Linux Kernel API Compatibility for Drivers](../compat/linuxkpi/README.md)
 
-
-
-- [`sys/kern/subr_bus.c`](subr_bus.c) — the device tree, devclass registry, and generic method implementations.
-- [`sys/kern/subr_rman.c`](subr_rman.c) — the resource manager (`struct rman`, `struct resource_i`).
-- [`sys/sys/bus.h`](../sys/bus.h) — the public newbus API, `DRIVER_MODULE`, and the `u_device`/`u_businfo` exports.
-- [`sys/sys/rman.h`](../sys/rman.h) — `struct resource`, the `RF_*` flags, and the `rman` public declarations.
-- [`sys/kern/device_if.m`](device_if.m) and [`sys/kern/bus_if.m`](bus_if.m) — the `device` and `bus` interface method tables.
-- [`sys/kern/kern_devctl.c`](kern_devctl.c) — the userland-visible attach/detach event system.
-- [`sys/x86/include/bus.h`](../x86/include/bus.h) and [`sys/amd64/include/_bus.h`](../amd64/include/_bus.h) — the x86 `bus_space` implementation and tag/handle typedefs.
-- Man pages: [`bus_space(9)`](../../share/man/man9/bus_space.9), [`device(9)`](../../share/man/man9/device.9), [`devclass(9)`](../../share/man/man9/devclass.9), [`rman(9)`](../../share/man/man9/rman.9), [`DRIVER_MODULE(9)`](../../share/man/man9/DRIVER_MODULE.9), [`bus_dma(9)`](../../share/man/man9/bus_dma.9), `device_probe(9)`, `device_attach(9)`, [`device_add_child(9)`](../../share/man/man9/device_add_child.9), `device_detach(9)`, [`bus_alloc_resource(9)`](../../share/man/man9/bus_alloc_resource.9), `bus_setup_intr(9)`.
-- Related chapters: [Kernel Modules and the Linker — KLD, SYSINIT (the kernel's function-pointer-based initialization mechanism), and linker sets](../kern/README_kld.md) (how `DRIVER_MODULE` becomes a loadable module), [Locking Primitives — Mutexes, sx, rmlocks, and Atomics](../kern/README_locking.md) (the `bus_topo_mtx` lock), [Virtual Memory Subsystem — vm_page, UMA (the kernel's unified memory allocator), and Pagers](../vm/README.md) (the `bus_dma` coherent-memory path).
+- **Source to read next:** [`sys/kern/subr_bus.c`](subr_bus.c) (the framework),
+  `sys/kern/bus_if.m` and `sys/kern/device_if.m` (the interfaces),
+  `sys/sys/bus.h` (public API), `sys/kern/subr_rman.c` and `sys/sys/rman.h`
+  (resource management), `sys/kern/kern_linker.c` and `sys/sys/module.h` (how a
+  driver module loads and unloads), `sys/kern/kern_devctl.c` (the notification
+  queue).
+- **A concrete bus:** [`sys/dev/pci/`](../dev/pci) shows a bus that identifies children from
+  configuration space and implements `alloc_resource` against the PCI window
+  rman; `sys/dev/usb/` shows a bus whose children appear and disappear at
+  runtime.
+- **Architecture-specific bus_space:** [`sys/amd64/include/_bus.h`](../amd64/include/_bus.h),
+  `sys/arm/include/bus.h`, `sys/i386/include/_bus.h` — compare how each
+  architecture defines the tag and handle types.
+- **Related chapters:** the kernel object system (`kobj_class`, and the macro
+  that fills one slot of a method table), the sysctl framework, module loading and unloading, interrupt
+  handling (`bus_setup_intr` and friends), and the device-tree buses on arm64
+  and riscv.
+- **Man pages:** [`DRIVER_MODULE(9)`](../../share/man/man9/DRIVER_MODULE.9), [`bus_dma(9)`](../../share/man/man9/bus_dma.9), [`SDT(9)`](../../share/man/man9/SDT.9), [`devctl(8)`](../../usr.sbin/devctl/devctl.8),
+  [`sysctl(8)`](../../sbin/sysctl/sysctl.8).
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-09-02 03:46 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-08 16:24 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b13007-8f50b1db9`). AI-generated content — verify against source before relying on it._

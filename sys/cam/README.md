@@ -9,128 +9,695 @@
 ---
 
 
+
+
 ## Quick Summary
 
-The Common Access Method (CAM) is the layer that turns a [GEOM](../vm/README_bcache.md#glossary) block request into a hardware command and back. GEOM (chapter 9) hands a [`g_bio(9)`](../../share/man/man9/g_bio.9) to a provider; the provider's [strategy](../vm/README_bcache.md#glossary) routine is the top of CAM. From there the request is wrapped in a **Command Control Block ([CCB](#glossary))**, routed down through the transport layer ([XPT](#glossary)) to the specific host bus adapter (HBA) driver, executed by the hardware, and returned up the same path. CAM exists to break a two-dimensional problem into two one-dimensional ones: the code that knows how to talk to a *disk* (the [`da(4)`](../../share/man/man4/da.4) driver) is written once and works on top of any SCSI controller, while the code that knows how to talk to a *particular controller* (the HBA driver, implemented as a [SIM](#glossary)) is written once and works for every disk, tape, and optical device behind it. The same CCB mechanism also carries ATA (Advanced Technology Attachment), NVMe, and MMC (MultiMedia Card) traffic, so four transport families share one routing and queueing framework.
+CAM — the Common [Access](../fs/nfs/README.md#glossary) Method — is FreeBSD's storage bus-independent layer. It
+sits directly below the [GEOM](../geom/README.md#glossary) framework (chapter 9) — GEOM is FreeBSD's modular
+disk I/O framework, a stack of transform classes that sit above the device drivers
+and hand out the `/dev` nodes — and directly above the host bus
+adapter (HBA) drivers, and its job is to make "send a command to a disk" look the
+same whether the disk hangs off a SCSI controller, an ATA (Advanced Technology
+Attachment — the parallel/serial IDE disk interface) or SATA (Serial ATA, its
+serial successor) controller, an SAS (Serial Attached SCSI) expander, a Fibre
+Channel (the serial storage network fabric) HBA, or an NVMe (Non-Volatile Memory
+Express, the PCIe flash interface) controller. The design goal is the one
+Tanenbaum draws in *Modern Operating Systems* as the standard-driver-interface
+figure: without a common interface every disk driver has to know every controller,
+and with one, every disk driver knows one interface and every controller driver
+knows the same interface. CAM implements that interface three times over — once for
+the transport, once for the HBA, and once for the device type.
 
-CAM is organized into three layers. The **transport layer (XPT)** owns the bus/target/LUN topology, keeps the Existing Device Table ([EDT](#glossary)) of every discovered device, and routes CCBs between peripheral drivers and SIMs. The **SIM (SCSI Interface Module)** is what an HBA driver actually implements: it is the hardware-facing half of the boundary, translating a CCB into DMA or other controller transactions and reporting completion. The **peripheral drivers** — [`da(4)`](../../share/man/man4/da.4) for SCSI direct-access disks, [`ada(4)`](../../share/man/man4/ada.4) for ATA disks, the NVMe namespace driver `nda`, [`cd(4)`](../../share/man/man4/cd.4) for optical media, and [`sa(4)`](../../share/man/man4/sa.4) for tape — [attach](../kern/README_driver.md#glossary) to the devices the XPT discovers and expose them as GEOM providers, converting block I/O into transport commands.
+The three pieces are the **transport (XPT)**, the **SIM**, and the **peripheral
+driver**. The transport (`sys/cam/cam_xpt.c`, plus per-transport helpers such as
+`sys/cam/scsi/scsi_xpt.c`, `sys/cam/ata/ata_xpt.c` and `sys/cam/nvme/nvme_xpt.c`)
+owns the topology: which buses exist, which targets are on them, which LUNs respond
+on each target. It allocates and frees the Command Control Blocks (CCBs) that carry
+every command — the memory comes from a per-peripheral [UMA](../kern/README_process.md#glossary) (FreeBSD's
+[slab](../vm/README.md#glossary)-style (a slab is a region of memory divided into fixed-size object slots) allocator for fixed-size kernel objects) zone that
+`cam_periph_alloc()` creates for each attached device, and the CCB goes back to
+that same zone when the command completes (see the ownership discussion in
+Architecture and the Deep Dive's CCB lifecycle) — keeps a priority queue per
+device, and enforces the tag-queueing limits the target advertises. The **SIM** (SCSI Interface Module) is what an HBA
+driver implements: `cam_sim_alloc()` takes a function pointer `sim_action` plus a
+poll function, and from then on the SIM owes XPT two things in the I/O [path](#glossary) —
+accept CCBs and call `xpt_done()` on them — plus the lifecycle and back-pressure
+calls that Architecture lists below. The **[peripheral driver](#glossary)** (`da` for SCSI disks,
+`ada` for ATA disks, `nda` for NVMe namespaces, `cd` for optical, `sa` for tape) is
+the third piece: it attaches to a bus/target/LUN that XPT discovered, learns the
+device's geometry, and publishes a [GEOM provider](#glossary) so that `/dev/da0s1` becomes a
+thing the rest of the kernel can open.
 
-The CCB is a discriminated union: one opaque object whose payload is a SCSI CDB, an ATA command, an NVMe command, or a transport-management command, selected by a [function code](#glossary) in the common header. The XPT never needs to know which one it is; it routes on the path and lets the SIM switch on the function code. A CCB's lifecycle runs from allocation (from a per-peripheral [UMA](../vm/README_bcache.md#glossary) (Userland Memory Allocator) [zone](../vm/README.md#glossary)), through setup and scheduling in the XPT, execution by the SIM and hardware, and completion back up to the [peripheral driver](#glossary). Two levels of priority queueing bound concurrency: a per-SIM queue limits the controller's total outstanding commands, and a per-device queue limits each LUN's outstanding commands against its tagged-queue depth.
+Everything flows through one structure: `union ccb`, defined in
+`sys/cam/cam_ccb.h`. It is a discriminated union whose common header, `struct
+ccb_hdr`, carries the path, the function code, the callback and the queueing
+metadata, while the transport-specific payload lives in one of the union members —
+`ccb_scsiio` for a SCSI command descriptor block, `ccb_ataio` for an ATA register
+set, `ccb_nvmeio` for an NVMe submission queue entry. Because every CCB shares the
+same header, the XPT's queues, its priority machinery, its accounting and its error
+handling are written once and work for all three transports. A read on `/dev/da0`
+therefore walks VFS (the Virtual File System layer, the kernel's file-system
+abstraction) → buffer cache (the kernel's cache of recently read disk blocks, kept in
+memory so that a repeated read of the same block need not reach the device) → GEOM
+(the kernel's framework for stacking block-device transforms — partitioning,
+encryption, mirroring — above the raw disk drivers) → `dastrategy()` → `cam_iosched` — the
+per-device I/O scheduler inside CAM, which holds pending requests and decides which
+one goes to the XPT next — → XPT →
+SIM → HBA hardware, and each of those arrows is one function call with a `union ccb
+*` as its currency. Those three layers divide the work three ways, and keeping the
+division straight is most of what it takes to reason about CAM performance: **GEOM
+decides *what* the request is, `cam_iosched` decides *when* and in what order it
+goes, and the XPT decides *how many* may be in flight at once.**
 
-CAM also hosts the I/O scheduler, `cam_iosched`. It reorders the [`g_bio(9)`](../../share/man/man9/g_bio.9) requests a peripheral has accepted before they become CCBs and, when built with dynamic optimization, steers one class of traffic to protect another (for example, throttling writes when read latency on an SSD degrades). This is the point where CAM's per-device scheduling meets GEOM's per-provider queueing: GEOM decides which provider a [bio](../vm/README_bcache.md#glossary) goes to and how many bios a provider may hold; CAM decides the order in which those bios hit the wire and how many may be in flight per LUN.
+CAM's age is visible in its design and also in its staying power. It dates from the
+mid-1990s, when SCSI parallel bus was the only serious disk interface and the
+bus/target/LUN model was the only one anyone had. Rather than throw that model away
+when ATA and NVMe arrived, FreeBSD extended the CCB header and added transports that
+translate their native command sets into the CAM vocabulary. NVMe has no targets or
+LUNs in the SCSI sense, yet it still gets a `cam_ed` (existing device) [node](../netgraph/README.md#glossary) and a
+`ccb_nvmeio`, because the alternative — a second, parallel storage stack — would
+mean duplicating queueing, error recovery, timeout and hotplug code.
+
 ## Glossary
 
-**CCB** — Command Control Block, the `union ccb` object that carries one I/O request through CAM; a common header plus a payload that is a SCSI, ATA, NVMe, or transport-management command.
+**CCB (Command Control Block)** — the `union ccb` that carries one command from a
+peripheral driver down to an HBA and back; every CAM operation, from a disk read to
+a bus reset, is expressed as one.
 
-**XPT** — the CAM transport layer (`cam_xpt.c`); owns the bus/target/LUN topology and the EDT, and routes CCBs between peripherals and SIMs.
+**XPT (transport)** — the CAM layer that owns the bus/target/LUN topology, allocates
+CCBs, and dispatches them; the "X" is a nod to the original SCSI Parallel Interface
+transport.
 
-**SIM** — SCSI Interface Module; the hardware-facing structure an HBA driver implements, exposing an action routine and a poll routine to the XPT.
+**SIM (SCSI Interface Module)** — the object an HBA driver creates and registers
+with XPT; it is the boundary between generic CAM code and hardware-specific code.
 
-**EDT** — Existing Device Table; the XPT's list of `cam_ed` entries, one per discovered bus/target/LUN, holding that device's queue, async handlers, and attached peripherals.
+**Path** — a compiled `(bus, target, LUN)` triple wrapped in `struct cam_path`,
+which is the handle every peripheral driver holds for the device it drives. The LUN
+is the *logical unit number*: the per-target slot number of a device, so that one
+target (one cable address) can answer as several independent devices.
 
-**devq** — device queue; the per-LUN priority queue (`cam_ccbq`) that bounds how many CCBs may be outstanding to one target against its tagged-queue depth.
+**Peripheral driver** — the device-type module (`da`, `ada`, `nda`, `cd`, `sa`,
+`ch`, `pt`, `pass`) that attaches to a discovered device and turns it into a GEOM
+provider or a character device.
 
-**simq / SIM queue** — the per-controller queue (`cam_devq`) shared by all LUNs on a SIM, bounding the controller's total outstanding commands.
+**Opening** — one of the limited number of commands a target or a device says it can
+accept concurrently; CAM hands out openings before dispatching a CCB and takes them
+back on completion.
 
-**tagged command queuing (TCQ)** — a SCSI feature letting a target accept and reorder out-of-order commands; the per-LUN opening count is raised when a device advertises TCQ.
+**Tagged queueing** — the ability of a SCSI or SATA target to accept several
+out-of-order commands and complete them in any order, identified by a tag; without
+it, commands must be issued and completed one at a time.
 
-**peripheral driver** — a CAM type driver (`da`, `ada`, `nda`, `cd`, `sa`, ...) that attaches to a discovered device and turns it into a GEOM provider.
-
-**function code** — the field in `ccb_hdr` that selects which member of the `union ccb` is valid (`XPT_SCSI_IO`, `ATA_PASS_THROUGH`, `XPT_PATH_INQ`, ...).
-
-**openings** — the count of in-flight CCB slots a queue advertises; a CCB may only be sent when an opening is available, which is how CAM enforces queue depth.
+**GEOM provider** — the object a CAM peripheral driver creates with the GEOM
+framework so that the device appears as `/dev/da0`, `/dev/ada0`, etc.
 
 ## Architecture
 
-CAM is split across a small set of files in `sys/cam/`. The XPT is `sys/cam/cam_xpt.c` (about 149 KB) — by far the largest file in the subsystem — and holds path management, bus/target/LUN discovery, the EDT, async-event dispatch, and the CCB routing entry points `xpt_action` and `xpt_done`. The peripheral-driver framework is `sys/cam/cam_periph.c` (about 61 KB); the SIM management helpers are `sys/cam/cam_sim.c` (about 6 KB); the heap-based priority queues are `sys/cam/cam_queue.c` (about 10 KB); and the I/O scheduler is `sys/cam/cam_iosched.c` (about 62 KB). The CCB types are declared in `sys/cam/cam_ccb.h`; the path, priority, and async types are in `sys/cam/cam.h`; the SIM type in `sys/cam/cam_sim.h`; the EDT and transport/protocol registration in `sys/cam/cam_xpt_internal.h`.
+CAM is a three-layer stack with a strict rule about who may call whom.
 
-The three layers meet at two narrow interfaces. A peripheral driver talks to the XPT through `xpt_action(union ccb *)` to send a CCB and receives completions through the `periph_start`/done callbacks the XPT invokes. An HBA driver talks to the XPT through the `struct cam_sim` it registers: it supplies a `sim_action` routine (called when a CCB is routed to it) and a `sim_poll` routine, and it reports completion by calling `xpt_done(union ccb *)`. The XPT is the only component that knows both sides; it looks up the `cam_ed` for a CCB's path, finds the SIM, and hands the CCB down, then on the way back it releases the queue [openings](#glossary) and calls the peripheral's done handler.
+### The transport (XPT)
 
-Transport and protocol are registered as separate, composable sets. `struct xpt_xport` (in `sys/cam/cam_xpt_internal.h`) describes a *transport* — SPI, SAS (Serial Attached SCSI), FC, USB, NVMe, MMC — with an ops table (`alloc_device`, `reldev`, `action`, `async`, `announce_sbuf`). `struct xpt_proto` describes a *protocol* — SCSI, ATA, NVMe — with its own ops table for announcing and debugging. A device in the EDT records both its `protocol` and its `transport`, which is how the same XPT can route a SCSI CDB over SAS and an NVMe command over PCIe without special-casing: the routing key is the path, and the payload interpretation is deferred to the SIM via the function code.
-
-The queueing machinery is the reason CAM can bound hardware concurrency without the peripheral driver doing bookkeeping. Every queue entry begins with a `cam_pinfo` (priority, generation, index) so that a single binary heap (`struct camq`) can order CCBs by priority level and, within a level, round-robin by generation number. Two queues are layered: the per-LUN `cam_ccbq` (device queue) and the per-controller `cam_devq` (SIM queue). A CCB must acquire an opening from both before it is handed to the SIM; when it completes, both openings are released. This is the "two levels of priority queueing" that keeps a busy LUN from starving the rest of the bus and keeps the controller from being oversubscribed.
-## Key Data Structures
-
-### The CCB: a discriminated union
-
-The unit of work in CAM is `union ccb`. Every member begins with the same `struct ccb_hdr`, so the XPT can treat any CCB uniformly for routing and completion, and only the SIM — which switches on the function code — interprets the payload. The header is defined in `sys/cam/cam_ccb.h`; the load-bearing fields are:
+`sys/cam/cam_xpt.c` implements the generic parts: CCB allocation, the topology
+tables, the priority queues, and the `xpt_action()` entry point that every CCB
+passes through. The topology is three levels deep, and the structures are named
+after the state they represent, defined in `sys/cam/cam_xpt_internal.h`:
 
 ```c
-/* sys/cam/cam_ccb.h — common CCB header (load-bearing fields) */
-struct ccb_hdr {
-	struct cam_path	*path;		/* Path to the target device. */
-	cam_pinfo sim_links;	/* Queue linkage and priority. */
-	u_int32_t	func_code;	/* CCB function code. */
-	u_int32_t	status;		/* Completion status. */
-	u_int32_t	retry_count;	/* Number of retries. */
-	/* ... */
-	u_int32_t	flags;		/* CCB flags. */
-	ccb_ppriv_area	periph_priv;	/* Private area for the peripheral. */
-	ccb_spriv_area	sim_priv;	/* Private area for the SIM. */
-	u_int32_t	timeout;		/* Timeout value. */
+/* Each bus is represented by an EB (Existing Bus).  These
+ * entries are created by calls to xpt_bus_register and deleted by calls to
+ * xpt_bus_deregister.
+ */
+struct cam_eb {
+	TAILQ_HEAD(, cam_et) et_entries;
+	TAILQ_ENTRY(cam_eb)  links;
+	path_id_t	     path_id;
+	struct cam_sim	     *sim;
+	struct timeval	     last_reset;
+	uint32_t	     flags;
+#define	CAM_EB_RUNQ_SCHEDULED	0x01
+	uint32_t	     refcount;
+	u_int		     generation;
+	device_t	     parent_dev;
+	struct xpt_xport     *xport;
+	struct mtx	     eb_mtx;	/* Bus topology mutex. */
 };
 ```
 
-The `periph_priv` and `sim_priv` areas are fixed-size scratch space (two `ptr`/`field` slots each, sized by `CCB_PERIPH_PRIV_SIZE` and `CCB_SIM_PRIV_SIZE`) that let a peripheral and its SIM stash a private pointer without the other layer having to know about it. The `flags` field is a dense bitfield; the CCB flags in `cam_ccb.h` include the data direction (`CAM_DIR_IN`, `CAM_DIR_OUT`, `CAM_DIR_NONE`, masked by `CAM_DIR_MASK`), the data type (`CAM_DATA_VADDR`, `CAM_DATA_PADDR`, `CAM_DATA_SG`, `CAM_DATA_BIO`, masked by `CAM_DATA_MASK`), `CAM_CDB_POINTER` (the CDB field is a pointer rather than inline bytes), `CAM_DIS_AUTOSENSE`, `CAM_NEGOTIATE`, and the queue-freeze controls `CAM_DEV_QFREEZE`/`CAM_DEV_QFRZDIS`.
+A `cam_eb` is created when an HBA driver calls `xpt_bus_register()` and holds a
+pointer back to the `cam_sim` that owns the bus. Targets are `struct cam_et`
+("Existing Target"), created when a target responds to an identify; devices are
+`struct cam_ed` ("Existing Device"), one per LUN. The reason for the
+`generation` counters on `cam_eb`, `cam_et` and `cam_ed` is a classic kernel-life
+problem: a peripheral driver may hold a pointer to a device across a bus reset or a
+hot-unplug, and comparing generation numbers is cheaper and safer than reference
+counting every dereference.
 
-The SCSI payload is `struct ccb_scsiio`, also in `cam_ccb.h`:
+Transport-specific behaviour is reached through a vtable — a struct whose
+members are function pointers, the C equivalent of a virtual-method table, so a
+caller invokes `ops->action(...)` without knowing which transport it belongs to
+— rather than a switch
+statement, defined at the top of `sys/cam/cam_xpt_internal.h`:
 
 ```c
-/* sys/cam/cam_ccb.h — SCSI I/O CCB (head of the struct) */
-struct ccb_scsiio {
-	struct ccb_hdr ccb_h;	/* Header information fields. */
-	union ccb *next_ccb;	/* Next CCB to process. */
-	u_int8_t  *req_map;	/* Mapping information. */
-	u_int8_t  *data_ptr;	/* Data buffer or S/G list. */
-	/* ... cdb_io (union of cdb_bytes / cdb_ptr), dxfer_len,
-	 *     scsi_status, sense_len, sense_data ... */
+typedef void (*xpt_action_func)(union ccb *start_ccb);
+typedef void (*xpt_dev_async_func)(uint32_t async_code,
+				   struct cam_eb *bus,
+				   struct cam_et *target,
+				   struct cam_ed *device,
+				   void *async_arg);
+typedef void (*xpt_announce_periph_func)(struct cam_periph *periph);
+typedef void (*xpt_announce_periph_sbuf_func)(struct cam_periph *periph, struct sbuf *sbuf);
+
+struct xpt_xport_ops {
+	xpt_alloc_device_func	alloc_device;
+	xpt_release_device_func	reldev;
+	xpt_action_func		action;
+	xpt_dev_async_func	async;
+	xpt_announce_periph_sbuf_func announce_sbuf;
+};
+
+struct xpt_xport {
+	cam_xport		xport;
+	const char		*name;
+	struct xpt_xport_ops	*ops;
 };
 ```
 
-`data_ptr` is where the peripheral points the CCB at the bio's data (or a scatter/gather list); `dxfer_len` is the transfer length; the `cdb_io` union holds the actual SCSI command bytes (up to `CAM_MAX_CDBLEN`, 16, inline) or a pointer to them when `CAM_CDB_POINTER` is set. The ATA and NVMe payloads follow the same shape — `struct ccb_ataio` carries an `ata_cmd`/`ata_res` pair, and `struct ccb_nvmeio` carries an `nvme_command`/completion pair — so the XPT's routing code is identical for all three. The helpers `cam_fill_scsiio`, `cam_fill_ataio`, and `cam_fill_nvmeio` (in `cam_ccb.h`) zero and initialize the right member, and `scsiio_cdb_ptr`/`atio_cdb_ptr` resolve the CDB pointer given the `CAM_CDB_POINTER` flag.
+This is the mechanism by which SCSI, ATA, NVMe and FC coexist under one framework.
+The generic XPT code in `cam_xpt.c` knows about queues, priorities, CCB lifetimes
+and topology; the per-transport file — `sys/cam/scsi/scsi_xpt.c`,
+`sys/cam/ata/ata_xpt.c`, `sys/cam/nvme/nvme_xpt.c` — supplies an `xpt_xport` whose
+`ops->action` handles the opcodes that transport understands. Adding a transport
+means writing that vtable, not rewriting the queueing code.
 
 ### The SIM
 
-`struct cam_sim` (in `sys/cam/cam_sim.h`) is what an HBA driver hands to the XPT. The comment in the header makes the design intent explicit: a driver may create one SIM per channel of a multi-channel controller and share one queue across them, so the queue — not the SIM — is the unit of resource sharing.
+`sys/cam/cam_sim.h` is short and is the whole of the HBA driver's contract. The
+header explains why the device queue is a separate object from the SIM:
 
 ```c
-/* sys/cam/cam_sim.h */
-struct cam_sim {
-	sim_action_func		sim_action;	/* Called to run a CCB. */
-	sim_poll_func		sim_poll;	/* Called to poll the HBA. */
-	const char		*sim_name;
-	void			*softc;		/* Driver's private state. */
-	struct mtx		*mtx;
-	TAILQ_ENTRY(cam_sim)	links;
-	uint32_t		path_id;
-	uint32_t		unit_number;
-	uint32_t		bus_id;
-	int			max_tagged_dev_openings;
-	int			max_dev_openings;
-	uint32_t		flags;
-	struct cam_devq 	*devq;	/* Device Queue for this SIM. */
-	int			refcount;
+/*
+ * The sim driver creates a sim for each controller.  The sim device
+ * queue is separately created in order to allow resource sharing between
+ * sims.  For instance, a driver may create one sim for each channel of a
+ * multi-channel controller and use the same queue for each channel.
+ * In this way, the queue resources are shared across all the channels
+ * of the multi-channel controller.
+ */
+```
+
+and then declares the two function pointers and the allocator:
+
+```c
+typedef void (*sim_action_func)(struct cam_sim *sim, union ccb *ccb);
+typedef void (*sim_poll_func)(struct cam_sim *sim);
+
+struct cam_devq * cam_simq_alloc(uint32_t max_sim_transactions);
+void		  cam_simq_free(struct cam_devq *devq);
+
+struct cam_sim *  cam_sim_alloc(sim_action_func sim_action,
+				sim_poll_func sim_poll,
+				const char *sim_name,
+				void *softc,
+				uint32_t unit,
+				struct mtx *mtx,
+				int max_dev_transactions,
+				int max_tagged_dev_transactions,
+				struct cam_devq *queue);
+void		  cam_sim_free(struct cam_sim *sim, int free_devq);
+```
+
+The SIM's private data lives in the `ccb_hdr`'s `sim_priv` area, with convenience
+macros `spriv_ptr0`, `spriv_ptr1`, `spriv_field0`, `spriv_field1` so that an HBA
+driver can stash a bus DMA (Direct Memory Access) tag or a hardware command slot in the CCB itself instead
+of allocating side structures. The two pairs differ only in what they may hold:
+`spriv_ptr0`/`spriv_ptr1` are typed as pointers, so they can carry a `bus_dma_tag_t`
+or a pointer to a driver-allocated structure, while `spriv_field0`/`spriv_field1` are
+plain integer fields for values that are not addresses — a hardware slot number, a
+ring index, a generation stamp. Having both means a driver never has to cast an
+integer through a pointer type to fit it in the CCB.
+
+What the SIM may call into XPT is listed in `sys/cam/cam_xpt_sim.h`, and it is a
+small list:
+
+```c
+int		xpt_bus_register(struct cam_sim *sim, device_t parent,
+				 uint32_t bus);
+int		xpt_bus_deregister(path_id_t path_id);
+uint32_t	xpt_freeze_simq(struct cam_sim *sim, u_int count);
+void		xpt_release_simq(struct cam_sim *sim, int run_queue);
+uint32_t	xpt_freeze_devq(struct cam_path *path, u_int count);
+void		xpt_release_devq(struct cam_path *path,
+		    u_int count, int run_queue);
+void		xpt_done(union ccb *done_ccb);
+void		xpt_done_direct(union ccb *done_ccb);
+```
+
+`xpt_done()` returns a completed CCB to the XPT. XPT then runs the peripheral
+driver's callback, and once that callback returns XPT releases the [opening](#glossary) via
+`xpt_release_devq()` and re-runs the device queue — the opening is XPT's to return,
+not the callback's. `xpt_done_direct()` is the variant for a CCB that XPT itself
+allocated and should reclaim. The freeze/release pair is
+the back-pressure mechanism: when an HBA runs out of descriptor rings it calls
+`xpt_freeze_simq()` to stop XPT handing it more work, and `xpt_release_simq()` when
+ring space frees up.
+
+### Inside `sys/cam/cam_sim.c`
+
+The header declares the contract; `sys/cam/cam_sim.c` is where it is implemented,
+and it is short enough to read whole. The two device-queue helpers are thin wrappers
+over the queue layer, which is exactly why a `cam_devq` can outlive any one SIM:
+
+```c
+struct cam_devq *
+cam_simq_alloc(uint32_t max_sim_transactions)
+{
+	return (cam_devq_alloc(/*size*/0, max_sim_transactions));
+}
+
+void
+cam_simq_free(struct cam_devq *devq)
+{
+	cam_devq_free(devq);
+}
+```
+
+`cam_sim_alloc()` itself is pure initialisation — a `malloc()` of one `struct
+cam_sim` from the `M_CAMSIM` malloc type with `M_ZERO | M_NOWAIT`, then field
+assignment. A *malloc type* is a named allocation category registered with
+`MALLOC_DEFINE(9)`, so the kernel can account for, cap and debug allocations per
+subsystem; that is why `vmstat -m` can show `M_CAMSIM` separately from every other
+CAM allocation, and why passing the wrong tag is a real bug rather than a style
+issue. `M_ZERO` zeroes the allocation on the way out, and `M_NOWAIT` is one of the
+two ways a kernel caller may ask for memory. `M_NOWAIT` never sleeps and may return
+`NULL`, which is what you must use when the caller cannot block — an
+interrupt-adjacent path, or a section that already holds a lock; `M_WAITOK` may sleep
+and therefore guarantees a non-NULL result, which is why most attach-time code
+prefers it. It copies in the two function pointers and the driver's `softc`. A `softc` is the
+driver's private state block, reached through a `void *` stored in the kernel
+object, so that generic CAM code can carry a driver's state without ever needing to
+know that driver's layout. `cam_sim_alloc()` then records the two transaction limits
+as `max_dev_openings` and `max_tagged_dev_openings`, stores the caller's `devq` and
+`mtx`, and sets three values worth noticing:
+`path_id = CAM_PATH_ANY` (the SIM has no bus yet), `bus_id = 0` with the comment `/* set in xpt_bus_register */` — registration, not
+allocation, is what binds a SIM
+to a bus — and `refcount = 1`, so the SIM starts out owned by its creator.
+
+Note what `cam_sim_alloc()` does *not* do: it does not register anything with XPT
+and it does not start a scan. `xpt_bus_register()` is a separate call, and that
+separation is what lets a driver create several SIMs and register them one at a
+time.
+
+Lifetime is reference-counted rather than immediate. `cam_sim_hold()` and
+`cam_sim_release()` bump and drop `sim->refcount`, and `cam_sim_free()` decrements
+and then sleeps until the count reaches zero:
+
+```c
+	KASSERT(sim->refcount >= 1, ("sim->refcount >= 1"));
+	sim->refcount--;
+	if (sim->refcount > 0) {
+		error = msleep(sim, mtx, PRIBIO, "simfree", 0);
+		KASSERT(error == 0, ("invalid error value for msleep(9)"));
+	}
+	KASSERT(sim->refcount == 0, ("sim->refcount == 0"));
+```
+
+`cam_sim_release()` is the other half, and it is what wakes that sleep: it decrements
+and calls `wakeup(sim)` when the count hits zero. The `PRIBIO` argument to `msleep()`
+is the sleep priority — a kernel priority [class](../geom/README.md#glossary) that lets the scheduler boost a
+thread woken by I/O completion ahead of ordinary CPU-bound work, so that a driver
+waiting on a refcount is not left behind a queue of compute threads. The `free_devq` argument to
+`cam_sim_free()` is the sharing mechanism from the header comment made concrete —
+pass it only when the SIM is the last owner of the `cam_devq`, otherwise a second
+SIM on the same controller would be left with a freed queue. When `sim->mtx` is
+`NULL` the SIM is doing its own locking, and the file falls back to a module-wide
+`cam_sim_free_mtx` so that the refcount update is still atomic.
+
+Scheduling work back onto the SIM is not done from this file at all. The run queue
+lives on the bus node, and `struct cam_eb` carries the `CAM_EB_RUNQ_SCHEDULED` flag
+quoted earlier so that a re-run request is coalesced rather than duplicating work;
+`xpt_release_simq(sim, run_queue)` is the entry point that asks for it.
+
+### The peripheral driver
+
+`sys/cam/cam_periph.h` defines the device-type side. A peripheral driver is a
+`struct periph_driver`:
+
+```c
+struct periph_driver {
+	periph_init_t		*init;
+	char			*driver_name;
+	TAILQ_HEAD(,cam_periph)	 units;
+	u_int			 generation;
+	u_int			 flags;
+#define CAM_PERIPH_DRV_EARLY		0x01
+	periph_deinit_t		*deinit;
 };
 ```
 
-The SIM is created with `cam_sim_alloc(sim_action, sim_poll, sim_name, softc, unit, mtx, max_dev_transactions, max_tagged_dev_transactions, queue)`, where `queue` is the return value of `cam_simq_alloc()`. The `max_dev_openings` and `max_tagged_dev_openings` values seed the per-LUN device queue: a LUN that advertises TCQ gets up to `max_tagged_dev_openings` in flight; one that does not gets `max_dev_openings`. The accessor inlines `cam_sim_path()`, `cam_sim_name()`, `cam_sim_softc()`, `cam_sim_unit()`, and `cam_sim_bus()` let the XPT reach the SIM's identity without touching the rest of the structure.
-### The EDT entry
-
-`struct cam_ed` (in `sys/cam/cam_xpt_internal.h`) is one row of the Existing Device Table — one per discovered bus/target/LUN. It is the pivot of the XPT: it owns the per-device queue, the async handler list, and the list of attached peripherals, and it records the device's protocol, transport, and negotiated tag counts.
+and each attached device is a `struct cam_periph`, which holds the callbacks
+the peripheral driver must supply plus the compiled path:
 
 ```c
-/* sys/cam/cam_xpt_internal.h */
+struct cam_periph {
+	periph_start_t		*periph_start;
+	periph_oninv_t		*periph_oninval;
+	periph_dtor_t		*periph_dtor;
+	char			*periph_name;
+	struct cam_path		*path;	/* Compiled path to device */
+	void			*softc;
+	struct cam_sim		*sim;
+	uint32_t		 unit_number;
+	cam_periph_type		 type;
+	uint32_t		 flags;
+	...
+	SLIST_HEAD(, ccb_hdr)	 ccb_list;	/* For "immediate" requests */
+	SLIST_ENTRY(cam_periph)  periph_links;
+	TAILQ_ENTRY(cam_periph)  unit_links;
+	ac_callback_t		*deferred_callback;
+	ac_code			 deferred_ac;
+	struct task		 periph_run_task;
+	uma_zone_t		 ccb_zone;
+	struct root_hold_token	 periph_rootmount;
+};
+```
+
+The callbacks answer the questions a peripheral driver must be able to answer:
+how to allocate and initialise the per-device `softc` (the `periph_ctor_t` handed to
+`cam_periph_alloc()`), what to do
+when the device is first found and geometry must be probed (`periph_start`), what
+to do when the device tells us something changed (`periph_oninval`), and how to
+tear the `softc` down (`periph_dtor`). The constructor is a separate symbol from
+the driver's `init` function: `init` runs once per driver, at boot, while
+the constructor runs once per attached device, and its type is
+`typedef cam_status periph_ctor_t(struct cam_periph *periph, void *arg);` from
+`sys/cam/cam_periph.h`. The
+`ccb_zone` field is a per-peripheral UMA (Uniform Memory Allocator) zone: one zone per attached device, not one
+per driver. UMA is FreeBSD's uniform memory allocator, a slab-style (a slab is a region of memory divided into fixed-size object slots) allocator that
+hands out fixed-size objects from per-CPU caches, which is why allocating a CCB is
+cheap enough to do in the I/O path. Each `cam_periph` owns its own CCB slab — a pool
+pre-partitioned into same-sized object slots, so there is no per-allocation page
+bookkeeping. Two consequences follow. A `da` CCB and an `sa` CCB never fight over the
+same memory, because they are not drawn from the same zone. And a leaked CCB is
+attributable to the one device that allocated it.
+
+Ownership is worth stating plainly, because it is the point where the Quick
+Summary's flat "the transport allocates and frees CCBs" and this per-device zone
+account have to line up. `cam_periph_alloc()` creates the zone — it calls
+`uma_zcreate()` for a zone sized to a CCB, meaning a `union ccb` rather than a
+`cam_periph`, and stores the result in `periph->ccb_zone`. (The sizing matters:
+the object handed out is the `union ccb`, while `struct cam_periph` is the
+separate per-device object that merely holds the zone handle.) That is why the
+zone exists exactly when a device attaches and is torn down with it. From then on
+`cam_periph_getccb()` draws from that zone and `camperiphdone()`/`camperiphfree()`
+return the CCB to it. So the transport is
+the *allocator of record* — it owns the lifetime rule and the free path — but the
+memory itself is per-peripheral, not one global pool, and "XPT allocates the CCB"
+should be read as "XPT owns CCB lifetime, out of the zone the peripheral layer
+created".
+
+That is also the rule for picking an allocator in CAM. Fixed-size objects allocated
+and freed in the I/O path go to a UMA zone, which keeps a per-CPU cache and needs no
+size bookkeeping per allocation; everything variable-size, or off the hot path, goes
+to [`malloc(9)`](../../share/man/man9/malloc.9) with a named malloc type, as `cam_sim_alloc()` does with `M_CAMSIM`.
+
+The `root_hold_token` exists because a peripheral driver for a boot device must be
+able to prevent the system from unmounting the root filesystem while it is doing
+recovery work; CAM cannot ask the VFS to wait, so it holds a token instead.
+
+## Key Data Structures
+
+### `union ccb` and `struct ccb_hdr` — the discriminated union
+
+The single most important idea in CAM is that every command, of every transport, is
+a `union ccb`. From `sys/cam/cam_ccb.h`, the union's own comment states its purpose
+narrowly — it exists for allocation, not for interpretation:
+
+```c
+/*
+ * Union of all CCB types for kernel space allocation.  This union should
+ * never be used for manipulating CCBs - its only use is for the allocation
+ * and deallocation of raw CCB space and is the return type of xpt_ccb_alloc
+ * and the argument to xpt_ccb_free.
+ */
+union ccb {
+	struct	ccb_hdr			ccb_h;	/* For convenience */
+	struct	ccb_scsiio		csio;
+	struct	ccb_getdev		cgd;
+	struct	ccb_getdevlist		cgdl;
+	struct	ccb_pathinq		cpi;
+	struct	ccb_relsim		crs;
+	struct	ccb_setasync		csa;
+	struct	ccb_setdev		csd;
+	struct	ccb_pathstats		cpis;
+	struct	ccb_getdevstats		cgds;
+	struct	ccb_dev_match		cdm;
+	struct	ccb_trans_settings	cts;
+	struct	ccb_calc_geometry	ccg;
+	struct	ccb_sim_knob		knob;
+	struct	ccb_abort		cab;
+	struct	ccb_resetbus		crb;
+	struct	ccb_resetdev		crd;
+	struct	ccb_termio		tio;
+	struct	ccb_accept_tio		atio;
+	struct	ccb_scsiio		ctio;
+	struct	ccb_en_lun		cel;
+	struct	ccb_immed_notify		cin;
+	struct	ccb_notify_ack		cna;
+	struct	ccb_immediate_notify		cin1;
+	struct	ccb_notify_acknowledge	cna2;
+	struct	ccb_eng_inq		cei;
+	struct	ccb_eng_exec		cee;
+	struct	ccb_smpio		smpio;
+	struct 	ccb_rescan		crcn;
+	struct  ccb_debug		cdbg;
+	struct	ccb_ataio		ataio;
+	struct	ccb_dev_advinfo		cdai;
+	struct	ccb_async		casync;
+	...
+};
+```
+
+The discriminated-union pattern is C's answer to a tagged union in a language that
+has none: the tag is `ccb_hdr.func_code` (an `xpt_opcode`), and every [consumer](../geom/README.md#glossary)
+switches on it. `union ccb` itself carries no tag and cannot be indexed: the caller
+picks the member by name at compile time, and `ccb_h` is only the shared prefix that
+every member begins with, so it is the one place a transport-independent consumer can
+read without knowing which member is live.
+
+The common header is where the transport-independence lives:
+
+```c
+struct ccb_hdr {
+	cam_pinfo	pinfo;		/* Info for priority scheduling */
+	camq_entry	xpt_links;	/* For chaining in the XPT layer */
+	camq_entry	sim_links;	/* For chaining in the SIM layer */
+	camq_entry	periph_links;	/* For chaining in the type driver */
+#if BYTE_ORDER == LITTLE_ENDIAN
+	uint16_t       retry_count;
+	uint16_t       alloc_flags;	/* ccb_alloc_flags */
+#else
+	uint16_t       alloc_flags;	/* ccb_alloc_flags */
+	uint16_t       retry_count;
+#endif
+	void		(*cbfcnp)(struct cam_periph *, union ccb *);
+					/* Callback on completion function */
+	xpt_opcode	func_code;	/* XPT function code */
+	uint32_t	status;		/* Status returned by CAM subsystem */
+	struct		cam_path *path;	/* Compiled path for this ccb */
+	path_id_t	path_id;	/* Path ID for the request */
+	target_id_t	target_id;	/* Target device ID */
+	lun_id_t	target_lun;	/* Target LUN number */
+	uint32_t	flags;		/* ccb_flags */
+	uint32_t	xflags;		/* Extended flags */
+	ccb_ppriv_area	periph_priv;
+	ccb_spriv_area	sim_priv;
+	ccb_qos_area	qos;
+	uint32_t	timeout;	/* Hard timeout value in mseconds */
+	struct timeval	softtimeout;	/* Soft timeout value in sec + usec */
+};
+```
+
+Three details are worth pausing on. First, there are **three separate link fields**
+(`xpt_links`, `sim_links`, `periph_links`) rather than one. A CCB can be on the XPT
+device queue, on the SIM's internal queue, and on the peripheral driver's pending
+list at overlapping moments; a single link field would force one of those owners to
+copy the CCB or to serialize with the others. Second, `periph_priv` and `sim_priv`
+give the peripheral driver and the HBA driver private [scratch space](../cddl/dev/dtrace/README.md#glossary) *inside* the
+CCB, which is why an HBA driver can carry a hardware slot number without a hash
+table. Third, `timeout` and `softtimeout` are separate because the two timeouts mean
+different things: the soft timeout is a "this is taking unreasonably long" hint used
+for logging and for retry decisions, while the hard timeout drives error recovery.
+
+The queue metadata is `cam_pinfo`, from `sys/cam/cam.h`:
+
+```c
+typedef struct {
+	uint32_t priority;
+#define CAM_PRIORITY_HOST	((CAM_RL_HOST << 8) + 0x80)
+#define CAM_PRIORITY_BUS	((CAM_RL_BUS << 8) + 0x80)
+#define CAM_PRIORITY_XPT	((CAM_RL_XPT << 8) + 0x80)
+#define CAM_PRIORITY_DEV	((CAM_RL_DEV << 8) + 0x80)
+#define CAM_PRIORITY_OOB	(CAM_RL_DEV << 8)
+#define CAM_PRIORITY_NORMAL	((CAM_RL_NORMAL << 8) + 0x80)
+#define CAM_PRIORITY_NONE	(uint32_t)-1
+	uint32_t generation;
+	int       index;
+#define CAM_UNQUEUED_INDEX	-1
+#define CAM_ACTIVE_INDEX	-2
+#define CAM_DONEQ_INDEX		-3
+#define CAM_ASYNC_INDEX		-4
+#define CAM_EXTRAQ_INDEX	INT_MAX
+} cam_pinfo;
+```
+
+The priority values are deliberately not a small enum: the request-level (RL) class
+is shifted into the high byte and offset within the class, so that a caller can
+nudge a command up or down inside its own class without colliding with another
+class. The `index` field doubles as a state marker — `CAM_UNQUEUED_INDEX`,
+`CAM_ACTIVE_INDEX`, `CAM_DONEQ_INDEX` and `CAM_ASYNC_INDEX` are sentinel values that
+tell you where the CCB currently is, which is how CAM detects a double-free or a
+completion of a CCB that was never queued.
+
+The link field itself is a union of list macros, from `sys/cam/cam_ccb.h`:
+
+```c
+typedef union {
+	LIST_ENTRY(ccb_hdr) le;
+	SLIST_ENTRY(ccb_hdr) sle;
+	TAILQ_ENTRY(ccb_hdr) tqe;
+	STAILQ_ENTRY(ccb_hdr) stqe;
+} camq_entry;
+```
+
+This exists so that the same `ccb_hdr` can be threaded onto a `LIST`, an `SLIST`, a
+`TAILQ` or a `STAILQ` depending on which queue owns it, without duplicating the
+header. The cost is that only one of the four is valid at a time.
+
+### The three I/O payloads
+
+SCSI, from `sys/cam/cam_ccb.h:758`:
+
+```c
+struct ccb_scsiio {
+	struct	   ccb_hdr ccb_h;
+	union	   ccb *next_ccb;	/* Ptr for next CCB for action */
+	uint8_t   *req_map;		/* Ptr to mapping info */
+	uint8_t   *data_ptr;		/* Ptr to the data buf/SG list */
+	uint32_t  dxfer_len;		/* Data transfer length */
+					/* Autosense storage */
+	struct     scsi_sense_data sense_data;
+	uint8_t   sense_len;		/* Number of bytes to autosense */
+	uint8_t   cdb_len;		/* Number of bytes for the CDB */
+	uint16_t  sglist_cnt;		/* Number of SG list entries */
+	uint8_t   scsi_status;		/* Returned SCSI status */
+	uint8_t   sense_resid;		/* Autosense resid length: 2's comp */
+	uint32_t  resid;		/* Transfer residual length: 2's comp */
+	cdb_t	   cdb_io;		/* Union for CDB bytes/pointer */
+	uint8_t   *msg_ptr;		/* Pointer to the message buffer */
+	uint16_t  msg_len;		/* Number of bytes for the Message */
+	uint8_t   tag_action;		/* What to do for tag queueing */
+	...
+	uint8_t	   priority;		/* Command priority for SIMPLE tag */
+	u_int	   tag_id;		/* tag id from initator (target mode) */
+	u_int	   init_id;		/* initiator id of who selected */
+};
+```
+
+`cdb_io` is a union so that a 6-, 12- or 16-byte command descriptor block can be
+either embedded inline (the common case, avoiding a copy) or pointed at.
+`autosense` — the `sense_data` buffer inside the CCB — exists because a failing SCSI
+target returns sense data in a separate small transfer; asking for it as part of the
+original command saves a round trip on every error.
+
+ATA, from `sys/cam/cam_ccb.h:800`:
+
+```c
+struct ccb_ataio {
+	struct	   ccb_hdr ccb_h;
+	union	   ccb *next_ccb;	/* Ptr for next CCB for action */
+	struct ata_cmd	cmd;		/* ATA command register set */
+	struct ata_res	res;		/* ATA result register set */
+	uint8_t   *data_ptr;		/* Ptr to the data buf/SG list */
+	uint32_t  dxfer_len;		/* Data transfer length */
+	uint32_t  resid;		/* Transfer residual length: 2's comp */
+	uint8_t   ata_flags;		/* Flags for the rest of the buffer */
+#define ATA_FLAG_AUX 0x1
+#define ATA_FLAG_ICC 0x2
+	uint8_t    icc;			/* Isochronous Command Completion */
+	uint32_t   aux;
+	uint32_t   unused;
+};
+```
+
+NVMe, from `sys/cam/cam_ccb.h:861`:
+
+```c
+struct ccb_nvmeio {
+	struct	   ccb_hdr ccb_h;
+	union	   ccb *next_ccb;	/* Ptr for next CCB for action */
+	struct nvme_command cmd;	/* NVME command, per NVME standard */
+	struct nvme_completion cpl;	/* NVME completion, per NVME standard */
+	uint8_t   *data_ptr;		/* Ptr to the data buf/SG list */
+	uint32_t  dxfer_len;		/* Data transfer length */
+	uint16_t  sglist_cnt;		/* Number of SG list entries */
+	uint16_t  unused;		/* padding for removed uint32_t */
+};
+```
+
+Read the three side by side and what they share is not a field order but a set of
+concerns: a common header (`ccb_h`), a shared transfer description (`data_ptr` plus
+`dxfer_len`), and a transport-native command payload — `cdb_io` for SCSI, `cmd`/`res`
+for ATA, `cmd`/`cpl` for NVMe. The ordering of those pieces differs between them; only
+`ccb_scsiio` puts the transfer description before the command. `next_ccb`
+is a pointer to *another* CCB that must be actioned as part of the same operation —
+a chained command the transport will submit once this one completes, so that a driver
+can express a dependent sequence without waiting for the first completion to return
+before queueing the second. `data_ptr`
+never means "a buffer" — it means "either a contiguous buffer or a scatter/gather
+list". In `ccb_scsiio` and `ccb_nvmeio` the field `sglist_cnt` says which: zero means
+the pointer names one contiguous buffer of `dxfer_len` bytes, a non-zero value means it
+names an array of that many scatter/gather entries describing the physical chunks of the
+transfer. That single convention is what lets the bus DMA layer in every HBA driver
+write one mapping path. `ccb_ataio` carries no `sglist_cnt` field at all: it has
+`data_ptr` and `dxfer_len` but no count to say which of the two `data_ptr` means, which
+is a structural difference between the three payloads rather than a statement about how
+the ATA path maps memory.
+
+### Topology and queues
+
+`struct cam_path` is the handle a peripheral driver holds, from
+`sys/cam/cam_xpt_internal.h:196`:
+
+```c
+struct cam_path {
+	struct cam_periph *periph;
+	struct cam_eb	  *bus;
+	struct cam_et	  *target;
+	struct cam_ed	  *device;
+};
+```
+
+It looks redundant — the peripheral already knows its own bus, target and LUN — but
+it exists so that a single pointer can be passed down into XPT and back up to the
+peripheral without any lookup, and so that the `periph` back-pointer lets XPT find
+the callback without a second argument.
+
+The device node carries the queueing state, `sys/cam/cam_xpt_internal.h:95`:
+
+```c
 struct cam_ed {
-	cam_pinfo	 devq_entry;	/* Entry in the SIM's devq. */
+	cam_pinfo	 devq_entry;
 	TAILQ_ENTRY(cam_ed) links;
 	struct	cam_et	 *target;
 	struct	cam_sim  *sim;
 	lun_id_t	 lun_id;
-	struct	cam_ccbq ccbq;		/* Queue of pending ccbs. */
-	struct	async_list asyncs;	/* Async callbacks for this B/T/L. */
-	struct	periph_list periphs;	/* All attached peripherals. */
-	u_int		 generation;	/* Generation number. */
-	void		 *quirk;	/* Oddities about this device. */
+	struct	cam_ccbq ccbq;		/* Queue of pending ccbs */
+	struct	async_list asyncs;	/* Async callback info for this B/T/L */
+	struct	periph_list periphs;	/* All attached devices */
+	u_int		 generation;	/* Generation number */
+	void		 *quirk;	/* Oddities about this device */
 	u_int		 maxtags;
 	u_int		 mintags;
 	cam_proto	 protocol;
@@ -138,79 +705,48 @@ struct cam_ed {
 	cam_xport	 transport;
 	u_int		 transport_version;
 	struct		 scsi_inquiry_data inq_data;
-	/* ... supported_vpds, device_id ... */
+	...
+	uint32_t	 refcount;
+	struct callout	 callout;
+	STAILQ_ENTRY(cam_ed) highpowerq_entry;
+	struct mtx	 device_mtx;
+	struct task	 device_destroy_task;
+	struct nvme_controller_data *nvme_cdata;
+	struct nvme_namespace_data *nvme_data;
 };
 ```
 
-The `ccbq` member is the per-LUN device queue; the `periphs` list holds every peripheral driver that has attached to this B/T/L (a single LUN can back more than one peripheral in edge cases); the `asyncs` list is where SIMs and peripherals register to be notified of async events (device reset, medium change, link failure). `maxtags`/`mintags` are the negotiated tagged-queue depth; `inq_data` caches the SCSI INQUIRY result so the XPT can match peripheral drivers to device types without re-querying.
+The `asyncs` field holds the async-event list — the unsolicited notifications a
+device pushes upward (a LUN appearing, a media change, a SATA hot-plug), delivered
+through `ccb_async` and dispatched to the async callback the peripheral driver
+registered with XPT when it called `cam_periph_alloc()` (`adaasync()` for `ada`).
+This is a different path from `periph_oninval`, which CAM runs internally from
+`cam_periph_invalidate()`; see the Invalidating and holding a peripheral section
+below for the distinction. The `callout` field is FreeBSD's deferred-execution primitive: a structure
+plus a function to run later, in a context where sleeping is allowed, driven by the
+kernel tick — the periodic hardware interrupt that drives the scheduler's clock,
+firing tens to hundreds of times per second — rather than by an interrupt handler. Every periodic or delayed thing a
+storage driver does — a media-change poll, a rate-limiter quota tick, a bus reset
+retry — is a [callout](../netinet/README_transport.md#glossary), which is why `struct cam_ed`, `struct cam_iosched_softc` and
+`struct da_softc` all carry one.
 
-### The peripheral driver
+`maxtags`/`mintags` are the numbers the target advertises for [tagged queueing](#glossary);
+`quirk` points at a per-device quirk record so that a known-bad device can be
+worked around without a version test anywhere in the I/O path. The presence of
+`nvme_cdata` and `nvme_data` in the *generic* device node is the clearest evidence
+of how far the SCSI-shaped model has been stretched to accommodate NVMe.
 
-`struct cam_periph` (in `sys/cam/cam_periph.h`) is one instantiated peripheral — one `da0`, one `cd1`, etc. It carries the callbacks the XPT uses to drive it and the path/sim it is bound to:
-
-```c
-/* sys/cam/cam_periph.h */
-struct cam_periph {
-	periph_start_t		*periph_start;	/* Build+send a CCB. */
-	periph_oninv_t		*periph_oninval;	/* Device invalidated. */
-	periph_dtor_t		*periph_dtor;	/* Peripheral destroyed. */
-	char			*periph_name;
-	struct cam_path		*path;	/* Compiled path to device. */
-	void			*softc;		/* Driver's private state. */
-	struct cam_sim		*sim;
-	uint32_t		 unit_number;
-	cam_periph_type		 type;
-	uint32_t		 flags;
-	/* CAM_PERIPH_RUNNING, CAM_PERIPH_LOCKED, ... */
-};
-```
-
-`struct periph_driver` is the per-type descriptor that the XPT uses to find and instantiate peripherals; each type driver registers one via the `PERIPHDRIVER_DECLARE(name, driver)` macro, which wraps a `DECLARE_MODULE` at `SI_SUB_DRIVERS`:
+The queues themselves are in `sys/cam/cam_queue.h`:
 
 ```c
-/* sys/cam/cam_periph.h */
-struct periph_driver {
-	periph_init_t		*init;		/* Run when XPT is up. */
-	char			*driver_name;
-	TAILQ_HEAD(,cam_periph)	 units;	/* Instantiated peripherals. */
-	u_int			 generation;
-	u_int			 flags;
-	periph_deinit_t		*deinit;
-};
-```
-
-The `units` list is how the XPT walks every `da*` when it needs to, say, notify all SCSI disks of a bus reset. The `init` callback (e.g. `dainit`) is what the XPT calls once, after the XPT itself is fully up, to let the type driver scan the EDT and attach to matching devices.
-
-### The queueing machinery
-
-The queues are binary heaps ordered by a `cam_pinfo` embedded at the head of every entry. The `cam_pinfo` type (in `sys/cam/cam.h`) is the sort key:
-
-```c
-/* sys/cam/cam.h */
-typedef struct {
-	uint32_t priority;	/* CAM_PRIORITY_HOST/BUS/XPT/DEV/NORMAL. */
-	uint32_t generation;	/* Round-robin within a priority level. */
-	int       index;	/* CAM_UNQUEUED/ACTIVE/DONEQ/... */
-} cam_pinfo;
-```
-
-The priority levels — host, bus, XPT, device, normal — let the XPT interleave its own management traffic (resets, path inquiries) ahead of or behind ordinary I/O. The `generation` counter is incremented each time an entry is queued, and `GENERATIONCMP()` compares generations with modular arithmetic so the queue round-robins fairly within a level even as the counter wraps. `struct camq` is the heap itself:
-
-```c
-/* sys/cam/cam_queue.h */
 struct camq {
-	cam_pinfo **queue_array;	/* The heap. */
+	cam_pinfo **queue_array;
 	int	   array_size;
 	int	   entries;
 	uint32_t  generation;
 	uint32_t  qfrozen_cnt;
 };
-```
 
-`struct cam_ccbq` is the per-LUN device queue built on top of a `camq`, plus an "extra" list for CCBs that cannot be sent because the controller is full:
-
-```c
-/* sys/cam/cam_queue.h */
 struct cam_ccbq {
 	struct	camq queue;
 	struct ccb_hdr_tailq	queue_extra_head;
@@ -229,173 +765,1033 @@ struct cam_devq {
 };
 ```
 
-The opening counters are the heart of concurrency control: `dev_openings`/`dev_active` track the per-LUN depth, `send_openings`/`send_active` track the per-controller depth. `cam_ccbq_take_opening()`/`cam_ccbq_release_opening()` and the analogous `xpt_freeze_simq()`/`xpt_release_simq()` are what a CCB acquires on the way down and returns on the way up.
-## Deep Dive
+`camq` is an array of bounded, fixed-layout buckets indexed by priority rather than
+a linked list. The priority space is bounded, so each bucket sits at a constant
+offset: there is no per-CCB list overhead, and finding the highest-priority
+non-empty bucket is a short, cache-friendly scan over that fixed range rather than a
+walk through pointers scattered across the heap. `cam_ccbq` is the per-LUN queue and holds the opening accounting:
+`total_openings` is what the target says it can take, `dev_openings`/`dev_active`
+track how many are outstanding. The second list, `queue_extra_head` /
+`queue_extra_entries`, holds CCBs that have already left the priority array —
+dispatched to the SIM, or released on completion — but have not yet been reclaimed.
+It is a separate list rather than a flag on the priority array because the two
+ownership questions are different: the priority array answers "which CCB should run
+next", while the extra list answers "which CCBs are still mine". Keeping them apart
+means a CCB can be handed to the SIM and simultaneously be visible to teardown and
+leak-detection code, and that removing one from the dispatchable set never has to
+scan the priority array. `cam_devq` is the per-SIM queue, and it has its own
+mutex because it is shared across the channels of a multi-channel controller — the
+sharing that `cam_sim.h`'s comment describes.
 
-### Tracing a read() on /dev/da0
+### `struct cam_iosched_softc` and `struct da_softc`
 
-The path from a userland `read()` to the HBA and back crosses six boundaries. Each boundary is a function call into the next layer; the CCB is the object that threads through the middle four.
-
-1. **VFS → [buffer cache](../vm/README_bcache.md#glossary).** [`read(2)`](../../lib/libsys/read.2) on the `da0` vnode goes through the VFS and the buffer layer. The buffer layer determines which disk block(s) are needed and, on a miss, allocates a `struct buf` and marks it for I/O. The buffer layer is device-agnostic; it does not know the device is SCSI.
-
-2. **Buffer cache → GEOM.** The `buf` is converted into a [`g_bio(9)`](../../share/man/man9/g_bio.9) and dispatched to the provider. `da0` is a GEOM disk (`g_disk`), so the bio is routed to the da provider. GEOM's job here is to pick the provider and to enforce the provider's queue limit; it does not order the I/O.
-
-3. **GEOM → peripheral (dastrategy).** The da provider's strategy routine is `dastrategy` (in `sys/cam/scsi/scsi_da.c`), installed when the peripheral registered its disk via `dasetgeom`. `dastrategy` locks the peripheral, pulls the `da_softc` from the peripheral's `softc`, and enqueues the bio into the I/O scheduler with `cam_iosched_queue_work()`. It does not build a CCB yet — the scheduler decides when and in what order bios become CCBs.
-
-4. **Scheduler → CCB (daschedule / dastart).** The scheduler's drive callback (`cam_iosched_schedule`, wired to `daschedule`) pulls the next bio with `cam_iosched_next_bio()` and hands it to the peripheral's `periph_start`, which for da is `dastart`. `dastart` is where the bio becomes a CCB: it allocates a `ccb_scsiio` (via `cam_periph_getccb`/`xpt_alloc_ccb`), fills in a SCSI READ(10) CDB, sets `data_ptr` to the bio's data and `dxfer_len` to the transfer size, sets the direction flag, and calls `cam_periph_runccb()`. The [probe](../kern/README_driver.md#glossary) [state](../netpfil/pf/README.md#glossary) machine at the top of `scsi_da.c` (`DA_STATE_PROBE_RC`, `DA_STATE_PROBE_CACHE`, `DA_STATE_PROBE_LBP`, ...) is how `dastart` issues the one-shot management CCBs (READ CAPACITY, MODE SENSE, etc.) during attach before it ever issues a data CCB.
-
-5. **CCB → XPT → SIM → HBA.** `cam_periph_runccb()` (in `sys/cam/cam_periph.c`) takes a device-queue opening and either inserts the CCB into the `cam_ed`'s `ccbq` or sends it. The XPT's `xpt_action()` (in `sys/cam/cam_xpt.c`) looks up the `cam_ed` from the CCB's path, takes a SIM-queue opening, and calls `sim->sim_action(sim, ccb)`. That is the HBA driver's action routine (for example `ahc_action` in an Adaptec driver). The SIM translates the CCB into controller transactions — loading the data buffer into a DMA map, programming the command queue — and returns. The CCB now sits in the hardware, holding one opening at each queue level.
-
-6. **Completion: HBA → SIM → XPT → peripheral → GEOM.** When the hardware finishes, the HBA's interrupt handler runs its done routine (e.g. `ahc_done`), which sets `ccb->ccb_h.status` (to `CAM_REQ_CMP` on success, or a SCSI-status/autosense error) and calls `xpt_done(ccb)`. `xpt_done()` (in `cam_xpt.c`) releases both queue openings and invokes the peripheral's completion path, `camperiphdone()` in `cam_periph.c`, which dispatches to `dadone()` in `scsi_da.c`. On success `dadone()` completes the bio (`cam_iosched_bio_complete()`), which returns control to GEOM; GEOM marks the buffer valid, the buffer layer wakes the sleeping `read()`, and the data is copied to userland. On error, `dadone()` maps the CAM status to an errno and the bio completes with that error.
-
-The same skeleton runs for every peripheral, only the CCB payload and the CDB differ: `adastrategy`/`adastart` build a `ccb_ataio` with an `ata_cmd` (via `ata_28bit_cmd`/`ata_48bit_cmd`/`ata_ncq_cmd` in `sys/cam/ata/ata_all.c`); the NVMe namespace driver builds a `ccb_nvmeio` (via `nvme_ns_cmd` in `sys/cam/nvme/nvme_all.c`); `cdstrategy` and `sastart` build SCSI CDBs for MMC and tape commands respectively. The XPT and the queueing code are shared verbatim.
-### The SCSI command-helper layer: scsi_all.c
-
-`scsi_da.c` is not where the SCSI command blocks actually get built. The CDB layout structs and the byte-packing helpers that fill them live in the shared SCSI utility layer `sys/cam/scsi/scsi_all.c` (with its declarations in `sys/cam/scsi/scsi_all.h`), the file whose header comment calls it the implementation of utility functions for all SCSI device types. This is the SCSI-side counterpart to `ata_all.c` and `nvme_all.c`: it is the command-helper layer that `scsi_da.c`, `scsi_cd.c`, `scsi_sa.c`, and the other SCSI peripherals all call so that no peripheral has to hand-write command bytes. `scsi_all.h` defines one CDB layout struct per command — `scsi_generic`, `scsi_test_unit_ready`, `scsi_request_sense`, and the READ, WRITE, INQUIRY, and MODE SENSE command blocks — and `scsi_all.c` provides the helper routines that populate them. The multi-byte fields of a READ(10) or WRITE(10) CDB (the 32-bit LBA (Logical Block Address) and the 16-bit transfer length) are not written byte-by-byte by the caller; the peripheral calls the conversion helpers `scsi_ulto2b()`, `scsi_ulto3b()`, and `scsi_ulto4b()` to pack an integer into the big-endian CDB field. A CDB layout looks like this:
+The scheduler state, `sys/cam/cam_iosched.c:316`:
 
 ```c
-/* sys/cam/scsi/scsi_all.h — example CDB layout structs */
-struct scsi_generic {
-	uint8_t opcode;
-	uint8_t bytes[11];
-};
+struct cam_iosched_softc {
+	struct bio_queue_head bio_queue;
+	struct bio_queue_head trim_queue;
+	const struct disk *disk;
+	cam_iosched_schedule_t schedfnc;
+				/* scheduler flags < 16, user flags >= 16 */
+	uint32_t	flags;
+	int		sort_io_queue;
+	int		trim_goal;		/* # of trims to queue before sending */
+	int		trim_ticks;		/* Max ticks to hold trims */
+	int		last_trim_tick;	/* Last 'tick' time ld a trim */
+	int		queued_trims;	/* Number of trims in the queue */
+#ifdef CAM_IOSCHED_DYNAMIC
+	int		read_bias;		/* Read bias setting */
+	int		current_read_bias;	/* Current read bias state */
+	int		total_ticks;
+	int		load;			/* EMA of 'load average' of disk / 2^16 */
 
-struct scsi_test_unit_ready {
-	uint8_t opcode;
-	uint8_t byte2;
-	uint8_t unused[3];
-	uint8_t control;
+	struct bio_queue_head write_queue;
+	struct iop_stats read_stats, write_stats, trim_stats;
+	...
+	int		quanta;			/* Number of quanta per second */
+	struct callout	ticker;			/* Callout for our quota system */
+	struct cam_periph *periph;		/* cam periph associated with this device */
+	uint32_t	this_frac;		/* Fraction of a second (1024ths) for this tick */
+	sbintime_t	last_time;		/* Last time we ticked */
+	struct control_loop cl;
+	sbintime_t	max_lat;		/* when != 0, if iop latency > max_lat, call max_lat_fcn */
+	cam_iosched_latfcn_t	latfcn;
+	void		*latarg;
+#endif
 };
 ```
 
-So when `dastart` issues a READ(10) it is really filling in a READ(10) CDB struct and calling `scsi_ulto4b()` on the LBA and `scsi_ulto2b()` on the length; the INQUIRY, MODE SENSE, and REQUEST SENSE management CCBs in the probe state machine use the same shared structs and helpers. This is why the same `scsi_da.c` works unchanged on every SCSI controller: the command construction is factored out of the peripheral and into the utility layer.
+The scheduler is a function pointer (`schedfnc`) over `bio_queue_head`s — two in the
+base configuration, one for reads and writes and one for trims, and three when
+`CAM_IOSCHED_DYNAMIC` is enabled, which splits writes out into `write_queue` so they
+can be scheduled independently of reads — which is why new schedulers can be added
+without touching the peripheral drivers. A `bio` is the kernel's block I/O descriptor:
+one per block request, carrying the buffer, offset, length and a completion callback,
+which is what `biodone()` consumes at the end of the path. The [trim](../ufs/README.md#glossary) queue is separate
+because a TRIM — the ATA/NVMe command telling a flash device that a range of logical
+blocks is no longer in use and can be erased internally —
+is not a read or a write: it has no data, it is idempotent, and holding a batch of
+them before issuing one command is far cheaper than issuing one command per range.
 
+The peripheral [softc](../ufs/README.md#glossary), `sys/cam/scsi/scsi_da.c:344`, shows what [`da(4)`](../../share/man/man4/da.4) actually
+carries:
 
-### How da attaches and becomes a GEOM provider
+```c
+struct da_softc {
+	struct   cam_iosched_softc *cam_iosched;
+	struct	 bio_queue_head delete_run_queue;
+	LIST_HEAD(, ccb_hdr) pending_ccbs;
+	int	 refcount;		/* Active xpt_action() calls */
+	da_state state;
+	da_flags flags;
+	da_quirks quirks;
+	int	 minimum_cmd_size;
+	int	 mode_page;
+	...
+	da_delete_methods	delete_method_pref;
+	da_delete_methods	delete_method;
+	da_delete_func_t	*delete_func;
+	int			p_type;
+	struct	 disk_params params;
+	struct	 disk *disk;
+	struct task	 sysctl_task;
+	struct sysctl_ctx_list	sysctl_ctx;
+	struct sysctl_oid	*sysctl_tree;
+	struct callout	 sendordered_c;
+	uint64_t wwpn;
+	uint8_t	 unmap_buf[UNMAP_BUF_SIZE];
+	struct scsi_read_capacity_data_long rcaplong;
+	struct callout	 mediapoll_c;
+	int		 ref_flags[DA_REF_MAX];
+	...
+};
+```
 
-When the XPT finishes scanning a bus, it has a `cam_ed` for each discovered LUN, populated with `inq_data` (the SCSI INQUIRY page) and the negotiated `maxtags`. Each registered peripheral type driver gets a chance to match. The da type driver's `init` (`dainit`, called from `periphdriver_init` at `SI_SUB_DRIVERS`) walks the EDT; for each LUN whose INQUIRY reports a direct-access device, it calls `cam_periph_alloc()` to create a `struct cam_periph`, fills in the `periph_start`/`periph_oninval`/`periph_dtor` callbacks and the path, and registers the peripheral so the XPT will route CCBs to it. `daregister` then creates the `g_disk` GEOM provider, sets the media geometry via `dasetgeom`, and links the disk's `d_drv1` back to the `da_softc`. From that point, GEOM bios for that disk arrive at `dastrategy`, and the device is visible to userland as `/dev/daN`. The probe state machine in `dastart` then issues the management CCBs (READ CAPACITY, READ BUFFER LIMITS, MODE SENSE for caching and LBP) that fill in the disk's sector size, write-cache behavior, and maximum transfer size before the first data I/O is allowed.
+`params` is the geometry (`sys/cam/scsi/scsi_da.c:309`):
 
-### The ada peripheral driver: ata_da.c
+```c
+struct disk_params {
+	uint8_t  heads;
+	uint32_t cylinders;
+	uint8_t  secs_per_track;
+	uint32_t secsize;	/* Number of bytes/sector */
+	uint64_t sectors;	/* total number sectors */
+	u_int     stripesize;
+	u_int     stripeoffset;
+};
+```
 
-`sys/cam/ata/ata_da.c` is the ATA counterpart to `scsi_da.c`: it contains the [`ada(4)`](../../share/man/man4/ada.4) peripheral driver itself, not the shared command helpers. That is what makes the two-file split in `sys/cam/ata/` meaningful — `ata_all.c` holds the shared ATA command helpers (the `ata_28bit_cmd`/`ata_48bit_cmd`/`ata_ncq_cmd` builders that `adastart` calls), while `ata_da.c` holds the peripheral: the `adastrategy`/`adastart`/`adadone` callbacks, the ATA probe state machine that negotiates the disk's sector size and capabilities during attach, and the GEOM registration that turns the discovered ATA disk into a `g_disk` provider (the `daregister`-equivalent in the ATA world). Structurally it is the same peripheral-driver pattern as da — a `cam_periph` with a `periph_start` that builds a `ccb_ataio` and a done routine that completes the bio — but the CCB payload is an `ata_cmd`/`ata_res` pair rather than a SCSI CDB, and the probe state machine walks the ATA IDENTIFY and feature pages instead of the SCSI INQUIRY and MODE SENSE pages. The XPT, the queues, and the I/O scheduler are shared verbatim with the SCSI path.
+`heads`, `cylinders` and `secs_per_track` are CHS (cylinder/head/sector) leftovers
+that survive because some BIOSes and boot loaders still speak them — the geometry a
+physical disk reports as a three-dimensional address, superseded long ago by plain
+logical block addressing; `sectors` and `secsize` are what the
+rest of the kernel actually uses. `disk` is the GEOM [provider](../geom/README.md#glossary), and it is the reason
+`/dev/da0` exists at all.
 
-### The I/O scheduler
+## Deep Dive
 
-`cam_iosched` (in `sys/cam/cam_iosched.c`) sits between the peripheral's strategy routine and its `periph_start`. Its job is to hold the bios a peripheral has accepted and release them to the hardware in an order that the device will service efficiently. The header comment is candid about the base implementation: it is "a thin veneer over the `bioq_*` interface, with notions of separate calls for normal I/O and for trims." Bios are queued with `cam_iosched_queue_work()` and dequeued with `cam_iosched_next_bio()`; TRIM (unmap) requests are kept on a separate path — `cam_iosched_next_trim()`, `cam_iosched_get_trim()`, `cam_iosched_submit_trim()`, `cam_iosched_put_back_trim()` — so that a burst of TRIMs cannot starve ordinary reads and writes.
+### Registration: how a device becomes `/dev/da0`
 
-When built with `CAM_IOSCHED_DYNAMIC`, the scheduler measures per-class latency with an exponential moving average (the `alpha_bits` sysctl sets the EMA window; the default 9 gives roughly a 1025-sample lookback for 86% of the data) and buckets latencies starting at `bucket_base` (20 µs) in a geometric progression. It then steers: if read latency degrades, it throttles writes to protect reads. The tunables live under `kern.cam.iosched` — `dynamic` (enable/disable steering), `alpha_bits`, and the read-only bucket parameters — and the scheduler's working memory is allocated from the `M_CAMSCHED` malloc type ("CAM I/O Scheduler"). The scheduler is created per peripheral by `cam_iosched_init()` and torn down by `cam_iosched_fini()`.
+Three registrations happen at boot, in this order.
 
-This is the seam between the two queueing systems. GEOM enforces *how many* bios a provider may hold and *which* provider a bio goes to. `cam_iosched` decides the *order* in which those bios are turned into CCBs. The CAM device/SIM queues then decide *how many* CCBs may actually be in flight to the LUN and the controller. Three distinct concurrency decisions, three distinct owners.
+**1. The peripheral driver registers.** `daregister()` in `sys/cam/scsi/scsi_da.c`
+is the `init` function of a `struct periph_driver`. It creates the driver's
+`sysctl` tree — the kernel's runtime-tunable name/value interface, the hierarchy
+behind `/dev`-adjacent knobs like `kern.cam.ada.0.quirks` that an administrator
+reads and writes — and makes `da` known to the peripheral layer, so that when XPT reports
+a device whose protocol/peripheral combination maps to `da`, `cam_periph_alloc()`
+can find the driver. The same shape appears in `cdregister()`, `adaregister()`,
+`chregister()` and `sa`'s equivalent.
+
+**2. The HBA driver creates a SIM and registers a bus.** The HBA driver calls
+`cam_sim_alloc()` with its own `sim_action` function, then `xpt_bus_register(sim,
+parent, bus)`. `xpt_bus_register()` allocates a `struct cam_eb`, links it to the
+SIM, and — this is the part that matters — kicks off a bus scan. For SCSI the scan
+probes every target and LUN; `xpt_alloc_device()` in `sys/cam/cam_xpt.c` creates
+`struct cam_et` and `struct cam_ed` nodes as targets and LUNs respond.
+
+**3. The peripheral driver attaches.** Attachment is deferred, and the driver
+starts it. XPT does not call into the driver synchronously when a device appears;
+instead it invokes the async callback the driver registered with XPT (`adaasync()`
+for `ada`, the `xpt_dev_async_func` from the `xpt_xport` vtable above) with an
+`AC_FOUND_DEVICE` code and the `ccb_getdev` result. It is *inside that callback*
+that the driver calls `cam_periph_alloc()`, passing its `periph_ctor`,
+`periph_oninval`, `periph_dtor` and `periph_start` — the same order the quoted
+`ada` call below uses — which is why `struct cam_periph` carries `deferred_callback`
+and `deferred_ac` fields: they record the
+activation that is still pending. `cam_periph_alloc()` allocates the
+`struct cam_periph`, runs the constructor it was passed to build the `softc`, and records the
+rest; it does not call `periph_start` itself.
+
+`periph_start` is called later, from XPT's allocation-queue run loop
+`xpt_run_allocq()` in `sys/cam/cam_xpt.c`, which is what couples starting a device
+to the opening count:
+
+```c
+	while ((prio = min(periph->scheduled_priority,
+	    periph->immediate_priority)) != CAM_PRIORITY_NONE &&
+	    (periph->periph_allocated - (ccb != NULL ? 1 : 0) <
+	     device->ccbq.total_openings || prio <= CAM_PRIORITY_OOB)) {
+		...
+		xpt_setup_ccb(&ccb->ccb_h, periph->path, prio);
+		if (prio == periph->immediate_priority) {
+			periph->immediate_priority = CAM_PRIORITY_NONE;
+			SLIST_INSERT_HEAD(&periph->ccb_list, &ccb->ccb_h,
+					  periph_links.sle);
+			wakeup(&periph->ccb_list);
+		} else {
+			periph->scheduled_priority = CAM_PRIORITY_NONE;
+			periph->periph_start(periph, ccb);
+		}
+```
+
+The loop runs only while `periph_allocated` is below
+`device->ccbq.total_openings`, so the number of devices a peripheral layer will
+start is bounded by the same opening count that bounds in-flight I/O. The
+`immediate_priority` branch is the other half of the design: a CCB requested by a
+blocked caller (`cam_periph_getccb()`) is put on `periph->ccb_list` and woken
+rather than passed to `periph_start`, because that caller is waiting for a command
+slot rather than asking for a device to be probed.
+
+For `da`, that `periph_start` is `dastart()`, which runs the [probe](../cddl/dev/dtrace/README.md#glossary) sequence:
+READ CAPACITY (with
+the 16-byte variant, `rcaplong`, if supported), INQUIRY, mode page reads (a mode page is a block of device parameters — cache
+settings, page format, error recovery controls — that a SCSI target reports and
+a driver may change), and the
+`dadone_probe*` callbacks in `sys/cam/scsi/scsi_da.c` (`dadone_probelbp`,
+`dadone_probeblklimits`, `dadone_probecache`, `dadone_probezone`, and so on). Each
+probe result is folded into `sc->params` and the [sysctl](../kern/README_cred.md#glossary) tree. When the probe
+finishes, `dasetgeom()` creates the GEOM provider stored in `sc->disk`, and from
+that moment GEOM will attach `geom_disk` on top and `/dev/da0` appears. A *GEOM
+class* is a plugin implementing one storage behaviour — partitioning, concatenation,
+mirroring, encryption — and `geom_disk` is the base class that knows how to talk to a
+plain block device and hand out the `/dev` nodes; `da` supplies the geometry and the
+strategy function, `geom_disk` supplies the device node and the partition table.
+
+The reason `cam_periph_alloc()` takes the callbacks as arguments rather than
+requiring a vtable struct is historical but the effect is the same: a peripheral
+driver is a set of functions plus a name, and the peripheral layer's
+`struct periph_driver` is the only registration object.
+
+### The CCB lifecycle
+
+**Allocation.** The peripheral driver calls `xpt_alloc_ccb_nowait()`, or takes the
+`cam_periph`-relative path that draws from that peripheral's `ccb_zone` UMA zone.
+The CCB is zeroed and its `pinfo.index` is
+`CAM_UNQUEUED_INDEX`.
+
+**Fill.** The fill helpers that exist are `cam_fill_ataio()`, `cam_fill_nvmeio()`,
+`cam_fill_nvmeadmin()` and `cam_fill_ctio()` in `sys/cam/cam_xpt.c`; the ATA and NVMe
+ones set up the header — path, target, LUN, `func_code`, `cbfcnp` — and zero the
+payload, and `cam_fill_ctio()` builds a SCSI task-management function. For a SCSI
+I/O there is no fill routine: the peripheral driver fills the `ccb_scsiio` itself,
+setting `ccb_h.func_code = XPT_SCSI_IO`, `ccb_h.path`, `csio.cdb_io.cdb_bytes`,
+`csio.cdb_len`, `csio.data_ptr`, `csio.dxfer_len` and `csio.sglist_cnt`.
+
+**Queue.** The peripheral driver calls `xpt_schedule()`. It compiles the path,
+checks that the device has an available opening, sets `pinfo.priority`, and inserts
+the CCB into the `cam_ccbq`'s priority array via `cam_ccbq_insert_ccb()`. If no
+opening is free the CCB stays queued — this is the primary queueing point in CAM.
+`xpt_schedule()` is the queueing front end to `xpt_action()`, not an alternative to
+it: it compiles the path and sets `pinfo.priority`, then calls `xpt_action()`, the
+same entry point every CCB passes through (see Architecture above). For a
+device-queued opcode the work happens *inside* `xpt_action()`, which is where the
+insertion and the run request are made:
+
+```c
+	case XPT_ATA_IO:
+		...
+	case XPT_NVME_IO:
+		...
+	{
+		struct cam_devq *devq;
+
+		devq = path->bus->sim->devq;
+		mtx_lock(&devq->send_mtx);
+		cam_ccbq_insert_ccb(&path->device->ccbq, start_ccb);
+		if (xpt_schedule_devq(devq, path->device) != 0)
+			xpt_run_devq(devq);
+		mtx_unlock(&devq->send_mtx);
+		break;
+	}
+```
+
+So the two accounts are one account. `xpt_action()` does not hand the CCB to the
+SIM; it puts the CCB on the device's `cam_ccbq`, marks the device as runnable on the
+SIM's `cam_devq`, and asks for the device queue to be run. Whether the CCB actually
+leaves is decided by `xpt_run_devq()`, and that is the completion-driven half of the
+story:
+
+```c
+	while ((devq->send_queue.entries > 0)
+	    && (devq->send_openings > 0)
+	    && (devq->send_queue.qfrozen_cnt <= 1)) {
+		device = (struct cam_ed *)camq_remove(&devq->send_queue,
+							   CAMQ_HEAD);
+		work_ccb = cam_ccbq_peek_ccb(&device->ccbq, CAMQ_HEAD);
+```
+
+**Dispatch.** `xpt_run_devq()` is the only path to the SIM. It loops while the send
+queue has entries, `send_openings` is available, and the queue is not frozen;
+`cam_ccbq_peek_ccb()` pulls the highest-priority CCB and `cam_ccbq_remove_ccb()`
+takes it off the queue before XPT invokes the SIM's action function through the
+`sim_action` pointer. At this point
+control has left generic CAM and entered the HBA driver. The same loop is entered
+twice in a CCB's life — once from `xpt_action()` when the CCB is queued, and again
+when an opening frees up on completion — which is why "it goes through
+`xpt_action()`" and "it leaves when an opening frees up" are both true: the first
+describes how a CCB is admitted, the second how it is released.
+
+**Hardware.** The HBA driver's SIM action function switches on `ccb->ccb_h.func_code`. For an
+I/O opcode it maps the [bio](../vm/README_bcache.md#glossary) or SG list with `bus_dmamap_load_ccb()` (the CAM-specific
+DMA load entry point), programs the controller, and returns. It does **not**
+complete the CCB.
+
+**Completion.** An interrupt or a poll (`sim_poll`, or `camisr_runqueue()` for the
+deferred-interrupt case) finds the completed command, fills in status, and calls
+`xpt_done()`. XPT then runs the peripheral driver's `cbfcnp` — for `da`,
+`dadone()`, which calls `biodone()` on the bio. When that callback returns, XPT
+releases the opening via `xpt_release_devq()` and re-runs the device queue; the
+opening is XPT's to return, not `dadone()`'s.
+
+**Free.** `camperiphdone()` or `camperiphfree()` in `sys/cam/cam_periph.c` returns
+the CCB to its UMA zone.
+
+### Invalidating and holding a peripheral: `sys/cam/cam_periph.c`
+
+The recovery state machine the rest of this chapter leans on lives in
+`sys/cam/cam_periph.c`, and the part a peripheral driver touches most often is
+the hold/invalidate pair. `sys/cam/cam_periph.h` declares it as three functions
+plus a flag:
+
+```c
+int		cam_periph_hold(struct cam_periph *periph, int priority);
+void		cam_periph_unhold(struct cam_periph *periph);
+void		cam_periph_invalidate(struct cam_periph *periph);
+```
+
+```c
+#define CAM_PERIPH_INVALID		0x08
+#define CAM_PERIPH_NEW_DEV_FOUND	0x10
+```
+
+`cam_periph_invalidate()` raises `CAM_PERIPH_INVALID` on the periph and runs the
+driver's `periph_oninval` callback — `adaoninvalidate()` for `ada` — after which
+the peripheral is known-bad and has to be re-probed. This is the *internal*
+invalidation path, and it is distinct from the async path: XPT's unsolicited device
+notifications (the `asyncs` list on `struct cam_ed`) arrive at the driver-registered
+async callback (`adaasync()`), not at `periph_oninval`. The two meet at recovery —
+an async event may drive a driver to call `cam_periph_invalidate()`, which is what
+then runs `periph_oninval` — but they are separate entry points with separate
+registrations, and conflating them is a common reading error. `cam_periph_hold()` is the
+matching wait: a driver about to do something the device may not survive (a
+probe, a mode-page change, a geometry change) takes a hold so that the
+invalidation path cannot tear the `softc` down underneath it, and
+`cam_periph_unhold()` releases it. The `priority` argument is the sleep
+priority, exactly as for `msleep()`.
+
+What the flag actually does is visible in `cam_periph_error()` in
+`sys/cam/cam_periph.c`, the generic error handler peripheral drivers funnel
+failures into. It is consulted before any retry decision is taken:
+
+```c
+	case CAM_SEL_TIMEOUT:
+		if ((camflags & CAM_RETRY_SELTO) != 0) {
+			if (ccb->ccb_h.retry_count > 0 &&
+			    (periph->flags & CAM_PERIPH_INVALID) == 0) {
+				ccb->ccb_h.retry_count--;
+				error = ERESTART;
+
+				/*
+				 * Wait a bit to give the device
+				 * time to recover before we try again.
+				 */
+				relsim_flags = RELSIM_RELEASE_AFTER_TIMEOUT;
+				timeout = periph_selto_delay;
+				break;
+			}
+			action_string = "Retries exhausted";
+		}
+		/* FALLTHROUGH */
+	case CAM_DEV_NOT_THERE:
+		error = ENXIO;
+		action = SSQ_LOST;
+		break;
+```
+
+Two names in that excerpt are worth pinning down first. `CAM_RETRY_SELTO` is a
+caller-supplied flag meaning "a selection timeout is retryable, so try again rather
+than fail" — a selection timeout is the SCSI case of a target never answering the
+bus. `SSQ_LOST` is the action `cam_periph_error()` reports upward to say the device
+is gone; the name comes from the SCSI subsystem queue, the structure that
+historically tracked in-flight commands for a target.
+
+`ERESTART` is the value that means "run this command again from the top", so the
+test `(periph->flags & CAM_PERIPH_INVALID) == 0` is the gate on retrying at all:
+once the peripheral has been invalidated the handler stops retrying and reports
+`ENXIO` with `SSQ_LOST`, which is what turns a hot-unplug into "device gone"
+rather than an unbounded retry loop. The same test reappears in the
+`CAM_REQUEUE_REQ` and default branches with the string "Periph was invalidated" —
+one flag, checked at every exit from the recovery path.
+
+### `dastrategy()` — the entry point from GEOM
+
+`dastrategy()` in `sys/cam/scsi/scsi_da.c` is the strategy entry point that GEOM
+invokes on the provider `da` registered. It does three things, in this order: it validates
+the request against the device geometry, it hands the bio to `cam_iosched` via
+`cam_iosched_queue_work()`/`cam_iosched_update()`, and the scheduler's `schedfnc`
+eventually calls `dastart()`. `dastart()` takes a CCB,
+sets `ccb_h.func_code = XPT_SCSI_IO` and fills the `ccb_scsiio` fields for the
+request, builds a SCSI READ(10)/READ(16) or WRITE(10)/WRITE(16) CDB, calls
+`cam_periph_getccb()` and `xpt_schedule()`. On completion `dadone()` runs, which
+checks `cam_ccb_success(ccb)` and `cam_ccb_status(ccb)` — both inline helpers in
+`sys/cam/cam.h` — and calls `biodone()`.
+
+The FreeBSD Device Drivers book draws a similar path (its figure 14-1), but at a
+looser level of abstraction than the code walkthrough above: it shows
+`dastrategy` → `bioq_disksort` → `xpt_schedule` → `xpt_action` → `camisr` →
+`dastart` → `biodone`, with `xpt_run_dev_allocq` feeding the SIM. Read as a literal
+call chain that ordering is wrong — `dastart()` is the *caller* of `xpt_schedule()`,
+not something `xpt_action()` reaches, as the walkthrough above establishes — and the
+figure collapses the `cam_iosched` layer and the SIM hop into single arrows. The
+order the code actually follows is
+`dastrategy` → `cam_iosched_queue_work()` → `schedfnc` → `dastart` →
+`cam_periph_getccb()` → `xpt_schedule` → `xpt_action` (which inserts the CCB
+into the `cam_ccbq` and requests a device-queue run, as described in the lifecycle
+above) → `xpt_run_devq` → the SIM's
+action function → (`camisr`/`xpt_done`) → `dadone` → `biodone`. The `xpt_run_devq` hop is not
+optional and is the one the book's figure omits: `xpt_action()` never dispatches
+to the SIM's action function directly, so a straight `xpt_action` → SIM arrow is
+wrong in either direction — the run loop sits between them, and it is the run
+loop that consults the opening count. The book's
+observation is worth repeating: because [`da(4)`](../../share/man/man4/da.4) supports every SCSI disk, it
+manages multiple block I/O queues — one per attached device — and the scheduler
+state is per-`cam_periph`, not global.
+
+### `sys/cam/scsi/scsi_all.c` — the shared SCSI vocabulary
+
+Every SCSI type in the tree — `da`, `cd`, `sa`, `ch`, `pt`, `pass` — leans on one
+file for its command and data definitions, and that file is
+`sys/cam/scsi/scsi_all.c` (paired with `sys/cam/scsi/scsi_all.h`, which holds the
+layout structs). The file's own header comment calls it the "Implementation of
+Utility functions for all SCSI device types", and that is exactly the division of
+labour: the structures live in the header, the code that fills, decodes and
+explains them lives in the `.c`.
+
+The types this chapter has already been using come from there.
+`scsi_inquiry_data` is the INQUIRY payload that `struct cam_ed` caches in `inq_data`;
+`scsi_read_capacity_data_long` is the 16-byte READ CAPACITY result that `da_softc`
+stores in `rcaplong`; `scsi_sense_data` is the buffer that `struct ccb_scsiio`
+embeds for autosense. None of them is defined by `da` — `da` merely consumes them,
+which is why `cd` and `sa` can decode the same INQUIRY blob without duplicating the
+field offsets.
+
+The `.c` file also holds the number-packing helpers that turn multi-byte SCSI
+fields into host integers and back — `scsi_ulto2b()`, `scsi_ulto3b()`, `scsi_ulto4b()`
+and `scsi_u64to8b()` for the "big-endian to host" direction, `scsi_2btoul()`,
+`scsi_3btoul()` for the reverse. That matters when reading a probe path: a
+READ CAPACITY page gives you logical blocks and block length as big-endian fields,
+and the unpacking is one call, not an inline shift.
+
+Sense handling is the other big piece. `sys/cam/scsi/scsi_all.c` carries the sense
+key and additional-sense-code tables and the lookup that walks them — the static
+`fetchtableentries()` helper takes a sense key, an ASC (additional sense code) and an
+ASCQ (additional sense code qualifier) — the two extra bytes a SCSI target appends to
+a sense key to say exactly what went wrong — and resolves them against those tables, alongside the comparator functions `ascentrycomp()` and
+`senseentrycomp()` that let the tables be searched in sorted order. This is why a
+failed command surfaces as a human-readable description rather than three raw
+numbers, and why adding a known-bad-device workaround to the sense tables does not
+require touching any peripheral driver.
+
+Two smaller but load-bearing items live here too. The bus settle delay is a global
+in this file — `int scsi_delay`, defaulting to `SCSI_DELAY` (2000 ms) with a
+`SCSI_MIN_DELAY` floor of 100 ms, and a compile-time check that catches the classic
+mistake of passing seconds where milliseconds are expected:
+
+```c
+#if (SCSI_DELAY < SCSI_MIN_DELAY && SCSI_DELAY != 0)
+#error "SCSI_DELAY is in milliseconds, not seconds!  Please use a larger value"
+#endif
+```
+
+and the peripheral-driver-facing helpers that turn a CCB into something a person can
+read, which is what makes [`camcontrol(8)`](../../sbin/camcontrol/camcontrol.8) output uniform across device types.
+
+### How ATA and NVMe reuse the same machinery
+
+`sys/cam/ata/ata_da.c` defines `adastrategy()`, `adastart()`, `adadone()`,
+`adaerror()` and `ada_softc` — a parallel set of functions with the same shape as
+`da`'s, down to the shape of the entry points: `adastrategy()` is the strategy
+function GEOM calls with a `struct bio *`, exactly where `dastrategy()` sits, and
+`adastart()` is the `periph_start` callback the peripheral layer invokes with a
+`struct cam_periph *`, exactly where `dastart()` sits; `adadone()` then takes the
+same `(struct cam_periph *, union ccb *)` pair as `dadone()`. Registering `ada` with
+the peripheral layer is the same three-step dance — `adaregister()` as the
+`periph_driver`'s `init`, a `cam_sim_alloc()`/`xpt_bus_register()` pair from the HBA,
+then `cam_periph_alloc()` per discovered device.
+
+The parallel is not just structural — `adaasync()`, the async callback `ada`
+registers with XPT, is the same shape as `da`'s, and the `cam_periph_alloc()`
+call inside it names `adastart()` as the `periph_start` callback in the same
+argument position:
+
+```c
+		status = cam_periph_alloc(/* periph_ctor_t: allocates ada_softc */
+					  ada_ctor_fn, adaoninvalidate, adacleanup,
+					  adastart,
+					  "ada", CAM_PERIPH_BIO,
+					  path, adaasync,
+					  AC_FOUND_DEVICE, cgd);
+```
+
+Read against the callback names quoted in Architecture, the leading
+arguments map one-to-one onto the four callbacks, in the order constructor,
+`periph_oninval`, `periph_dtor`, `periph_start`: the first argument is `ada`'s
+per-device constructor, a `periph_ctor_t` that allocates and initialises the
+`ada_softc` (elided from the quote above as `ada_ctor_fn` rather than spelled out,
+because its name is not worth memorising — the type and argument position are
+what matter when reading the call); `adaoninvalidate` is `periph_oninval`, `adacleanup` is
+`periph_dtor`, and `adastart` is `periph_start`. Note carefully that the
+constructor is **not** `adaregister()`: `adaregister()` is the `periph_driver`'s
+`init` function, called once per driver at boot, and it never appears in this
+argument list. The two are easy to conflate because both are named `ada*` and both
+touch `ada_softc`, but one runs once for the driver and the other runs once per
+attached device. `CAM_PERIPH_BIO` is the `cam_periph_type`, and the trailing
+`adaasync`/`AC_FOUND_DEVICE` pair is the deferred-activation mechanism — this is
+the `AC_FOUND_DEVICE` case of the async callback itself, so the sequence is XPT
+→ `adaasync()` → `cam_periph_alloc()` → (later) `xpt_run_allocq()` →
+`adastart()`, exactly as Deep Dive step 3 describes, rather than a synchronous
+attach. The `AC_GETDEV_CHANGED` branch of the same function shows the
+re-probe path: `adasetflags(softc, &cgd)`, `adasetgeom(softc, &cgd)`,
+`disk_resize(softc->disk, M_NOWAIT)`, which is `ada`'s answer to the
+`cam_periph_invalidate()`/hold machinery above.
+
+The difference is in the CCB: `ada` fills a `ccb_ataio` with `cmd.func_code`
+set to an ATA command (READ DMA, WRITE DMA, TRIM) instead of a SCSI CDB, and the
+ATA transport's `xpt_action` (`sys/cam/ata/ata_xpt.c`) translates. Helpers such as
+`cam_fill_ataio()` and `ata_48bit_cmd()`/`ata_28bit_cmd()` handle the register
+encoding.
+
+`sys/cam/nvme/nvme_da.c` does the same for NVMe namespaces, with `nda_softc`,
+`nda_trim_request` and a `ccb_nvmeio` payload. NVMe has no bus/target/LUN in the
+SCSI sense — it has controllers and namespaces — but the NVMe transport still
+presents a `cam_eb` per controller and a `cam_ed` per [namespace](../dev/acpica/README.md#glossary), because the
+peripheral layer's queueing, timeout and async-event machinery is keyed off exactly
+those nodes. `cam_fill_nvmeadmin()` covers the admin-queue commands that have no
+namespace at all.
+
+The NVMe equivalent of `scsi_all.c` is `sys/cam/nvme/nvme_all.c` (with
+`sys/cam/nvme/nvme_all.h`), and it is where the NVMe opcode and identify-structure
+helpers live — the same role, one transport over. The wire structures `nvme_command`
+(the submission queue entry embedded in `ccb_nvmeio.cmd`) and `nvme_completion` (the
+completion entry embedded as `cpl`) are defined for the transport, and the helpers in
+`nvme_all.c` are what turn raw opcodes and identify payloads into something a driver
+or a human can act on: `nvme_ns_cmd()` builds a namespace-scoped command,
+`nvme_identify_match()` matches an identify structure against a known list, and
+`nvme_command_string()` / `nvme_cmd_sbuf()` render an opcode as text into an `sbuf`
+(the kernel's dynamically grown, printf-style string buffer — you `sbuf_new()`,
+append with `sbuf_printf()`, and `sbuf_finish()` to get a NUL-terminated string,
+which is how kernel code builds variable-length text without a fixed-size array).
+
+The body of `nvme_command_sbuf()` is the whole argument in a handful of lines — it
+takes the CCB payload and a string buffer, and appends the decoded opcode and
+command fields to it:
+
+```c
+int
+nvme_command_sbuf(struct ccb_nvmeio *nvmeio, struct sbuf *sb)
+{
+
+	nvme_opcode_sbuf(nvmeio->ccb_h.func_code == XPT_NVME_ADMIN,
+	    nvmeio->cmd.opc, sb);
+	sbuf_cat(sb, ". NCB: ");
+	nvme_cmd_sbuf(&nvmeio->cmd, sb);
+	return(0);
+}
+```
+
+That last pair is the reason [`camcontrol(8)`](../../sbin/camcontrol/camcontrol.8) can print an NVMe command without
+`nda` knowing anything about it, and it is the same argument `scsi_all.c` makes for
+SCSI: the command vocabulary is shared infrastructure, not a property of one
+peripheral driver. `nvme_controller_data` and `nvme_namespace_data` — the two
+structures `struct cam_ed` caches in `nvme_cdata` and `nvme_data` — are the NVMe
+answer to `scsi_inquiry_data` and `scsi_read_capacity_data_long`, and they are
+populated by the same identify machinery during probe.
+
+The cost of this unification is visible in `struct cam_ed`, which carries both
+`inq_data` (SCSI) and `nvme_cdata`/`nvme_data` (NVMe). The
+benefit is that `cam_iosched`, `cam_periph`'s recovery state machine, the
+[`camcontrol(8)`](../../sbin/camcontrol/camcontrol.8) diagnostic interface and the async-event plumbing are written once.
+
 ## Flow / Diagram
-
-The diagram shows the core CAM structures and how they reference one another. The `union ccb` is drawn as three of its payload members, each embedding the same `ccb_hdr`; the EDT entry (`cam_ed`) links a peripheral's device queue to the SIM's controller queue; and both queues are binary heaps (`camq`) keyed on `cam_pinfo`.
 
 ```mermaid
 classDiagram
   class ccb_hdr {
+    +cam_pinfo pinfo
+    +camq_entry xpt_links
+    +camq_entry sim_links
+    +camq_entry periph_links
+    +cbfcnp cbfcnp
+    +xpt_opcode func_code
+    +uint32_t status
     +cam_path path
-    +cam_pinfo sim_links
-    +u_int32_t func_code
-    +u_int32_t status
-    +u_int32_t flags
+    +ccb_spriv_area sim_priv
   }
+
+  class union_ccb {
+    +ccb_hdr ccb_h
+    +ccb_scsiio csio
+    +ccb_ataio ataio
+    +ccb_nvmeio nvmeio
+    +ccb_async casync
+  }
+
   class ccb_scsiio {
     +ccb_hdr ccb_h
-    +u_int8_t data_ptr
-    +u_int32_t dxfer_len
-    +u_int8_t scsi_status
+    +uint8_t data_ptr
+    +uint32_t dxfer_len
+    +scsi_sense_data sense_data
+    +cdb_t cdb_io
+    +uint8_t tag_action
+    +uint32_t resid
   }
+
   class ccb_ataio {
     +ccb_hdr ccb_h
     +ata_cmd cmd
     +ata_res res
+    +uint8_t data_ptr
+    +uint32_t dxfer_len
+    +uint32_t resid
   }
+
   class ccb_nvmeio {
     +ccb_hdr ccb_h
     +nvme_command cmd
+    +nvme_completion cpl
+    +uint8_t data_ptr
+    +uint32_t dxfer_len
+    +uint16_t sglist_cnt
   }
-  class cam_ed {
-    +cam_sim sim
-    +cam_ccbq ccbq
-    +cam_proto protocol
-    +cam_xport transport
-    +u_int maxtags
-    +periph_list periphs
-  }
+
   class cam_sim {
     +sim_action_func sim_action
     +sim_poll_func sim_poll
-    +cam_devq devq
-    +int max_dev_openings
-    +int max_tagged_dev_openings
-  }
-  class cam_periph {
-    +periph_start_t periph_start
-    +cam_path path
-    +cam_sim sim
+    +const char sim_name
     +void softc
+    +mtx mtx
+    +uint32_t path_id
+    +cam_devq devq
   }
-  class cam_ccbq {
-    +camq queue
-    +int dev_openings
-    +int dev_active
-  }
+
   class cam_devq {
+    +mtx send_mtx
     +camq send_queue
     +int send_openings
     +int send_active
   }
+
   class camq {
     +cam_pinfo queue_array
+    +int array_size
     +int entries
     +uint32_t generation
+    +uint32_t qfrozen_cnt
   }
-  class cam_pinfo {
-    +uint32_t priority
+
+  class cam_ccbq {
+    +camq queue
+    +int total_openings
+    +int allocated
+    +int dev_openings
+    +int dev_active
+  }
+
+  class cam_path {
+    +cam_periph periph
+    +cam_eb bus
+    +cam_et target
+    +cam_ed device
+  }
+
+  class cam_eb {
+    +path_id_t path_id
+    +cam_sim sim
+    +xpt_xport xport
+    +uint32_t refcount
     +uint32_t generation
-    +int index
+    +mtx eb_mtx
   }
-  ccb_scsiio --> ccb_hdr
-  ccb_ataio --> ccb_hdr
-  ccb_nvmeio --> ccb_hdr
-  cam_ed --> cam_sim
-  cam_ed --> cam_ccbq
-  cam_sim --> cam_devq
-  cam_periph --> cam_sim
-  cam_periph --> cam_path
-  cam_ccbq --> camq
-  cam_devq --> camq
-  camq --> cam_pinfo
+
+  class cam_et {
+    +cam_eb bus
+    +target_id_t target_id
+    +uint32_t refcount
+    +uint32_t generation
+  }
+
+  class cam_ed {
+    +cam_pinfo devq_entry
+    +cam_et target
+    +cam_sim sim
+    +lun_id_t lun_id
+    +cam_ccbq ccbq
+    +cam_proto protocol
+    +cam_xport transport
+    +uint32_t refcount
+  }
+
+  class cam_periph {
+    +periph_start periph_start
+    +periph_oninval periph_oninval
+    +periph_dtor periph_dtor
+    +cam_path path
+    +void softc
+    +cam_sim sim
+    +cam_periph_type type
+    +uma_zone_t ccb_zone
+  }
+
+  class periph_driver {
+    +periph_init init
+    +char driver_name
+    +periph_deinit deinit
+  }
+
+  class cam_iosched_softc {
+    +bio_queue_head bio_queue
+    +bio_queue_head trim_queue
+    +bio_queue_head write_queue
+    +disk disk
+    +cam_iosched_schedule_t schedfnc
+    +uint32_t flags
+    +cam_periph periph
+  }
+
+  class da_softc {
+    +cam_iosched_softc cam_iosched
+    +disk disk
+    +disk_params params
+    +da_state state
+    +int minimum_cmd_size
+    +callout mediapoll_c
+  }
+
+  union_ccb --> ccb_hdr : aliases
+  union_ccb --> ccb_scsiio : csio member
+  union_ccb --> ccb_ataio : ataio member
+  union_ccb --> ccb_nvmeio : nvmeio member
+  ccb_scsiio --> ccb_hdr : embeds
+  ccb_ataio --> ccb_hdr : embeds
+  ccb_nvmeio --> ccb_hdr : embeds
+  ccb_hdr --> cam_path : points to
+  cam_path --> cam_periph : owner
+  cam_path --> cam_eb : bus node
+  cam_eb --> cam_et : targets
+  cam_eb --> cam_sim : owned by
+  cam_et --> cam_ed : luns
+  cam_ed --> cam_ccbq : pending queue
+  cam_ccbq --> camq : priority array
+  cam_sim --> cam_devq : shared queue
+  cam_devq --> camq : send queue
+  cam_periph --> cam_path : holds
+  cam_periph --> cam_sim : sends to
+  periph_driver --> cam_periph : units
+  cam_periph --> cam_iosched_softc : scheduler
+  da_softc --> cam_iosched_softc : owns
+  cam_periph --> da_softc : softc is
+  cam_iosched_softc --> cam_periph : back pointer
 ```
+
+*`write_queue` is present only when `CAM_IOSCHED_DYNAMIC` is enabled, which is the
+three-queue configuration the Key Data Structures section describes; the base
+configuration has `bio_queue` and `trim_queue` alone.
+
+*Pointer qualifiers are omitted from the field types above for legibility: where the
+chapter quotes `cam_pinfo **queue_array` in `struct camq`, a `struct cam_sim *mtx`
+and `struct cam_devq *devq` on a SIM, `struct cam_eb *bus` / `struct cam_et *target`
+/ `struct cam_ed *device` on a `cam_path`, or `struct cam_iosched_softc
+*cam_iosched` on `da_softc`, the diagram draws the bare type name.*
+
+The reading of the diagram: a `union ccb` is handed from a `cam_periph` (whose
+`softc` is a `da_softc`) down through a `cam_path` to a `cam_ed`, which owns a
+`cam_ccbq` of pending CCBs and points at the `cam_sim` that will execute them. The
+`cam_eb`/`cam_et`/`cam_ed` chain is the topology the XPT owns; the `cam_sim` →
+`cam_devq` edge is the HBA driver's shared send queue.
+
 ## Advanced Notes
 
-**Debugging with DTrace and `camdebug`.** The XPT and peripheral layers are instrumented with SDT probes (`cam_xpt.c` declares `SDT_PROBE_DEFINE` sites). The classic tool for CAM debugging is the `camdebug(4)` utility (or [`camcontrol(8)`](../../sbin/camcontrol/camcontrol.8) for a higher-level view). `camcontrol inquiry` dumps the cached `inq_data` from the EDT; `camcontrol devlist` walks the `cam_ed` list and prints each device's path, protocol, and transport. For live tracing, `camcontrol scan` forces a rescan (issuing `ccb_rescan` CCBs through the XPT), and `camcontrol passthr` issues an arbitrary CCB — the same `ccb_scsiio` a peripheral would build — which is invaluable for testing a suspect controller or a device that misbehaves under the normal driver. The `cam_iosched` sysctl tree under `kern.cam.iosched` exposes the scheduler's live state (latency buckets, IOPS, the dynamic-steering on/off flag) for tuning without a reboot.
+### Debugging
 
-**Queue-depth and the opening model.** The two-level opening model is the single most important performance knob in CAM. A LUN that advertises a deep tagged queue (say 256 tags) will be given up to `max_tagged_dev_openings` in-flight CCBs; a LUN that does not will be capped at `max_dev_openings`. If the controller's `cam_devq` is smaller than the sum of its LUNs' device queues, the controller becomes the bottleneck and CCBs pile up on the `queue_extra_head` list. The `qfrozen_cnt` field in `camq` tracks how many times a queue has been frozen (via `xpt_freeze_simq`/`xpt_freeze_devq`), which is how the XPT temporarily halts I/O to a device during a reset or a topology change. A frozen queue that is not released is the classic cause of a hung disk: the CCBs are stuck, the openings are never returned, and the device appears dead.
+`sys/cam/cam_debug.h` is the header for CAM's compile-time and runtime debug
+controls; it is the place to look when you need trace output from a specific
+peripheral driver rather than from all of CAM. For live tracing, the useful probe
+sites are the functions that mark state transitions: `cam_periph_done()` and
+`camperiphdone()` at completion, `camperiphscsisenseerror()` and
+`camperiphscsistatuserror()` when a command fails and CAM is deciding whether to
+retry, and `cam_periph_error()` when recovery is escalated. A DTrace script that
+fires on `cam_periph_error` and prints `ccb->ccb_h.func_code`, `ccb->ccb_h.status`
+and `ccb->csio.scsi_status` will tell you far more than a log of `da` errors,
+because CAM has already translated the transport-specific failure into a common
+`status` by the time it gets there. CAM ships no probes of its own, so use the `fbt`
+provider — DTrace's function-boundary-tracing provider, which fires on the entry and
+return of any non-inlined kernel function without the kernel having to ship a probe
+for it — and read the arguments off the function's prototype — `arg0` is the
+`cam_periph *`, `arg1` the `union ccb *`:
 
-**The probe state machine and ordering hazards.** The `da_state` enum at the top of `scsi_da.c` is a linear state machine that `dastart`/`dadone` step through during attach. The comment in the source is explicit about the ordering constraints: READ CAPACITY must come before READ CAPACITY(16) (unless RC16 is known to be supported), READ BUFFER LIMITS must come before any ATA probe, and the ATA probes must go in the order ATA → LOGDIR → IDDIR → SUP → ATA_ZONE. Violating this order produces wrong geometry or wrong sector-size detection. The `dadone_probe*` functions (one per probe state) are where the management CCBs' results are parsed; a failure at any step leaves the peripheral in a degraded state but does not prevent it from attaching — the disk comes up with conservative defaults.
+```sh
+# dtrace -n 'fbt:cam:cam_periph_error:entry
+{
+	printf("periph=%p ccb=%p func_code=%d status=0x%x\n",
+	    arg0, arg1, arg1->ccb_h.func_code, arg1->ccb_h.status);
+}
 
-**Race conditions and the peripheral lock.** The `cam_periph` structure is protected by a mutex (`cam_periph_mtx`), which is taken by `cam_periph_acquire()` and released by `cam_periph_release()`. The strategy routine (`dastrategy`) takes this lock before touching the scheduler; the done routine (`dadone`) takes it before completing the bio. The XPT's `xpt_done` runs in interrupt context (from the HBA's interrupt handler), so the peripheral must be careful not to sleep while holding the lock. The `CAM_PERIPH_LOCKED` flag in `cam_periph.flags` is set while the lock is held and is checked by the async path to defer work. A common bug in third-party SIM drivers is calling `xpt_done` while still holding the SIM's mutex, which can deadlock if the done path tries to acquire the same SIM lock.
+fbt:cam:cam_periph_error:entry
+/arg1->ccb_h.func_code == XPT_SCSI_IO/
+{
+	printf("  csio: scsi_status=0x%x resid=%d\n",
+	    arg1->csio.scsi_status, arg1->csio.resid);
+}'
+```
 
-**Connection to OS theory.** CAM is a concrete instance of the device-driver layering described in Tanenbaum and Bos's operating-systems textbook: a device-independent layer (the XPT, which knows about paths and queues but not about SCSI CDBs) sits above a device-dependent layer (the SIM, which knows about a specific controller's registers and DMA engine). The discriminated-union CCB is the same pattern as a generic I/O request structure in any OS: a common header that the generic layer can inspect (for routing, completion, and accounting) plus a payload that only the specific driver interprets. The two-level priority queue is a form of weighted fair queuing: the per-LUN queue ensures one busy disk cannot starve the others on the same bus, and the per-controller queue ensures the controller is not oversubscribed. The `cam_iosched` scheduler with its EMA-based latency measurement and dynamic steering is a more dynamic form of the same idea — it adapts the weights based on observed behavior, which is the difference between a static and a feedback-controlled scheduler.
+Note that the `csio` fields are printed only under a `func_code == XPT_SCSI_IO`
+predicate: `csio` is one member of `union ccb`, selected by `ccb_h.func_code`, so
+for an ATA or NVMe CCB the same expression would read the wrong union member and
+print garbage. Generate the failures with `camcontrol` or `dd` while it runs, and
+compare the `status` column against the raw `scsi_status`: the two differ exactly
+where CAM has rewritten a transport-specific failure into a common one.
+
+`cam_ccb_status()` and `cam_ccb_success()` (both in `sys/cam/cam.h`) are the
+canonical predicates; when writing new code, use them rather than comparing
+`status` against a raw value, because the status word encodes both a status class
+and a status value.
+
+The [`camcontrol(8)`](../../sbin/camcontrol/camcontrol.8) utility is the userland face of the diagnostic CCBs — the
+`ccb_getdev`, `ccb_getdevlist`, `ccb_pathinq`, `ccb_pathstats` and `ccb_dev_match`
+members of `union ccb` exist so that a userspace tool can enumerate the topology
+without a special `ioctl` (the I/O control call by which a program passes a
+command-specific request to a device file) per transport. `ccb_pathstats` in particular carries the
+per-path statistics that `cam_iosched`'s `iop_stats` maintains.
+
+### Performance
+
+The single most important performance knob is the opening count. `cam_ccbq`'s
+`total_openings` comes from what the target advertises; if a SATA device reports
+NCQ (native command queuing) depth 32 — the SATA equivalent of SCSI tagged
+queueing, letting the drive hold and reorder up to 32 outstanding commands — and the
+HBA driver reports `max_tagged_dev_openings` of 1, the device will run at 1/32 of its
+capability. `cam_sim_alloc()`'s `max_dev_transactions` and
+`max_tagged_dev_transactions` arguments are what an HBA driver declares it can
+support, and XPT takes the minimum of what the driver and the device say.
+
+`cam_iosched` interacts with GEOM in a way that surprises people: **GEOM does not
+reorder I/O across providers.** GEOM classes may split, concatenate or replicate
+requests, and the plumbing that carries them is `g_up` and `g_down`: the two
+per-provider request queues GEOM maintains, one for I/O travelling up the stack
+(toward the consumer that issued it) and one travelling down (toward the provider
+below), so that a request can be handed from one class to the next without either
+side knowing about the other. But the actual ordering decision
+for a disk belongs to `cam_iosched`, which holds bios in `bio_queue` and picks
+which one to hand to `xpt_schedule()`. The division of labour is: GEOM decides
+*what* the request is (topology, partitioning, mirroring), `cam_iosched` decides
+*when* and *in what order*, and the XPT decides *how many* may be in flight
+(openings). Concurrency is therefore governed in two places — `cam_iosched`'s
+quanta and rate limiters (`cam_iosched_bw_*`, `cam_iosched_iops_*`,
+`cam_iosched_limiter_*`) on the way in, and the opening count on the way out. A
+*quanta* is a rate budget measured in I/O operations per second, refilled on a timer
+and spent as work is admitted, so it caps how fast requests may be *submitted* where
+openings cap how many may be *outstanding*.
+
+The dynamic scheduler code (guarded by `CAM_IOSCHED_DYNAMIC` in
+`struct cam_iosched_softc`) exists to answer one question the static scheduler
+cannot: *is this device keeping up?* A scheduler that only knows the order of the
+queue has no idea whether the disk is saturated or nearly idle, and the right
+behaviour differs completely between those two cases — when the device is idle,
+reordering buys nothing and only adds latency; when it is saturated, admitting one
+more request can make every queued request worse.
+
+So the machinery measures rather than guesses. It keeps an exponentially weighted
+moving average of I/O latency in `iop_stats.ema`, with the companion `emvar` holding
+the exponentially weighted moving *variance* — the same kind of average applied to
+the squared deviation from the mean, which is what tells you how spread out recent
+latencies are rather than merely where they centre. An average is used rather than
+the instantaneous latency of the last request because one request proves nothing: a
+single command can be slow because of a retry, a garbage collection inside the flash,
+or nothing at all. Averaging over recent history smooths those spikes away while
+still tracking a genuine change in device behaviour, and the variance term lets the
+code distinguish a device that is consistently slow from one that is usually fast
+with occasional outliers. `softc->load` is that average folded into a single
+saturating estimate — the comment describes it as an EMA of the disk's 'load average'
+scaled by 2^16, so it is a fixed-point number, not a float, which matters because this
+runs in the I/O path. `load` is what feeds the admission decision: it is the signal
+that says whether the device has headroom, and therefore whether `cam_iosched` should
+keep pulling from the queue or let it drain before admitting more. Per-bucket
+histograms in `latencies[LAT_BUCKETS]` back this up with the raw distribution, so the
+average can be sanity-checked rather than trusted blindly.
+
+`read_bias` and `current_read_bias` are the other half. A *read bias* is a setting
+that temporarily weights the queue toward reads: while it is in effect, reads are
+admitted ahead of writes even if they arrived later. You want this because a read
+that misses in the cache stalls a process that is actively waiting, whereas a write
+can usually be satisfied from cache and flushed later — so when the device is
+saturated, serving reads first keeps the system feeling responsive instead of
+deadlocking on writeback. `read_bias` is the configured policy and
+`current_read_bias` the state actually in force right now, which lets a bias be
+requested and expire without losing the setting.
+
+The `quanta`/`this_frac` pair is the rate limiter, and it is the other half of the
+concurrency answer to key question 4: the opening count bounds how many commands are
+*in flight*, but nothing stops a caller from submitting an unbounded number of them.
+`quanta` is a budget expressed as a number of I/O operations per second — the struct
+comment's 'Number of quanta per second' — and `cam_iosched_ticker()` is the callout
+that refills it. `this_frac` is the fraction of a second, in 1024ths, that has
+elapsed since the last tick, so each tick can credit back `quanta * this_frac / 1024`
+operations rather than a fixed amount; doing the arithmetic from the actual elapsed
+time is what keeps the limit correct when the kernel tick is irregular or the system
+is heavily loaded and the callout runs late. The budget is consumed as work is
+admitted, and when it is exhausted the queue admits no further work until the next
+tick credits it back. That is a token bucket, and it is the standard way to
+enforce a rate without rejecting work: callers keep queueing, the device is protected.
+
+`max_lat`, `latfcn` and `latarg` are the escape hatch for the pathological case.
+`max_lat` is a latency threshold; when it is non-zero and a completed I/O's latency
+exceeds it, `cam_iosched` calls the function pointer `latfcn` with `latarg` as its
+argument — a driver-supplied callback and its private context, so the notification
+mechanism is generic and the reaction is the driver's business. It exists because an
+average hides the tail: a device can look healthy on `ema` while individual requests
+take hundreds of milliseconds, which is exactly when a driver wants to know, so that
+it can log the event, adjust its bias, or report the device as degrading. If you see
+`cam_iosched_devctl_outlier()` firing, that is this path reacting to a device
+reporting latency far outside its own recent distribution.
+
+`cam_iosched_delta_t()` and `cam_iosched_now()` are the timebase helpers both halves
+depend on, and `write_queue` is the third `bio_queue_head` described above: splitting
+writes into their own queue is what makes the read bias expressible at all, since a
+queue that cannot be examined separately cannot be weighted.
+
+Trim batching is worth understanding before you tune it: `trim_goal` is the number
+of trims to accumulate before sending, `trim_ticks` the maximum time to hold them,
+`queued_trims` the current count, and `cam_iosched_submit_trim()` /
+`cam_iosched_put_back_trim()` / `cam_iosched_trim_done()` the entry points. On a
+drive with a slow TRIM implementation, a `trim_goal` of 1 turns every `fstrim`
+(the userland command that asks a filesystem to release all of its unused blocks in
+one sweep) into a command storm.
+
+### Pitfalls
+
+**Never complete a CCB you did not allocate.** The `pinfo.index` sentinels
+(`CAM_UNQUEUED_INDEX`, `CAM_ACTIVE_INDEX`, `CAM_DONEQ_INDEX`, `CAM_ASYNC_INDEX`)
+exist precisely because double-completion is a real bug class. An HBA driver that
+calls `xpt_done()` twice, or that calls `xpt_done()` on a CCB it merely peeked at,
+will corrupt a queue.
+
+**`xpt_done()` vs `xpt_done_direct()`.** Use `xpt_done()` for a CCB whose
+completion should run the peripheral callback and re-run the queue; use
+`xpt_done_direct()` when XPT owns the CCB and must reclaim it. Choosing wrong leaks
+a CCB or double-frees one.
+
+**Freezing must be paired.** `xpt_freeze_simq()` returns the number of CCBs it
+refused; you must eventually call `xpt_release_simq()` with the same `run_queue`
+argument semantics or the SIM stalls permanently. The same applies to
+`xpt_freeze_devq()`/`xpt_release_devq()` at the device level. `cam_ccbq`'s
+`qfrozen_cnt` in `struct camq` is a counter, not a flag, so nested freezes work —
+but an unbalanced release will still wedge the queue.
+
+**The path can go away under you.** A `struct cam_path` points at `cam_eb`,
+`cam_et` and `cam_ed`, all of which have `generation` counters and `refcount`
+fields. A bus reset, a hot-unplug, or an async event can invalidate the path. This
+is why `struct cam_periph` has `CAM_PERIPH_INVALID` and `CAM_PERIPH_NEW_DEV_FOUND`
+in its flags and why `periph_oninval` exists: the peripheral driver must be able to be
+torn down and re-probe. `cam_periph_invalidate()`, `cam_periph_hold()` and
+`cam_periph_unhold()` are the machinery; `cam_periph_hold()` will block until the
+device is either back or gone, which is how `da` survives a surprise LUN reset.
+
+**`data_ptr` is not a buffer pointer.** It is a buffer *or* an SG list, and
+`sglist_cnt` disambiguates. Code that assumes contiguity will silently corrupt on
+any request that crosses a DMA [segment](../kern/README_busdma.md#glossary) boundary.
+
+### Connection to OS theory
+
+CAM is a case study in three textbook ideas. First, the **standard driver
+interface** (Tanenbaum & Bos, *Modern Operating Systems*, the figure contrasting
+per-device drivers with a common interface): `sim_action_func` and the `xpt_xport`
+vtable (the struct of function pointers defined in Architecture above) are that
+interface, and the payoff is that adding an HBA does not require
+touching [`da(4)`](../../share/man/man4/da.4). Second, **layering with a narrow waist**: `union ccb` is the
+narrow waist. Everything above it (GEOM, VFS, the buffer cache) and everything below
+it (SPI, FC, ATA, NVMe, USB) is variable, but the thing that crosses the boundary is
+one structure with one header. Third, **queueing discipline as a policy mechanism**:
+`camq`'s priority-indexed array plus `cam_iosched`'s pluggable `schedfnc` separate
+the mechanism (a bounded, priority-ordered queue with opening accounting) from the
+policy (which scheduler, which bias, which rate limit). Textbooks treat disk
+scheduling as FCFS (first come, first served — no reordering at all), SSTF
+(shortest seek time first — always serve the request nearest the current head
+position) or lookahead (serve the requests inside a window ahead of the current head
+position, ordered by block number); FreeBSD's implementation is notable for putting
+that policy in a per-device function pointer rather than in the bus layer, so an
+SSD-backed `nda` and a spinning `da` can run different schedulers without either
+knowing.
+
+The FreeBSD Developer's Handbook's CAM chapter and *FreeBSD Device Drivers* both
+walk a minimal SIM driver end to end; the arch-handbook version is the shortest
+route to a working SIM action function implementation, while the book's chapter 14 gives
+the fuller treatment of the CCB opcodes (`XPT_SCSI_IO`, `XPT_RESET_DEV`,
+`XPT_GET_TRAN_SETTINGS`, `XPT_SET_TRAN_SETTINGS`, `XPT_RESET_BUS`) that a real HBA
+driver must handle.
 
 ## See Also
 - [GEOM — Storage Framework](../geom/README.md)
 - [Device Driver Framework — newbus and devclass](../kern/README_driver.md)
 - [Interrupt Handling — Threads, Filters, and Dispatch](../kern/README_intr.md)
 
+### Related chapters
 
+- **GEOM — Storage Framework**: the framework above CAM that turns `da`'s provider into
+  `/dev/da0s1`, and the `g_up`/`g_down` plumbing that carries the bio into
+  `dastrategy()`.
+- **Device Driver Framework — newbus and devclass**: newbus is the kernel's
+  device-driver framework (the bus/device tree, matching drivers to devices, and
+  the `devclass` that groups all devices of one driver type); this chapter covers
+  how `da`, `ada` and `nda` are probed and attached, and how the `softc` they
+  allocate is reached.
+- **Interrupt Handling — Threads, Filters, and Dispatch**: the threaded-intrusion path
+  — the mechanism by which an interrupt handler hands work to a sleepable kernel
+  thread instead of doing it at interrupt time — that a `sim_intr` handler runs on
+  before it calls `xpt_done()`.
+- **Chapter 10 — bus_dma and scatter/gather**: `bus_dmamap_load_ccb()` is the CAM
+  entry point into the bus DMA layer, and it leaves its mapping info behind in
+  `req_map` (`uint8_t *`, "Ptr to mapping info") in `struct ccb_scsiio`, which is
+  how an HBA driver finds the mapping it built for a given CCB.
+- **Chapter 11 — bio and the buffer cache**: `struct bio`, `bio_queue_head`,
+  `biodone()`, and the `bio` field that `struct ccb_scsiio` carries under
+  `BUF_TRACKING`.
 
-- [`sys/cam/cam_xpt.c`](cam_xpt.c) — the XPT: path management, EDT, CCB routing, async dispatch.
-- [`sys/cam/cam_periph.c`](cam_periph.c) — the peripheral-driver framework: allocation, scheduling, completion.
-- [`sys/cam/cam_sim.c`](cam_sim.c) — SIM allocation and reference counting.
-- [`sys/cam/cam_queue.c`](cam_queue.c) — the heap-based priority queues.
-- [`sys/cam/cam_iosched.c`](cam_iosched.c) — the I/O scheduler.
-- [`sys/cam/scsi/scsi_da.c`](scsi/scsi_da.c) — the SCSI disk peripheral driver.
-- [`sys/cam/ata/ata_da.c`](ata/ata_da.c) — the ATA disk peripheral driver.
-- [`sys/cam/nvme/nvme_da.c`](nvme/nvme_da.c) — the NVMe namespace peripheral driver.
-- Man pages: `cam(4)`, [`da(4)`](../../share/man/man4/da.4), [`ada(4)`](../../share/man/man4/ada.4), [`cd(4)`](../../share/man/man4/cd.4), [`sa(4)`](../../share/man/man4/sa.4), [`camcontrol(8)`](../../sbin/camcontrol/camcontrol.8), `camdebug(4)`, [`g_bio(9)`](../../share/man/man9/g_bio.9), [`g_provider(9)`](../../share/man/man9/g_provider.9), `xpt_action(9)`, `xpt_done(9)`, `cam_sim_alloc(9)`.
+### Source directories to read next
+
+- [`sys/cam/ctl/`](ctl) — the CAM Target Layer, which turns FreeBSD into a SCSI target:
+  it emulates disks, tapes and changers and serves them to remote initiators, the
+  opposite of the initiator side every HBA driver in this chapter implements.
+- [`sys/cam/mmc/`](mmc) — the MMC/SD transport.
+- [`sys/cam/scsi/scsi_pass.c`](scsi/scsi_pass.c) — raw command pass-through.
+- [`sys/cam/scsi/scsi_sa.c`](scsi/scsi_sa.c) — tape.
+- [`sys/cam/ata/ata_pmp.c`](ata/ata_pmp.c) — Port Multiplier (a SATA device that hangs many drives
+  off a single host port and switches between them, making one port look like
+  several).
+- [`sys/dev/isp/`](../dev/isp), [`sys/dev/mpr/`](../dev/mpr), [`sys/dev/nvd/`](../dev/nvd) — real HBA drivers that supply a
+  SIM action function.
+
+### Man pages
+
+- Drivers: `cam(4)`, [`xpt(4)`](../../share/man/man4/xpt.4),
+  [`da(4)`](../../share/man/man4/da.4), [`ada(4)`](../../share/man/man4/ada.4),
+  [`nda(4)`](../../share/man/man4/nda.4), [`cd(4)`](../../share/man/man4/cd.4),
+  [`sa(4)`](../../share/man/man4/sa.4).
+- Utilities and interfaces: [`camcontrol(8)`](../../sbin/camcontrol/camcontrol.8),
+  [`bus_dma(9)`](../../share/man/man9/bus_dma.9), `bio(9)`,
+  [`g_geom(9)`](../../share/man/man9/g_geom.9), `uma(9)`.
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-09-02 12:59 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-08 14:22 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b1-8f50b1d`). AI-generated content — verify against source before relying on it._

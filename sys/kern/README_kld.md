@@ -4,124 +4,257 @@
 ---
 **Navigation:**
   **Up:** [Kernel Core — Structure and Entry Point](../README.md) ▸ [Source Tree — Layout and Conventions](../../README_internals.md)
-  **Related:** [Kernel Core — Structure and Entry Point](../README.md) | [System Calls and Image Activation — Entry, sysent, and exec](README_syscall.md) | [Device Driver Framework — newbus and devclass](README_driver.md)
+  **Related:** [Kernel Core — Structure and Entry Point](../README.md) | [System Calls and Image Activation — Entry, sysent, and exec](README_syscall.md) | [Device Driver Framework — newbus and devclass](README_driver.md) | [LinuxKPI — Linux Kernel API Compatibility for Drivers](../compat/linuxkpi/README.md)
   **All chapters:** [Source Tree — Layout and Conventions](../../README_internals.md) | [Boot Process — UEFI Bootloader to Kernel Handoff](../../stand/efi/loader/README.md) | [Kernel Core — Structure and Entry Point](../README.md) | [Build System — buildworld and buildkernel](../../share/mk/README.md) | [System Calls and Image Activation — Entry, sysent, and exec](README_syscall.md) | [Virtual Memory Subsystem — vm_page, UMA, and Pagers](../vm/README.md) | [Process Management — Scheduling and Lifecycle](README_process.md) | [Locking Primitives — Mutexes, sx, rmlocks, and Atomics](README_locking.md) ...
 ---
 
+
 ## Quick Summary
 
-FreeBSD can add code to a running kernel without rebooting. The mechanism is the
-*dynamic kernel linker* ([KLD](#glossary)), the successor to the old LKM facility. A KLD is a
-small [relocatable object](#glossary) file (a `.ko`) that the kernel maps into its own address
-space, resolves against the symbols the kernel already exports, and then runs.
-The whole thing is built on one abstraction: the *[linker file](#glossary)*. A linker file is
-an in-kernel object that represents "something that has been loaded and can be
-queried for symbols, sets, and modules." The kernel image itself is a linker
-file, and every `.ko` you load becomes one. Because they all speak the same
-interface, the rest of the kernel does not care whether a symbol came from the
-statically-linked kernel or from a module you just loaded.
+A kernel that is compiled into a single binary cannot change while it runs.
+Adding a filesystem, a network protocol, or a device driver would mean
+rebuilding the kernel and rebooting. FreeBSD avoids this with a subsystem
+centred in `sys/kern/kern_linker.c`: the **kernel linker**. The linker treats
+every piece of code loaded into the running kernel as an object called a
+*[linker file](#glossary)*, and gives that object one uniform interface regardless of where
+it came from or what format it is in. [`kldload(2)`](../../lib/libsys/kldload.2), [`kldunload(2)`](../../lib/libsys/kldunload.2) and
+[`kldstat(8)`](../../sbin/kldstat/kldstat.8) are thin userland views of this one subsystem. (Naming convention for this chapter: `kldload` and `kldunload` exist as both syscalls and userland utilities and are cited by their syscall manual sections, [`kldload(2)`](../../lib/libsys/kldload.2) and [`kldunload(2)`](../../lib/libsys/kldunload.2); `kldstat` is cited as the userland utility [`kldstat(8)`](../../sbin/kldstat/kldstat.8), which retrieves its data through the `kld_file_stat` structure rather than under a separate syscall name. That convention is used throughout.)
 
-On top of the linker file sits the *module registry*. A linker file may contain
-zero or more *modules*, each of which is a named unit of functionality with a
-single event handler. The handler is called with `MOD_LOAD` when the module
-comes up and `MOD_UNLOAD` when it goes away; it returns `0` on success or an
-error, and a non-zero `MOD_UNLOAD` is what stops the file from being unloaded
-while it is still in use. Modules are reference-counted, and a module can declare
-that it depends on another module with a particular version range, so the linker
-will not load a driver until the bus it needs is present.
+The design splits in two. A format-independent core keeps the bookkeeping —
+reference counts, dependency ordering, the list of loaded files, symbol lookup
+by name. On top of that sit pluggable *classes*, each of which knows how to
+read one file format. `sys/kern/link_elf.c` implements the [class](../geom/README.md#glossary) for the
+statically linked kernel image and for modules preloaded into the kernel by the
+boot loader; `sys/kern/link_elf_obj.c` implements the class for relocatable
+`.ko` objects, which must be copied into kernel virtual memory and have their
+addresses fixed up at load time. Both classes hang off the same core, so code
+elsewhere in the kernel never has to ask which one it is talking to.
 
-Two declarative mechanisms make all of this work without any hand-edited call
-chains. The first is the *[linker set](#glossary)*: a way for independently-compiled files to
-contribute entries to one shared table — sysctls, `SYSINIT`s, device methods —
-that the linker assembles into a contiguous block of memory at link time. The
-second is `SYSINIT`/`SYSUNINIT`: a framework that records a startup function
-together with a numeric *subsystem* and *order* key, so that initialization runs
-in a deterministic dependency order. A loadable module uses the same `SYSINIT`
-macro as the static kernel, and when the module is loaded its `SYSINIT`s are
-processed so the module can slot its initialization in at exactly the right point
-relative to subsystems that are already running.
+Above the linker sits the **module registry** in `sys/kern/kern_module.c`. A
+module is declared with `DECLARE_MODULE`, which bundles a `moduledata_t` (name,
+event handler, private data) into a startup entry. The event handler is called
+back with one of four events — `MOD_LOAD`, `MOD_UNLOAD`, `MOD_QUIESCE`,
+`MOD_SHUTDOWN` — and that contract is the whole of what a module author has to
+implement. `MODULE_VERSION` and `MODULE_DEPEND` let a module [state](../netpfil/pf/README.md#glossary) which kernel
+and which other modules it needs.
 
-The boot loader is involved before any of this runs. When you tell the loader to
-[preload](#glossary) a module, it does not load the module itself — it emits a small metadata
-record (the *preload* list) that the kernel walks at boot. The kernel reads that
-list, finds each preloaded `.ko`, and links it in as a normal linker file. So
-"preloading" is really just "here is a list of files the kernel should link
-early," and the kernel's own module-loading code does the rest.
+Two declarative mechanisms make modular initialisation possible without any
+central list to maintain. `SYSINIT` and `SYSUNINIT` (`sys/sys/kernel.h`) let a
+file register an initialisation function plus ordering metadata; the kernel
+sorts the entries and calls them in order. Linker sets (`sys/sys/linker_set.h`)
+are the lower-level trick that makes this work: they let any number of
+independently compiled `.c` files each contribute one entry to a table, and let
+the *linker* concatenate those entries into one contiguous array. Sysctls (the
+kernel's runtime-tunable variables, addressed by a hierarchical name such as
+`kern.maxfiles` in the MIB — the *management information base*, the kernel's
+name tree), [SYSINIT](../README.md#glossary) entries, module metadata and device methods are all
+gathered this way.
+Finally, the boot loader can preload modules into the kernel image before the
+kernel starts; the `mod_metadata` records that describe them are consumed by
+`linker_file_register_modules()` in `sys/kern/kern_linker.c`, while
+`sys/kern/subr_module.c` reads the separate `MODINFO_*` records the loader left
+in the kernel image to find a preloaded object's name, type and load address.
 
 ## Glossary
 
-**KLD** — Kernel Loadable Driver; a FreeBSD relocatable object (`.ko`) that the dynamic kernel linker maps into the running kernel and resolves against kernel symbols.
-**linker file** — the in-kernel object (`struct linker_file`) that represents any loaded ELF image, whether it is the kernel itself or a `.ko`; it is the unit the kernel queries for symbols, sets, and modules.
-**linker class** — the vtable (`struct linker_class`) of load/link/lookup methods for one object format; there is an ELF class for the kernel image and a second one for relocatable objects.
-**relocatable object** — an ELF file of type `ET_REL` whose code and data are not at their final addresses; the linker fills in the real addresses from relocations at load time.
-**relocation** — a record saying "at this offset, add the address of this symbol"; the linker applies it when it knows where the symbol actually lives.
-**linker set** — a named collection of pointers that the linker assembles into one contiguous segment (bounded by `__start_set_`/`__stop_set_` symbols) so independently-compiled files can contribute entries to a shared table.
-**SYSINIT** — a macro that registers a startup function with a numeric `subsystem` and `order` key; the kernel sorts all registrations and calls them in ascending order.
-**preload** — the metadata block the boot loader passes to the kernel listing modules to link early; the kernel (not the loader) actually loads them.
-**module event** — one of `MOD_LOAD`, `MOD_UNLOAD`, `MOD_SHUTDOWN`, `MOD_QUIESCE`; the four states the module registry drives a module's event handler through.
-**common symbol** — an ELF symbol with no assigned section (an uninitialized global); the linker must allocate storage for it when it links a relocatable object.
+**linker file** — the kernel's uniform handle for one loaded blob of code
+(`struct linker_file` in `sys/sys/linker.h`); the kernel image itself is a
+linker file, and so is every `.ko`.
+
+**linker class** — the pluggable "file format driver" (`struct linker_class`)
+that supplies the load/unload/lookup operations for a family of linker files.
+
+**linker set** — a table built by the linker out of addresses scattered across
+many object files, each contributed with `DATA_SET` or `TEXT_SET`; the kernel
+iterates it with `SET_FOREACH`.
+
+**KLD** — kernel loadable module: a relocatable object (`.ko`) that the linker
+can load into and unload from a running kernel.
+
+**SYSINIT / SYSUNINIT** — macros that register an initialisation function and a
+teardown function together with subsystem and order keys, so the kernel can run
+them in a defined sequence.
+
+**relocatable object** — an object file whose addresses are not final; the
+linker must add a load address to every code and data reference before the
+object can run, which is why `.ko` files need a relocation pass and the
+already-relocated kernel image mostly does not.
+
+**modeventhand_t** — the function type of a module's event handler; it receives
+the module, the event, and the module's private argument.
+
+**common symbol** — a tentative definition that several object files may each
+declare; the linker must collapse all of them onto one address, tracked per
+linker file by `struct common_symbol`.
 
 ## Architecture
 
-The subsystem is split across a small number of files in `sys/kern/`, with the
-public interfaces in `sys/sys/`.
+### One core, two backends
 
-`sys/kern/kern_linker.c` is the format-agnostic core. It owns the global [state](../netpfil/pf/README.md#glossary):
-the list of loaded `linker_file`s (`linker_files`), the list of registered
-`linker_class`es (`classes`), the next file id, and a load counter (`loadcnt`)
-that clients use to detect that a file has been replaced. It is protected by a
-single `sx` lock, `kld_sx`, plus a `kld_busy` counter and `kld_busy_owner`
-[thread](README_process.md#glossary) pointer that serialize the load/unload critical section. The [`kldload(2)`](../../lib/libsys/kldload.2),
-[`kldunload(2)`](../../lib/libsys/kldunload.2), [`kldstat(2)`](../../lib/libsys/kldstat.2), and [`kldfind(2)`](../../lib/libsys/kldfind.2) syscalls all funnel through this
-file. It also exposes `kld_off_address`, `kld_off_filename`,
-`kld_off_pathname`, and `kld_off_next` — the `offsetof` values the kernel
-debuggers ([DDB](README_kdb.md#glossary), the kernel's built-in debugger, accessible via a serial console
-or Ctrl+At, and GDB) need to walk the file list without hardcoding the struct
-layout.
+`sys/kern/kern_linker.c` owns the state that is true of every loaded object:
+the list of loaded linker files, the list of registered linker classes,
+reference counting, dependency resolution, and name-based symbol and linker-set
+lookup. It knows nothing about ELF (Executable and Linkable Format, the
+object-file format FreeBSD uses for the kernel image and for modules). The
+format-specific work is delegated through a method table inherited from the
+*[kobj](../dev/sound/README.md#glossary)* framework
+(`sys/sys/kobj.h`), the same object/class machinery that [newbus](README_driver.md#glossary) — FreeBSD's device and driver
+bus framework, which matches drivers to devices and calls their methods —
+used for device methods. `struct linker_file` begins with the macro `KOBJ_FIELDS`, which
+expands to a single member, `kobj_ops_t ops` — a dispatch table pointing at the
+methods of the class that created the file. `struct linker_class` in turn
+begins with `KOBJ_CLASS_FIELDS`, which carries the class name, the method table,
+the object size and a reference count.
 
-`sys/kern/link_elf.c` and `sys/kern/link_elf_obj.c` are the two ELF backends.
-Both define their own `struct elf_file` that begins with a `struct linker_file
-lf;` member (the common fields), and both register a `linker_class` whose
-methods implement the load, link, symbol-lookup, set-lookup, and unload
-operations. `link_elf.c` handles the statically-linked kernel image and
-preloaded linked images: it resolves symbols through the image's own dynamic
-symbol table (`DT_SYMTAB`, `DT_STRTAB`, `DT_HASH`) and applies the image's
-relocations (`DT_REL`/`DT_RELA`, `DT_JMPREL`) through the GOT/PLT.
-`link_elf_obj.c` handles relocatable `.ko` objects: it walks the section
-headers, maps the sections into a VM object, allocates a load address, and
-applies per-section relocations (`relatab`/`reltab`) resolved against the
-kernel's symbols, allocating storage for common symbols as it goes.
+This indirection is the reason the chapter's two backends can coexist. A caller
+asks a linker file to look up a symbol; the linker file forwards the request
+through `ops` to whichever class created it. `sys/kern/link_elf.c` registers the
+class for `KERNTYPE` ("elf kernel") and `MODTYPE` ("elf module");
+`sys/kern/link_elf_obj.c` registers the class for `MODTYPE_OBJ` ("elf obj
+module"). The strings are defined in `sys/sys/linker.h`.
 
-`sys/kern/kern_module.c` is the module registry. It maintains a `TAILQ` of
-`struct module` protected by `modules_sx`, a `nextid` counter, and a
-`modevent_nop` default handler. It is initialized by a `SYSINIT` at
-`SI_SUB_KLD`, and it registers a `shutdown_final` event handler
-(`module_shutdown`) so that every module's `MOD_SHUTDOWN` runs at reboot. The
-`DECLARE_MODULE` macro (defined in `sys/sys/module.h`) is what a module uses to
-publish itself; the linker's module-registration pass turns each declaration
-into a `struct module` and calls the handler with `MOD_LOAD`.
+### The two ELF backends differ in what they must resolve
 
-`sys/kern/subr_module.c` implements the *preload* support. It walks the
-metadata block the loader handed the kernel (`preload_metadata`), matching
-records by name (`preload_search_by_name`) or by type
-(`preload_search_by_type`), and exposes the type tags `preload_modtype`,
-`preload_kerntype`, and `preload_modtype_obj` so the kernel can tell a module
-record from a kernel record. The kernel calls into these to find preloaded
-files and link them in early.
+`link_elf.c` handles objects that are already at their final addresses. The
+kernel image is loaded by the boot loader at the address it was linked for;
+preloaded modules were linked into the image. Its `struct elf_file` therefore
+caches pointers straight into the mapped image — the `Elf_Dyn` dynamic section,
+the `DT_HASH` [bucket](../vm/README.md#glossary) and chain arrays, the symbol table, the string table, and
+the `DT_REL`/`DT_RELA` relocation arrays — and uses the ELF hash table to answer
+symbol queries. Its remaining relocation work is narrow: the per-CPU set
+(`pcpu_start`, `pcpu_stop`, `pcpu_base`) — per-CPU data is memory replicated
+once per CPU so that hot per-processor state needs no locking at all, which is
+why the linker must fix up those addresses after the object has been placed —
+and, under `VIMAGE` (the kernel option that virtualises the network stack, so
+that each [jail](../fs/README.md#glossary) — FreeBSD's OS-level virtualisation container — or each `vnet`,
+a private instance of the network stack, gets its own copy of it), the [vnet](README_jail.md#glossary)
+set.
 
-`sys/sys/linker_set.h` and `sys/sys/kernel.h` provide the two declarative
-mechanisms. `linker_set.h` defines `DATA_SET`, `TEXT_SET`, `SET_DECLARE`,
-`SET_BEGIN`, `SET_LIMIT`, `SET_FOREACH`, and `SET_COUNT`. `kernel.h` defines the
-`SI_SUB_*` subsystem enum and the `SYSINIT`/`SYSUNINIT` macros. The Kernel Core
-chapter covers the full boot-time ordering of the static kernel; here we treat
-`SYSINIT` as the [hook](../netgraph/README.md#glossary) a *module* uses to insert its own initialization.
+`link_elf_obj.c` handles a `.ko`, which is a [relocatable object](#glossary): it has no
+final address, its sections are not yet laid out in memory, and every reference
+to an external function or global is an unfilled slot. Its `struct elf_file`
+(the same typedef name, defined in a different file) keeps ELF *section* headers
+(`Elf_Shdr *e_shdr`), the program-header table used to decide what to map
+(`Elf_progent *progtab`), and — crucially — the relocation records themselves,
+`Elf_relaent *relatab` and `Elf_relent *reltab`, held as arrays the loader walks
+at load time. Symbol lookup there goes through `elf_obj_lookup`, with
+`elf_obj_cleanup_globals_cache` releasing the cache of resolved globals when the
+object goes away.
 
-## Key Data Structures
+### The module registry
 
-The loadable-file abstraction lives in `sys/sys/linker.h`. The central object is
-`struct linker_file`:
+`sys/kern/kern_module.c` keeps a global `TAILQ` of `struct module` and a
+parallel per-linker-file list. `DECLARE_MODULE` (`sys/sys/module.h`) expands
+into three things: a `MODULE_DEPEND` on the `kernel` module, a `mod_metadata`
+record added to the `modmetadata_set` [linker set](#glossary), and a `SYSINIT` that will call
+`module_register_init` at the subsystem and order the module author chose. So a
+module's registration is itself just a SYSINIT — the registry is a *[consumer](../geom/README.md#glossary)* of
+the mechanism, not a parallel one.
+
+### Declarative collection: linker sets and SYSINIT
+
+Linker sets are the mechanism that lets a thousand `.c` files each add an entry
+to a table nobody wrote by hand. `sys/sys/linker_set.h` implements them with
+three macros — `DATA_SET`, `TEXT_SET` and `DATA_WSET` — that place a pointer to
+a named symbol into a linker-collected section, plus `SET_DECLARE`,
+`SET_BEGIN`, `SET_LIMIT`, `SET_FOREACH`, `SET_ITEM` and `SET_COUNT` to walk the
+result. `SYSINIT` and `SYSUNINIT` in `sys/sys/kernel.h` are built on exactly
+this: each declaration adds a `struct sysinit` to the `sysinit_set` (or
+`sysuninit_set`) linker set, and the load [path](../cam/README.md#glossary) sorts and runs them.
+
+### Boot-time preloading
+
+The boot loader can copy modules into the kernel image and link them there
+before the kernel runs. Each preloaded object carries `mod_metadata` records —
+`struct mod_metadata` in `sys/sys/module.h`, with types `MDT_DEPEND`,
+`MDT_MODULE`, `MDT_VERSION` and `MDT_PNP_INFO` — gathered into the
+`modmetadata_set` linker set (the macro `MDT_SETNAME` names it).
+Every consumer of those records is a short loop that walks the set and keeps
+the entries whose `md_type` it owns; `linker_file_register_modules` in
+`sys/kern/kern_linker.c` is the loop that turns them into live modules for a
+linker file:
 
 ```c
+/* sys/kern/kern_linker.c, linker_file_register_modules() */
+	first_error = 0;
+	for (mdp = start; mdp < stop; mdp++) {
+		if ((*mdp)->md_type != MDT_MODULE)
+			continue;
+		moddata = (*mdp)->md_data;
+		KLD_DPF(FILE, ("Registering module %s in %s\n",
+		    moddata->name, lf->filename));
+		error = module_register(moddata, lf);
+		if (error) {
+			printf("Module %s failed to register: %d\n",
+			    moddata->name, error);
+			if (first_error == 0)
+				first_error = error;
+		}
+	}
+```
+
+`start` and `stop` are `SET_BEGIN(modmetadata_set)` and
+`SET_LIMIT(modmetadata_set)`, so this is the ordinary linker-set walk applied
+to the metadata table: `md_type` is the discriminator, and each consumer
+filters for the one type it owns — `MDT_DEPEND` during dependency
+resolution, `MDT_VERSION` during the version check, `MDT_PNP_INFO` for device
+matching. On the boot-loader side, `sys/kern/subr_module.c` reads the
+parallel `MODINFO_*` records the loader left in the kernel image:
+`preload_search_by_name()`, `preload_search_by_type()` and
+`preload_search_info()` walk that flat tag/length/value form to find a
+preloaded object's name, type, load address and size. The search loop is short
+enough to show in full, and it is the clearest statement of what the format is:
+
+```c
+/* sys/kern/subr_module.c, preload_search_by_name() */
+	if (preload_metadata != NULL) {
+	curp = preload_metadata;
+	for (;;) {
+	    hdr = (uint32_t *)curp;
+	    if (hdr[0] == 0 && hdr[1] == 0)
+		break;
+
+	    /* Search for a MODINFO_NAME field */
+	    if ((hdr[0] == MODINFO_NAME) &&
+		!strcmp(name, curp + sizeof(uint32_t) * 2))
+		return(curp);
+
+	    /* skip to next field */
+	    next = sizeof(uint32_t) * 2 + hdr[1];
+	    next = roundup(next, sizeof(u_long));
+	    curp += next;
+	}
+    }
+    return(NULL);
+```
+
+Every record is two leading `uint32_t` words — a tag and a value length —
+followed by that many bytes of value, padded to a word boundary, with a
+tag/length of `0,0` ending the list. The reason it is a flat tag/length form
+rather than an array of structs is that the boot loader writes these records and
+the kernel reads them, and the two are not built at the same time: a struct
+layout would have to be kept in sync across that boundary and across
+architectures, whereas a tag plus a byte count lets a reader skip a record type
+it does not recognise without knowing anything about it. The kernel's own
+`struct mod_metadata` is the typed view; the loader's records are the wire
+format underneath it.
+## Key Data Structures
+
+### `struct linker_file` — the universal handle (`sys/sys/linker.h`)
+
+The listings below use BSD's queue macros: a `TAILQ` is a doubly-linked
+list with insertion and removal at both ends, and a `STAILQ` is the
+smaller singly-linked variant. `TAILQ_ENTRY(x)` / `STAILQ_ENTRY(x)` are
+the link fields embedded in `struct x`; `TAILQ_HEAD(, x)` /
+`STAILQ_HEAD(, x)` are the list heads.
+
+Everything the kernel knows about a loaded object lives here. Note the first
+line: `KOBJ_FIELDS`, which in `sys/sys/kobj.h` expands to exactly one member,
+`kobj_ops_t ops`. That single line is the whole of the format abstraction — the
+dispatch table that routes every operation to the class that created the file.
+
+```c
+/* sys/sys/linker.h */
 struct linker_file {
     KOBJ_FIELDS;
     int			refs;		/* reference count */
@@ -150,32 +283,61 @@ struct linker_file {
     TAILQ_HEAD(, module) modules;	/* modules in this file */
     TAILQ_ENTRY(linker_file) loaded;	/* preload dependency support */
     int			loadcnt;	/* load counter value */
-    ...
 };
 ```
 
-The `refs` field is the kernel's internal reference count (held by the linker
-while the file is being linked and by dependent files); `userrefs` counts the
-explicit [`kldload(2)`](../../lib/libsys/kldload.2) references from userland. A file is only freed when both
-drop to zero. The `ndeps`/`deps` pair records the *reverse* dependency list —
-which files depend on this one — which is what makes [`kldunload(2)`](../../lib/libsys/kldunload.2) refuse to
-remove a file that is still needed. The `common` list holds the common symbols
-the relocatable-object backend had to allocate. The `modules` list is the set of
-modules declared in this file. The `ctors_invoked` enum tracks whether the file's
-`.ctors`/`.init_array` (and later `.dtors`/`.fini_array`) have been run, which
-matters for C++ modules and for SDT probes.
+Two reference counts exist because two different things can hold a file.
+`refs` is internal — dependencies, and any kernel-side holder. `userrefs`
+counts explicit [`kldload(2)`](../../lib/libsys/kldload.2) calls, and it is `userrefs` that a [`kldunload(2)`](../../lib/libsys/kldunload.2)
+must drive to zero; an internal dependency alone must not let an administrator
+unload a file out from under its dependent. The `ctors_invoked` enum exists
+because `.init_array`/`.fini_array` style constructors must run exactly once —
+once on the way in, and once on the way out — no matter how many times the file
+is referenced or how often the unload path is attempted.
 
-The format vtable is `struct linker_class`; the method set is declared in
-`sys/kern/linker_if.m` (compiled into `linker_if.h`). The load-time methods are
-`load_file`, `link_file`, `link_preload`, and `link_preload_finish`; the
-query methods are `lookup_symbol`, `lookup_debug_symbol`, `symbol_values`,
-`search_symbol`, `each_function_name`, `each_function_nameval`, and
-`lookup_set`; and `unload` releases the file. Both ELF backends fill in one of
-these.
+`deps` plus `ndeps` is the dependency graph. The reason it is stored per file
+rather than resolved on demand: unload has to prove that no other loaded file
+still depends on this one, and that check is a scan of this array.
 
-The module registry's record is `struct module` in `sys/kern/kern_module.c`:
+### `struct linker_class` — the pluggable format (`sys/sys/linker.h`, `sys/sys/kobj.h`)
 
 ```c
+/* sys/sys/linker.h */
+struct linker_class {
+    KOBJ_CLASS_FIELDS;
+    TAILQ_ENTRY(linker_class) link;	/* list of all file classes */
+};
+
+/* sys/sys/kobj.h */
+#define KOBJ_CLASS_FIELDS						\
+	const char	*name;		/* class name */		\
+	kobj_method_t	*methods;	/* method table */		\
+	size_t		size;		/* object size */		\
+	const kobj_class_t *baseclasses;/* base classes */		\
+	u_int		refs;		/* reference count */		\
+	kobj_ops_t	ops;		/* compiled method table */	\
+	size_t		total_size;	/* total object size */		\
+	bool		total_size_inited
+
+#define KOBJ_FIELDS				\
+	kobj_ops_t	ops
+
+struct kobj_ops {
+	kobj_method_t	*cache[KOBJ_CACHE_SIZE];
+	kobj_class_t	cls;
+};
+```
+
+The `ops` table is a cache of method lookups. Resolving "which function
+implements `lookup` for this class" involves walking a method table and, for
+inherited classes, the `baseclasses` chain; caching the result in a fixed array
+keyed by method id turns that walk into one indexed load on the hot path
+(symbol lookup happens constantly during relocation).
+
+### `struct module` — the registry entry (`sys/kern/kern_module.c`)
+
+```c
+/* sys/kern/kern_module.c:47 */
 struct module {
 	TAILQ_ENTRY(module)	link;	/* chain together all modules */
 	TAILQ_ENTRY(module)	flink;	/* all modules in a file */
@@ -189,15 +351,15 @@ struct module {
 };
 ```
 
-There are two list links: `link` chains *all* modules in the kernel (used at
-shutdown to walk them in reverse), and `flink` chains the modules that belong to
-one `linker_file` (used when the file is unloaded). `refs` is the module's own
-reference count, incremented by `module_hold` and by dependents. `data` is the
-`modspecific_t` union a module can stuff with a value that [`kldstat(2)`](../../lib/libsys/kldstat.2) reports
-to userland.
+Two list links is deliberate. `link` chains every module in the kernel, which is
+what [`modnext(2)`](../../lib/libsys/modnext.2) — the userland call that walks the list of loaded modules, one
+per invocation — and [`kldstat(8)`](../../sbin/kldstat/kldstat.8) walk. `flink` chains the modules
+belonging to one linker file, reachable via `linker_file->modules`. A single
+`.ko` can contain several `DECLARE_MODULE` declarations, and unloading the file
+must unload all of them — in reverse order of load — which is why `flink`
+exists as a separate chain rather than a [filter](README_ipc.md#glossary) over the global list.
 
-The declarations a module author writes come from `sys/sys/module.h`. The event
-types and the event-handler type are:
+### The declaration types (`sys/sys/module.h`)
 
 ```c
 typedef enum modeventtype {
@@ -209,12 +371,7 @@ typedef enum modeventtype {
 
 typedef struct module *module_t;
 typedef int (*modeventhand_t)(module_t, int /* modeventtype_t */, void *);
-```
 
-The static registration record is `moduledata_t`, and the metadata records are
-`mod_depend`, `mod_version`, and `mod_metadata`:
-
-```c
 typedef struct moduledata {
 	const char	*name;		/* module name */
 	modeventhand_t  evhand;		/* event handler */
@@ -239,495 +396,754 @@ struct mod_metadata {
 };
 ```
 
-`mod_metadata` is the common envelope for every kind of module metadata;
-`md_type` is one of `MDT_DEPEND`, `MDT_MODULE`, `MDT_VERSION`, or `MDT_PNP_INFO`,
-and `md_data` points at the type-specific payload (a `mod_depend`, a
-`moduledata_t`, a `mod_version`, or a `mod_pnp_match_info`). All of these are
-gathered into the `modmetadata_set` linker set, which is why a module's
-`MODULE_DEPEND` and `MODULE_VERSION` need no central registration.
+`modspecific_t` is a small union of integer types that a module can fill in via
+`module_setspecific()` so that it can report a value through [`kldstat(8)`](../../sbin/kldstat/kldstat.8) — the
+only channel a module has to hand structured data back to the user.
 
-The `SYSINIT` record is `struct sysinit` in `sys/sys/kernel.h`, populated by the
-`SYSINIT` macro:
+### `struct sysinit` — the ordered startup record (`sys/sys/kernel.h`)
 
 ```c
+/* sys/sys/kernel.h:230 */
 struct sysinit {
-	void		(*func)(void *);
-	struct sysinit	*next;
-	int		order;
-	int		subsystem;
-	void		*udata;
+	enum sysinit_sub_id	subsystem;	/* subsystem identifier */
+	enum sysinit_elem_order	order;		/* init order within subsystem */
+	STAILQ_ENTRY(sysinit)	next;		/* singly-linked list */
+	sysinit_cfunc_t func;			/* function */
+	const void	*udata;			/* multiplexer/argument */
 };
 ```
 
-The `subsystem` and `order` fields are the sort key; the kernel sorts all
-`sysinit`s by `(subsystem, order)` before calling them. A module's `SYSINIT`s
-land in the module's own `sysinit_set`, which the linker processes when the
-module is loaded.
+Five fields, and the ordering is the point. `subsystem` is a coarse key that
+divides kernel start-up into phases; `order` is a fine key that sequences work
+*within* a phase. Sorting by the pair gives a total order without any file
+needing to know what other files exist. `udata` is `const void *` rather than a
+typed pointer so that one function signature can serve every call site — the
+function casts it back.
 
-## Deep Dive
+### The ELF backends' private state
 
-### Loading a file: [`kldload(2)`](../../lib/libsys/kldload.2) and the linker class
-
-[`kldload(2)`](../../lib/libsys/kldload.2) in `sys/kern/kern_linker.c` takes a path, searches the configured
-search path for the file, and asks the appropriate `linker_class` to load it.
-The class's `load_file` method maps the file into kernel memory and returns a
-fresh `linker_file`. The core then takes the file through a fixed sequence:
-
-1. **Link.** The class's `link_file` method resolves the file's relocations and
-   symbols. For the kernel-image backend this means walking the dynamic symbol
-   table; for the relocatable-object backend it means applying per-section
-   relocations against the kernel's symbols. On success the
-   `LINKER_FILE_LINKED` flag is set.
-2. **Run constructors.** If the file has a `.ctors`/`.init_array` section, the
-   linker calls each constructor and records it in `ctors_invoked`.
-3. **Register modules.** The linker reads the file's `modmetadata_set` (via the
-   class's `lookup_set` method) and, for each `MDT_MODULE` record, creates a
-   `struct module` and drives its handler with `MOD_LOAD`. This is where
-   `DECLARE_MODULE` actually takes effect.
-4. **Process the module's sets.** The file's `sysinit_set` is walked and each
-   `SYSINIT` is run, so the module's initialization runs at load time. Its
-   sysctls, device methods, and other sets become visible to the rest of the
-   kernel.
-5. **Reference it.** `userrefs` is incremented and the file is added to the
-   `linker_files` list.
-
-The whole sequence runs with `kld_sx` held and `kld_busy` incremented so that a
-concurrent unload cannot race the load.
-
-### The two ELF backends, and how they resolve symbols
-
-Both backends start from the same `struct linker_file lf;` and expose the same
-`linker_class`, but they differ in the ELF type they accept and in how they
-resolve symbols.
-
-`link_elf.c` handles the kernel image and preloaded linked images. Its
-`struct elf_file` caches the dynamic linking information the image carries with
-it:
+`link_elf.c` caches pointers into an already-linked image:
 
 ```c
+/* sys/kern/link_elf.c:77 */
 typedef struct elf_file {
 	struct linker_file lf;		/* Common fields */
 	int		preloaded;	/* Was file pre-loaded */
-	caddr_t	address;	/* Relocation address */
-	...
+	caddr_t		address;	/* Relocation address */
 	Elf_Dyn		*dynamic;	/* Symbol table etc. */
 	Elf_Hashelt	nbuckets;	/* DT_HASH info */
 	Elf_Hashelt	nchains;
 	const Elf_Hashelt *buckets;
 	const Elf_Hashelt *chains;
-	caddr_t	hash;
-	caddr_t	strtab;		/* DT_STRTAB */
+	caddr_t		hash;
+	caddr_t		strtab;		/* DT_STRTAB */
 	int		strsz;		/* DT_STRSZ */
 	const Elf_Sym	*symtab;		/* DT_SYMTAB */
 	Elf_Addr	*got;		/* DT_PLTGOT */
-	const Elf_Rel	*pltrel;	/* DT_JMPREL */
-	...
 	const Elf_Rel	*rel;		/* DT_REL */
-	int		relsize;		/* DT_RELSZ */
+	int		relsize;	/* DT_RELSZ */
 	const Elf_Rela	*rela;		/* DT_RELA */
 	int		relasize;	/* DT_RELASZ */
-	...
+	caddr_t		modptr;
+	Elf_Addr	pcpu_start;	/* Pre-relocation pcpu set start. */
+	Elf_Addr	pcpu_stop;	/* Pre-relocation pcpu set stop. */
+	Elf_Addr	pcpu_base;	/* Relocated pcpu set address. */
 } *elf_file_t;
 ```
 
-Because the image is already a linked executable, its symbols are found through
-its own `DT_HASH` table (the `buckets`/`chains` arrays) over `DT_SYMTAB` and
-`DT_STRTAB`. The `got`, `pltrel`, `rel`, and `rela` fields are the [relocation](#glossary)
-targets the linker patches in place. Symbol lookup here is a hash-table walk
-over a table the image shipped with.
-
-`link_elf_obj.c` handles `.ko` relocatable objects, which are `ET_REL`: they
-have *no* final addresses and no dynamic symbol table. Its `struct elf_file`
-instead caches the section-header view of the object:
+`link_elf_obj.c` defines the same typedef name over a different struct, holding
+section headers and the relocation arrays it must apply:
 
 ```c
-typedef struct {
-	void		*addr;
-	void		*origaddr; /* Used by debuggers. */
-	Elf_Off		size;
-	int		flags;	/* Section flags. */
-	int		sec;	/* Original section number. */
-	char		*name;
-} Elf_progent;
-
-typedef struct {
-	Elf_Rel		*rel;
-	int		nrel;
-	int		sec;
-} Elf_relent;
-
-typedef struct {
-	Elf_Rela	*rela;
-	int		nrela;
-	int		sec;
-} Elf_relaent;
-
+/* sys/kern/link_elf_obj.c:92 */
 typedef struct elf_file {
 	struct linker_file lf;		/* Common fields */
 
 	int		preloaded;
-	caddr_t	address;	/* Relocation address */
+	caddr_t		address;	/* Relocation address */
 	vm_object_t	object;		/* VM object to hold file pages */
+	Elf_Shdr	*e_shdr;
 
-	Elf_Sym		*ddbsymtab;	/* The symbol table we are using */
-	long		ddbsymcnt;	/* Number of symbols */
-	caddr_t		ddbstrtab;	/* String table */
-	long		ddbstrcnt;	/* number of bytes in string table */
+	Elf_progent	*progtab;
+	u_int		nprogtab;
 
-	caddr_t		ctftab;		/* CTF table */
-	long		ctfcnt;		/* number of bytes in CTF table */
-	caddr_t		ctfoff;		/* CTF offset table */
-	...
+	Elf_relaent	*relatab;
+	u_int		nrelatab;
+
+	Elf_relent	*reltab;
+	int		nreltab;
+
+	caddr_t		shstrtab;	/* Section name string table */
+	long		shstrcnt;	/* number of bytes in string table */
 } *elf_file_t;
 ```
 
-The `progtab` (an array of `Elf_progent`) maps each loadable section to its
-chosen in-kernel `addr` and its original `origaddr`; the `relatab`/`reltab`
-arrays group the relocations by section so they can be applied in order. At link
-time the backend resolves each relocation's symbol reference against the kernel
-(and other loaded files), writes the resulting address into the object's memory,
-and allocates storage for any common symbols (recording them in the file's
-`common` list). That is the essential difference: the kernel-image backend
-*looks up* symbols in a table the image already has, while the relocatable-object
-backend *resolves* relocations against the kernel and *builds* the addresses the
-object is missing. A `.ko` is relocatable precisely so that one compiled module
-works against any kernel build, whatever addresses that build happened to use.
+The contrast is the whole story of the two backends. `link_elf.c` has
+`nbuckets`/`nchains`/`buckets`/`chains` — a hash table it can query directly,
+because the image it was given was linked with symbol resolution already done.
+`link_elf_obj.c` has `e_shdr`, `progtab`, `relatab` and `reltab` instead, and no
+hash fields at all: it must first copy the object into a `vm_object` —
+`vm_object_t` is the kernel's abstraction for the backing store of a mapping: it
+owns the physical pages behind a range of kernel virtual addresses, which is
+exactly why a `.ko`'s pages live there rather than in a static array — then
+apply relocations, and only then can it build anything resembling a lookup
+table.
 
-### `DECLARE_MODULE` and the module event contract
-
-A module publishes itself with `DECLARE_MODULE(name, data, sub, order)` from
-`sys/sys/module.h`. The macro emits a `moduledata_t` and a `SYSINIT` that runs
-at `sub`/`order` and calls `module_register_init` with that record. When the
-linker's module-registration pass (or the static-kernel `SYSINIT`) invokes
-`module_register_init`, it looks the module up by name in the registry, then
-drives the handler with `MOD_LOAD`:
+Linker sets themselves have a small runtime representation in the ELF class:
 
 ```c
-static void
-module_register_init(const void *arg)
-{
-	const moduledata_t *data = (const moduledata_t *)arg;
-	int error;
-	module_t mod;
-
-	mtx_lock(&Giant);
-	MOD_SLOCK();
-	mod = module_lookupbyname(data->name);
-	if (mod == NULL)
-		panic("module_register_init: module named %s not found\n",
-		    data->name);
-	MOD_SUNLOCK();
-	error = MOD_EVENT(mod, MOD_LOAD);
-	if (error) {
-		MOD_EVENT(mod, MOD_UNLOAD);
-		...
-	}
-	...
-}
+/* sys/kern/link_elf.c:127 */
+struct elf_set {
+	Elf_Addr	es_start;
+	Elf_Addr	es_stop;
+	Elf_Addr	es_base;
+	TAILQ_ENTRY(elf_set)	es_link;
+};
 ```
 
-The contract of the event handler (`modeventhand_t`) is simple and worth
-memorizing, because it is the only interface between the registry and a module:
+`es_start` and `es_stop` are the addresses of the set's first and one-past-last
+entry; `es_base` is where the set lives after relocation. The bounds are
+recorded per file rather than as one global table because a contribution has a
+lifetime: `elf_set_find`, `elf_set_add` and `elf_set_delete` in
+`sys/kern/link_elf.c` add and remove a file's range so that unloading the file
+takes its entries with it. Note the scope of that machinery — it belongs to the
+`link_elf.c` class, which serves the kernel image and modules preloaded into
+the image. A `.ko` loaded at runtime by `link_elf_obj.c` carries its own
+`set_<name>` sections and is not described by these extents; Deep Dive 6 draws
+the two paths apart.
 
-- `MOD_LOAD` — the module is being brought up. Return `0` on success, or an
-  error (typically `ENODEV` if the hardware is absent) to fail the load. The
-  registry rolls the load back with `MOD_UNLOAD` on failure.
-- `MOD_UNLOAD` — the module is being removed. Return `0` to allow it, or
-  `EBUSY` to refuse while the module still has work in flight. This is the
-  mechanism that keeps [`kldunload(2)`](../../lib/libsys/kldunload.2) from pulling out a busy driver.
-- `MOD_SHUTDOWN` — the kernel is shutting down; the module must release
-  resources. `module_shutdown` walks the module list in reverse and calls this
-  on every module.
-- `MOD_QUIESCE` — the module is being quiesced (e.g. for a live update); it
-  should stop accepting new work.
-
-A module that does nothing on load/unload can use the registry's default
-`modevent_nop`, which returns `0` for `MOD_LOAD` and `EBUSY` for `MOD_UNLOAD`
-— i.e. it loads but can never be unloaded. `MODULE_VERSION(module, version)`
-records the module's version (an `MDT_VERSION` metadata record), and
-`MODULE_DEPEND(module, mdepend, vmin, vpref, vmax)` records a dependency
-(an `MDT_DEPEND` record carrying a `mod_depend`). The linker checks these before
-loading: a dependent module will not load until its dependency is present at a
-compatible version, which is how a driver waits for its bus.
-
-`DRIVER_MODULE(name, busname, driver, evh, arg)` (from `sys/sys/bus.h`) is a
-specialized form of `DECLARE_MODULE` for [newbus](README_driver.md#glossary) drivers. It is a *consumer* of
-the same `moduledata_t`/`MOD_LOAD` mechanism described here; the driver
-attachment that follows `MOD_LOAD` is covered by the Device Driver Framework
-chapter, so we name the link and stop.
-
-### Linker sets: how scattered entries become one table
-
-A linker set solves a real problem: the kernel is built from hundreds of
-independently-compiled files, and many of them need to contribute an entry to a
-shared table — a sysctl, a `SYSINIT`, a device method — but no single file is
-allowed to maintain that list. `sys/sys/linker_set.h` solves it with the linker
-itself. The core macro is:
+### `struct common_symbol` (`sys/sys/linker.h`)
 
 ```c
+struct common_symbol {
+    STAILQ_ENTRY(common_symbol) link;
+    char*		name;
+    caddr_t		address;
+};
+```
+
+A [common symbol](#glossary) is a tentative definition that several object files may each
+emit. Two definitions of the same name must end up at one address, so the
+linker records each one here per file and resolves them against each other;
+`linker_file->common` is the list.
+## Deep Dive
+
+### 1. The linker-set trick, from macro to machine code
+
+Start at the bottom, because everything else is built on it. The problem a
+linker set solves is this: sysctls, SYSINIT entries, module metadata and device
+methods are each declared in files that know nothing about each other, and there
+is no file that could plausibly hold the master list — a new driver would have
+to edit it, and a `.ko` compiled out of tree could not edit it at all. The
+solution is to let each declaration emit a *pointer* into a section named after
+the set, and let the linker concatenate all of those sections into one
+contiguous array.
+
+`sys/sys/linker_set.h` does this with one private macro and three public ones:
+
+```c
+/* sys/sys/linker_set.h */
 #define __MAKE_SET_QV(set, sym, qv)			\
 	__WEAK(__CONCAT(__start_set_,set));		\
 	__WEAK(__CONCAT(__stop_set_,set));		\
 	static void const * qv				\
-	__NOASAN						\
+	__NOASAN					\
 	__set_##set##_sym_##sym __section("set_" #set)	\
 	__used = &(sym)
 #define __MAKE_SET(set, sym)	__MAKE_SET_QV(set, sym, __MAKE_SET_CONST)
 
 #define TEXT_SET(set, sym)	__MAKE_SET(set, sym)
 #define DATA_SET(set, sym)	__MAKE_SET(set, sym)
-...
+#define DATA_WSET(set, sym)	__MAKE_SET_QV(set, sym, )
+```
+
+Read the macro as three moves. It declares two weak symbols,
+`__start_set_<set>` and `__stop_set_<set>` — the boundaries of the array. A
+symbol is *weak* when an undefined reference to it is not an error: the linker
+resolves it to zero instead of failing, which is what lets a set nobody
+contributed to still have a defined pair of bounds. It
+then declares a static pointer whose *name* is unique (`__set_<set>_sym_<sym>`,
+built with `##`), places it in the section `set_<set>` with `__section`, and
+initialises it to the address of the real object. `__used` stops the compiler
+discarding a pointer that nothing in the file reads.
+
+The section name is the whole mechanism: every `.o` in the kernel that says
+`DATA_SET(foo_set, bar)` emits one word into a section called `set_foo_set`,
+and the linker script concatenates all sections of that name into one region,
+defining `__start_set_foo_set` at its beginning and `__stop_set_foo_set` just
+past its end. The kernel then reads it as a plain array:
+
+```c
+/* sys/sys/linker_set.h */
 #define SET_DECLARE(set, ptype)					\
 	extern ptype __weak_symbol *__CONCAT(__start_set_,set);	\
 	extern ptype __weak_symbol *__CONCAT(__stop_set_,set)
 
-#define SET_BEGIN(set)						\
+#define SET_BEGIN(set)							\
 	(&__CONCAT(__start_set_,set))
-#define SET_LIMIT(set)						\
+#define SET_LIMIT(set)							\
 	(&__CONCAT(__stop_set_,set))
 
-#define SET_FOREACH(pvar, set)					\
+#define SET_FOREACH(pvar, set)						\
 	for (pvar = SET_BEGIN(set); pvar < SET_LIMIT(set); pvar++)
 
-#define SET_COUNT(set)						\
+#define SET_ITEM(set, i)						\
+	((SET_BEGIN(set))[i])
+
+#define SET_COUNT(set)							\
 	(SET_LIMIT(set) - SET_BEGIN(set))
 ```
 
-Each contributor places a pointer to its object in a dedicated section named
-`set_<name>` (via `__section("set_" #set)`). The linker collects every
-`set_<name>` section from every object file into one contiguous segment and
-emits two boundary symbols, `__start_set_<name>` and `__stop_set_<name>`, that
-bracket it. `SET_DECLARE` imports those two symbols; `SET_FOREACH` then walks
-the segment one pointer at a time; `SET_COUNT` computes its length. There is no
-central list and no registration call — the *linker* is what assembles the
-table, which is exactly why the mechanism is named after it.
+Note what `SET_FOREACH` yields. The set contains *addresses of things*, so the
+loop variable is a `type **` and the [item](../netgraph/README.md#glossary) is `*pvar`. The header says so
+directly: "Sets always contain addresses of things, and \"pvar\" points to
+words containing those addresses." That indirection is what makes the table
+relocatable — the word holding the address is itself the thing the linker
+fixes up, so a `.ko` can contribute an entry pointing at a function inside it.
 
-`SYSINIT` is built directly on this. The `[SYSINIT](#glossary)(uniquifier, subsystem, order,
-func, ident)` macro emits a `struct sysinit` and a `DATA_SET(sysinit_set, ...)`
-so that every `SYSINIT` in the kernel (and in every module) lands in the
-`sysinit_set` segment. The Kernel Core chapter shows the static kernel sorting
-and dispatching that set during boot. For a *module*, the same set lives inside
-the module's own image, and the linker processes it when the module is loaded —
-which is how a module inserts its initialization at the right point relative to
-subsystems that are already running: it just picks a `subsystem`/`order` key
-that sorts after the subsystems it depends on and before the ones that depend
-on it. `SYSUNINIT` is the teardown counterpart, recording a function to run in
-reverse order.
+Two details in the macro are load-bearing. The `__WEAK` declarations mean a set
+that nothing contributes to still has defined (NULL) boundaries, so
+`SET_FOREACH` over an empty set iterates zero times instead of failing to
+link. And `__NOASAN` exists because, as the comment states, the userspace
+address sanitizer "inserts redzones around global variables, violating the
+assumption that linker set elements are packed" — the iteration is a pointer
+walk with no per-element bounds check, so any padding between elements would be
+read as an entry.
 
-### Preloading: the loader's handoff
+The architecture handbook shows the result in a real kernel's section table:
+a section `set_sysinit_set` of size `0x14d8`, which divided by the word size
+gives the number of SYSINIT entries linked into that kernel.
 
-When the loader is told to preload a module, it does not load it. It emits a
-metadata record into the preload list and passes the list's address to the
-kernel at boot. `sys/kern/subr_module.c` walks that list. The records are a
-simple flat format — each is a pair of `uint32_t` (a tag and a length) followed
-by data, terminated by a zero pair — and the code matches them by name or type:
+### 2. SYSINIT: ordered start-up and teardown
 
-```c
-caddr_t
-preload_search_by_name(const char *name)
-{
-    caddr_t	curp;
-    uint32_t	*hdr;
-    int		next;
+`SYSINIT` and `SYSUNINIT` (`sys/sys/kernel.h`) are linker sets with ordering
+metadata attached. The record they build is `struct sysinit`, quoted above:
+`subsystem`, `order`, `func`, `udata`. The macro signature, per [`SYSINIT(9)`](../../share/man/man9/SYSINIT.9),
+is:
 
-    if (preload_metadata != NULL) {
-	curp = preload_metadata;
-	for (;;) {
-	    hdr = (uint32_t *)curp;
-	    if (hdr[0] == 0 && hdr[1] == 0)
-		break;
-
-	    /* Search for a MODINFO_NAME field */
-	    if ((hdr[0] == MODINFO_NAME) &&
-		!strcmp(name, curp + sizeof(uint32_t) * 2))
-		return(curp);
-
-	    /* skip to next field */
-	    next = sizeof(uint32_t) * 2 + hdr[1];
-	    next = roundup(next, sizeof(u_long));
-	    curp += next;
-	}
-    }
-    return(NULL);
-}
+```
+SYSINIT(uniquifier, enum sysinit_sub_id subsystem,
+        enum sysinit_elem_order order, sysinit_cfunc_t func,
+        const void *ident)
+SYSUNINIT(uniquifier, enum sysinit_sub_id subsystem,
+          enum sysinit_elem_order order, sysinit_cfunc_t func,
+          const void *ident)
 ```
 
-`preload_search_by_type` does the same match on `MODINFO_TYPE`, using the type
-tags `preload_modtype` (a module), `preload_kerntype` (the kernel), and
-`preload_modtype_obj` (a relocatable object) to tell the record kinds apart. The
-kernel uses these to find each preloaded `.ko` and link it in through the normal
-`linker_class` path, so a preloaded module is indistinguishable from one loaded
-later with [`kldload(2)`](../../lib/libsys/kldload.2) — the only difference is *when* it is linked.
+The `uniquifier` is a name the macro pastes into the symbol names it generates,
+so two SYSINITs in the same file do not collide. `SYSUNINIT` "behaves
+similarly to the SYSINIT macro except that it adds the data to a shutdown linker
+set" ([`SYSINIT(9)`](../../share/man/man9/SYSINIT.9)) — that is the `sysuninit_set`, referenced from
+`sys/kern/kern_linker.c`. Declaring both under the same subsystem and order is
+how a subsystem gets a matched pair: the kernel runs the init set forward and
+the uninit set backward, so teardown is the init sequence in reverse without
+either side writing unwind code.
+
+The sorting happens once. The arch handbook describes it exactly: "The startup
+linker set for the kernel is scanned during boot to build a sorted list of
+initialization routines. The initialization routines are then executed in the
+sorted order." The comparison function is `sysinit_compar`, with
+`sysinit_mklist` building the list — both in `sys/kern/init_main.c`. Sorting
+into a list rather than sorting the set in place matters: the set is
+read-only linker-built data shared by every consumer, while the sorted list is
+mutable scratch that the load path can rebuild per linker file.
+
+Why two keys and not one flat priority number? Because a flat number does not
+compose. If every subsystem picked a number, adding a new phase in the middle
+would require renumbering everything, and two subsystems would collide on the
+same value. Splitting the key into `(subsystem, order)` gives each subsystem its
+own private numbering space: `order` only has to be meaningful relative to the
+other entries *in the same subsystem*. A module that wants to run in the middle
+of an existing phase picks an order value between two neighbours and never has
+to know what the rest of the kernel chose.
+
+**How this makes a module's initialisation work.** `DECLARE_MODULE` is a SYSINIT
+caller — that is the key fact for a module author. From `sys/sys/module.h`:
+
+```c
+#define	DECLARE_MODULE_WITH_MAXVER(name, data, sub, order, maxver)	\
+	MODULE_DEPEND(name, kernel, __FreeBSD_version,			\
+	    __FreeBSD_version, maxver);					\
+	MODULE_METADATA(_md_##name, MDT_MODULE, &data, __XSTRING(name));\
+	SYSINIT(name##module, sub, order, module_register_init, &data);	\
+	struct __hack
+```
+
+Three effects, in order. First, `MODULE_DEPEND(name, kernel, ...)` records that
+this module needs the `kernel` module at least at `__FreeBSD_version`. Second,
+`MODULE_METADATA` emits a `struct mod_metadata` of type `MDT_MODULE` into the
+`modmetadata_set` linker set — that is what `linker_file_register_modules()` in
+`sys/kern/kern_linker.c` reads to register the module for a linker file. Third,
+and most important, `SYSINIT(name##module, sub, order, module_register_init, &data)`
+registers the module's `moduledata_t` as a startup entry at the subsystem and
+order the author chose.
+
+So `sub` and `order` are the module's insertion point. When the module is
+loaded — at boot if preloaded, or later via [`kldload(2)`](../../lib/libsys/kldload.2) — the linker runs the
+new file's SYSINIT entries, `module_register_init` is called, and the module
+becomes visible in the registry. For a module that must be present before other
+subsystems start (a filesystem needed to mount the root, say), the author picks
+an early subsystem. For a module that merely hooks into an already-running
+subsystem, the subsystem key places its initialisation *after* that subsystem is
+up, which is the common case and the reason modules can be loaded at any time:
+the ordering constraint is expressed once, in the declaration, and the linker
+enforces it on every load.
+
+The `struct __hack` at the end is a declaration with no effect, present so the
+macro can be used at file scope as a single statement.
+
+### 3. The module event handler contract
+
+`DECLARE_MODULE` hands a `moduledata_t` to `module_register_init`. The handler
+inside it is called by `sys/kern/kern_module.c` through one macro:
+
+```c
+/* sys/kern/kern_module.c */
+#define MOD_EVENT(mod, type)	(mod)->handler((mod), (type), (mod)->arg)
+```
+
+That is the entire protocol: the registry stores the handler and the argument
+in `struct module`, and calls back with an event code. The four events, from
+`sys/sys/module.h`, are `MOD_LOAD`, `MOD_UNLOAD`, `MOD_SHUTDOWN` and
+`MOD_QUIESCE`.
+
+The contract a module author must honour:
+
+- **`MOD_LOAD`** is called once, after the linker file is fully linked and its
+  symbols resolved. Everything the module needs — its dependencies loaded, its
+  exported symbols visible — is in place, so the handler may register sysctls (the kernel's runtime-tunable variable
+interface), create devices and start threads. Returning non-zero aborts the load, and the
+  caller unwinds: modules already loaded as part of this file's dependency set
+  are torn down again.
+- **`MOD_UNLOAD`** must leave the system exactly as `MOD_LOAD` found it. Every
+  [thread](README_process.md#glossary) stopped, every [sysctl](README_cred.md#glossary) removed, every device detached, every reference
+  dropped. The linker will then reclaim the file's memory, so a handler that
+  leaves a live pointer behind produces a wild pointer into freed kernel
+  memory. This is the single hardest requirement in the subsystem, and it is
+  why unload is the operation most likely to fail.
+- **`MOD_QUIESCE`** is called when the system is going down but code can still
+  run: stop accepting work, let in-flight work finish. It is the "stop the
+  bleeding" event, distinct from tearing down.
+- **`MOD_SHUTDOWN`** is the last event, called when the machine is halting.
+  Release hardware, power things off. No further module activity is expected.
+
+Separating `MOD_QUIESCE` from `MOD_SHUTDOWN` exists because shutdown is not
+atomic — other subsystems are still running for a while after the first module
+is told to stop. A module that only implements `MOD_SHUTDOWN` may keep touching
+hardware that has already been torn down.
+
+`modevent_nop` in `sys/kern/kern_module.c` is the do-nothing handler used where
+a module needs registry membership but no events.
+
+### 4. Versions and dependencies
+
+`MODULE_DEPEND` is what makes a load fail cleanly instead of crashing. From
+`sys/sys/module.h`:
+
+```c
+#define	MODULE_DEPEND_CONCAT(module, mdepend)	_##module##_depend_on_##mdepend
+#define	MODULE_DEPEND(module, mdepend, vmin, vpref, vmax)		\
+	static struct mod_depend MODULE_DEPEND_CONCAT(module, mdepend)	\
+	    __section(".data") = {					\
+		vmin,							\
+		vpref,							\
+		vmax							\
+	};								\
+	MODULE_METADATA(MODULE_DEPEND_CONCAT(module, mdepend),		\
+	    MDT_DEPEND, &MODULE_DEPEND_CONCAT(module, mdepend),		\
+	    __XSTRING(mdepend))
+```
+
+Note `__section(".data")`: the `struct mod_depend` is placed in `.data` so it
+has a stable address for the metadata record to point at, and then a
+`MDT_DEPEND` metadata record is emitted into `modmetadata_set`. The dependency
+is therefore discoverable by the boot loader *before* any module code executes —
+which is the only way it could be, since resolving a dependency is what causes
+the code to be loaded in the first place.
+
+The kernel dependency is special-cased, with a comment that explains the version
+arithmetic:
+
+```c
+/*
+ * Every kernel has a 'kernel' module with the version set to
+ * __FreeBSD_version.  We embed a MODULE_DEPEND() inside every module
+ * that depends on the 'kernel' module.  It uses the current value of
+ * __FreeBSD_version as the minimum and preferred versions.  For the
+ * maximum version it rounds the version up to the end of its branch
+ * (i.e. M99999 for M.x).  This allows a module built on M.x to work
+ * on M.y systems where y >= x, but fail on M.z systems where z < x.
+ */
+#define	MODULE_KERNEL_MAXVER	(roundup(__FreeBSD_version, 100000) - 1)
+```
+
+`MODULE_KERNEL_MAXVER` is why a module built on one STABLE branch loads on later
+STABLE branches but refuses to load on earlier ones. A *STABLE* branch is a
+long-running maintenance branch cut off the development branch — `stable/13`,
+`stable/14` — as distinct from CURRENT/HEAD (the always-moving development
+branch) and from point RELEASEs such as 13.2 (a snapshot of a STABLE branch
+taken at its release date). The rounding argument rests on one property of
+those branches: they are numbered, and the numbers increase monotonically.
+`roundup(__FreeBSD_version, 100000) - 1` turns a build's version into the
+last version its branch can ever hold — `M99999` for an `M.x` version, so
+1300507 becomes 1399999 — which means the recorded maximum is not 'the
+version I was built against' but 'the end of my branch'. Because branch
+numbers only ever go up, that maximum is satisfied by every later build of
+the same branch and by nothing earlier, so the monotonic numbering of STABLE
+branches is what turns the arithmetic into a correct load/no-load decision.
+Without that property the trick would be accidental rather than clever. `DECLARE_MODULE_TIED`
+tightens this: it passes `__FreeBSD_version` as the maximum too, so the module
+loads only on the exact version it was built against — for modules using kernel
+interfaces that are not stable even on STABLE.
+
+`MODULE_VERSION` emits a `struct mod_version` (`int mv_version`) as an
+`MDT_VERSION` record, letting a module publish its own version for other
+modules to depend on.
+
+### 5. Loading a `.ko`: what the two backends actually do
+
+The userland entry points are [`kldload(2)`](../../lib/libsys/kldload.2), [`kldunload(2)`](../../lib/libsys/kldunload.2) and the
+[`kldstat(8)`](../../sbin/kldstat/kldstat.8) utility; `sys/kern/kern_linker.c` implements the first two as
+syscalls, and [`kldstat(8)`](../../sbin/kldstat/kldstat.8) reads its output from the `kld_file_stat`
+structure that the same file maintains, so all three funnel into the linker
+core. `linker_kldload_busy()` and `linker_kldload_unbusy()` serialise
+load and unload against each other — the flags `LINKER_UB_UNLOCK`,
+`LINKER_UB_LOCKED` and `LINKER_UB_PCATCH` in `sys/sys/linker.h` describe how the
+lock is held and whether the wait is interruptible. Without that serialisation
+two concurrent `kldload`s could each see the other half-loaded.
+
+The load path is: make a file (`linker_make_file` picks a class by the file's
+type), read it, allocate a `struct linker_file` of the class's `size`, load it
+through the class's method, register the modules the file carries
+(`linker_file_register_modules` walks the `modmetadata_set` entries and calls
+`module_register` for each `MDT_MODULE`), then resolve dependencies
+(`linker_load_dependencies`) and run the file's SYSINIT entries
+(`linker_file_sysinit`). Unload is the
+reverse: `linker_file_unload` checks the reference counts, runs the file's
+uninit entries, invokes the modules' `MOD_UNLOAD` handlers, and calls the
+class's unload method to release the memory.
+
+The difference in *what the class must do* is the difference in the two structs
+shown earlier:
+
+- **`link_elf.c`** (kernel image, preloaded modules): the object is already at
+  its final address, so there is nothing to relocate except the per-CPU set
+  (`pcpu_start`/`pcpu_stop`/`pcpu_base`) and, with `VIMAGE` (the virtualised network-stack kernel option), the vnet set.
+  Symbol resolution is a hash lookup in the `DT_HASH` table the image already
+  carries — `elf_lookup`, with `elf_hash` computing the bucket. This is why
+  preloaded modules are cheap and why the kernel image can be its own linker
+  file: the work was done by the static link.
+- **`link_elf_obj.c`** (`.ko`): the object has no final address. The loader must
+  choose a location, copy the sections into kernel memory (the `vm_object_t
+  object` field — the kernel's abstraction for the backing store of a mapping —
+  is where those pages live), and then walk `relatab` and `reltab`
+  to fill in every slot that referred to something external. Only after that can
+  symbols be resolved, and `elf_obj_lookup` does it with a cache of resolved
+  globals that `elf_obj_cleanup_globals_cache` drops on unload.
+
+For a module author the practical consequence is narrow but real: a `.ko` is
+relocatable because it must be, and the relocation is what lets the same
+compiled object be loaded at a different address on each load. It is also why
+`.ko` files are slower to load than preloaded modules, and why a symbol that
+cannot be resolved is reported at load time rather than at first call.
+
+### 6. Linker sets across a load boundary
+
+The interesting case is a set that already exists in the kernel and that a
+module also wants to contribute to. Two different mechanisms are involved
+depending on where the contributing code came from, and conflating them is the
+source of most of the confusion here.
+
+**The kernel image and boot-preloaded modules — `link_elf.c`.** The kernel's
+`sysinit_set` is a fixed array in the kernel image; a module linked into that
+image cannot extend it in place. `link_elf.c` handles this by tracking per-file
+set extents — `struct elf_set` with `es_start`, `es_stop` and `es_base` — and
+providing `elf_set_find`, `elf_set_add` and `elf_set_delete`. A contribution is
+recorded as an additional range associated with the file that supplied it, so
+that when the file is unloaded the range disappears with it. This is the
+mechanism behind "a module can add sysctls, and they go away when the module
+goes away" — for a module preloaded into the image by the boot loader, whose
+set contributions live in that image's address space and are bookkept by the
+`link_elf.c` extents.
+
+**A runtime `.ko` — `link_elf_obj.c`.** A `.ko` loaded by [`kldload(2)`](../../lib/libsys/kldload.2) takes a
+different path. It is copied into a fresh `vm_object` at an address of the
+loader's choosing, and its own `set_<name>` sections travel with it: the object
+carries its own relocated `__start_set_<name>` and `__stop_set_<name>`
+boundaries pointing inside the copy. Nothing is appended to the kernel image's
+array, and `SET_FOREACH` never sees those entries — the macro walks the
+`__start_set_<name>`/`__stop_set_<name>` pair as resolved in the code doing the
+walking, which for a consumer in the kernel image is the image's own array. To
+reach a separately loaded file's entries, code goes through the linker's set
+lookup, `linker_file_lookup_set`, which is given a linker file and a set name
+and returns the bounds recorded for that file. A consumer that must see both
+the image's entries and a module's therefore iterates the file's range
+explicitly instead of relying on the bare macro.
+
+The lifetime consequence is the same on both paths, and it is the part that
+bites: a module's entries stay valid only as long as the file they came from
+does. On the `link_elf.c` path `elf_set_delete` drops the range when the file
+goes away; on the `link_elf_obj.c` path the whole object, set array included, is
+reclaimed with the file. What must never happen is a consumer holding a pointer
+into either range across the unload. The consumer iterates a set; the producer
+contributes from a file with a lifetime; the linker file machinery is what keeps
+the two from diverging.
 
 ## Flow / Diagram
 
 ```mermaid
 classDiagram
   class linker_file {
-    +int refs
-    +int userrefs
-    +int flags
-    +char filename
-    +int id
-    +caddr_t address
-    +int ndeps
-    +linker_file_t deps
-    +module modules
-    +common_symbol common
+    +ops kobj_ops
+    +refs int
+    +userrefs int
+    +id int
+    +address caddr_t
+    +deps linker_file
+    +modules module
+    +common common_symbol
+    +filename char
   }
   class linker_class {
-    +load_file()
-    +link_file()
-    +lookup_symbol()
-    +lookup_set()
-    +unload()
+    +name char
+    +methods kobj_method
+    +size size_t
+    +baseclasses kobj_class
+    +refs uint
+    +ops kobj_ops
+    +link linker_class
   }
-  class elf_file {
-    +linker_file lf
-    +int preloaded
-    +caddr_t address
-    +Elf_Sym symtab
-    +Elf_Sym ddbsymtab
-    +caddr_t ctftab
+  class kobj_ops {
+    +cache kobj_method
+    +cls kobj_class
+  }
+  class kobj_method {
+    +desc kobjop_desc
+    +func kobjop_t
   }
   class module {
-    +linker_file file
-    +int refs
-    +int id
-    +char name
-    +modeventhand_t handler
-    +void arg
-    +modspecific_t data
+    +file linker_file
+    +refs int
+    +id int
+    +name char
+    +handler modeventhand_t
+    +arg void
+    +data modspecific_t
   }
-  class moduledata {
-    +char name
-    +modeventhand_t evhand
-    +void priv
-  }
-  class mod_metadata {
-    +int md_version
-    +int md_type
-    +void md_data
-    +char md_cval
-  }
-  class mod_depend {
-    +int md_ver_minimum
-    +int md_ver_preferred
-    +int md_ver_maximum
-  }
-  class mod_version {
-    +int mv_version
+  class moduledata_t {
+    +name char
+    +evhand modeventhand_t
+    +priv void
   }
   class sysinit {
-    +func()
-    +struct sysinit next
-    +int order
-    +int subsystem
-    +void udata
+    +subsystem sysinit_sub_id
+    +order sysinit_elem_order
+    +func sysinit_cfunc_t
+    +udata void
   }
-  class module_stat {
-    +int version
-    +char name
-    +int refs
-    +int id
-    +modspecific_t data
+  class elf_set {
+    +es_start Elf_Addr
+    +es_stop Elf_Addr
+    +es_base Elf_Addr
   }
-  class modlist {
-    +int nmod
-    +module_stat container
+  class common_symbol {
+    +name char
+    +address caddr_t
   }
-
-  elf_file --|> linker_file : embeds
-  linker_file o-- module : contains
-  module ..> linker_file : file pointer
-  moduledata ..> module : registers
-  mod_metadata ..> mod_depend : MDT_DEPEND payload
-  mod_metadata ..> mod_version : MDT_VERSION payload
-  module ..> sysinit : runs its sysinit_set
-  linker_file ..> linker_class : vtable
-  modlist o-- module_stat : kldstat(2) view
+  class mod_metadata {
+    +md_version int
+    +md_type int
+    +md_data void
+    +md_cval char
+  }
+  linker_class --> kobj_ops : supplies
+  kobj_ops --> kobj_method : caches
+  linker_file --> linker_class : created by, via ops.cls
+  linker_file --> module : contains
+  linker_file --> common_symbol : tracks
+  linker_file --> elf_set : contributes
+  module --> linker_file : belongs to
+  module --> moduledata_t : registered from
+  moduledata_t --> sysinit : installed via
+  mod_metadata --> moduledata_t : describes
 ```
+
+Reading the diagram from the middle outward: `linker_file` is the hub. It reaches its class through the embedded
+`kobj_ops` table rather than holding a class pointer directly — `kobj_ops`
+carries `kobj_class_t cls`, so the hop is `linker_file --> kobj_ops -->
+kobj_class` — and that table is how every operation reaches the
+format-specific code. It owns a list of
+`module` entries (a `.ko` can carry several), a list of `common_symbol`
+resolutions, and — through `elf_set` — a record of any linker-set entries it
+contributed. The right-hand chain is the declaration path: a
+`moduledata_t` becomes a `module` via `module_register_init`, which is itself
+invoked by a `sysinit` entry that `DECLARE_MODULE` placed in the startup set,
+and the `mod_metadata` records are what let the boot loader discover all of this
+before the code runs.
 
 ## Advanced Notes
 
-**Locking and races.** The linker core is guarded by `kld_sx` plus the
-`kld_busy`/`kld_busy_owner` pair, which implements a load/unload critical
-section: a load cannot complete while an unload is in flight and vice versa.
-The module registry is separately guarded by `modules_sx` (with `MOD_SLOCK`,
-`MOD_XLOCK`, etc. wrapping it) and, in a few paths, `Giant`. A classic pitfall
-is a module that returns `0` from `MOD_UNLOAD` while it still has threads or
-device state alive; the registry will then free the file and the module's
-handlers will run on freed memory. The correct pattern is to return `EBUSY`
-until the module has quiesced, and to drain work in `MOD_QUIESCE`.
+### Debugging with DTrace and the kernel debugger
 
-**Reference counting has two layers.** `linker_file.refs`/`userrefs` count file
-references (kernel-internal and [`kldload(2)`](../../lib/libsys/kldload.2)), while `module.refs` counts module
-references (dependents and `module_hold`). A file will not unload while any
-module in it has a dependent, because the dependent holds a reference on the
-module, which holds one on the file. [`kldstat(2)`](../../lib/libsys/kldstat.2) reports both the file's
-`refs` and each module's `refs`, which is how you diagnose "why won't this
-unload" — the answer is almost always a non-zero module `refs` from a dependent
-or a held reference.
+DTrace, FreeBSD's in-kernel dynamic tracing framework, lets you [attach](README_driver.md#glossary)
+[probe](README_driver.md#glossary)-bearing scripts to a running kernel without recompiling it.
 
-**Debugging.** DDB and GDB walk the loaded-file list using the `kld_off_*`
-offsets exported by `kern_linker.c` (`kld_off_address`, `kld_off_filename`,
-`kld_off_pathname`, `kld_off_next`), so `show files` in DDB and the GDB
-`info files`-style commands do not hardcode the struct. The `KLD_DEBUG` option
-turns on `kld_debug`, a `_debug.kld_debug` sysctl that raises the verbosity of
-the linker's `printf`s — useful for watching a load fail at the link or
-module-registration step. For symbol-level questions, `link_elf.c` and
-`link_elf_obj.c` both keep a `ddbsymtab`/`ddbstrtab` (and, when built with
-`DDB_CTF`, a CTF table) so the debugger can resolve symbols in a module the way
-it does in the kernel.
+The linker exposes its state to [`kldstat(8)`](../../sbin/kldstat/kldstat.8), and the
+`kld_file_stat` structure (`sys/sys/linker.h:376`) is the userland view of a
+loaded file. From the kernel debugger, `db_show_print_syinit()` — one of the
+[DDB](README_kdb.md#glossary) commands — walks the SYSINIT list, which is the quickest way to answer "at what point does my subsystem initialise relative to
+everything else" without reading a thousand declarations. `db_print_file()` in the [DDB](../fs/README.md#glossary) command set ([DDB](../README.md#glossary) is FreeBSD's in-kernel
+debugger, reached from the machine's console) dumps a linker file's symbols, which is how you confirm
+that a symbol you expect to be exported actually is.
 
-**Performance.** Linking a `.ko` is the expensive step: the relocatable-object
-backend walks every section, maps it into a VM object, and applies every
-relocation, resolving each against the kernel's symbol table. That is why
-preloading (linking at boot, single-threaded, before the system is under load)
-is preferred for modules you always need — it moves the cost out of the
-steady-state path. The `linker_class` vtable indirection is one extra pointer
-chase per lookup, which is negligible against the cost of the lookup itself, but
-it is why the kernel caches the file's dynamic-symbol-table pointers
-(`buckets`, `chains`, `symtab`, `strtab`) in `struct elf_file` rather than
-re-deriving them.
+For tracing, the module event boundary is the natural [probe](../cddl/dev/dtrace/README.md#glossary) point: every module
+transition goes through `MOD_EVENT`, so a DTrace script that fires on the module
+registry's event dispatch tells you the order in which modules loaded and which
+ones failed. `linker_file_lookup_symbol` and `linker_file_lookup_set` are the
+two functions to instrument when a load fails with an unresolved symbol — the
+first tells you what the loader was looking for, the second tells you which set
+it was searching.
 
-**Common pitfalls.** (1) Forgetting `MODULE_DEPEND` means a driver can load
-before its bus and fail with `ENODEV` at `MOD_LOAD`; the dependency record is
-what makes the linker wait. (2) A `SYSINIT` with a `subsystem`/`order` key that
-sorts *before* the subsystem it uses will run too early and fault; pick the key
-relative to what you depend on, not what you are. (3) A module that registers a
-sysctl or a device method but never quiesces them on `MOD_UNLOAD` leaks the
-registration; the set entries are owned by the file and vanish when it is freed,
-but any state the module itself allocated must be released by the handler. (4)
-Confusing the two ELF backends: a file that is an `ET_EXEC` goes through
-`link_elf.c` (dynamic-symbol-table lookup), one that is an `ET_REL` goes
-through `link_elf_obj.c` (relocation resolution); a miscompiled module that is
-the wrong type will fail at the class-selection step.
+### Why unload is the hard direction
 
-**Connection to OS theory.** This is the same design as the loadable-module
-facility in the Linux kernel described in *Operating System Concepts*: the
-kernel keeps an internal symbol table, a module's references to kernel symbols
-are resolved against it at load time, and the module is reference-counted so it
-cannot be removed while in use. FreeBSD's distinguishing features are the
-*linker-file abstraction* (the kernel image and modules share one interface and
-one set of query methods) and the *linker set* (tables assembled by the linker
-rather than by a runtime registry), which together let a module contribute
-sysctls, `SYSINIT`s, and device methods without any central list. The
-`SYSINIT`/`SI_SUB` ordering is the same "sort a list of (level, order) keys and
-dispatch in ascending order" idea the Kernel Core chapter uses for the static
-kernel; the module mechanism reuses it so that runtime-loaded code can slot into
-the same deterministic order.
+Load is additive: pick an address, copy, relocate, resolve, run init. If any
+step fails, the file is not loaded. Unload is subtractive and must be
+*provably* safe, because the linker will free the memory the module's code and
+data live in. Three things must all be true, and the head of `linker_file_unload` in
+`sys/kern/kern_linker.c` is where they are enforced, before any memory is
+released:
+
+1. `userrefs` is zero — no administrator asked to keep it.
+2. No other loaded file's `deps` array still points at it.
+3. Every `MOD_UNLOAD` handler returned success.
+
+```c
+/* sys/kern/kern_linker.c, linker_file_unload() */
+	/* Easy case of just dropping a reference. */
+	if (file->refs > 1) {
+		file->refs--;
+		return (0);
+	}
+
+	/* Give eventhandlers a chance to prevent the unload. */
+	error = 0;
+	if ((file->flags & LINKER_FILE_LINKED) != 0) {
+		EVENTHANDLER_INVOKE(kld_unload_try, file, &error);
+		if (error != 0)
+			return (EBUSY);
+	}
+
+	/*
+	 * Quiesce all the modules to give them a chance to veto the
+	 * unload.
+	 */
+	MOD_SLOCK;
+	for (mod = TAILQ_FIRST(&file->modules); mod;
+	     mod = module_getfnext(mod)) {
+		error = module_quiesce(mod);
+		if (error != 0 && flags != LINKER_UNLOAD_FORCE) {
+			KLD_DPF(FILE, ("linker_file_unload: module %s"
+			    " vetoed unload\n", module_getname(mod)));
+			MOD_SUNLOCK;
+			return (error);
+		}
+	}
+	MOD_SUNLOCK;
+```
+
+The shape is worth reading. Dropping a reference is not an unload — `refs > 1`
+returns immediately, which is the `refs`/`userrefs` split from
+`struct linker_file` doing its job. Registered event handlers get a chance to
+answer `EBUSY` before anything is touched — `EVENTHANDLER_INVOKE(name, ...)`
+calls every function registered against a named event, so any subsystem that has
+asked to be consulted about this file gets to object. And every module in the file is
+quiesced under the module lock, with `LINKER_UNLOAD_FORCE` as the escape
+hatch that skips the veto; a module that cannot stop what it is doing is the
+module that keeps the file loaded.
+
+The failure mode that bites module authors is (3) combined with concurrency: a
+handler that stops a thread but leaves a callback registered, or that removes a
+sysctl while a reader is inside the handler. Since the linker holds the load
+serialisation lock (`linker_kldload_busy` / `linker_kldload_unbusy`) but not
+every lock in the kernel, a module must still quiesce its own users before
+returning from `MOD_UNLOAD`.
+
+### Pitfalls
+
+- **Adding a linker-set entry from a module and forgetting the lifetime.**
+  `SET_FOREACH` is a bare pointer walk over the `__start_set_<set>` /
+  `__stop_set_<set>` bounds as resolved in the code doing the walking — no
+  per-entry validity check, and no visibility into a range contributed by a
+  separately loaded file. A consumer that wants a module's entries has to go
+  through `linker_file_lookup_set` for that file and must not hold the returned
+  bounds past the file's unload. If a consumer keeps a pointer into a range
+  across the unload — or, on the `link_elf.c` path, if the range is not removed
+  with `elf_set_delete` — the next iteration reads freed memory.
+- **Assuming SYSINIT order is stable across builds.** The order comes from the
+  `(subsystem, order)` pair, and entries with equal keys are in linker-defined
+  order. Two modules that both pick the same key have no defined relative
+  order — do not build an invariant on it.
+- **Loading a module built against a different kernel version.** The
+  `MODULE_DEPEND(name, kernel, ...)` that `DECLARE_MODULE` embeds is what
+  catches this; the `MODULE_KERNEL_MAXVER` rounding is what allows a module
+  built on one STABLE branch (a long-running maintenance branch such as
+  `stable/13`, numbered and monotonic) to load on a later one. Use
+  `DECLARE_MODULE_TIED` only when the module genuinely depends on unstable
+  interfaces, because it makes the module refuse to load on any other build.
+- **Doing real work in `MOD_SHUTDOWN`.** By then other subsystems may be gone.
+  Stop work in `MOD_QUIESCE`; reserve `MOD_SHUTDOWN` for hardware.
+- **Treating `link_elf.c` and `link_elf_obj.c` as interchangeable.** They
+  register different classes for different file types. A `.ko` needs the
+  relocation pass that only the object [backend](README_kdb.md#glossary) performs; the kernel image needs
+  neither, which is why it can be its own linker file.
+
+### Connection to OS theory
+
+Textbooks present dynamic linking as a userspace convenience — [`dlopen(3)`](../../lib/libc/gen/dlopen.3),
+shared libraries, the PLT and GOT (the procedure linkage table and global
+offset table: per-library indirection arrays that let a call or a data
+reference be patched to its final address once the library is loaded). FreeBSD's kernel linker is the same problem
+with the safety net removed. In userspace, a failed `dlopen` loses a library;
+in the kernel, a module that leaves a dangling pointer corrupts the machine.
+That is why the kernel version carries reference counts (`refs` and `userrefs`
+separately), a dependency graph, and a four-event lifecycle rather than the
+two-event load/unload of a userspace loader.
+
+The linker-set mechanism is the kernel's answer to a different textbook
+problem: how to write extensible code without a central registry. Registration
+tables in a monolithic kernel create a merge-conflict magnet and make
+out-of-tree modules impossible. Emitting a pointer into a named section and
+letting the linker concatenate is the same idea as C++ static initialisers or
+Linux's `__initcall`, but implemented with a section name and two weak symbols
+rather than a language feature — which is why it works identically for the
+kernel image and for a `.ko` loaded at runtime.
 
 ## See Also
 - [Kernel Core — Structure and Entry Point](../README.md)
 - [Device Driver Framework — newbus and devclass](README_driver.md)
 - [System Calls and Image Activation — Entry, sysent, and exec](README_syscall.md)
+- [LinuxKPI — Linux Kernel API Compatibility for Drivers](../compat/linuxkpi/README.md)
 
-
-
-- Source: [`sys/kern/kern_linker.c`](kern_linker.c), [`sys/kern/kern_module.c`](kern_module.c), [`sys/kern/link_elf.c`](link_elf.c), [`sys/kern/link_elf_obj.c`](link_elf_obj.c), [`sys/kern/subr_module.c`](subr_module.c), [`sys/kern/linker_if.m`](linker_if.m), [`sys/sys/linker.h`](../sys/linker.h), [`sys/sys/module.h`](../sys/module.h), [`sys/sys/kernel.h`](../sys/kernel.h), [`sys/sys/linker_set.h`](../sys/linker_set.h).
-- Man pages: [`kldload(2)`](../../lib/libsys/kldload.2), [`kldunload(2)`](../../lib/libsys/kldunload.2), [`kldstat(2)`](../../lib/libsys/kldstat.2), [`kldfind(2)`](../../lib/libsys/kldfind.2), [`kenv(2)`](../../lib/libsys/kenv.2), [`module(9)`](../../share/man/man9/module.9), `linker_set(9)`.
+- **Kernel Core** — the boot-time SYSINIT ordering of the whole kernel, and
+  `sys/kern/init_main.c`'s `sysinit_compar` and `sysinit_mklist`, belong there.
+  This chapter covers SYSINIT only as the hook a module uses.
+- **Device Driver Framework** — `DRIVER_MODULE` is a consumer of
+  `DECLARE_MODULE`; it supplies `SI_SUB_DRIVERS` as the subsystem key and lets newbus (the
+  device/driver bus framework) handle attachment. The driver model itself is covered there.
+- **Source directories to read next:**
+  - [`sys/kern/kern_linker.c`](kern_linker.c) — the linker core: file list, classes, reference
+    counting, symbol and set lookup, the `kldload`/`kldunload` syscalls.
+  - [`sys/kern/kern_module.c`](kern_module.c) — the module registry and `module_register_init`.
+  - [`sys/kern/link_elf.c`](link_elf.c) — the class for the kernel image and preloaded
+    modules; also `struct elf_set` and the linker-set extent bookkeeping.
+  - [`sys/kern/link_elf_obj.c`](link_elf_obj.c) — the class for relocatable `.ko` objects.
+  - [`sys/kern/subr_module.c`](subr_module.c) — the `MODINFO_*` preload records the boot loader
+    leaves behind for preloaded modules.
+  - [`sys/sys/linker.h`](../sys/linker.h), [`sys/sys/module.h`](../sys/module.h), [`sys/sys/kernel.h`](../sys/kernel.h),
+    `sys/sys/linker_set.h`, `sys/sys/kobj.h` — the interfaces above.
+- **Man pages:** [`kldload(2)`](../../lib/libsys/kldload.2), [`kldunload(2)`](../../lib/libsys/kldunload.2), [`kldstat(8)`](../../sbin/kldstat/kldstat.8), [`DECLARE_MODULE(9)`](../../share/man/man9/DECLARE_MODULE.9),
+  [`SYSINIT(9)`](../../share/man/man9/SYSINIT.9), [`DRIVER_MODULE(9)`](../../share/man/man9/DRIVER_MODULE.9), `kld_load_module(9)`, `linker_file(9)`.
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-08-31 21:07 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-07 02:25 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b1-8f50b1d`). AI-generated content — verify against source before relying on it._

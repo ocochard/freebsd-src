@@ -9,42 +9,233 @@
 ---
 
 
+
+
 ## Quick Summary
 
-The IP layer is the point where a packet stops being "a byte string on a wire" and becomes "a datagram with a destination." For every IPv4 packet that arrives, FreeBSD runs `ip_input()` (in `sys/netinet/ip_input.c`): it checks the version and header length, verifies the header checksum, walks the [pfil hook](#glossary) chain, then makes the single most important decision in the whole function — is this packet for *us*, or are we a *forwarder* for someone else? If it is for us, the packet is handed to the next layer through the `ip_protox[]` dispatch table. If we are forwarding, `ip_forward()` looks up the next hop and rewrites the header before the packet goes back out. The IPv6 twin, `ip6_input()` in `sys/netinet6/ip6_input.c`, does the same job but must first walk a chain of extension headers, and it never re-fragments in the middle of the network.
+The IP layer is where FreeBSD decides what to do with a packet that has
+already been handed up from a network interface. On the way in, a driver
+or a polling thread gives an [mbuf](../fs/nfs/README.md#glossary) (the kernel's packet buffer — see the
+mbuf chapter) to the network software interrupt layer ([netisr](#glossary)), which
+dispatches it to `ip_input()` for IPv4 or `ip6_input()`
+for IPv6. That function is the gatekeeper: it checks that the header is
+well-formed, verifies the header checksum, offers the packet to the
+packet-[filter](../kern/README_ipc.md#glossary) framework, and then makes the single most consequential
+decision in the whole subsystem — is this packet for me, or do I have to
+send it somewhere else? Packets for the local host are handed to the
+transport protocol named in the header's protocol field. Packets that are
+not are forwarded: a route lookup happens, the header is rewritten, the
+time-to-live is decremented, and the packet goes back down toward another
+interface.
 
-The output path is the mirror image. A transport protocol calls `ip_output()` (in `sys/netinet/ip_output.c`) with a header that is only partly filled in; the IP layer supplies the source address, the TTL, the identification field, and the checksum, runs the `PFIL_OUT` hooks, resolves the next hop, and — if the packet is too big for the link and fragmentation is permitted — splits it with `ip_fragment()` before pushing the [mbuf](../sys/README_mbuf.md#glossary) down to the interface. On the receive side, `ip_reass()` (in `sys/netinet/ip_reass.c`) glues fragments back together, guarded by timeouts and queue limits so an attacker cannot exhaust memory by sending fragments that never complete.
+On the way out, the transport layer calls `ip_output()` (or
+`ip6_output()`) with a header that is deliberately only half-filled. The
+socket code does not know which interface the packet will leave from,
+which source address that implies, what the next hop is, or what the
+local MTU (maximum transmission unit: the largest packet the next link
+will carry without fragmentation) is — all of that is routing state, and routing state changes
+underneath it. So `ip_output()` fills in the source address, the
+time-to-live/hop limit, the identification field, and the header
+checksum, consults the routing table through the [FIB](#glossary) lookup framework,
+and then either hands the mbuf straight to the interface or, if the
+packet is bigger than the next hop's MTU and fragmentation is allowed,
+splits it first in `ip_fragment()`.
 
-The most important architectural change in recent FreeBSD is the [FIB](#glossary)/[nhop](#glossary) rewrite. Before 12.x, forwarding [state](../netpfil/pf/README.md#glossary) lived in `struct rtentry`, with the next-hop information embedded inside the routing-table entry and a per-CPU forwarding cache that had to be kept in sync and locked. The rewrite split that into two objects: a *route table* (the `struct rib_head` radix tree, owned by the control plane) and an *immutable `nhop_object`* (the ready-to-use next hop, read by the datapath without a lock). The lookup data structure itself — radix, [DXR](#glossary) (a two-level direct-indexed trie optimized for large routing tables), or a binary-search array — is pluggable at runtime through `sys/net/route/fib_algo.c`, so the kernel can pick the structure that fits each table's size.
+The largest architectural change to this layer in FreeBSD's history is
+the split of the old routing entry into two objects. Before FreeBSD
+12.0, one `struct rtentry` held both the prefix information used by the
+routing table *and* the next-hop information used to actually transmit a
+packet: gateway address, egress interface, link-level address, MTU.
+Because that object was mutated in place, the fast [path](../cam/README.md#glossary) had to hold a
+lock to read it, and a per-CPU "route cache" was bolted on top to avoid
+doing expensive lookups at all. The rewrite separated the concerns: a
+`struct rib_head` — the Routing Information Base, or [RIB](#glossary) — is the prefix
+table the control plane edits, and a
+`struct nhop_object` is an immutable description of "to reach this
+destination, go out this interface, to this gateway, with this MTU."
+Because an [nhop](#glossary) is never mutated, the data path can look one up with
+only reference counting and epoch-based reclamation — no locks on the
+forwarding path.
 
-IPv6 is treated here as a primary architectural contrast, not a footnote. Its 128-bit addresses, the ban on in-network fragmentation, neighbor discovery in place of ARP, and link-local scope IDs each forced a separate input/output path under `sys/netinet6/` rather than sharing the IPv4 code. The chapter closes on what hangs off the L3 entry points: the [`pfil(9)`](../../share/man/man9/pfil.9) [hook](../netgraph/README.md#glossary) framework that lets pf, ipfw, and ipsec interpose without patching `ip_input`/`ip_output`, the per-protocol input handlers, and the [`netisr(9)`](../../share/man/man9/netisr.9) boundary where the interrupt context hands off to the deferred packet-processing context.
+IPv6 is not a port of IPv4 with wider addresses; it is a set of
+deliberate design reversals that FreeBSD implements as a parallel tree,
+`sys/netinet6/`, rather than as a set of `#ifdef`s inside the v4 files.
+IPv6 forbids fragmentation by intermediate routers, so the receive-side
+reassembly machinery that IPv4 needs (`ip_reass()`) exists in v6 only as
+an [endpoint](../dev/usb/README.md#glossary) feature (`frag6.c`), and the transmit side pushes the
+problem to the sender via an ICMPv6 (Internet Control Message Protocol,
+IPv6) Packet Too Big message. Neighbor discovery
+replaces ARP with a protocol built into ICMPv6 rather than a separate
+Ethernet ethertype (the two-byte field in an Ethernet frame that says
+which protocol the payload is, e.g. IPv4 or ARP). And link-local addresses need to know which
+interface they belong to, which is what scope IDs are for. Each of
+these is a reason the v6 input and output paths are separate functions
+rather than shared code parameterised by address family.
+
 
 ## Glossary
 
-**FIB** — Forwarding Information Base; the kernel's name for a routing (next-hop) table, one per routing table number.
-**DXR** — A two-level direct-indexed trie optimized for large routing tables; one of the pluggable FIB lookup structures.
-**nhop** — A next-hop object (`struct nhop_object`); an immutable, reference-counted record of everything the datapath needs to send a packet out one interface.
-**LPM** — Longest-prefix match; the routing-table lookup rule where the most specific (longest) matching prefix wins.
-**pfil hook** — A registration point in the [`pfil(9)`](../../share/man/man9/pfil.9) framework where packet-filter modules (pf, ipfw, ipsec) interpose on the IP path without modifying the IP code itself.
-**netisr** — The network interrupt service routine; the deferred, non-interrupt context that runs `ip_input`/`ip6_input` after a driver queues a packet.
-**PFIL_IN / PFIL_OUT** — The two pfil hook points on the input and output IP paths respectively.
-**epoch** — A kernel synchronization mechanism that defers freeing of memory until every CPU has passed through a quiescent point, guaranteeing no in-flight lookup still holds a stale pointer.
-**scope ID** — A 32-bit tag (the interface index) that disambiguates link-local IPv6 addresses, which are only valid on one link.
-**NHF_INVALID** — A `nhop_object` flag; when set, the next hop is considered unusable and the datapath treats the lookup as a miss.
+**FIB** — Forwarding Information Base: the read-optimised, lookup-ready
+form of a routing table, as opposed to the control-plane table that
+[`route(8)`](../../sbin/route/route.8) edits.
+
+**RIB** — Routing Information Base: the authoritative prefix table held
+in a `struct rib_head`; changes to it are pushed into the FIB by a
+subscription mechanism.
+
+**nhop** — next hop: an immutable object (`struct nhop_object`) saying
+which interface, which source address, which gateway and which MTU to
+use for a destination; the unit the data path actually consumes.
+
+**pfil hook** — a registered callback in the packet filter framework
+(`sys/net/pfil.c`) that `ip_input()` and `ip_output()` call at fixed
+points so that pf and ipfw can inspect or drop a packet without
+being compiled into the IP code. (v6 IPsec also hangs off this seam via
+`IPSEC_INPUT`; v4 IPsec does not — see Deep Dive 7.)
+
+**netisr** — network software interrupt layer: the per-CPU dispatch
+boundary that receives packets from drivers and calls the right protocol
+input function, possibly on a different CPU than the one that received
+the packet.
+
+**LLE** — link-level entry: the cached mapping from an IP address to a
+hardware address, kept in a per-interface table (`arpresolve()` for v4,
+`in6_lltable_lookup()` for v6).
+
+**scope ID** — the interface index appended to a link-local IPv6 address
+so that `fe80::1` is unambiguous; carried separately from the address in
+lookups and socket calls.
+
+**SMR / epoch reclamation** — safe memory reclamation: a scheme where a
+freed object is not actually released until every CPU has reported that
+it has finished with the current epoch, which is what lets readers of an
+nhop avoid taking a lock.
+
 
 ## Architecture
 
-FreeBSD's IP layer is split by address family, with a shared routing substrate underneath. The IPv4 plane lives in `sys/netinet/` (`ip_input.c`, `ip_output.c`, `ip_reass.c`, `in_fib.c`); the IPv6 plane lives in `sys/netinet6/` (`ip6_input.c`, `ip6_output.c`, `ip6_forward.c`, `frag6.c`, `in6_fib.c`). Both families resolve next hops through the same FIB/nhop machinery in `sys/net/route/` (`fib_algo.c`, `nhop.c`, `route_ctl.c`, `route_tables.c`), which is what makes the two planes comparable: the same `struct rib_head` tree and the same immutable `nhop_object` type serve both IPv4 and IPv6, differing only in the address family and the per-family lookup algorithm.
+### The two files that own the address family
 
-The input path is driven by [`netisr(9)`](../../share/man/man9/netisr.9). A driver places an mbuf on the interface's input queue; `netisr` wakes a taskqueue [thread](../kern/README_process.md#glossary) that calls the family's input function. For IPv4 that is `ip_input()` in `sys/netinet/ip_input.c`. It validates the header, verifies the checksum, calls the `PFIL_IN` hook chain, and then branches: a fragment goes to `ip_reass()`, a packet destined for another host goes to `ip_forward()`, and a local packet is dispatched through `ip_protox[]`. The forwarding sysctl is `net.inet.ip.forwarding` (`VNET_DEFINE(int, ipforwarding)` in `ip_input.c`), and redirect behavior is governed by `net.inet.ip.redirect` (`ipsendredirects`).
+IPv4 lives in `sys/netinet/` and IPv6 in `sys/netinet6/`. The forwarding
+plane is four files wide:
 
-The output path is entered by the transport layer. `ip_output()` in `sys/netinet/ip_output.c` is the public entry; it normalizes the header, fills in the fields the caller did not, runs `ip_output_pfil()` for the `PFIL_OUT` hooks, then calls `ip_output_send()` which resolves the next hop and hands the mbuf to `if_transmit()`. When the packet exceeds the path MTU and fragmentation is allowed, `ip_fragment()` splits it. The IPv6 equivalents are `ip6_output()` → `ip6_output_send()`, `ip6_forward()` in `sys/netinet6/ip6_forward.c`, and `frag6_input()` in `sys/netinet6/frag6.c`.
+| role | IPv4 | IPv6 |
+|---|---|---|
+| input | `sys/netinet/ip_input.c` (`ip_input`) | `sys/netinet6/ip6_input.c` (`ip6_input`) |
+| output | `sys/netinet/ip_output.c` (`ip_output`, `ip_output_send`, `ip_fragment`) | `sys/netinet6/ip6_output.c` (`ip6_output`) |
+| forwarding | `sys/netinet/ip_input.c` (`ip_forward`), `sys/netinet/ip_fastfwd.c` | `sys/netinet6/ip6_forward.c` |
+| reassembly | `sys/netinet/ip_reass.c` (`ip_reass`) | `sys/netinet6/frag6.c` (`frag6_input`, `frag6_reass` path) |
 
-The FIB/nhop rewrite is the architectural center of this chapter. The control plane owns `struct rib_head` (in `sys/net/route/route_var.h`): a radix tree plus an `rmlock` (`rib_lock`) that serializes route changes. Each route points at an `nhop_object`. The datapath never touches the tree or the lock; it calls the per-family lookup (`fib4_lookup()` / `fib6_lookup()`), which invokes the currently-selected algorithm's function pointer and returns a pointer to an immutable `nhop_object` that is valid for the duration of the current network [epoch](#glossary) (a kernel synchronization mechanism that defers freeing of memory until every CPU has passed through a quiescent point, guaranteeing no in-flight lookup still holds a stale pointer). `fib_algo.c` is what lets the algorithm itself be swapped: it defines `struct fib_lookup_module` (the registration record) and `struct fib_dp` (the per-table pointer to the active algorithm), and it lets the kernel choose among radix, DXR, and the binary-search array at runtime.
+Routing itself is *shared*: both families go through `sys/net/route/`,
+which is family-independent apart from the per-family glue in
+`sys/netinet/in_fib.c` (`fib4_lookup`, `fib4_check_urpf`) and its v6
+counterpart (`fib6_lookup`, `fib6_check_urpf`). That split is the whole
+point of the nhop rewrite — the lookup machinery is written once and
+parameterised by address family, while the header parsing stays
+family-specific because the headers are not compatible.
+
+### Input path
+
+`ip_input()` receives an mbuf whose head already starts at the IP header
+(the driver and `ether_demux()` have done the link-layer work, `m_adj()`
+being the call that trims bytes off the front or back of an mbuf and so
+skips past the link header). In order it does:
+
+1. **Length and version sanity.** `ip_len` must be at least
+   `IP_MIN_HEADERLEN` and must not exceed the mbuf's data length; the
+   version nibble must be 4.
+2. **Header checksum.** Verified by the stack unless the driver
+   already did it and said so in `pkthdr.csum_flags` (see the mbuf
+   chapter for that handshake).
+3. **pfil input hooks.** the `head_in` chain in `struct pfil_head` is walked. A [hook](../netgraph/README.md#glossary) may
+   return a pass, a drop, or a request to hand the packet to netisr.
+4. **Options.** If `ip_hl > IP_MIN_HEADERLEN`, the option list is walked
+   by `ip_dooptions()`; router-alert options can redirect the packet
+   into the local `ip_encapsulation`/raw-socket path.
+5. **Local vs forward.** If `ip_dst` is a local address, or the packet
+   is broadcast/multicast addressed to this host, or the destination is
+   the local broadcast address, the packet is for us. Otherwise
+   `ip_forward()` is called.
+6. **Defragmentation.** A [fragment](../ufs/README.md#glossary) (`ip_off & IP_OFFMASK != 0` or
+   `IP_MF` set) goes to `ip_reass()`. Note that this test is reached
+   only on the local-delivery path — the one place in the sequence where
+   the order above is not a straight line, because the fragment test
+   happens *after* step 5 rather than before it. Fragments that are being
+   forwarded are forwarded as fragments and are never reassembled; only
+   packets for this host are stitched back together, and only the
+   completed datagram continues to step 7.
+7. **Dispatch.** Local packets are handed to `ip_protox[ip->ip_p]`, a
+   table of per-protocol input functions indexed by the IP protocol
+   number.
+
+`ip_forward()` (in the same file) does the routing work: it decrements
+TTL, checks TTL-expiry, runs a uRPF check — unicast Reverse Path
+Forwarding, i.e. a check that the packet arrived on the interface the
+routing table would use to reach its source, which is what defeats
+spoofed source addresses (`fib4_check_urpf()`) — and calls the route
+lookup to get an nhop, and then either calls `ip_output()` or,
+on the fast path, finishes the header itself and hands the mbuf straight
+to the egress interface by calling its `if_output` method directly —
+`(*nh->nh_ifp->if_output)(nh->nh_ifp, m, gw, &ro)` in
+`sys/netinet/ip_fastfwd.c` — falling back to `ip_fragment()` when the
+packet is larger than `nh_mtu`. The fast-forwarding code in `sys/netinet/ip_fastfwd.c` exists
+because the common case — transit traffic with no options, no
+fragmentation, no source routing — needs none of the checks that the
+general `ip_forward()` performs.
+
+### Output path
+
+`ip_output()` is called by TCP, UDP, raw IP, and by the forwarder. Its
+contract with the caller is the interesting part: the caller supplies a
+*partially* filled `struct ip`. It must set `ip_p`, `ip_dst`, and
+usually `ip_off`/`ip_len`; it must **not** assume `ip_src`, `ip_ttl`,
+`ip_id`, or `ip_sum` are correct. `ip_output()` fills those in from
+routing state it acquires during the call, because the source address is
+a function of which interface the route says to use, and that is not
+known until the lookup completes. It then runs the pfil output hooks,
+and either transmits via `ip_output_send()` or fragments via
+`ip_fragment()`.
+
+### FIB / nhop
+
+`sys/net/route/` is the shared routing engine:
+
+- `route_var.h` — `struct rtentry`, `struct rib_head`.
+- `nhop.h` / `nhop.c` — `struct nhop_object`, `struct nhop_priv`, the
+  nhop reference counting and epoch release machinery.
+- `fib_algo.c` / `fib_algo.h` — the lookup framework: `struct
+  fib_lookup_module` (an algorithm), `struct fib_data` (one algorithm
+  instance bound to one routing table), `struct fib_dp` (the two-word
+  datapath handle the fast path actually calls).
+- `fib_bsearch4.c` / `fib_dxr.c` / `radix`-based algorithms —
+  interchangeable longest-prefix-match implementations. DXR
+  (`fib_dxr.c`, `dxr_lookup()`, `dxr_get_pref()`) is one of them: a
+  compressed trie that trades memory for a short lookup and supports
+  cheap incremental updates. FreeBSD keeps the algorithm's published
+  name verbatim rather than expanding it. (A trie is a tree in which each
+  level tests one bit of the prefix, so a lookup descends one level per
+  bit; DXR compresses runs of trie nodes that share the same branching
+  pattern into single nodes, which is what "compressed" refers to.)
+
+The control plane edits `struct rib_head` under `rib_lock` (a
+`struct rmlock`, so readers proceed in parallel). Each rib has a list of
+`struct rib_subscription` entries; the FIB lookup module registers one
+(`fd_rs` in `struct fib_data`) and is notified of every change through
+the `flm_change_rib_item_cb` / `flm_change_rib_items_cb` callbacks. The
+algorithm rebuilds whatever internal structure it needs, possibly
+deferred via `fd_callout` — a *[callout](README_transport.md#glossary)*, the kernel's deferred-callback
+timer: a `struct callout` that runs one named function at a chosen time
+and is re-armed by whoever needs it to run again. The result is published
+to the data path as a
+`struct fib_dp` containing a function pointer and an opaque argument —
+one indirect call, no lock.
+
 
 ## Key Data Structures
 
-The IPv4 header, from `sys/netinet/ip.h` (per RFC 791). The load-bearing fields for this chapter are the header length (`ip_hl`), the fragment offset (`ip_off`), the TTL (`ip_ttl`), and the protocol (`ip_p`):
+### `struct ip` — the load-bearing fields
+
+Quoted verbatim from `sys/netinet/ip.h:49`:
 
 ```c
 struct ip {
@@ -71,7 +262,27 @@ struct ip {
 } __packed;
 ```
 
-The IPv6 header, from `sys/netinet/ip6.h` (per RFC 2460). Note there is no header checksum, no TTL (it is `ip6_un1_hlim`, the hop limit), and no fragment offset — fragmentation moved to an extension header, which is the design decision that forbids in-network fragmentation:
+Four fields carry the weight of this chapter. `ip_hl` is the header
+length in 32-bit words, which is how the parser knows where the payload
+begins and why options need a separate walk. `ip_off` is a single
+`u_short` that packs three flags (`IP_RF`, `IP_DF`, `IP_MF`) into the
+top three bits and an 8-byte-unit offset into the low 13 bits
+(`IP_OFFMASK`) — this is the field `ip_input()` tests to decide
+whether the packet must go through `ip_reass()`, and that test is made at
+the `ours:` [label](../kern/README_cred.md#glossary), *after* the local-versus-forward decision, so only
+locally-destined packets are ever reassembled. `ip_ttl`
+is decremented by every forwarder and is the loop-detection mechanism.
+`ip_p` is the index into `ip_protox[]`.
+
+Note the `__packed` attribute and the byte-order-conditional bitfield
+declaration: the version and header-length nibbles are declared in
+opposite order on big- and little-endian hosts so that a single byte
+holds the same wire meaning on both. This is why FreeBSD code never
+touches `ip_v`/`ip_hl` as an integer.
+
+### `struct ip6_hdr` — fixed header, no options inline
+
+Quoted verbatim from `sys/netinet/ip6.h:71`:
 
 ```c
 struct ip6_hdr {
@@ -89,44 +300,157 @@ struct ip6_hdr {
 } __packed;
 ```
 
-The IPv4 reassembly queue, from `sys/netinet/ip_var.h`. One `struct ipq` is created per datagram being reassembled; fragments are linked onto `ipq_frags` and the queue is timed out via `ipq_expire`:
+There is no `ip_hl`, no `ip_off`, no `ip_id`, and no checksum. The
+header is always 40 bytes; the payload length moved into
+`ip6_un1_plen` and the checksum moved into the upper-layer protocols
+(see the transport chapter). Everything that IPv4 encoded in
+variable-length header fields is either gone (fragmentation,
+identification) or pushed into extension headers reached by walking
+`ip6_un1_nxt` as a chain of "next header" values. That single design
+choice is why `ip6_input()` and `ip_input()` cannot share a parsing
+core: v4 parses options *inside* the fixed header, v6 parses a linked
+list of headers *after* it.
+
+### `struct nhop_object` — the immutable answer
+
+Quoted verbatim from `sys/net/route/nhop.h:123`:
 
 ```c
-struct ipq {
-	TAILQ_ENTRY(ipq) ipq_list;	/* to other reass headers */
-	time_t	ipq_expire;		/* time_uptime when ipq expires */
-	u_char	ipq_nfrags;		/* # frags in this packet */
-	u_char	ipq_p;			/* protocol of this fragment */
-	u_short	ipq_id;			/* sequence id for reassembly */
-	int	ipq_maxoff;		/* total length of packet */
-	struct mbuf *ipq_frags;		/* to ip headers of fragments */
-	struct	in_addr ipq_src,ipq_dst;
-	struct label *ipq_label;	/* MAC label */
-};
-```
-
-The per-table datapath pointer, from `sys/net/route/fib_algo.h`. This is the seam that makes the lookup algorithm swappable: `f` is the active algorithm's lookup function and `arg` is its private state. `fib4_lookup()` calls `dp->f(dp->arg, key, scopeid)` and never knows which algorithm is behind it:
-
-```c
-/* Datapath lookup data */
-struct fib_dp {
-	flm_lookup_t	*f;
-	void		*arg;
-};
-```
-
-The lookup key, also from `sys/net/route/fib_algo.h`. The union is what lets one `flm_lookup_t` signature serve both families:
-
-```c
-struct flm_lookup_key {
+struct nhop_object {
+	uint16_t		nh_flags;	/* nhop flags */
+	uint16_t		nh_mtu;		/* nexthop mtu */
 	union {
-		const struct in6_addr *addr6;
-		struct in_addr addr4;
+		struct sockaddr_in		gw4_sa;	/* GW accessor as IPv4 */
+		struct sockaddr_in6		gw6_sa; /* GW accessor as IPv6 */
+		struct sockaddr			gw_sa;
+		struct sockaddr_dl_short	gwl_sa; /* AF_LINK gw (compat) */
+		char				gw_buf[28];
 	};
+	struct ifnet		*nh_ifp;	/* Logical egress interface. Always != NULL */
+	struct ifaddr		*nh_ifa;	/* interface address to use. Always != NULL */
+	struct ifnet		*nh_aifp;	/* ifnet of the source address. Always != NULL */
+	counter_u64_t		nh_pksent;	/* packets sent using this nhop */
+	/* 32 bytes + 4xPTR == 64(amd64) / 48(i386)  */
+	uint8_t			nh_prepend_len;	/* length of prepend data */
+	uint8_t			spare[3];
+	uint32_t		spare1;		/* alignment */
+	char			nh_prepend[48];	/* L2 prepend */
+	struct nhop_priv	*nh_priv;	/* control plane data */
+	/* -- 128 bytes -- */
 };
 ```
 
-The algorithm registration record, from `sys/net/route/fib_algo.h`. Each algorithm (radix, DXR, bsearch) fills in one of these and registers it; the callback set describes how to build, change, dump, and look up:
+This is the entire answer to "how do I send this packet": egress
+interface (`nh_ifp`), the interface address to bind as source
+(`nh_ifa`), the [ifnet](../net/README.md#glossary) that address belongs to (`nh_aifp`), the gateway
+in the union, the MTU to fragment against (`nh_mtu`), and `nh_prepend`
+— up to 48 bytes of link-layer header that can be built once when the
+nhop is created rather than per packet. The trailing comment showing
+the layout is 128 bytes is not decoration: the object is sized so the
+datapath-relevant fields fit in two cache lines on amd64.
+
+The control-plane-only data is behind `nh_priv`, a `struct nhop_priv
+*`. That indirection is what makes the object safe to read without a
+lock: the fields the fast path touches never change after creation, and
+anything that does change lives in a separate object that the data path
+never dereferences.
+
+### `struct rtentry` — now a thin wrapper
+
+Quoted verbatim from `sys/net/route/route_var.h:146`:
+
+```c
+struct rtentry {
+	struct	radix_node rt_nodes[2];	/* tree glue, and other values */
+	/*
+	 * XXX struct rtentry must begin with a struct radix_node (or two!)
+	 * because the code does some casts of a 'struct radix_node *'
+	 * to a 'struct rtentry *'
+	 */
+#define	rt_key(r)	(*((struct sockaddr **)(&(r)->rt_nodes->rn_key)))
+#define	rt_mask(r)	(*((struct sockaddr **)(&(r)->rt_nodes->rn_mask)))
+#define	rt_key_const(r)		(*((const struct sockaddr * const *)(&(r)->rt_nodes->rn_key)))
+#define	rt_mask_const(r)	(*((const struct sockaddr * const *)(&(r)->rt_nodes->rn_mask)))
+
+	/*
+	 * 2 radix_node structurs above consists of 2x6 pointers, leaving
+	 * 4 pointers (32 bytes) of the second cache line on amd64.
+	 *
+	 */
+	struct nhop_object	*rt_nhop;	/* nexthop data */
+	union {
+		/*
+		 * Destination address storage.
+		 * sizeof(struct sockaddr_in6) == 28, however
+		 * the dataplane-relevant part (e.g. address) lies
+		 * at offset 8..24, making the address not crossing
+		 * cacheline boundary.
+		 */
+		struct sockaddr_in	rt_dst4;
+		struct sockaddr_in6	rt_dst6;
+		struct sockaddr		rt_dst;
+		char			rt_dstb[28];
+	};
+
+	int		rte_flags;	/* up/down?, host/net */
+	u_long		rt_weight;	/* absolute weight */ 
+	struct rtentry	*rt_chain;	/* pointer to next rtentry to delete */
+	struct epoch_context	rt_epoch_ctx;	/* net epoch tracker */
+};
+```
+
+Compare this with the pre-12.x form: the next-hop fields are gone,
+replaced by a single `rt_nhop` pointer. What remains is prefix
+key/mask (via the radix [node](../netgraph/README.md#glossary) macros), the destination address, flags,
+weight for load balancing, and an epoch context so the entry can be
+freed safely. The `rtentry` is now a *control-plane* record; the data
+path is not supposed to look at it at all.
+
+### `struct rib_head` — the prefix table
+
+Quoted verbatim from `sys/net/route/route_var.h:49`:
+
+```c
+struct rib_head {
+	struct radix_head	head;
+	rn_matchaddr_f_t	*rnh_matchaddr;	/* longest match for sockaddr */
+	rn_addaddr_f_t		*rnh_addaddr;	/* add based on sockaddr*/
+	rn_deladdr_f_t		*rnh_deladdr;	/* remove based on sockaddr*/
+	rn_lookup_f_t		*rnh_lookup;	/* exact match for sockaddr */
+	rn_walktree_t		*rnh_walktree;	/* traverse tree */
+	rn_walktree_from_t	*rnh_walktree_from; /* traverse tree below a */
+	rnh_set_nh_pfxflags_f_t	*rnh_set_nh_pfxflags;	/* hook to alter record prior to insertion */
+	rt_gen_t		rnh_gen;	/* datapath generation counter */
+	struct radix_node	rnh_nodes[3];	/* empty tree for common case */
+	struct rmlock		rib_lock;		/* config/data path lock */
+	struct radix_mask_head	rmhead;		/* masks radix head */
+	struct vnet		*rib_vnet;	/* vnet pointer */
+	int			rib_family;	/* AF of the rtable */
+	u_int			rib_fibnum;	/* fib number */
+	struct callout		expire_callout;	/* Callout for expiring dynamic routes */
+	time_t			next_expire;	/* Next expire run ts */
+	uint32_t		rnh_prefixes;	/* Number of prefixes */
+	rt_gen_t		rnh_gen_rib;	/* fib algo: rib generation counter */
+	bool			rib_dying:1,	/* rib is detaching */
+				rib_algo_init:1;/* algo init done */
+	struct nh_control	*nh_control;	/* nexthop subsystem data */
+	rnh_augment_nh_f_t	*rnh_augment_nh;/* hook to alter nexthop prior to insertion */
+	CK_STAILQ_HEAD(, rib_subscription)	rnh_subscribers;/* notification subscribers */
+};
+```
+
+Two things to notice. First, `rib_lock` is a `struct rmlock` — a
+reader/writer lock where readers do not block each other, because
+[`route(8)`](../../sbin/route/route.8) writes are rare and lookups are constant. Second, the
+`rnh_subscribers` list is how the FIB algorithms learn about changes:
+the rib does not know or care which lookup structure exists, it just
+notifies subscribers. `rnh_gen` and `rnh_gen_rib` are generation
+counters that let a subscriber detect that it has fallen behind and
+needs to rebuild.
+
+### `struct fib_lookup_module` and `struct fib_dp` — pluggable lookup
+
+Quoted verbatim from `sys/net/route/fib_algo.h:84` and `:103`:
 
 ```c
 struct fib_lookup_module {
@@ -146,72 +470,119 @@ struct fib_lookup_module {
 	void		*spare[8];		/* Spare callbacks */
 	TAILQ_ENTRY(fib_lookup_module)	entries;
 };
-```
 
-The route-table head, from `sys/net/route/route_var.h`. This is the control-plane object: the radix tree (`head`), the lock that serializes changes (`rib_lock`), the generation counters used to detect stale datapath state (`rnh_gen`, `rnh_gen_rib`), and the pointer to the nhop subsystem (`nh_control`):
-
-```c
-struct rib_head {
-	struct radix_head	head;
-	rn_matchaddr_f_t	*rnh_matchaddr;	/* longest match for sockaddr */
-	rn_addaddr_f_t		*rnh_addaddr;	/* add based on sockaddr*/
-	rn_deladdr_f_t		*rnh_deladdr;	/* remove based on sockaddr */
-	rn_lookup_f_t		*rnh_lookup;	/* exact match for sockaddr */
-	rn_walktree_t		*rnh_walktree;	/* traverse tree */
-	rn_walktree_from_t	*rnh_walktree_from; /* traverse tree below a */
-	rnh_set_nh_pfxflags_f_t	*rnh_set_nh_pfxflags;	/* hook to alter record prior to insertion */
-	rt_gen_t		rnh_gen;	/* datapath generation counter */
-	struct radix_node	rnh_nodes[3];	/* empty tree for common case */
-	struct rmlock		rib_lock;	/* config/data path lock */
-	struct radix_mask_head	rmhead;		/* masks radix head */
-	struct vnet		*rib_vnet;	/* vnet pointer */
-	int			rib_family;	/* AF of the rtable */
-	u_int			rib_fibnum;	/* fib number */
-	struct callout		expire_callout;	/* Callout for expiring dynamic routes */
-	time_t			next_expire;	/* Next expire run ts */
-	uint32_t		rnh_prefixes;	/* Number of prefixes */
-	rt_gen_t		rnh_gen_rib;	/* fib algo: rib generation counter */
-	bool			rib_dying:1,	/* rib is detaching */
-				rib_algo_init:1;/* algo init done */
-	struct nh_control	*nh_control;	/* nexthop subsystem data */
-	rnh_augment_nh_f_t	*rnh_augment_nh;/* hook to alter nexthop prior to insertion */
-	CK_STAILQ_HEAD(, rib_subscription)	rnh_subscribers;/* notification subscribers */
+/* Datapath lookup data */
+struct fib_dp {
+	flm_lookup_t	*f;
+	void		*arg;
 };
 ```
 
-The next-hop object, `struct nhop_object`, lives in `sys/net/route/nhop.h`. It is the immutable record the datapath reads lock-free. The header documents its fields directly; the gateway storage is a fixed buffer (`gw_buf[28]`) sized to hold an `AF_INET`, `AF_INET6`, or `AF_LINK` gateway, exposed through the `gw_sa` member. The datapath-relevant fields are:
+And the lookup key and function type, from the same header:
 
 ```c
-/* From sys/net/route/nhop.h (field description from the header comment) */
-/* nh_flags:      NHF_ flags used in the dataplane code (NHF_GATEWAY,
- *                NHF_BLACKHOLE, NHF_INVALID, ...) */
-/* nh_mtu:        ready-to-use nexthop mtu (link header + if MTU accounted) */
-/* nh_ifp:        logical transmit interface; if_transmit() target, non-NULL */
-/* nh_aifp:       ifnet of the source address (differs from nh_ifp only on
- *                IPv6 loopback routes) */
-/* nh_ifa:        interface address to use, non-NULL */
-/* nh_pksent:     counter(9) of packets transmitted */
-/* gw_sa / gw_buf[28]: storage for an AF_INET / AF_INET6 / AF_LINK gateway */
+struct flm_lookup_key {
+	union {
+		const struct in6_addr *addr6;
+		struct in_addr addr4;
+	};
+};
+
+typedef struct nhop_object *flm_lookup_t(void *algo_data,
+    const struct flm_lookup_key key, uint32_t scopeid);
+typedef enum flm_op_result flm_init_t (uint32_t fibnum, struct fib_data *fd,
+    void *_old_data, void **new_data);
+typedef enum flm_op_result flm_change_t(struct rib_head *rnh,
+    struct rib_cmd_info *rc, void *data);
 ```
 
-The nhop type enum, verbatim from `sys/net/route/nhop.h`, shows the four link-level resolution modes the datapath can be in:
+`struct fib_dp` is the entire interface the fast path uses: a function
+pointer and an opaque `arg`. Everything else in `fib_algo.c` is
+control plane. Note that `flm_lookup_t` returns a bare
+`struct nhop_object *` and takes a `scopeid` — the [scope ID](#glossary) is a
+parameter rather than part of the key, because for IPv6 a link-local
+destination is only meaningful together with the interface it was
+received on.
+
+The result type of an algorithm operation is:
 
 ```c
-enum nhop_type {
-	NH_TYPE_IPV4_ETHER_RSLV = 1,	/* IPv4 ethernet without GW */
-	NH_TYPE_IPV4_ETHER_NHOP = 2,	/* IPv4 with pre-calculated ethernet encap */
-	NH_TYPE_IPV6_ETHER_RSLV = 3,	/* IPv6 ethernet, without GW */
-	NH_TYPE_IPV6_ETHER_NHOP = 4	/* IPv6 with pre-calculated ethernet encap*/
+enum flm_op_result {
+	FLM_SUCCESS,	/* No errors, operation successful */
+	FLM_REBUILD,	/* Operation cannot be completed, schedule algorithm rebuild */
+	FLM_ERROR,	/* Operation failed, this algo cannot be used */
+	FLM_BATCH,	/* Operation cannot be completed, algorithm asks to batch changes */
 };
 ```
 
-The IPv4 lookup result structure, from `sys/netinet/in_fib.h`. It is the per-lookup scratch that `fib4_lookup_rt()` fills in, holding the resolved nhop, the resolved link-level entry, and the prepend/MTU the output path will use:
+`FLM_REBUILD` and `FLM_BATCH` are how an algorithm says "I cannot apply
+this one change incrementally" without the rib having to know why. The
+framework then defers to `fd_callout` in `struct fib_data` and retries
+in bulk.
+
+### `struct fib_data` — one algorithm bound to one table
+
+Abridged from `sys/net/route/fib_algo.c:192`: fields
+irrelevant to reading the fast path are elided and marked with `...`, so
+do not go looking for them at that line.
+
+```c
+struct fib_data {
+	...
+	uint32_t		number_nhops;	/* (r) total size of the nhop arrays */
+	uint32_t		fd_dead:1,	/* (f) Scheduled for deletion */
+				fd_linked:1;	/* (f) true if linked */
+	uint8_t			fd_num_af;	/* (r) # of nhop index spaces in use */
+	uint8_t			fd_family;	/* family */
+	uint32_t		fd_fibnum;	/* fibnum */
+	uint32_t		fd_gen;		/* instance gen# */
+	struct callout		fd_callout;	/* rebuild callout */
+	enum fib_callout_action	fd_callout_action;	/* Callout action to take */
+	void			*fd_algo_data;	/* algorithm data */
+	struct nhop_af_table	fd_af[FD_MAX_NH_AF];	/* (r) index space descriptors */
+	struct nhop_object	**nh_idx;	/* nhop idx->ptr array */
+	struct nhop_ref_table	*nh_ref_table;	/* array with # of nhop references */
+	struct rib_head		*fd_rh;		/* RIB table we're attached to */
+	struct rib_subscription	*fd_rs;		/* storing table subscription */
+	struct fib_dp		fd_dp;		/* fib datapath data */
+	struct vnet		*fd_vnet;	/* vnet fib belongs to */
+	struct epoch_context	fd_epoch_ctx;	/* epoch context for deletion */
+	struct fib_lookup_module	*fd_flm;/* pointer to the lookup module */
+	struct fib_sync_status	fd_ss;		/* State relevant to the rib sync  */
+	uint32_t		fd_num_changes;	/* number of changes since last callout */
+	TAILQ_ENTRY(fib_data)	entries;	/* list of all fds in vnet */
+	...
+};
+```
+
+`fd_algo_data` is the algorithm's private structure, passed as `arg`
+into every lookup. `nh_idx` is *not* a way to avoid pointer chasing on
+the hot path: `flm_lookup_t` returns a bare `struct nhop_object *` and
+the fast path dereferences that pointer directly, exactly as the quoted
+forwarding code does. What `nh_idx` is, is a control-plane
+index-to-pointer array. `nhop.c` hands every nexthop a small integer
+index drawn from a bitmask array (`nh_idx_head`, allocated in
+`nhops_init_rib()`) so that userland can refer to a nexthop by number
+rather than by address, and `nh_idx` maps a slot back to the pointer so
+that the reference table can be maintained against it. `nh_ref_table`
+counts how many readers currently hold each nhop, which is what makes
+deferred freeing possible. `fd_vnet` — and `rib_vnet` in `struct
+rib_head` — points at the `struct [vnet](../kern/README_jail.md#glossary)` (FreeBSD's virtualised network stack: an instance's own copy of interfaces, addresses and routing state) this instance belongs to. A vnet
+is one virtualised network stack (the per-[jail](../fs/README.md#glossary) — where a jail is a FreeBSD OS-level virtualisation container, an isolated instance of the kernel's processes, users and filesystem — or per-[VNET](../net/README.md#glossary) (Virtual NETworks, FreeBSD's network subsystem virtualisation infrastructure) instance of
+the whole stack), so every per-vnet table — routing tables, reassembly
+queues, pfil heads — carries a pointer back to the stack that owns it,
+which is how code running in one vnet's context finds the right copy
+rather than the global one.
+
+### `struct route_in` — what the socket layer caches
+
+Quoted verbatim from `sys/netinet/in_fib.h:33`:
 
 ```c
 struct route_in {
 	/* common fields shared among all 'struct route' */
 	struct nhop_object *ro_nh;
-	struct llentry *ro_lle;
+	struct	llentry *ro_lle;
 	char		*ro_prepend;
 	uint16_t	ro_plen;
 	uint16_t	ro_flags;
@@ -222,149 +593,992 @@ struct route_in {
 };
 ```
 
-The IPv6 extension-header chain, described by `struct ip6_exthdrs` in `sys/netinet6/ip6_output.c`. The datapath walks this linked list of mbufs — fixed header, hop-by-hop, first destination, routing, second destination — which is why IPv6 input is a loop over headers rather than a single fixed-size parse:
+This is the replacement for the old per-CPU route cache. A
+connected socket keeps one `struct route_in`, which holds a *reference*
+to an nhop, the resolved link-level entry, and the cached MTU. Because
+the nhop is immutable and reference-counted, caching it is safe: there
+is no stale-field problem, only a lifetime problem, and the reference
+solves that.
+
+### `struct ipq` and `struct ip6asfrag` — reassembly bookkeeping
+
+Quoted verbatim from `sys/netinet/ip_var.h:59`:
 
 ```c
-/* Fields of struct ip6_exthdrs (sys/netinet6/ip6_output.c) */
-/* struct mbuf *ip6e_ip6;     /* fixed IPv6 header          */
-/* struct mbuf *ip6e_hbh;     /* hop-by-hop options         */
-/* struct mbuf *ip6e_dest1;   /* first destination options  */
-/* struct mbuf *ip6e_rthdr;   /* routing header             */
-/* struct mbuf *ip6e_dest2;   /* second destination options */
+struct ipq {
+	TAILQ_ENTRY(ipq) ipq_list;	/* to other reass headers */
+	time_t	ipq_expire;		/* time_uptime when ipq expires */
+	u_char	ipq_nfrags;		/* # frags in this packet */
+	u_char	ipq_p;			/* protocol of this fragment */
+	u_short	ipq_id;			/* sequence id for reassembly */
+	int	ipq_maxoff;		/* total length of packet */
+	struct mbuf *ipq_frags;		/* to ip headers of fragments */
+	struct	in_addr ipq_src,ipq_dst;
+	struct label *ipq_label;	/* MAC label */
+};
 ```
+
+An `ipq` is one in-progress datagram: identified by the tuple
+(`ipq_id`, `ipq_src`, `ipq_dst`, `ipq_p`), with an expiry timestamp and
+a running total of the expected length in `ipq_maxoff`. The
+`ipq_expire` field is the primary defence against a fragmentation
+flood — incomplete datagrams are garbage-collected rather than retained
+indefinitely.
+
+`ipq_label` is a pointer to a `struct label` — the [MAC](../kern/README_cred.md#glossary) (Mandatory [Access](../fs/nfs/README.md#glossary)
+Control) label attached to a packet, i.e. the security classification the
+MAC framework keeps per mbuf so a filter can compare the packet's label
+against the socket's. It is copied into the queue at reassembly time and
+put back on the reassembled datagram, so the security classification
+survives being split across fragments.
+
+For IPv6 the bookkeeping is split in two, and the split is the interesting
+part. The per-fragment descriptor is `struct ip6asfrag`, quoted verbatim
+from `sys/netinet6/frag6.c:98`:
+
+```c
+struct ip6asfrag {
+	TAILQ_ENTRY(ip6asfrag) ip6af_tq;
+	struct mbuf	*ip6af_m;
+	int		ip6af_offset;	/* Offset in ip6af_m to next header. */
+	int		ip6af_frglen;	/* Fragmentable part length. */
+	int		ip6af_off;	/* Fragment offset. */
+	bool		ip6af_mff;	/* More fragment bit in frag off. */
+};
+```
+
+The shape follows from what v6 fragments actually contain. Only the
+*fragmentable part* of a v6 datagram is split; the headers that precede it
+in the chain are copied into every fragment. So a fragment is not a
+standalone description of a byte range — it is a fragmentable part plus
+the unfragmentable prefix that came with it, and the reassembler has to
+remember which part of which mbuf is which. `ip6af_m` is the mbuf,
+`ip6af_offset` says where inside that mbuf the fragmentable part starts
+(the next header), `ip6af_frglen` is how long that fragmentable part is,
+`ip6af_off` is the wire fragment offset in 8-byte units, and `ip6af_mff`
+is the More Fragments bit. `frag6_input()` uses `ip6af_off` and
+`ip6af_mff` to work out where this piece belongs, and
+`ip6af_offset`/`ip6af_frglen` to copy exactly the fragmentable part into
+the growing datagram rather than the whole mbuf. A per-queue descriptor
+could not express that, because the unfragmentable prefix is a property of
+each fragment, not of the datagram.
+
+The per-queue half is `struct ip6q` (`sys/netinet6/ip6_var.h:94`):
+
+```c
+struct	ip6q {
+	struct ip6fraghead ip6q_frags;
+	u_int32_t	ip6q_ident;
+	u_int8_t	ip6q_nxt;
+	u_int8_t	ip6q_ecn;
+	u_int16_t	ip6q_ttl;
+	struct in6_addr ip6q_src, ip6q_dst;
+	TAILQ_ENTRY(ip6q) ip6q_tq;
+	int		ip6q_unfrglen;	/* len of unfragmentable part */
+	int		ip6q_nfrag;	/* # of fragments */
+	struct label	*ip6q_label;
+};
+```
+
+The queue is keyed on (`ip6q_ident`, `ip6q_src`, `ip6q_dst`, `ip6q_nxt`) —
+the identification value plus the addresses plus the protocol the
+fragments were carrying — and `ip6q_frags` is the list of `ip6asfrag`
+descriptors collected so far. `ip6q_nfrag` is the count that bounds how
+many fragments are accepted for one datagram, and `ip6q_unfrglen` records
+the length of the unfragmentable part so it is written once into the
+reassembled datagram.
+
+The v6 timeout and the queue limits live in `sys/netinet6/frag6.c` rather
+than in a quoted field, and the two functions named in Advanced Notes are
+the two ends of that: `frag6_slowtimo()` is the periodic sweep — the
+kernel's *slowtimo* idiom is a low-frequency timer that walks a list
+looking for entries that have outlived their usefulness — which walks the
+queue list and frees incomplete datagrams, so a flood of fragments that
+never complete does not accumulate the way it would with no sweep at all;
+`frag6_drain()` frees every queue at once, and is the teardown path used
+when the stack goes away rather than the per-entry expiry path. `frag6_freef()`
+is the per-fragment free that both of them call down into.
+
+### `struct pfil_head` — the seam
+
+Quoted verbatim from `sys/net/pfil.c:94`:
+
+```c
+struct pfil_head {
+	int		 head_nhooksin;
+	int		 head_nhooksout;
+	pfil_chain_t	 head_in;
+	pfil_chain_t	 head_out;
+	int		 head_flags;
+	enum pfil_types	 head_type;
+	LIST_ENTRY(pfil_head) head_list;
+	const char	*head_name;
+};
+```
+
+Two chains, in and out, plus a counter for each so the IP code can skip
+the call entirely when nothing is registered. The attach side is
+`pfil_add_hook()` (and `pfil_remove_hook()` to detach), declared in
+`sys/net/pfil.h`: a filter fills in a `struct pfil_hook_args` — `pa_type`
+to say which interception point it wants, `pa_mbuf_chk` naming its
+callback, and `pa_modname`/`pa_rulname` for identification — and gets
+back a `pfil_hook_t` it keeps for later removal. That is how pf and ipfw
+put themselves on `head_in`/`head_out` without the IP code knowing they
+exist. `head_type` distinguishes
+`PFIL_TYPE_IP4`, `PFIL_TYPE_IP6`, and `PFIL_TYPE_ETHERNET` (see
+`sys/net/pfil.h`), which is how pf registers separately for the v4 and
+v6 points on the same logical interface.
+
 
 ## Deep Dive
 
-### The input path: `ip_input()`
+### 1. `ip_input()` — the gatekeeper
 
-`ip_input()` in `sys/netinet/ip_input.c` is the IPv4 entry point, called from the [`netisr(9)`](../../share/man/man9/netisr.9) context (not interrupt context). It pulls the IPv4 header off the mbuf, checks that the version is 4 and that the header length (`ip_hl`) is at least the minimum and not longer than the packet, and verifies the header checksum. A bad version bumps `ips_badvers`, a bad length bumps `ips_badhlen`/`ips_badlen`, and a bad checksum bumps `ips_badsum` — all fields of `struct ipstat` in `sys/netinet/ip_var.h`, all exposed as SDT probes (see Advanced Notes).
+`ip_input()` (`sys/netinet/ip_input.c`) is entered from netisr with the
+mbuf positioned at the IP header. The order of operations is not
+arbitrary, and reading it in order explains most of the subsystem's
+error handling.
 
-After validation it calls the `PFIL_IN` hook chain. This is the seam: pf, ipfw, and ipsec each register a [`pfil(9)`](../../share/man/man9/pfil.9) hook here, and each can pass the packet, drop it, or modify it. The IP code does not know which modules are present; it just walks the chain. If a hook drops the packet, `ip_input()` returns.
+**Sanity before anything else.** The first checks are `ip_hl` against
+the minimum header length and `ip_len` against what the mbuf actually
+contains. A packet that claims to be longer than the mbuf holds is a
+malformed or truncated packet; freeing it here, before any other code
+has touched it, means no later code has to defend against a short
+header. The version nibble is checked at the same point.
 
-The next branch is the fragment check. If `ip_off` is non-zero or the `IP_MF` flag is set, the packet is a fragment and is handed to `ip_reass()` (in `sys/netinet/ip_reass.c`) instead of the protocol. Only the final, unfragmented datagram reaches the transport layer.
+**Checksum.** `ip_sum` covers the header only. FreeBSD verifies it unless the NIC (network interface card) already did
+and reported that fact through
+`pkthdr.csum_flags` — the contract between driver and stack is described
+in the mbuf chapter. Skipping a redundant checksum is one of the
+measurable wins of checksum offload on the receive path.
 
-Then the forward-vs-local decision. `ip_input()` tests whether the destination is one of the local addresses (via `in_localip()` in `sys/netinet/in.c`). If the packet is not local and `ipforwarding` is set, it calls `ip_forward()`. If it is local, it indexes the `ip_protox[]` table by `ip_p` (the protocol field) and calls the registered input handler — UDP, TCP, ICMP, raw IP, and so on.
+**pfil, before the routing decision.** The input hooks run before the
+kernel has decided whether the packet is local or forwarded. That is
+deliberate: a firewall must be able to filter transit traffic, and it
+must see the packet in its original form (unmodified TTL, original
+destination) in order to make sensible rule matches. Because the hook
+runs before any header rewrite, a rule can match on the destination
+address as the sender wrote it.
 
-### The forwarding path: `ip_forward()`
+**Options.** If `ip_hl` exceeds the minimum, `ip_dooptions()`
+(declared in `sys/netinet/ip_options.h`) walks the option list. This is
+where source routing is handled — a sender-supplied list of intermediate
+addresses, *strict* when every entry in the list must be a directly
+attached neighbour and *loose* when the packet may cross unlisted routers
+between entries — and where a router can pull the packet aside for
+processing via a router-alert option.
+Options are the reason `ip_input()` cannot be a straight-line function:
+the header may need to be re-laid-out, and the packet may need to be
+recycled back into the input path after a rewrite.
 
-`ip_forward()` in `sys/netinet/ip_input.c` is what makes a FreeBSD box a router. It decrements the TTL; if the result is zero it drops the packet and sends an ICMP time-exceeded. Otherwise it performs the FIB lookup (`fib4_lookup()`) to find the next hop, checks that the egress interface differs from the ingress interface (if not, and `ipsendredirects` is set, it sends an ICMP redirect), rewrites the header fields the forwarder owns (TTL, checksum), and hands the packet to `ip_output()` to go back out. The statistics `ips_forward`, `ips_fastforward`, and `ips_cantforward` track these outcomes.
+**Fragmentation test.** A packet with `IP_MF` set or a non-zero offset
+masked by `IP_OFFMASK` is a fragment. The test is not made until the
+`ours:` label, *after* the local-versus-forward decision, so only packets
+destined for this host are ever reassembled; a fragment that is being
+forwarded is forwarded as a fragment, never stitched back together. At
+`ours:` the fragment goes to `ip_reass()`, which returns `NULL` when the
+datagram is still incomplete and a new mbuf for the whole datagram once
+the offsets cover the range. Only that completed datagram continues to
+`ip_protox[]` dispatch, so the transport always sees one whole datagram
+rather than a stream of fragments.
 
-### The output path: `ip_output()`
+Note carefully where this sits relative to the pfil input hooks: the
+hooks ran earlier, so a filter *does* see individual fragments, while the
+transport does not. That asymmetry — the filter's view is per-fragment,
+the transport's view is the reassembled whole — is the security
+consequence discussed under Advanced Notes.
 
-`ip_output()` in `sys/netinet/ip_output.c` is called by the transport layer with a header that is only partly filled in. The caller has set the destination and the protocol; `ip_output()` is responsible for the rest. It resolves the source address (from the socket, or by lookup if the caller left it zero), fills in the TTL (from the socket or the default), assigns the identification field (`ip_id`) for new datagrams, and computes the header checksum — or, when the checksum can be deferred to the NIC, calls `in_delayed_cksum()` to arrange a partial checksum.
+**Local versus forward.** The destination is compared against the
+host's addresses. If it matches a local address, or is a broadcast or
+multicast group this host has joined, the packet is local. Otherwise
+`ip_forward()` is called. There is no third outcome — the decision is
+binary, and that is why the two code paths can be kept separate rather
+than interleaved.
 
-`ip_output()` then calls `ip_output_pfil()` to run the `PFIL_OUT` hook chain, and finally `ip_output_send()`. That function resolves the next hop via `fib4_lookup()`, obtains the MTU from the nhop, and decides whether the packet fits. If it does not, and the `IP_DF` flag is not set, `ip_fragment()` splits the datagram into pieces that fit the link MTU and sends each. If `IP_DF` is set, the packet cannot be fragmented and is dropped with an ICMP "fragmentation needed" (the source of path-MTU discovery). Otherwise the single mbuf is pushed down to the interface with `if_transmit()`.
+**Dispatch.** Local packets go through `ip_protox[]`, an array indexed
+by the IP protocol number, whose entries are the per-protocol input
+functions (`ip_input` looks up `ip->ip_p` and calls the corresponding
+handler). What happens next belongs to the Transport Protocols chapter;
+what matters here is the *mechanism*: adding a protocol means adding an
+entry to this table, not editing `ip_input()`. The table is the
+extension point: `ipproto_register()` and `ipproto_unregister()` in
+`sys/netinet/ip_input.c` install and remove entries at runtime, and the
+two consumers of the table are `ip_input()` itself, which dispatches to
+the protocol handler, and `sys/netinet/raw_ip.c`, which uses it to
+demultiplex raw sockets that have claimed a protocol number.
 
-### Fragmentation and reassembly
+### 2. `ip_forward()` and the fast path
 
-`ip_fragment()` (send side, `sys/netinet/ip_output.c`) walks the payload in MTU-sized chunks, copies the IPv4 header into each fragment, sets the fragment offset and the `IP_MF` flag on all but the last, and recomputes each header's checksum. The `ips_fragmented` and `ips_ofragments` counters track this.
+`ip_forward()` (`sys/netinet/ip_input.c`) is the general-case forwarder.
+It decrements TTL, treats TTL reaching zero as "discard and send an
+ICMP time exceeded", runs the uRPF check via `fib4_check_urpf()`, and
+performs the route lookup. It also handles the cases that make
+forwarding slow: options present, source-routed packets, packets that
+need an ICMP redirect.
 
-`ip_reass()` (receive side, `sys/netinet/ip_reass.c`) is the inverse. It keys each fragment by (source, destination, protocol, identification) and attaches it to a `struct ipq`. When the final fragment arrives (the one with `IP_MF` clear), it splices the fragments together into a single mbuf chain and hands the complete datagram to the protocol, bumping `ips_reassembled`.
+Because transit traffic dominates on a router, the common case is
+factored out of `ip_forward()` into `sys/netinet/ip_fastfwd.c`. What is
+factored out is the lookup-and-transmit sequence itself — take the
+route, decrement TTL, rewrite the header, and hand the mbuf straight to
+the egress interface — while the slow cases stay behind in
+`ip_forward()`. The precondition for taking the fast path is that the
+packet has already been through `ip_dooptions()`, carries no options, and
+is not a fragment — so it can skip option handling and go straight to
+lookup-and-transmit. (The reassembly check is not something the fast path
+skips: under the ordering in Deep Dive 1 it is only ever reached on the
+local-delivery path, so a forwarded fragment never faces one.)
 
-Reassembly is a classic denial-of-service target: an attacker can send the first fragment of many datagrams and never send the rest, pinning memory in half-built `ipq` entries. FreeBSD defends against this three ways. First, every `ipq` has an `ipq_expire` deadline; `ipreass_callout()` (the slow-timer callback) reaps expired queues, bumping `ips_fragtimeout`. Second, there is a global cap on the number of in-flight reassembly queues, `net.inet.ip.maxfragpackets` (`sysctl_maxfragpackets` in `ip_reass.c`); when the cap is hit, new fragments are dropped (`ips_fragdropped`) and `ipreass_drain_lowmem()` / `ipreass_drain_tomax()` [reclaim](../sys/README_mbuf.md#glossary) space. Third, the mbuf accounting ties reassembly buffers to the general low-memory reclaim path.
-
-### The FIB/nhop fast path
-
-The rewrite's payoff is visible in `fib4_lookup()` in `sys/netinet/in_fib.c`, which is the function `ip_forward()` and `ip_output()` both call. Quoted verbatim:
+The nhop flags visible in that file show what the forwarder has to
+reason about. From `ip_redir_alloc()` in `sys/netinet/ip_fastfwd.c`:
 
 ```c
-#ifdef FIB_ALGO
-struct nhop_object *
-fib4_lookup(uint32_t fibnum, struct in_addr dst, uint32_t scopeid,
-    uint32_t flags, uint32_t flowid)
-{
-	struct nhop_object *nh;
-	struct fib_dp *dp = &V_inet_dp[fibnum];
-	struct flm_lookup_key key = {.addr4 = dst };
+	if ((nh->nh_flags & (NHF_DEFAULT | NHF_REDIRECT |
+	    NHF_BLACKHOLE | NHF_REJECT)) != 0)
+		return (NULL);
 
-	nh = dp->f(dp->arg, key, scopeid);
-	if (nh != NULL) {
-		nh = nhop_select(nh, flowid);
-		/* Ensure route & ifp is UP */
-		if (NH_IS_VALID(nh)) {
-			if (flags & NHR_REF)
-				nhop_ref_object(nh);
-			return (nh);
-		}
+	/* Get the new gateway. */
+	if ((nh->nh_flags & NHF_GATEWAY) == 0 || nh->gw_sa.sa_family != AF_INET)
+		return (NULL);
+	newgw->s_addr = nh->gw4_sa.sin_addr.s_addr;
+```
+
+These flags are properties of the *nhop*, not of the route lookup call:
+`NHF_GATEWAY` says the nexthop is not directly connected,
+`NHF_DEFAULT` says it came from a default route, `NHF_REDIRECT` says the
+route itself was learned from an ICMP redirect and so must not generate
+another redirect (that rule is spelled out in the RFC 1812 citations in
+the comment above the function), and `NHF_BLACKHOLE`/`NHF_REJECT` are
+the "drop silently" and "drop and report" routes. Putting these on the
+nhop rather than in a lookup return code is exactly the payoff of the
+rewrite: the fast path inspects one immutable object and branches,
+instead of interrogating a mutable `rtentry` under a lock.
+
+An ICMP redirect is only sent when the packet is being forwarded back
+out the interface it arrived on and the source is on the same subnet —
+the conditions are enumerated in the comment block above
+`ip_redir_alloc()` and each one traces to an RFC clause.
+
+### 3. `ip_output()` — what the caller owes
+
+The output contract is the part most often got wrong when reading
+FreeBSD network code. `ip_output()` expects:
+
+- `ip_p` — set by the caller (TCP, UDP, raw IP, or the forwarder).
+- `ip_dst` — set by the caller; this is the routing key.
+- `ip_len` — set to the total length.
+- `ip_off` — the caller's starting fragment offset, usually zero.
+
+`ip_output()` supplies:
+
+- `ip_src` — from the nhop's `nh_ifa`, because the correct source
+  address depends on which interface the route selects. A caller that
+  guessed would be wrong whenever routing policy or multiple addresses
+  on the egress interface were involved.
+- `ip_ttl` — from the socket's TTL option or the default, unless the
+  caller is the forwarder, which has already decremented it.
+- `ip_id` — an identification value, needed if fragmentation happens.
+- `ip_sum` — the header checksum, computed over the finished header.
+  The checksum cannot be computed until the header is complete, which is
+  why it is last.
+
+The ordering follows from the dependencies. Source address depends on
+the route; TTL depends on whether we are forwarding; ID and checksum
+depend on the final header bytes. Each step consumes the previous one's
+output, and the route lookup is the step that requires routing state —
+so it happens inside `ip_output()` rather than being handed in by the
+caller.
+
+After the header is finished, `ip_output()` runs the pfil output hooks
+and then decides between two exits: `ip_output_send()`, which pushes the
+mbuf to the interface's `if_start`/transmit queue, or `ip_fragment()`,
+which is taken when the packet exceeds the nhop's `nh_mtu` and
+fragmentation is permitted.
+
+### 4. `ip_fragment()` — splitting on the send side
+
+`ip_fragment()` (`sys/netinet/ip_output.c`) splits the datagram into
+pieces of at most `nh_mtu` bytes. Each piece gets its own IP header with
+the same `ip_id`, a fragment offset expressed in 8-byte units in
+`ip_off`, and `IP_MF` set on all but the last. The MTU to use comes from
+the nhop, not from the interface — a route can specify a smaller MTU
+than the link supports, and the nhop is where that is recorded
+(`nh_mtu` in `struct nhop_object`).
+
+If `IP_DF` is set in the incoming `ip_off`, fragmentation is not
+permitted; the packet is dropped and an ICMP destination-unreachable
+(code 4, fragmentation needed) is generated. That ICMP is the input to
+path MTU discovery — the technique of finding the largest packet size a
+whole path will carry by sending progressively smaller packets until the
+destination-unreachable stops coming back — and it is the mechanism IPv6
+keeps while removing router fragmentation entirely.
+
+### 5. `ip_reass()` — putting it back together
+
+`ip_reass()` (`sys/netinet/ip_reass.c`) maintains a queue of incomplete
+datagrams keyed by (`ipq_id`, `ipq_src`, `ipq_dst`, `ipq_p`) — the
+`struct ipq` fields quoted earlier. Each incoming fragment is placed at
+its offset within the reconstructed datagram; when the offsets cover the
+whole range from 0 to `ipq_maxoff` with no overlap, the datagram is
+complete and is re-injected into the input path.
+
+Three protections matter, and all three exist because the naive
+algorithm is exploitable:
+
+1. **Timeout.** `ipq_expire` is an absolute `time_uptime` value, set
+   from `V_ipfragttl` — 30 seconds by default, tunable through the
+   `net.inet.ip.fragttl` [sysctl](../kern/README_cred.md#glossary). An incomplete `ipq` that is not
+   completed before it expires is freed. Without this, an attacker
+   sending fragment 2 of 3 and never sending fragment 1 would make the
+   queue grow without bound. The sweep is driven by `ipreass_callout`,
+   rescheduled per bucket by `ipreass_reschedule()` as queues are added
+   and removed, so the timer only runs when there is something to expire.
+2. **Overlap handling.** Overlapping fragments are not concatenated
+   blindly. Overlap is a classic evasion technique — a filter sees one
+   byte sequence, the reassembler produces another. FreeBSD's handling
+   resolves overlaps deterministically rather than accepting whatever
+   the sender sent twice.
+3. **Queue and fragment limits.** Reassembly is bounded by a set of
+   explicit counters in `sys/netinet/ip_reass.c`, not by hope. The
+   incoming-fragment path compares the running total against `maxfrags`
+   and drops the fragment outright when it is already reached, so the
+   global ceiling is set by `IP_MAXFRAGS`, defined as `nmbclusters / 32`
+   — one thirty-second of the [mbuf cluster](../sys/README_mbuf.md#glossary) pool, so the cost of
+   reassembly can never crowd out the memory the rest of the stack needs
+   to receive anything at all. A second ceiling, `IP_MAXFRAGPACKETS`,
+   bounds the number of distinct `ipq` keys and is defined as
+   `imin(IP_MAXFRAGS, V_ipq_hashsize * 50)`; the `50` multiplier is the
+   number of queues the framework is prepared to let average out to per
+   hash bucket, so the ceiling scales with the table size and holds any
+   single bucket to roughly 50 entries on average, which
+   matters because the buckets are hashed on the (`ipq_id`, `ipq_src`,
+   `ipq_dst`, `ipq_p`) key and an attacker who can pile every queue into
+   one bucket would serialise all reassembly behind that bucket's mutex.
+   Both are tunable at run time through the `net.inet.ip` sysctls —
+   `maxfrags` (with `curfrags` reporting the current total),
+   `maxfragpackets`, `maxfragbucketsize`, and `maxfragsperpacket`, which
+   caps the fragments accepted for one datagram and so bounds the work
+   spent on any single key. `noreass` disables reassembly entirely.
+   Note that the per-bucket mutex is also the reason the limit is
+   expressed per bucket and not just globally: the lock is the
+   contended resource, so the bound has to protect it as well as memory.
+
+The reassembled datagram is then handed on from the `ours:` path as if it
+had arrived whole, which is why `ip_protox[]` dispatch and the transport
+never see fragments. The pfil input hooks, which run earlier in
+`ip_input()`, are the exception: they see the fragments as they arrive,
+one at a time.
+
+### 6. IPv6: what changed and why it forced separate functions
+
+**No in-network fragmentation.** IPv6 routers do not fragment. A
+packet that is too big for a link is dropped and an ICMPv6 Packet Too
+Big is returned to the source, which must then reduce its own packet
+size (path MTU discovery). The consequence for the code is that
+`ip6_output()` has no `ip_fragment()` equivalent on the forwarding path
+at all, and `ip6_input()` has no reassembly step for transit traffic.
+`sys/netinet6/frag6.c` exists for the endpoint case — a v6 host
+receiving fragments that *some* intermediate device produced, or that
+the host itself sent. The second of those is worth spelling out, because
+it looks like a loop. `ip6_output()` has no fragmentation step on the
+forwarding path, but it does carry `ip6_fragment()` in
+`sys/netinet6/ip6_output.c`, which fragments a *locally originated*
+datagram when the path MTU is smaller than the packet and the caller
+asked for fragmentation. So a v6 host can produce fragments of its own
+output, and `frag6.c` is what reassembles them if they come back
+around.
+
+The functions there (`frag6_input`,
+`frag6_init`, `frag6_drain`, `frag6_slowtimo`, `frag6_freef`) are the
+v6 analogue of `ip_reass()`, and their placement matches v4's rather
+than sitting outside the input path. `frag6_input()` is reached from the
+extension-header walk in `ip6_input()`: when walking `ip6_un1_nxt`
+yields `IPPROTO_FRAG`, that walk hands the packet to `frag6_input()`.
+That walk runs *after* the local-versus-forward decision — the same
+ordering v4 uses, where the fragment test sits at `ours:` after the
+routing decision and before the transport dispatch — and it is the local
+branch that jumps into it (the `goto hbhcheck` in the quoted
+`in6ifa_ifwithaddr()` check above). So reassembly is an endpoint feature
+in both families: a v6 packet that is not for this host is forwarded as
+it stands and is never stitched back together, which is why `ip6_input()`
+has no reassembly step for transit traffic.
+
+**Neighbor discovery instead of ARP.** ARP is a separate protocol with
+its own Ethernet type. IPv6 folding address resolution into ICMPv6
+means there is no separate v6 ARP implementation; the resolution
+machinery is `in6_lltable_lookup()` and friends in
+`sys/netinet6/`, and the cache entries are `struct in6_llentry`. The
+nhop abstraction hides the difference from the transmit path: both v4
+and v6 end up with an `nh_ifp` and a link-level entry to resolve
+against.
+
+**Scope IDs.** A link-local address like `fe80::1` is only meaningful
+together with an interface. That is why `flm_lookup_t` takes `scopeid`
+as a separate parameter rather than baking it into
+`struct flm_lookup_key` — the key is the address, the scope is context
+supplied by the caller (for received packets, the interface they came
+in on).
+
+**Why separate functions rather than shared code.** Three reasons, in
+increasing order of weight:
+
+1. The headers are not compatible. `struct ip` has a variable-length
+   header, options inline, a checksum, and a fragment field;
+   `struct ip6_hdr` is fixed at 40 bytes with a next-header chain and no
+   checksum. There is no way to write one parser.
+2. The forwarding rules differ. IPv6 forbids router fragmentation, has
+   extension headers that must be processed in order, and has no
+   broadcast.
+3. The address arithmetic differs. A 128-bit prefix match is not a
+   32-bit prefix match with a wider word; the lookup algorithms in
+   `sys/net/route/` are separately implemented per family
+   (`fib4_lookup`/`fib6_lookup`, `fib4_check_urpf`/`fib6_check_urpf`)
+   even though they share the framework in `fib_algo.c`.
+
+What *is* shared is everything below the header: `sys/net/route/`, the
+nhop machinery, the pfil framework, and netisr. That is the shape of the
+v4/v6 relationship in FreeBSD — duplicate the header handling, share
+the forwarding engine.
+
+
+### 7. `ip6_input()` and `ip6_output()` — the same shape, different pieces
+
+The v6 input path is worth walking explicitly, because it answers the
+question the v4/v6 contrast raises: is this a rewritten parser, or the
+same algorithm with different nouns? Mostly the same algorithm.
+
+**Fixed-header sanity.** `ip6_input()` (`sys/netinet6/ip6_input.c`)
+starts by pulling the header into a contiguous mbuf and checking the
+version nibble, which is the v6 equivalent of the `ip_hl`/version check
+in `ip_input()`:
+
+```c
+	if ((m = m_pullup(m, sizeof(struct ip6_hdr))) == NULL) {
+		IP6STAT_INC(ip6s_toosmall);
+		in6_ifstat_inc(rcvif, ifs6_in_hdrerr);
+		goto bad;
 	}
-	RTSTAT_INC(rts_unreach);
-	return (NULL);
+
+	ip6 = mtod(m, struct ip6_hdr *);
+	if ((ip6->ip6_vfc & IPV6_VERSION_MASK) != IPV6_VERSION) {
+		IP6STAT_INC(ip6s_badvers);
+		in6_ifstat_inc(rcvif, ifs6_in_hdrerr);
+		goto bad;
+	}
+```
+
+There is no header-length check, because there is nothing to check — the
+header is 40 bytes by definition. What replaces the length checks is a
+payload-length check against `ip6_un1_plen`, plus a scope check
+(`in6_clearscope()` then `in6_setscope()`) that has no v4 counterpart at
+all and exists only because link-local addresses are ambiguous without
+an interface.
+
+**pfil, in the same place.** The v6 filter hook runs at the same point
+in the sequence as the v4 one, and against a per-family head:
+
+```c
+	odst = ip6->ip6_dst;
+	if (pfil_mbuf_in(V_inet6_pfil_head, &m, m->m_pkthdr.rcvif,
+	    NULL) != PFIL_PASS)
+		return;
+```
+
+`V_inet6_pfil_head` is the v6 `struct pfil_head`; the v4 chain is a
+separate one, which is exactly why `head_type` exists in that struct.
+
+**Local versus forward.** The decision is made by asking whether any
+interface address matches the destination:
+
+```c
+	ia = in6ifa_ifwithaddr(&ip6->ip6_dst, 0 /* XXX */, false);
+	if (ia != NULL) {
+		...
+		ours = 1;
+		goto hbhcheck;
+	}
+
+	/*
+	 * Now there is no reason to process the packet if it's not our own
+	 * and we're not a router.
+	 */
+	if (!V_ip6_forwarding) {
+		IP6STAT_INC(ip6s_cantforward);
+		goto bad;
+	}
+```
+
+Same binary outcome as v4 — local or forward — and the same
+`goto bad` shape for the failure cases.
+
+**The extension-header walk, and the v6 analogue of `ip_protox[]`.**
+This is where the two families genuinely diverge. v4 dispatches once, to
+`ip_protox[ip->ip_p]`. v6 dispatches repeatedly, once per header in the
+chain, driven by `ip6_un1_nxt`. The walk is a loop with its own bounds,
+and the per-header handler table is `ip6_protox[]`:
+
+```c
+	while (nxt != IPPROTO_DONE) {
+		if (V_ip6_hdrnestlimit && (++nest > V_ip6_hdrnestlimit)) {
+			IP6STAT_INC(ip6s_toomanyhdr);
+			goto bad;
+		}
+
+		/*
+		 * protection against faulty packet - there should be
+		 * more sanity checks in header chain processing.
+		 */
+		if (m->m_pkthdr.len < off) {
+			IP6STAT_INC(ip6s_tooshort);
+			in6_ifstat_inc(m->m_pkthdr.rcvif, ifs6_in_truncated);
+			goto bad;
+		}
+
+#if defined(IPSEC) || defined(IPSEC_SUPPORT)
+		if (IPSEC_ENABLED(ipv6)) {
+			if (IPSEC_INPUT(ipv6, m, off, nxt) != 0)
+				return;
+		}
+#endif /* IPSEC */
+
+		nxt = ip6_protox[nxt](&m, &off, nxt);
+	}
+```
+
+Read the differences against v4 one at a time. `ip6_protox[]` is indexed
+by the same kind of protocol number as `ip_protox[]`, but its entries
+take `(struct mbuf **, int *off, int nxt)` rather than a bare mbuf —
+because a v6 handler may *replace* the current header, so it needs a
+pointer to the mbuf pointer and the running offset. The loop returns the
+next header value, which is what drives the iteration; `IPPROTO_DONE`
+means the chain is exhausted. And the two bounds checks are the v6
+equivalents of v4's "header longer than the mbuf" test: `nest` against
+`V_ip6_hdrnestlimit` stops a chain of headers from costing unbounded
+work, and `m_pkthdr.len < off` stops a chain from claiming more payload
+than the mbuf holds. Note also that IPsec is consulted *inside* the
+loop, once per header. v4 has no such hook, because v4's authentication
+is not expressed as a header in the chain: AH and ESP are ordinary
+protocols in the `ip_protox[]` chain, so on the v4 side IPsec is reached
+as a protocol handler rather than as a [pfil hook](#glossary), and pf and ipfw are the
+only pfil consumers named in this chapter.
+
+**Where the Packet Too Big decision is made.** On the send side,
+`ip6_output()` (`sys/netinet6/ip6_output.c`) does the route lookup, then
+compares the resulting packet length against the nhop's `nh_mtu`. If the
+packet fits, it goes out. If it does not fit, there are two exits and
+only one of them is fragmentation: when the caller has asked for
+fragmentation of a locally originated datagram, `ip6_fragment()` splits
+it; otherwise the packet is dropped and an ICMPv6 Packet Too Big is
+generated through `icmp6_error()` so the source can shrink its own
+packet. That asymmetry is the whole v6 story in one function: the
+forwarder never fragments, the endpoint may fragment what it originated,
+and everything in between is the sender's problem.
+
+### 8. `nhop.c` — who allocates an nhop and who frees it
+
+The locking argument in Advanced Notes rests on nhop lifetimes, so the
+machinery is worth naming concretely. It is split across three files, and
+the split is by concern rather than by family.
+
+`sys/net/route/nhop.c` owns the per-rib nexthop store and the index
+allocation. Its header comment states the design directly: "All nexthops
+are stored in the resizable hash table. Additionally, each nexthop gets
+assigned its unique index (nexthop index) so userland programs can
+interact with the nexthops easier. Index allocation is backed by the
+bitmask array." The setup is `nhops_init_rib()`:
+
+```c
+int
+nhops_init_rib(struct rib_head *rh)
+{
+	struct nh_control *ctl;
+	size_t alloc_size;
+	uint32_t num_buckets, num_items;
+	void *ptr;
+
+	ctl = malloc(sizeof(struct nh_control), M_NHOP, M_WAITOK | M_ZERO);
+
+	/*
+	 * Allocate nexthop hash. Start with 16 items by default (128 bytes).
+	 * This will be enough for most of the cases.
+	 */
+	num_buckets = 16;
+	alloc_size = CHT_SLIST_GET_RESIZE_SIZE(num_buckets);
+	ptr = malloc(alloc_size, M_NHOP, M_WAITOK | M_ZERO);
+	CHT_SLIST_INIT(&ctl->nh_head, ptr, num_buckets);
+
+	/*
+	 * Allocate nexthop index bitmask.
+	 */
+	num_items = 128 * 8; /* 128 bytes */
+	ptr = malloc(bitmask_get_size(num_items), M_NHOP, M_WAITOK | M_ZERO);
+	bitmask_init(&ctl->nh_idx_head, ptr, num_items);
+
+	NHOPS_LOCK_INIT(ctl);
+
+	rh->nh_control = ctl;
+	ctl->ctl_rh = rh;
+
+	FIB_CTL_LOG(LOG_DEBUG2, ctl, "nhops init: ctl %p rh %p", ctl, rh);
+
+	return (0);
 }
 ```
 
-Read that carefully: there is no lock. `dp->f` is the active algorithm's lookup function (radix, DXR, or bsearch, depending on what `fib_algo.c` selected for this table). It returns a pointer to an `nhop_object`. `nhop_select()` breaks a multipath group into a single next hop using the flow ID. `NH_IS_VALID(nh)` is the macro `(!((nh)->nh_flags & NHF_INVALID))` from `sys/net/route/nhop.h` — a single flag test, no lock. If the caller needs the nhop to outlive the current network epoch (for example, to hold it across a lock drop), it passes `NHR_REF` and `nhop_ref_object()` takes a reference.
+Two things to take from this. First, the store is `struct nh_control`,
+hung off `rh->nh_control` — the field visible in the `struct rib_head`
+quote earlier — and it is guarded by `NHOPS_LOCK_INIT`, i.e. a lock that
+belongs to the *control plane* side of the nhop subsystem. Deduplication
+is what the hash is for: two routes to the same destination with the same
+gateway, interface and MTU should share one nhop, and a hash keyed on
+those fields is how that is found. Second, `nh_idx_head` is the bitmask
+array that hands out the integer indices discussed under `struct
+fib_data` — this is the allocator behind `nh_idx`, and it is why `nh_idx`
+is a control-plane facility rather than a datapath optimisation.
 
-This is the whole point of the rewrite. In the pre-12.x design, the next hop lived inside `struct rtentry` and the datapath kept a per-CPU forwarding cache of those entries; every lookup had to check the cache, and every route change had to invalidate caches on every CPU under a lock. The split into a control-plane `rib_head` (locked, mutable) and a datapath `nhop_object` (immutable, reference-counted, epoch-protected) means the fast path reads memory that the control plane only ever *swaps*, never mutates in place. The control plane builds a new nhop, atomically repoints the route at it, and lets the old one be reclaimed by the epoch mechanism once no CPU is still holding it.
+Reclamation is epoch-based, and the pattern is visible in the teardown
+pair. `destroy_ctl()` frees the pieces; `destroy_ctl_epoch()` is the
+callback that runs once it is safe to do so:
 
-### `fib_algo.c`: swapping the lookup structure
+```c
+static void
+destroy_ctl(struct nh_control *ctl)
+{
 
-`sys/net/route/fib_algo.c` is the framework that makes the lookup structure a runtime choice. Each algorithm is a `struct fib_lookup_module` (see Key Data Structures) registered with `fib_module_register()`. The framework keeps one `struct fib_dp` per routing table, and `fib_select_algo_initial()` / `fib_check_best_algo()` pick the algorithm whose `flm_get_pref()` callback best matches the table's size (reported via `struct rib_rtable_info`: `num_prefixes`, `num_nhops`, `num_nhgrp`). When a route change arrives, `flm_change_rib_item_cb` updates the structure; if the structure cannot absorb the change incrementally it returns `FLM_REBUILD` and the framework rebuilds it from the tree.
+	NHOPS_LOCK_DESTROY(ctl);
+	free(ctl->nh_head.ptr, M_NHOP);
+	free(ctl->nh_idx_head.idx, M_NHOP);
+	nhgrp_ctl_free(ctl);
+	free(ctl, M_NHOP);
+}
 
-The three algorithms that ship: the default radix tree (in `sys/net/radix.c`), DXR (a two-level trie with a compact direct-index stage, in `sys/netinet/in_fib_dxr.c`), and a binary-search array (`bsearch4_*` in `sys/netinet/in_fib_algo.c`) for very small tables. The IPv6 side mirrors this with `lradix6_*` in `sys/netinet6/in6_fib_algo.c`. Because the choice is per-table and per-family, a small host's default route table can run on the binary-search array while a router's large table runs on DXR, with the same `fib4_lookup()`/`fib6_lookup()` call site in both cases.
+/*
+ * Epoch callback indicating ctl is safe to destroy
+ */
+static void
+destroy_ctl_epoch(epoch_context_t ctx)
+{
+	struct nh_control *ctl;
 
-### The IPv6 path
+	ctl = __containerof(ctx, struct nh_control, ctl_epoch_ctx);
 
-`ip6_input()` in `sys/netinet6/ip6_input.c` is the v6 entry. The first difference is structural: after validating the fixed header, it walks the extension-header chain. `ip6_process_hopopts()` and `ip6_hopopts_input()` handle hop-by-hop options; `dest6_input()` (in `sys/netinet6/dest6.c`) handles destination options. A routing header can redirect the packet to an intermediate destination. Only after the chain is exhausted does it reach the forwarding-vs-local decision.
+	destroy_ctl(ctl);
+}
+```
 
-The second difference is fragmentation. IPv6 moved fragmentation out of the base header and into a fragment extension header, and the spec forbids intermediate nodes from fragmenting. So `ip6_input()` does not call an in-network reassembler for forwarded traffic the way IPv4 does; a packet that needs fragmenting must be fragmented by its source. On the receive side, `frag6_input()` in `sys/netinet6/frag6.c` reassembles fragments addressed to the local host, using `struct ip6qbucket` (a per-bucket counter with a `lock` and `count`, capped by a global max-fragments limit) and `struct ip6asfrag` (a per-datagram queue entry with a `ip6af_tq` timeout queue entry and the `ip6af_m` mbuf chain), with `frag6_slowtimo()` reaping expired entries.
+`__containerof()` recovers the enclosing `struct nh_control` from the
+embedded `epoch_context_t`, which is the standard idiom: the context is
+embedded in the object so that no separate allocation is needed to track
+it. The same shape appears at per-nhop granularity in `nhop_ctl.c`
+(`destroy_nhop_epoch()`, `destroy_nhgrp_epoch()` for nexthop groups) and
+at route granularity in `route_rtentry.c` (`destroy_rtentry_epoch()`).
 
-The third difference is neighbor resolution. IPv4 uses ARP (`arpresolve()` in `sys/netinet/if_ether.c`); IPv6 uses Neighbor Discovery, which replaces ARP's address resolution with Router Solicitation/Advertisement and Neighbor Solicitation/Advertisement, and adds stateless address autoconfiguration. The `enum nhop_type` values `NH_TYPE_IPV6_ETHER_RSLV` and `NH_TYPE_IPV6_ETHER_NHOP` are the v6 analogues of the v4 pair, and the nhop carries the link-level resolution state for either.
+The reference counting itself lives in `sys/net/route/fib_algo.c`, not
+in `nhop.c` — a placement that is easy to get wrong when reading the
+tree. `fib_ref_nhop()` takes a reference on the nhop a lookup returned,
+`fib_unref_nhop()` drops one, and `fib_schedule_release_nhop()` is the
+path taken when the last reference goes away: it schedules the epoch
+callback rather than freeing immediately. That is the complete answer to
+"what is the only synchronisation on the fast path" — a reference count
+on the way in, an epoch callback on the way out, and no lock held at any
+point where a packet is being forwarded.
 
-The fourth difference is scope. A link-local IPv6 address (`fe80::/10`) is only meaningful on one link, so the kernel tags it with a [scope ID](#glossary) — the interface index — to disambiguate which `fe80::1` is meant. That scope ID is threaded through the lookup key (the `scopeid` argument to `fib4_lookup()`/`fib6_lookup()`) and stored in `struct scope6_id` (in `sys/netinet6/in6_var.h`), which maps address scopes to interface indices.
 
 ## Flow / Diagram
 
 ```mermaid
 flowchart TD
-  subgraph InputGroup ["IP Input (sys/netinet, sys/netinet6)"]
-    NI[netisr dispatch] --> IPIN[ip_input / ip6_input]
-    IPIN --> VHDR[verify header + checksum]
-    VHDR --> PFILIN[pfil PFIL_IN hooks]
-    PFILIN --> FRAGQ{fragment?}
-    FRAGQ -- "yes" --> REASS[ip_reass / frag6_input]
-    FRAGQ -- "no" --> FWDQ{forward?}
-    FWDQ -- "yes" --> FWD1[ip_forward / ip6_forward]
-    FWDQ -- "no, local" --> PROTO[ip_protox / per-protocol input]
+  Driver[NIC driver / polling thread] --> Netisr[netisr dispatch boundary]
+  Netisr --> IPInput[ip_input - sys/netinet/ip_input.c]
+  Netisr --> IP6Input[ip6_input - sys/netinet6/ip6_input.c]
+
+  IPInput --> Sanity["header length + version + ip_len vs mbuf"]
+  Sanity --> Csum[header checksum verify]
+  Csum --> PfilIn[pfil input chain head_in]
+  PfilIn --> Dropped{hook says drop?}
+  Dropped -->|yes| Free1[m_free]
+  Dropped -->|no| Options["ip_dooptions if ip_hl > minimum"]
+  Options --> Local{destination is local?}
+
+  Local -->|yes| Frags{"IP_MF or IP_OFFMASK set?"}
+  Frags -->|yes| Reass[ip_reass - sys/netinet/ip_reass.c]
+  Reass -->|incomplete| Queue["struct ipq queue + ipq_expire"]
+  Queue -->|"await further fragments"| Frags
+  Queue --> Expire["ipq_expire sweep / ipreass_callout"]
+  Expire -->|"expired, never completed"| Free1
+
+  Protox["ip_protox[ip->ip_p] dispatch"]
+  Reass -->|"complete"| Protox
+  Frags -->|no| Protox
+  Protox --> Transport[TCP / UDP / ICMP / raw IP<br/>see Transport Protocols chapter]
+
+  Local -->|no| NonFrag{"not a fragment, no options?"}
+  NonFrag -->|yes| FastFwd["ip_fastfwd.c - lookup and transmit directly"]
+  NonFrag -->|no| Forward["ip_forward - slow path<br/>fragments forwarded as fragments"]
+  FastFwd --> TTL{ip_ttl reaches 0?}
+  Forward --> TTL{ip_ttl reaches 0?}
+  TTL -->|yes| ICMPGen[ICMP time exceeded]
+  TTL -->|no| Urpf[fib4_check_urpf]
+  Urpf --> FindRoute[route lookup - fib4_lookup]
+  FindRoute --> FibLookup
+
+  IP6Input --> IP6Sanity[40-byte fixed header + plen]
+  IP6Sanity --> IP6Pfil[pfil input chain head_in]
+  IP6Pfil --> IP6Local{destination is local?}
+  IP6Local -->|no| IP6Fwd[ip6_forward - no fragmentation allowed<br/>ICMPv6 Packet Too Big instead]
+  IP6Local -->|yes| IP6Ext[walk ip6_un1_nxt extension header chain]
+  IP6Ext --> IP6Frag{Fragment extension header?}
+  IP6Frag -->|yes| Frag6[frag6_input - sys/netinet6/frag6.c<br/>endpoint only]
+  Frag6 --> IP6Protox
+  IP6Frag -->|no| IP6Protox[next-header dispatch]
+  IP6Fwd --> FibLookup
+  IP6Protox --> Transport
+
+  FibLookup[FIB lookup - struct fib_dp .f + .arg]
+  FibLookup --> Algo{struct fib_lookup_module chosen at runtime}
+  Algo --> Radix[radix4 / radix6]
+  Algo --> DXR[dxr_lookup - fib_dxr.c]
+  Algo --> BS4[bsearch4_lookup - fib_bsearch4.c]
+  Radix --> Nhop
+  DXR --> Nhop
+  BS4 --> Nhop
+
+  Nhop[struct nhop_object - immutable, lock-free read]
+  Nhop --> Output[ip_output - sys/netinet/ip_output.c]
+  Output --> Fill[in ip_src from nh_ifa, ip_ttl, ip_id, ip_sum]
+  Fill --> PfilOut[pfil output chain head_out]
+  PfilOut --> Mtu{"len > nh_mtu and IP_DF clear?"}
+  Mtu -->|yes| Fragment[ip_fragment]
+  Fragment --> OutputSend
+  Mtu -->|no| OutputSend[ip_output_send]
+  OutputSend --> IfStart[ifnet transmit]
+  IfStart --> Lle[LLE resolve - arpresolve / in6_lltable_lookup]
+  Lle --> Tx[packet transmitted on the wire<br/>see Network device drivers chapter]
+
+  subgraph ControlPlane ["Control plane - route(8), routing daemon"]
+    RouteCtl[add_route / change_route / delete_route]
+    Rib[struct rib_head + rib_lock rmlock]
+    Sub[struct rib_subscription notify]
+    FibData[struct fib_data + fd_algo_data]
+    RouteCtl --> Rib
+    Rib --> Sub
+    Sub --> FibData
   end
-  subgraph FIBGroup ["FIB / nhop (sys/net/route)"]
-    FWD1 --> FIB4[fib4_lookup / fib6_lookup]
-    FILL2 --> FIB4
-    FIB4 --> NHOP[immutable nhop_object]
-    NHOP --> SEL[nhop_select + NH_IS_VALID]
-  end
-  subgraph OutputGroup ["IP Output (sys/netinet, sys/netinet6)"]
-    L4[transport calls ip_output / ip6_output] --> FILL2[fill source / TTL / ID / checksum]
-    FILL2 --> PFILOUT[pfil PFIL_OUT hooks]
-    PFILOUT --> FRAGOUT{too big, may fragment?}
-    FRAGOUT -- "yes" --> IPFRAG[ip_fragment]
-    FRAGOUT -- "no" --> SEND[ip_output_send / ip6_output_send]
-  end
-  SEL --> SEND
-  IPFRAG --> IFNET[if_transmit]
-  SEND --> IFNET
-  REASS --> PROTO
-  PROTO --> L4UP[protocol input handler]
+
+  FibData -. publishes struct fib_dp .-> FibLookup
+  FibData -. allocates / reclaims .-> Nhop
 ```
+
+The dashed edges are the part that is easy to miss when reading only
+the data path: the forwarding decision consumes a `struct fib_dp` that
+was published by the control plane through a subscription, and the
+`struct nhop_object` it returns was allocated and will be reclaimed by
+the same machinery. The solid edges are the per-packet path.
+
 
 ## Advanced Notes
 
-**Debugging with DTrace / SDT.** The IP layer is heavily instrumented with SDT probes declared in `sys/netinet/in_kdtrace.h`. The `mib` provider exposes one [probe](../kern/README_driver.md#glossary) per `struct ipstat` counter — `mib::ip:count:ips_total`, `mib::ip:count:ips_badsum`, `mib::ip:count:ips_forward`, `mib::ip:count:ips_noroute`, `mib::ip:count:ips_reassembled`, `mib::ip:count:ips_fragtimeout`, and so on. The `ip` provider (via the `IP_PROBE` macro) carries per-packet events. A useful one-liner to watch forwarding and reassembly live:
+### Reading the lookup: what is locked and what is not
 
-```
-dtrace -n 'mib::ip:count:ips_forward{ @f = count() }
-          mib::ip:count:ips_reassembled{ @r = count() }
-          mib::ip:count:ips_noroute{ @n = count() }'
-```
+The nhop rewrite is best understood as a locking story. In the
+pre-12.x design, a `struct rtentry` carried both the prefix and the
+next-hop data, and the next-hop fields were rewritten in place when a
+route changed. That means a reader on the forwarding path could observe
+a half-updated next hop, so readers had to take a lock — or, to avoid
+the lock, consult a per-CPU cache that could go stale independently of
+the table. Both answers cost something: the lock serialises CPUs, and
+the cache adds a second copy of routing state that has to be invalidated
+consistently.
 
-The `struct ipstat` fields in `sys/netinet/ip_var.h` are the authoritative list of what is counted; each has a matching probe. For the FIB side, the `net.route` counters and the per-nhop `nh_pksent` counter (a [`counter(9)`](../../share/man/man9/counter.9)) let you confirm which next hop a flow is actually using.
+The current design removes the shared mutable state instead of
+protecting it. `struct nhop_object` is immutable once published, so a
+lookup that finds an nhop needs no lock to read `nh_ifp`, `nh_mtu`,
+`nh_ifa`, or `nh_prepend`. The only synchronisation on the fast path is
+reference counting and safe memory reclamation: an nhop that is being
+replaced is not freed until readers have let go, which is why
+`struct fib_data` carries an `nh_ref_table` (reference counts per nhop)
+and an `fd_epoch_ctx`, and why `struct rtentry` carries an
+`rt_epoch_ctx`. The functions `fib_ref_nhop()`, `fib_unref_nhop()`,
+`fib_schedule_release_nhop()`, `destroy_nhop_epoch()` and
+`destroy_nhgrp_epoch()` in `sys/net/route/` are that machinery.
 
-**Locking model — what is locked vs. lock-free.** The control plane takes `rib_lock` (an `rmlock` in `struct rib_head`) for every route add/delete/change, and `fib_algo.c` runs the algorithm's change callback under it. The datapath takes no lock at all: `fib4_lookup()`/`fib6_lookup()` read the immutable `nhop_object` and rely on the network epoch to guarantee the object is not freed while in use. The cost of a route change is paid once, on the CPU that made it, not on every CPU forwarding packets. This is the direct answer to the cache-line-bouncing problem on multiprocessors that Tanenbaum and Bos describe in *Modern Operating Systems*: a shared, contended lock on the forwarding path causes the cache line holding it to ping-pong between cores, so the design removes the lock from that path entirely rather than optimizing it.
+The lock that remains is `rib_lock`, a `struct rmlock` in
+`struct rib_head`. It is taken by the control plane when routes are
+added, changed or deleted, and by readers that walk the RIB itself —
+not by the per-packet lookup. Textbooks describe exactly this pattern:
+a lock on a hot shared word causes cache-line ping-pong between CPUs
+because releasing the lock invalidates every remote copy of the block
+containing it. Removing the lock from the per-packet path removes the
+ping-pong.
 
-**Choosing a FIB algorithm.** Because the algorithm is selected per table by `flm_get_pref()`, you can watch which one is active and switch it for experimentation. Small tables (a desktop's handful of routes) favor the binary-search array because it is a flat, cache-friendly structure; large tables favor DXR for its compact two-level trie. The radix tree is the always-available default and the fallback when no specialized algorithm claims the table. If you are tuning a router, the choice between these three is often worth more than any micro-optimization in the packet path, because it changes the constant factor on every lookup.
+### Swapping the lookup algorithm
 
-**Pitfalls.** (1) A packet that arrives fragmented never reaches the transport layer until `ip_reass()` has all the pieces; if you are tracing a "missing" UDP packet, check `ips_fragdropped` and `ips_fragtimeout` first. (2) The `IP_DF` flag turns path-MTU problems into hard drops with an ICMP "fragmentation needed" rather than silent fragmentation — when a flow stalls on a jumbo/MTU mismatch, that ICMP is the signal. (3) `NH_IS_VALID()` is the single gate on the fast path; a next hop with `NHF_INVALID` set (interface down, route withdrawn but not yet reaped) is reported as a miss even though the radix tree still points at it, which is why a transient `ips_noroute` spike can appear during a route flap. (4) On the v6 side, forgetting the scope ID when constructing a link-local lookup is a common bug: two `fe80::` addresses on different interfaces are the same 128-bit value and only the scope ID tells them apart.
+`fib_algo.c` treats the longest-prefix-match structure as a plugin. A
+`struct fib_lookup_module` supplies `flm_init_cb`, `flm_destroy_cb`,
+`flm_change_rib_item_cb`, `flm_change_rib_items_cb`, `flm_lookup`,
+`flm_dump_rib_item_cb`, `flm_dump_end_cb` and `flm_get_pref`. The
+selection is by preference at runtime: `fib4_algo_init()` and
+`fib6_algo_init()` register the available algorithms for a family,
+`fib_select_algo_initial()` picks one, and `fib_check_best_algo()`
+promotes a better one if a higher-preference algorithm becomes
+available. `fib_set_algo_ptr()` and `fib_set_datapath_ptr()` publish the
+choice; `fib_find_algo()` looks one up by name.
 
-**Theory connection.** *Operating System Concepts* (9th ed.) describes the router's forwarding table exactly as this code implements it: a FIB organized so that the most specific routes are matched first, plus a route cache that stores only fully-resolved destination entries (no wildcards) so that the common case — a repeated lookup to the same destination — is a single cache hit rather than a full table walk. The FreeBSD rewrite generalizes that textbook route cache: instead of caching resolved `rtentry` copies per CPU, it caches the *next hop itself* as an immutable, reference-counted object shared across all CPUs, and it makes the matching structure (the "most specific first" walk) a swappable algorithm. The pfil seam matches the same text's note that "at various stages, the IP software passes packets to a separate section of code for firewall management" — FreeBSD formalizes that "separate section" as a registration-based hook chain so the IP code never names the filter it is calling.
+The datapath never sees any of this. It sees `struct fib_dp`, two words:
+a function pointer and an opaque argument. That is the entire cost of
+the abstraction — one indirect call. The trade-off is that the
+indirection defeats some compiler optimisations and the function pointer
+is an extra branch target, which is why the algorithms differ in
+structure rather than being one parameterised implementation:
+`dxr_lookup()` in `fib_dxr.c` walks a compressed trie,
+`bsearch4_lookup()` in `fib_bsearch4.c` does a binary search over a
+sorted array (`struct bsearch4_array`, `struct bsearch4_data`,
+`struct bsearch4_record`), and the radix implementations
+(`struct radix4_data`, `struct radix6_data`, `struct radix4_addr_entry`,
+`struct radix6_addr_entry`) walk a tree. Each has a different
+memory-access profile; a sorted array is dense and cache-friendly for
+large tables, a trie is better when the table is sparse or when
+incremental updates matter.
+
+The preference functions registered per algorithm (`dxr_get_pref()`,
+`bsearch4_get_pref()`) are how an algorithm reports that it is a poor
+fit for the current table, letting the framework switch without
+operator intervention.
+
+### Change propagation and the rebuild path
+
+Not every route change can be applied to every algorithm in place.
+`flm_change_t` returns `enum flm_op_result`, and the two interesting
+values are `FLM_REBUILD` ("I cannot do this incrementally, rebuild me")
+and `FLM_BATCH` ("I cannot do this one at a time, batch it"). The
+framework responds by scheduling `fd_callout` in `struct fib_data` and
+retrying in bulk through `flm_change_rib_items_cb`. `fd_num_changes`
+counts the changes since the last callout, and `fd_ss`
+(`struct fib_sync_status`) tracks whether the algorithm's view of the
+RIB is current. `fib_epoch_call()` exists so that a rebuild can be
+deferred until it is safe with respect to in-flight readers.
+
+The practical consequence: after a large route-table flush, the FIB may
+briefly lag the RIB. `rnh_gen` and `rnh_gen_rib` in `struct rib_head`
+are the generation counters used to detect that.
+
+### Debugging
+
+- **`netstat -rn` / `route get`** show the RIB. To see what the datapath
+  actually resolved, look at the nhop side: `dump_nhop_entry()` and
+  `dump_nhgrp_entry()` in `sys/net/route/` are the dump paths, and
+  `fib_printf()` is the framework's own debug printer.
+- **Counters.** `struct ipstat` (in `sys/netinet/ip_var.h`) carries the
+  v4 statistics, including the ones that distinguish "dropped because
+  malformed" from "dropped because no route". `nh_pksent` in
+  `struct nhop_object` gives per-nhop transmit counts, which is the
+  quickest way to confirm that a policy route is actually being used.
+- **Tracing.** The interesting boundaries are the ones named in the
+  diagram: the netisr dispatch, the pfil in/out chains, the FIB lookup
+  return, and `ip_output_send()`. Probing at the pfil boundary is
+  especially useful because it is a single, stable seam that every
+  packet passes regardless of whether it is forwarded, local, or
+  dropped. These are all ordinary FBT (function boundary tracing)
+  probes, so on a kernel built with DTrace support
+  `dtrace -l -n 'pfil_run_hooks*'` lists them. The three worth starting
+  from are `fbt::netisr_dispatch_src:entry` (what netisr handed to the
+  IP layer, and from which source), `fbt::pfil_run_hooks:entry` (every
+  packet at the filter seam, with the direction in the arguments), and
+  `fbt::fib4_lookup:return` / `fbt::fib6_lookup:return` (the nhop a
+  lookup actually produced). On a `:return` [probe](../cddl/dev/dtrace/README.md#glossary) the arguments are the
+  function's arguments plus the return value in an extra trailing
+  variable, so the argument positions shift by one relative to an
+  `:entry` probe — read them off `dtrace -l -v` rather than assuming a
+  position. Counting *unresolved* lookups is the quickest way to see
+  destinations for which the table has no entry at all. On a `:return`
+  probe the return value occupies the slot after the function's own
+  arguments, so for `fib4_lookup(void *arg, struct flm_lookup_key key,
+  uint32_t scopeid)` the nhop pointer is the last argument slot; test
+  that, not an earlier one:
+
+  ```
+  # dtrace -n 'fbt::fib4_lookup:return /arg3 == NULL/ {
+  #     @unresolved = count(); }'
+  ```
+
+  Here the predicate tests the returned nhop pointer for `NULL`, so a
+  rising `@unresolved` means lookups are matching no prefix at all —
+  these packets are dropped, not forwarded. That is a different
+  phenomenon from traffic falling through to a default route: a default
+  route is a *successful* lookup, returning the nhop that carries
+  `NHF_DEFAULT`, so it never shows up as a `NULL` return. To count that
+  instead, test the flag on the returned object (or watch `nh_pksent`
+  on the default nexthop), which is the probe to use when the question is
+  "how much of my traffic is going out the default route?" rather than
+  "what is my table missing?". To attribute traffic to the nexthop a
+  lookup resolved to, index the same probe on the returned pointer and
+  cross-reference against `nh_pksent` in `struct nhop_object`.
+- **Reassembly problems.** If packets disappear under load, check the
+  reassembly queue: `ipq_expire` values and the queue length tell you
+  whether fragments are arriving out of order or never completing.
+  `frag6_slowtimo()` is the v6 equivalent of the timeout sweep — a
+  low-frequency timer that walks the reassembly queue list and frees
+  datagrams that never completed — while `frag6_drain()` frees every
+  queue at once and is the teardown path, not the expiry path.
+
+### Pitfalls
+
+**Do not assume `ip_src` is set before `ip_output()`.** The source
+address is a routing decision. Code that fills it in "because that's
+what the socket has" is wrong as soon as there are several addresses on
+the egress interface or a policy route selects a different one.
+
+**Do not cache a `struct rtentry` and read next-hop fields out of it.**
+The next-hop fields no longer exist there; `rt_nhop` is a pointer to an
+object with its own lifetime. Holding the pointer without a reference
+is a use-after-free.
+
+**Fragmentation and filtering interact.** The pfil input hooks run
+*before* reassembly in `ip_input()`, but the transport runs *after* it.
+A filter therefore matches against individual fragments while the
+transport acts on the reassembled whole, and the two views are not the
+same: a rule that inspects payload bytes cannot see past the first
+fragment's payload, and overlapping fragments are the classic evasion
+case, because the reassembler's overlap policy — not the filter's rule —
+decides what the transport ultimately sees. Write rules that match on
+headers, which are present in every fragment, rather than on payload
+offsets.
+
+**`nh_mtu` is not the interface MTU.** `ip_fragment()` fragments against
+the nhop's MTU. A route that specifies a smaller MTU than the link
+supports is normal, and code that reads the ifnet MTU directly will
+produce packets that are too large.
+
+**IPv6 has no router fragmentation, so "it works with IPv4" proves
+nothing.** A path with a smaller MTU somewhere along it will silently
+break IPv6 traffic that depends on ICMPv6 Packet Too Big getting
+through. Blocking ICMPv6 breaks IPv6 path MTU discovery in a way that
+has no IPv4 analogue.
+
+**The v4/v6 split is not duplication by accident.** Where FreeBSD has
+two functions (`ip_input`/`ip6_input`, `ip_output`/`ip6_output`) the
+reason is usually a design difference in the protocol — header layout,
+fragmentation policy, address semantics — not an oversight. Where it
+has one shared function (`sys/net/route/`) the reason is that the
+concept is family-independent. Reading which side of that line a change
+falls on is the fastest way to tell whether a patch belongs in
+`sys/netinet/`, `sys/netinet6/`, or `sys/net/route/`.
+
+### Theory to implementation
+
+The classic textbook framing of IP forwarding is a table lookup, a
+decrement, a checksum recompute, and a queue. FreeBSD's implementation
+adds three things the textbook does not mention, each for a reason.
+First, the lookup result is separated from the table entry so that the
+lookup can be lock-free — a direct response to the cost of cache-line
+transfer on a shared lock word. Second, the checksum is recomputed over
+the header only, and is skipped entirely when hardware has already done
+it, because it is a pure per-byte cost on the critical path. Third, the
+fragmentation and reassembly machinery is bounded by timeouts and queue
+limits, because an unbounded reassembly queue is a denial-of-service
+amplifier. Each of these is the same lesson in a different place: on a
+per-packet path, the cost of a data structure is measured in cache
+lines and in what an attacker can make you allocate.
+
 
 ## See Also
 - [Network Stack — Architecture and Packet Flow](../net/README.md)
@@ -373,14 +1587,46 @@ The `struct ipstat` fields in `sys/netinet/ip_var.h` are the authoritative list 
 - [pf — OpenBSD-derived Packet Filter](../netpfil/pf/README.md)
 - [VNET — Virtual Network Stacks](../net/README_vnet.md)
 
+**Source directories**
 
+- [`sys/netinet/`](.) — IPv4. `ip_input.c` (which also holds `ip_forward()`),
+  `ip_output.c`, `ip_fastfwd.c`, `ip_reass.c`, `ip_options.h`, `ip.h`,
+  `ip_var.h`, `in_fib.c`, `in_fib.h`.
+- [`sys/netinet6/`](../netinet6) — IPv6. `ip6_input.c`, `ip6_output.c`, `ip6_forward.c`,
+  `frag6.c`, `in6.c`, `in6_ifattach.c`, `nd6_*`, `ip6.h`, `ip6_var.h`.
+- [`sys/net/route/`](../net/route) — the shared routing engine: `route_var.h`,
+  `route.c`, `nhop.h`, `nhop.c`, `fib_algo.c`, `fib_algo.h`, `fib_dxr.c`,
+  `fib_bsearch4.c`, `rtsock.c`.
+- [`sys/net/`](../net) — `pfil.c` / `pfil.h` (the filter seam), and the netisr
+  dispatch layer that calls `ip_input()` / `ip6_input()`.
+- [`sys/netinet/in_fib.c`](in_fib.c) / `in_fib.h` — the per-family glue between
+  `fib_algo.c` and the v4 stack (`fib4_lookup`, `fib4_check_urpf`,
+  `struct route_in`).
 
-- **Transport Protocols** chapter — what happens after `ip_input()` dispatches through `ip_protox[]` (TCP, UDP, SCTP).
-- **mbuf** chapter — mbuf chains, `m_pullup()`, and `pkthdr.csum_flags`, which the IP layer relies on but does not define.
-- **Locking Primitives** chapter — `rmlock`, epochs, and atomics that the FIB/nhop split depends on.
-- Source directories: [`sys/netinet/`](.) (IPv4 input/output/reassembly), [`sys/netinet6/`](../netinet6) (IPv6 input/output/frag6/NDP), [`sys/net/route/`](../net/route) (fib_algo, nhop, route_ctl, route_tables), [`sys/net/pfil.c`](../net/pfil.c) (the hook framework), [`sys/net/netisr.c`](../net/netisr.c) (the dispatch boundary).
-- Man pages: [`ip(4)`](../../share/man/man4/ip.4), [`ip6(4)`](../../share/man/man4/ip6.4), [`route(4)`](../../share/man/man4/route.4), [`arp(4)`](../../usr.sbin/arp/arp.4), `nd6(4)`, [`pfil(9)`](../../share/man/man9/pfil.9), [`netisr(9)`](../../share/man/man9/netisr.9), [`mbuf(9)`](../../share/man/man9/mbuf.9), [`counter(9)`](../../share/man/man9/counter.9), [`epoch(9)`](../../share/man/man9/epoch.9), `sdt(9)`, [`ifnet(9)`](../../share/man/man9/ifnet.9).
+**Man pages**
+
+- [`nhop(9)`](../../share/man/man9/nhop.9), [`rtentry(9)`](../../share/man/man9/rtentry.9), `route(9)`, `rib_head(9)`, `fib_algo(9)` —
+  the kernel API for routing state.
+- [`route(4)`](../../share/man/man4/route.4), [`route(8)`](../../sbin/route/route.8), [`netstat(1)`](../../usr.bin/netstat/netstat.1) — the user-visible view of the
+  same state.
+- [`ip(4)`](../../share/man/man4/ip.4), [`ip6(4)`](../../share/man/man4/ip6.4), [`icmp(4)`](../../share/man/man4/icmp.4), [`icmp6(4)`](../../share/man/man4/icmp6.4), [`arp(4)`](../../usr.sbin/arp/arp.4), `ndp(4)` — the
+  protocols this chapter's code implements.
+- [`pfil(9)`](../../share/man/man9/pfil.9), [`netisr(9)`](../../share/man/man9/netisr.9), [`mbuf(9)`](../../share/man/man9/mbuf.9), [`ifnet(9)`](../../share/man/man9/ifnet.9), [`rmlock(9)`](../../share/man/man9/rmlock.9),
+  [`epoch(9)`](../../share/man/man9/epoch.9).
+
+**Related chapters**
+
+- *Transport Protocols* — what happens after `ip_input()` dispatches
+  through `ip_protox[]`, and why the IPv6 checksum moved up into TCP,
+  UDP, ICMPv6 and SCTP.
+- *The mbuf layer* — `m_pullup()`, mbuf chains, and the
+  `pkthdr.csum_flags` handshake that lets `ip_input()` skip a checksum
+  the NIC already did.
+- *Packet filtering* — how pf and ipfw register on the `struct
+  pfil_head` chains named here; this chapter stops at the seam.
+- *Network device drivers* — how an mbuf reaches netisr in the first
+  place, and the transmit queue that `ip_output_send()` feeds.
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-09-01 05:51 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-08 18:55 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b13007-8f50b1db9`). AI-generated content — verify against source before relying on it._

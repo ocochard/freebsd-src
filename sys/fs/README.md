@@ -9,198 +9,239 @@
 ---
 
 
+
 ## Quick Summary
 
-The Virtual File System (VFS) is the kernel layer that lets a single set of
-system calls — [`open(2)`](../../lib/libsys/open.2), [`read(2)`](../../lib/libsys/read.2), [`stat(2)`](../../lib/libsys/stat.2), [`mount(2)`](../../lib/libsys/mount.2) — work over many
-different storage backends. UFS, ZFS, tmpfs, and network filesystems such as
-NFS all expose their data through the same interface, so a program that reads
-`/etc/passwd` does not need to know whether that file lives on a UFS disk, a
-ZFS pool, or a remote NFS share. The VFS achieves this by routing every
-operation through a table of function pointers: the generic kernel code calls
-`VOP_READ`, and the specific filesystem's implementation of that operation is
-invoked behind it. Adding a new filesystem therefore means writing one set of
-operation handlers, not rewriting the kernel's file machinery.
+Every program in FreeBSD that touches a file does so through the same handful of system calls — [`open(2)`](../../lib/libsys/open.2), [`read(2)`](../../lib/libsys/read.2), [`stat(2)`](../../lib/libsys/stat.2), [`rename(2)`](../../lib/libsys/rename.2) — and none of them know or care whether the bytes live on a UFS partition on a spinning disk, in a ZFS pool, in memory on a tmpfs mount, or on a file server across a network. The component that makes this possible is the Virtual File System layer, spread across `sys/kern/vfs_*.c` with its public interfaces in `sys/sys/vnode.h` and `sys/sys/mount.h`. VFS is an abstraction layer in the classic kernel sense: it defines a set of operations that any filesystem must implement, and then the entire body of file-related kernel code is written once, on top of those operations, instead of once per filesystem.
 
-The central object is the **vnode**, a kernel structure that stands in for any
-file, directory, device, or socket during its lifetime. A vnode is not the
-data itself and not the filesystem's inode; it is a uniform handle. Its
-`v_data` member points at the filesystem-specific inode (a UFS inode for UFS,
-a ZFS [node](../netgraph/README.md#glossary) for ZFS), while its `v_op` member points at the operation table that
-knows how to act on that inode. The rest of the kernel — the [buffer cache](../vm/README_bcache.md#glossary), the
-virtual memory pager, the syscall layer — only ever sees vnodes, never the
-raw inodes underneath.
+The abstraction has two halves. The first is the **[vnode](#glossary)**, a kernel object that represents one file-like entity — a regular file, a directory, a device [node](../netgraph/README.md#glossary), a socket, a [FIFO](../kern/README_ipc.md#glossary) — and carries a pointer to a table of function pointers that dispatch into the owning filesystem's code. The second is the **mount**, a kernel object that represents one instance of one filesystem attached at one point in the directory tree. Together they form a two-level indirection: a process holds a file descriptor, the descriptor points at a vnode, the vnode points both at its filesystem's operation vector and at the mount it belongs to, and the mount points at the per-filesystem-type operations table. A single generic `read` implementation in `sys/kern/vfs_vnops.c` therefore serves dozens of filesystems without modification.
 
-Every vnode belongs to a **mount point**, described by a `struct mount`. A
-mount point is where one filesystem's namespace is grafted into the global
-directory tree, which is why the Unix filesystem appears as one continuous tree
-even though it is assembled from many independent filesystems (a root UFS, a
-`/usr` partition, a ZFS `/home`, an NFS `/mnt/remote`). The mount point carries
-the filesystem's type, its statistics, and a reference to the root vnode of that
-filesystem.
+Layered on top of this sits the **[namecache](#glossary)**, implemented in `sys/kern/vfs_cache.c` and described at length in the comment block at the top of that file. Turning a pathname like `/usr/local/etc/nginx/nginx.conf` into a vnode requires walking five directory components (`usr`, `local`, `etc`, `nginx`, `nginx.conf`); in a design without a cache that means five directory reads. The namecache caches individual [path](../cam/README.md#glossary) components — not whole paths — keyed by the pair (parent directory vnode, name), so that repeated lookups of the same file short-circuit before ever entering filesystem code. It also caches *negative* entries: the fact that a name does **not** exist, which matters because failed lookups returning `ENOENT` are extremely common in real workloads — compilers, `PATH` searches, `configure` scripts and package managers all [probe](../cddl/dev/dtrace/README.md#glossary) for files that are not there.
 
-Finally, the VFS keeps a **namecache** to make pathname resolution fast.
-Resolving `/a/b/c` normally means asking each directory in turn for the next
-component, which can require disk I/O. The namecache remembers the mapping from
-a directory entry name to its vnode, so that repeated lookups of the same path
-skip the expensive per-component search. It even records *negative* entries —
-names that are known not to exist — so a repeated failed lookup returns
-`ENOENT` without touching the disk.
+The chapter that follows works through the data structures in `sys/sys/vnode.h`, `sys/sys/mount.h` and `sys/sys/namei.h`, traces a pathname through `namei()` in `sys/kern/vfs_lookup.c` — the function whose name abbreviates *n*ame *i*node, a holdover from the days when the result of a pathname translation was thought of as an inode (see "Vnode versus inode" below), and shows how a filesystem plugs itself in by filling out a `struct vfsops` and calling `VFS_SET()` — exactly as `sys/fs/tmpfs/tmpfs_vfsops.c` does at the end of its file.
+
+## Glossary
+
+**vnode** — The kernel's in-memory representation of one file-like object, holding a dispatch-table pointer, reference counts, and a back-pointer to the mount it lives on.
+
+**vfsops** — The per-filesystem-*type* operations table (`struct vfsops` in `sys/sys/mount.h`), holding mount, unmount, root, statfs and sync entry points; one exists per filesystem implementation, not per mounted instance.
+
+**mount point** — The directory vnode on which a filesystem is attached; the vnode that gets covered and is recorded in `mnt_vnodecovered` of the new mount.
+
+**namecache** — The kernel's cache of individual path components, keyed by (directory vnode, name), which lets pathname resolution skip filesystem traversal for already-seen components — including *negative entries*, records asserting that a given name does **not** exist in a given directory.
+
+**interlock** — The lock protecting an object's own bookkeeping fields — its identity, reference counts and list links — as distinct from the lock protecting the object's data. `v_interlock` is the vnode interlock; `VI_LOCK()` / `VI_UNLOCK()` take it.
+
+**namei** — The kernel function that turns a pathname into a vnode, and the name of the `struct nameidata` context it consumes; the name abbreviates "name to inode", a holdover from before vnodes generalised the inode. See "Vnode versus inode" below.
+
+**vnode operation / vnodeop_desc** — "vop" is the prefix for the per-vnode operations (`vop_lookup`, `vop_read`, `vop_strategy`) and for their generated *bypass routines*, which assemble the per-operation argument struct (`struct vop_lookup_args`, `struct vop_generic_args`) and call a filesystem's operation so callers need not build it by hand; `struct vnodeop_desc` is the per-operation descriptor those wrappers read to locate the arguments and the operation's slot in the vector.
+
+**jail** — FreeBSD's kernel-enforced confinement of a set of processes: one sees a filesystem tree rooted at a directory of its own and cannot climb out of it. Implemented by `struct prison`.
+
 
 ## Architecture
 
-The VFS is implemented in a small set of files under `sys/kern/`, with the
-public structure definitions in `sys/sys/`:
+### Two dispatch tables: one for the type, one for the object
 
-- `sys/kern/vfs_subr.c` — the generic VFS routines: filesystem registration via
-  the `vfsconf` table, vnode lifecycle (`getnewvnode`, `vget`, `vput`), and the
-  `VFS_*` dispatch macros.
-- `sys/kern/vfs_mount.c` — mount and unmount handling: attaching and detaching
-  a `struct mount`, walking the mount list, and the deferred-unmount path.
-- `sys/kern/vfs_lookup.c` — pathname resolution: `namei()` and its helpers,
-  plus the `namei_zone` [UMA](../vm/README_bcache.md#glossary) [zone](../vm/README.md#glossary) and the `vfs.namei.lookup` SDT probes.
-- `sys/kern/vfs_syscalls.c` — the syscall entry points that translate
-  user-supplied arguments (paths, file descriptors, fhandles) into VFS calls.
-- `sys/kern/vfs_cache.c` — the namecache: the hash table of namecache
-  entries, the negative-entry machinery, and the `cache_*` API.
-- `sys/sys/vnode.h` — `struct vnode`, the `vtype` and `vstate` enums, and
-  `struct vpollinfo`.
-- `sys/sys/mount.h` — `struct mount`, `struct vfsops`, `struct vfsconf`,
-  `struct statfs`, `struct fid`, and `struct vfsopt`.
-- `sys/sys/namei.h` — `struct nameidata`, `struct componentname`, and
-  `enum nameiop`.
+The VFS layer separates two questions a filesystem must answer: *what kind of filesystem is this*, and *which object on that filesystem am I operating on*. The first answer lives in `struct vfsops` (`sys/sys/mount.h:840`); the second lives behind the `v_op` field of `struct vnode` (`sys/sys/vnode.h:131`).
 
-The vnode operation interface itself is not hand-written. The `VOP_*` wrappers
-and the `struct vnodeop_desc` table are generated from `sys/kern/vnode_if.src`
-by the `sys/tools/vnode_if.awk` script, which is why the operation set is
-uniform across every filesystem: they all implement the same generated
-interface.
+`struct vfsops` is a table of per-filesystem-type entry points, quoted verbatim from `sys/sys/mount.h:840`:
 
-The dispatch works in two layers. A *filesystem-level* operation (mount,
-statfs, sync, vget) is a member of `struct vfsops`, reached through the
-filesystem's `vfsconf` entry and invoked by the `VFS_MOUNT`, `VFS_STATFS`,
-`VFS_SYNC`, `VFS_VGET`, and `VFS_UNMOUNT` macros. A *vnode-level* operation
-(lookup, read, write, getattr) is a member of the per-vnode operation table
-reached through `v_op` and invoked by the `VOP_*` macros. The `vfsconf` table
-is populated at boot from a [linker set](../kern/README_kld.md#glossary), so each compiled-in filesystem
-registers itself and its `vfsops` table without any central code listing them.
+```c
+struct vfsops {
+	vfs_mount_t		*vfs_mount;
+	vfs_cmount_t		*vfs_cmount;
+	vfs_unmount_t		*vfs_unmount;
+	vfs_root_t		*vfs_root;
+	vfs_root_t		*vfs_cachedroot;
+	vfs_quotactl_t		*vfs_quotactl;
+	vfs_statfs_t		*vfs_statfs;
+	vfs_sync_t		*vfs_sync;
+	vfs_vget_t		*vfs_vget;
+	vfs_fhtovp_t		*vfs_fhtovp;
+	vfs_checkexp_t		*vfs_checkexp;
+	vfs_init_t		*vfs_init;
+	vfs_uninit_t		*vfs_uninit;
+	vfs_extattrctl_t	*vfs_extattrctl;
+	vfs_sysctl_t		*vfs_sysctl;
+	vfs_susp_clean_t	*vfs_susp_clean;
+	vfs_notify_lowervp_t	*vfs_reclaim_lowervp;
+	vfs_notify_lowervp_t	*vfs_unlink_lowervp;
+	vfs_purge_t		*vfs_purge;
+	vfs_report_lockf_t	*vfs_report_lockf;
+	vfs_mount_t		*vfs_spare[6];	/* spares for ABI compat */
+};
+```
+
+The trailing `vfs_spare[6]` array exists so that a new mount-level operation can be appended without changing the size of the struct and breaking code compiled against an older header — the same reserved-field trick used in userspace ABIs (*ABI*, the Application Binary Interface: the agreed in-memory layout of a struct or calling convention, which is what lets code compiled separately still interoperate).
+
+Kernel code does not dereference these members directly. It goes through small inline wrappers defined in the same header immediately after the struct — the `VFS_*` family: `VFS_MOUNT()`, `VFS_UNMOUNT()`, `VFS_ROOT()`, `VFS_CACHEDROOT()`, `VFS_STATFS()`, `VFS_SYNC()`, `VFS_VGET()`, `VFS_FHTOVP()`, `VFS_QUOTACTL()`, `VFS_PURGE()`, `VFS_SYSCTL()`, `VFS_EXTATTRCTL()`, `VFS_CHECKEXP()`, `VFS_SUSP_CLEAN()`, `VFS_RECLAIM_LOWERVP()` and `VFS_UNLINK_LOWERVP()`. The wrapper is the natural place to hang instrumentation and to enforce the mandatory-versus-optional distinction: `VFS_MOUNT()` and `VFS_ROOT()` dereference the pointer unconditionally because those operations are required, while `VFS_PURGE()` tests for `NULL` because `vfs_purge` is optional.
+
+### How a filesystem registers itself
+
+A concrete example is at the end of `sys/fs/tmpfs/tmpfs_vfsops.c` (lines 711–722), which fills in a `struct vfsops` and hands it to `VFS_SET()`:
+
+```c
+struct vfsops tmpfs_vfsops = {
+	.vfs_mount =			tmpfs_mount,
+	.vfs_unmount =			tmpfs_unmount,
+	.vfs_root =			vfs_cache_root,
+	.vfs_cachedroot =		tmpfs_root,
+	.vfs_statfs =			tmpfs_statfs,
+	.vfs_fhtovp =			tmpfs_fhtovp,
+	.vfs_sync =			tmpfs_sync,
+	.vfs_init =			tmpfs_init,
+	.vfs_uninit =			tmpfs_uninit,
+};
+VFS_SET(tmpfs_vfsops, tmpfs, VFCF_JAIL);
+```
+
+The third argument to `VFS_SET()` is a [class](../geom/README.md#glossary) of *permanent per-type flags* — the same `VFCF_*` bits that end up in the `vfc_flags` field of the `struct vfsconf` registry entry described under Key Data Structures. `VFCF_JAIL` is one of them, and it marks the filesystem type as usable from inside a [jail](#glossary): without it a process confined by `prison(2)` may not mount this type even if the administrator has granted it. It grants nothing to unconfined processes, which is why it is set on tmpfs — a memory filesystem is harmless to let a jailed process create for itself.
+
+Two things are worth noticing. First, tmpfs supplies nine of the twenty-plus members and leaves the rest `NULL`, which is exactly why the optional `VFS_*` wrappers test before calling. Second, `.vfs_root` is set to `vfs_cache_root` — a generic VFS-provided implementation — while `.vfs_cachedroot` gets tmpfs's own `tmpfs_root`. Which one runs is decided by the caller, not by the filesystem: `VFS_ROOT()` and `VFS_CACHEDROOT()` in `sys/sys/mount.h` both dereference their pointer unconditionally, so a filesystem that wants either must supply it, and the caller picks the one whose contract matches what it needs. `vfs_domount_first()` in `sys/kern/vfs_mount.c` — quoted in full under "Mounting and unmounting" below — calls `VFS_ROOT(mp, LK_EXCLUSIVE, &newdp)` — `LK_EXCLUSIVE` being the single-holder vnode lock mode, as against `LK_SHARED` — because it needs a locked root vnode for the new mount, to hand out to every subsequent walk into that filesystem. What the call promises is the contract [`VFS_ROOT(9)`](../../share/man/man9/VFS_ROOT.9) documents: return a locked vnode for the root directory of the filesystem, taking the lock mode from `flags`. It dispatches through `.vfs_root`, which tmpfs has wired to the generic `vfs_cache_root`, so the generic implementation is what runs here; tmpfs's own `tmpfs_root` is reachable through the other slot, which is why the two initialisers are not interchangeable and a filesystem that filled in only one would leave the other wrapper dereferencing `NULL`.
+
+`sys/fs/` holds the filesystems that use this mechanism: `tmpfs`, `nullfs`, `unionfs`, `devfs`, `procfs`, `fdescfs`, `cd9660`, `msdosfs`, `udf`, `ext2fs`, `tarfs`, `pseudofs`, `nfsclient`, `nfsserver`, `autofs`, `cuse`, `deadfs`, `fifofs`, `fuse`, `mntfs`, `smbfs` and `p9fs`. UFS is different — it lives under `sys/ufs/` and is built into the kernel rather than loaded as a module — but it uses the same `vfsops` and vnode-operation interfaces.
+
+### The vnode as the universal file object
+
+`struct vnode` (`sys/sys/vnode.h:131`) is the per-object half of the abstraction. Its first block of fields is explicitly marked as owned by the filesystem, and holds the caches of the filesystem's per-object state:
+
+```c
+struct vnode {
+	/*
+	 * Fields which define the identity of the vnode.  These fields are
+	 * owned by the filesystem (XXX: and vgone() ?)
+	 */
+	short	v_v2flag;			/* v frequently read flag */
+	short	v_irflag;			/* i frequently read flags */
+	seqc_t	v_seqc;				/* i modification count */
+	uint32_t v_nchash;			/* u namecache hash */
+	u_int	v_hash;
+	void	*v_data;			/* u private data for fs */
+
+	/*
+	 * Filesystem instance stuff
+	 */
+	struct	mount *v_mount;			/* u ptr to vfs we are in */
+	TAILQ_ENTRY(vnode) v_nmntvnodes;	/* m vnodes for mount point */
+```
+
+A few fields further into the same block sits `v_op`, the pointer to the per-object operation vector — the table of function pointers this chapter keeps referring to, and which `sys/sys/vnode.h` declares `const` so a filesystem cannot mutate its own operations after registration.
+
+`v_data` is the escape hatch that keeps the abstraction from growing without bound: every filesystem stores its own private per-file state there — UFS puts an inode on it, NFS an `nfsnode`, and tmpfs its own per-file structure. The vnode is deliberately agnostic about what that pointer means, which is why adding a feature to one filesystem does not require touching `struct vnode`.
+
+Two of the leading fields are worth naming before moving on. `seqc_t v_seqc` is a *sequence counter*: a lock-free counter that is incremented whenever the object's metadata changes, so a reader can sample it, do work, sample it again, and tell whether it read a consistent snapshot without holding the vnode lock. `v_v2flag` and `v_irflag` are small bitmask caches of the same metadata. All three are marked in the source's comments as "frequently read" — they are duplicated onto the vnode precisely so that the common checks do not have to chase `v_data` into filesystem-private memory.
+
+The type-specific union that follows is how one struct serves files, directories, devices, sockets and FIFOs without wasting space, since only one case can apply to any given vnode:
+
+```c
+	union {
+		struct mount	*v_mountedhere;	/* v ptr to mountpoint (VDIR) */
+		struct unpcb	*v_unpcb;	/* v unix domain net (VSOCK) */
+		struct cdev	*v_rdev; 	/* v device (VCHR, VBLK) */
+		struct fifoinfo	*v_fifoinfo;	/* v fifo (VFIFO) */
+	};
+```
+
+### Vnode versus inode
+
+The two words are used almost interchangeably in casual discussion, and the confusion is worth clearing up because it explains half of `struct vnode`'s field list.
+
+An **inode** is a filesystem's own idea of a file: a per-filesystem structure holding the metadata that filesystem stores on disk (or in memory, for tmpfs). UFS has `struct inode` and NFS has `struct nfsnode`; tmpfs keeps its own per-file structure. Each of these is private to its filesystem, each has a different layout, and no generic kernel code can touch one without knowing which filesystem produced it.
+
+A **vnode** is the kernel's universal per-object handle. It is the only thing the rest of the kernel — the descriptor table, the namecache, the locking code, [`stat(2)`](../../lib/libsys/stat.2), the recycler — ever deals with. The relationship is one of containment, not identity: the filesystem's inode-like state lives behind `v_data`, and the vnode is deliberately agnostic about what that pointer means.
+
+The containment is not always one-to-one with an on-disk inode, and that is the part that is easy to miss. Several kinds of vnode have **no on-disk inode at all**. The type-specific union quoted above proves it: `v_unpcb` is the state of a Unix-[domain](../kern/README_socket.md#glossary) socket (VSOCK), `v_fifoinfo` the state of a FIFO (VFIFO), and `v_rdev` the backing `struct cdev` of a device node (VCHR/VBLK). None of those three objects has an inode on any disk; each is still a vnode with its own operation vector, because the kernel wants one uniform handle for everything that can be read, written, `stat`ed or closed. A vnode is best read as "a file-like object the kernel has decided to manage uniformly", which is a strictly larger set than "a file with an inode".
+
+Because the interesting state lives behind `v_data`, reading it repeatedly is expensive — a pointer chase into memory the generic layer knows nothing about. That is why the first fields of `struct vnode` are a small set of *vnode-resident caches* of that state: `v_v2flag` and `v_irflag` cache frequently-tested attributes, and `v_seqc` caches a modification count. The struct's own comments mark them "frequently read" / "i frequently read" for exactly this reason. They are duplicates by design, and the code that updates the filesystem's copy is responsible for keeping the cached copies coherent.
+
+Finally, **vnode lifetime is decoupled from inode lifetime**. An inode can be freed on disk while its vnode is still alive (the vnode outlives the last open descriptor, sitting in the cache), and a filesystem can discard its inode-like state while the vnode object itself is still allocated and waiting to be reused. Two mechanisms exist to manage that gap. `v_holdcnt` is a count of parties that assert "do not recycle me yet" for reasons that have nothing to do with use — a namecache entry may still point at this vnode, a background write may still be in flight. And the recycler, reached through `vrecycle()` and `vrecyclel()`, is what actually tears down the association and hands the vnode to the next requester, which is why `getnewvnode()` takes the operation vector as an explicit argument rather than baking it into the object.
+
+### Mounts
+
+`struct mount` (`sys/sys/mount.h:234`) represents one attached instance. The fields that carry the abstraction are `mnt_op` (a pointer to the `struct vfsops`), `mnt_vfc` (pointer to the registry entry), `mnt_rootvnode`, and `mnt_vnodecovered` — the directory vnode that was on top before the mount landed. Overlapping a filesystem onto a directory is what makes the tree connected. `mnt_uppers` and `mnt_notify`, both heads of `struct mount_upper_node` lists, track the filesystems stacked *above* this one, which is what lets `unionfs` and `nullfs` see through a stack of overlays. The `mnt_startzero` / `mnt_endzero` markers inside the struct delimit the region that is zeroed on allocation, so that fields added later cannot start life holding garbage.
 
 ## Key Data Structures
 
-**`struct vnode`** (defined in `sys/sys/vnode.h`). The vnode is "the focus of
-all file activity in UNIX," as the header and the [`vnode(9)`](../../share/man/man9/vnode.9) man page both put
-it. The fields that matter most to the generic layer, as documented in
-[`vnode(9)`](../../share/man/man9/vnode.9), are:
+### `struct vnode` — `sys/sys/vnode.h:131`
 
-- `v_usecount`, `v_holdcnt`, `v_writecount` — three distinct reference counts.
-  `v_usecount` is the number of kernel clients currently using the vnode,
-  maintained by [`vref(9)`](../../share/man/man9/vref.9)/[`vrele(9)`](../../share/man/man9/vrele.9)/`vput(9)`. `v_holdcnt` is the number of
-  clients vetoing the vnode's recycling, maintained by [`vhold(9)`](../../share/man/man9/vhold.9)/`vdrop(9)`.
-  `v_writecount` is the number of clients writing into the file, maintained by
-  [`open(2)`](../../lib/libsys/open.2) and [`close(2)`](../../lib/libsys/close.2). The first two exist because "using a vnode" and
-  "keeping a vnode alive across an async operation" are different needs; the
-  third exists so the filesystem can decide whether a `close` must force a
-  sync. When both `v_usecount` and `v_holdcnt` reach zero the vnode is
-  recycled via [`getnewvnode(9)`](../../share/man/man9/getnewvnode.9).
-- `v_id` — an identifier used to keep the namecache consistent with the vnode.
-- `v_mount` — pointer to the `struct mount` that owns the vnode.
-- `v_type` — one of the `vtype` values: `VNON`, `VREG`, `VDIR`, `VBLK`,
-  `VCHR`, `VLNK`, `VSOCK`, `VFIFO`, `VBAD`, `VMARKER`.
-- `v_data` — the filesystem's private inode; each filesystem hangs its own
-  metadata structure here.
-- `v_op` — the vnode operation table that the `VOP_*` macros dispatch through.
+| Field | Role |
+|---|---|
+| `v_op` | Pointer to the per-object operation vector; the per-object dispatch table. Declared `const` so a filesystem cannot mutate its own ops after registration. |
+| `v_data` | Untyped pointer to filesystem-private per-file state. |
+| `v_mount` | The mount this vnode belongs to. Read via `atomic_load_ptr(&dp->v_mount)` in `vfs_lookup_degenerate()` because a concurrent unmount can change it. |
+| `v_nmntvnodes` | Link on the owning mount's list of vnodes (`mnt_nvnodelist`), used to find every vnode of a filesystem at unmount time. |
+| `v_mountedhere` | In the type-specific union: for a directory vnode, the filesystem mounted on top of it. |
+| `v_cache_src` / `v_cache_dst` | Namecache bookkeeping — "Cache entries from us" (this vnode is the parent) and "Cache entries to us" (this vnode is the child), per the struct's own comments. |
+| `v_cache_dd` | The namecache entry for this vnode's `..`, giving the parent direction a direct pointer instead of a search. |
+| `v_lock` / `v_vnlock` | The vnode lock. `v_vnlock` is a pointer so a filesystem can supply its own lock instead of the built-in `v_lock`; `VP2VNODELOCK()` is the accessor. |
+| `v_holdcnt` | Prevents recycling: a held vnode is skipped by the recycler even if unused. |
+| `v_usecount` | Number of active users (open descriptors, in-flight operations). |
+| `v_writecount` | Number of active writers; negative when the vnode backs executable text. |
 
-A vnode also carries a `struct vpollinfo` for poll/select and inotify [state](../netpfil/pf/README.md#glossary),
-defined in `sys/sys/vnode.h`:
+The single-letter annotations in the trailing comments mark which lock protects the field, using the legend in the comment block above `struct vnode`: `i` is the [interlock](#glossary), `u` means only a reference to the vnode is needed to read the field, `m` is the [mount point](#glossary) interlock, `l` is the mount's `mnt_listmtx` or the freelist mutex, `c` is the namecache mutex, `v` is the vnode lock, and `I` marks a field updated with atomics whose 0→1 and 1→0 transitions are made with the interlock held. An *interlock* is the lock protecting an object's own bookkeeping fields — its identity, reference counts and list links — as opposed to the lock protecting the object's data; `v_interlock` is that mutex, and it is what keeps a vnode from being freed out from under a caller who holds only a list lock. These annotations are what the `ASSERT_VOP_LOCKED` family and the lock-order checker check against.
+
+### `struct mount` — `sys/sys/mount.h:234`
 
 ```c
-struct vpollinfo {
-	struct	mtx vpi_lock;		/* lock to protect below */
-	TAILQ_HEAD(, inotify_watch) vpi_inotify; /* list of inotify watchers */
-	struct	selinfo vpi_selinfo;	/* identity of poller(s) */
-	short	vpi_events;		/* what they are looking for */
-	short	vpi_revents;		/* what has happened */
+	struct vnode	*mnt_rootvnode;
+	struct vnode	*mnt_vnodecovered;	/* vnode we mounted on */
+	struct vfsops	*mnt_op;		/* operations on fs */
+	struct vfsconf	*mnt_vfc;		/* configuration info */
+```
+
+`mnt_op` and `mnt_vfc` are the two indirections that connect a mounted instance back to its type. `mnt_vnodecovered` is the vnode the mount hides — the mount point in the traditional sense. The struct also carries `mnt_stat`, a cached `struct statfs`, so that [`statfs(2)`](../../lib/libsys/statfs.2) does not have to call into the filesystem for the mount-level fields.
+
+### `struct vfsconf` — `sys/sys/mount.h:658`
+
+```c
+struct vfsconf {
+	u_int	vfc_version;		/* ABI version number */
+	char	vfc_name[MFSNAMELEN];	/* filesystem type name */
+	struct	vfsops *vfc_vfsops;	/* filesystem operations vector */
+	struct	vfsops *vfc_vfsops_sd;	/* ... signal-deferred */
+	int	vfc_typenum;		/* historic filesystem type number */
+	int	vfc_refcount;		/* number mounted of this type */
+	int	vfc_flags;		/* permanent flags */
+	int	vfc_prison_flag;	/* prison allow.mount.* flag */
+	TAILQ_ENTRY(vfsconf) vfc_list;	/* list of vfscons */
 };
 ```
 
-**`struct vfsops`** (defined in `sys/sys/mount.h`). This is the
-filesystem-level operation table. Its members are function pointers, one per
-filesystem-level operation:
+`vfc_vfsops_sd` is a second copy of the operations vector, marked "signal-deferred" in the source, used while a filesystem is being unloaded so that an in-flight operation can finish before the module's code goes away. `vfc_refcount` counts mounted instances of this type, which is what gates unloading. `vfc_prison_flag` is the per-filesystem half of the `allow.mount.*` jail knobs (a *jail* is FreeBSD's kernel-enforced confinement of a process to a subtree and a [namespace](../dev/acpica/README.md#glossary) of its own).
+
+### `struct namecache` — `sys/kern/vfs_cache.c:372`
 
 ```c
-/* Members of struct vfsops (sys/sys/mount.h) */
-	vfs_mount        /* mount the filesystem */
-	vfs_cmount       /* create+mount (used by e.g. tmpfs, procfs) */
-	vfs_unmount      /* unmount */
-	vfs_root         /* return the root vnode */
-	vfs_cachedroot   /* return a cached root vnode */
-	vfs_quotactl     /* quota control */
-	vfs_statfs       /* fill in a struct statfs */
-	vfs_sync         /* sync dirty data */
-	vfs_vget         /* look up a vnode by file id */
-	vfs_fhtovp       /* convert a file handle to a vnode */
-```
-
-**`struct vfsconf`** (defined in `sys/sys/mount.h`). Each registered
-filesystem has one `vfsconf` entry, which is the registry record that ties a
-filesystem name and type number to its `vfsops` table. Its fields (mirrored in
-the 32-bit-compat `xvfsconf32`) are:
-
-```c
-/* Fields of struct vfsconf (sys/sys/mount.h) */
-	struct vfsops	*vfc_vfsops;	/* filesystem operation table */
-	char		vfc_name[MFSNAMELEN]; /* type name, e.g. "ufs" */
-	int		vfc_typenum;	/* unique type number */
-	int		vfc_refcount;	/* number of mounts */
-	int		vfc_flags;	/* VFC_* capability flags */
-```
-
-**`struct mount`** (defined in `sys/sys/mount.h`). The mount point. It carries
-the filesystem's type, a copy of the `statfs` statistics, a word of mount
-flags, and a pointer to the root vnode of the filesystem (`mnt_rootvnode`).
-It also holds the file-system identifier and the list linkage that lets the
-kernel walk all active mounts. The `struct statfs` it embeds is:
-
-```c
-#define	MFSNAMELEN	16		/* length of type name including null */
-#define	MNAMELEN	1024		/* size of on/from name bufs */
-#define	STATFS_VERSION	0x20140518	/* current version number */
-struct statfs {
-	uint32_t f_version;		/* structure version number */
-	uint32_t f_type;		/* type of filesystem */
-	uint64_t f_flags;		/* copy of mount exported flags */
-	uint64_t f_bsize;		/* filesystem fragment size */
-	uint64_t f_iosize;		/* optimal transfer block size */
-	uint64_t f_blocks;		/* total data blocks in filesystem */
-	uint64_t f_bfree;		/* free blocks in filesystem */
-	int64_t	 f_bavail;		/* free blocks avail to non-superuser */
-	uint64_t f_files;		/* total file nodes in filesystem */
-	int64_t	 f_ffree;		/* free nodes avail to non-superuser */
-	/* ... read/write counters and spare fields follow ... */
+struct	namecache {
+	LIST_ENTRY(namecache) nc_src;	/* source vnode list */
+	TAILQ_ENTRY(namecache) nc_dst;	/* destination vnode list */
+	CK_SLIST_ENTRY(namecache) nc_hash;/* hash chain */
+	struct	vnode *nc_dvp;		/* vnode of parent of name */
+	union {
+		struct	vnode *nu_vp;	/* vnode the name refers to */
+		struct	negstate nu_neg;/* negative entry state */
+	} n_un;
+	u_char	nc_flag;		/* flag bits */
+	u_char	nc_nlen;		/* length of name */
+	char	nc_name[];		/* segment name + nul */
 };
 ```
 
-The `struct fid` in the same header identifies a file within a filesystem and
-is used by the file-handle API:
+The three link fields at the top are FreeBSD's typed embedded-list macros: `LIST_ENTRY`, `TAILQ_ENTRY` and `CK_SLIST_ENTRY` declare a link node to be compiled into the structure itself, rather than allocating a separate node, so a `struct namecache` carries its own hooks for the source-vnode list, the destination-vnode queue and the hash chain. The union is the interesting part. A cache entry either points at a resolved vnode (`nu_vp`) or records that the name is known not to exist (`nu_neg`). The negative payload is `struct negstate` (`sys/kern/vfs_cache.c:365`):
 
 ```c
-#define	MAXFIDSZ	16
-
-struct fid {
-	u_short		fid_len;		/* length of data in bytes */
-	u_short		fid_data0;		/* force longword alignment */
-	char		fid_data[MAXFIDSZ];	/* data (variable length) */
+struct negstate {
+	u_char neg_flag;
+	u_char neg_hit;
 };
 ```
 
-**`struct nameidata`** and **`struct componentname`** (defined in
-`sys/sys/namei.h`). These carry the state of an in-progress pathname
-resolution. `nameidata` is the per-call working set; `componentname` is the
-subset handed down through the `VOP_LOOKUP` interface.
+Sharing the storage means a negative entry costs the same memory and occupies the same hash bucket as a positive one, and the code can test which case applies with one flag check. `nc_name[]` is a flexible array member, so the record and the string live in one allocation; `nc_nlen` records the length so the code does not have to measure the string to find it.
+
+### `struct componentname` — `sys/sys/namei.h:45`
 
 ```c
-enum nameiop { LOOKUP, CREATE, DELETE, RENAME };
-
 struct componentname {
 	/*
 	 * Arguments to lookup.
@@ -216,257 +257,733 @@ struct componentname {
 	char	*cn_nameptr;	/* pointer to looked up name */
 	long	cn_namelen;	/* length of looked up component */
 };
-
-struct nameidata {
-	/*
-	 * Arguments to namei/lookup.
-	 */
-	const	char *ni_dirp;		/* pathname pointer */
-	enum	uio_seg ni_segflg;	/* location of pathname */
-	const cap_rights_t *ni_rightsneeded; /* rights needed to look up vnode */
-	/*
-	 * Arguments to lookup.
-	 */
-	struct  vnode *ni_startdir;	/* starting directory */
-	struct	vnode *ni_rootdir;	/* logical root directory */
-	struct	vnode *ni_topdir;	/* logical top directory */
-	int	ni_dirfd;		/* starting directory for *at functions */
-	int	ni_lcf;			/* local call flags */
-	/* ... */
-	struct	vnode *ni_vp;		/* vnode of result */
-	struct	vnode *ni_dvp;		/* vnode of intermediate directory */
-	/* ... */
-	u_short	ni_loopcnt;		/* count of symlinks encountered */
-	size_t	ni_pathlen;		/* remaining chars in path */
-	char	*ni_next;		/* next location in pathname */
-	/*
-	 * Lookup parameters: this structure describes the subset of
-	 * information from the nameidata structure that is passed
-	 * through the VOP interface.
-	 */
-	struct componentname ni_cnd;
-	/* ... */
-};
 ```
 
-**Namecache entry** (defined in `sys/kern/vfs_cache.c`). One entry per
-cached directory component. The entry stores the child vnode (`nc_vp`, a macro
-over the `n_un` union: `#define nc_vp n_un.nu_vp`), the parent directory vnode
-(`nc_dvp`), and the name. The comment at the top of `vfs_cache.c` explains the
-granularity: *"for a fully cached path 'foo/bar/baz' there are 3 entries, one
-for each name,"* and notes that the entries are stored in a hash table
-(see `cache_get_hash` for more information).
-Negative entries are tracked by a `struct negstate` (fields `neg_flag`,
-`neg_hit`) that records whether a name is known to be absent.
+`struct componentname` is the *only* part of a lookup that crosses the VFS boundary into filesystem code. `struct nameidata` (`sys/sys/namei.h:67`) holds everything else — `ni_startdir`, `ni_rootdir`, `ni_topdir`, `ni_dirfd`, `ni_vp`, `ni_dvp`, `ni_loopcnt`, `ni_pathlen`, `ni_next` — and is deliberately kept out of the filesystem's reach. The `nameidata` struct says so itself, in the comment above its embedded `ni_cnd`: *"Lookup parameters: this structure describes the subset of information from the nameidata structure that is passed through the VOP interface."*
+
+### `struct vattr` — `sys/sys/vnode.h:299`
+
+The metadata structure returned by the get-attributes operation and filled in by the set-attributes operation:
+
+```c
+struct vattr {
+	__enum_uint8(vtype)	va_type;	/* vnode type (for create) */
+	u_short		va_mode;	/* files access mode and type */
+	uint16_t	va_bsdflags;	/* same as st_bsdflags from stat(2) */
+	uid_t		va_uid;		/* owner user id */
+	gid_t		va_gid;		/* owner group id */
+	nlink_t		va_nlink;	/* number of references to file */
+	dev_t		va_fsid;	/* filesystem id */
+	ino_t		va_fileid;	/* file id */
+	u_quad_t	va_size;	/* file size in bytes */
+```
+
+It continues with `va_blocksize`, the four timestamps (`va_atime`, `va_mtime`, `va_ctime`, `va_birthtime`), `va_gen`, `va_flags`, `va_rdev`, `va_bytes`, `va_filerev`, `va_vaflags` and `va_spare`. `va_fsid` and `va_fileid` are how [`stat(2)`](../../lib/libsys/stat.2) fills `st_dev` and `st_ino` without asking the filesystem again. `vattr_null()` (declared in `sys/sys/vnode.h`) zeroes it, and `cvtstat()` converts between `struct vattr` and the [`stat(2)`](../../lib/libsys/stat.2) structures.
 
 ## Deep Dive
 
-### Mounting a filesystem
+### Tracing a pathname: `namei()` in `sys/kern/vfs_lookup.c`
 
-When [`mount(2)`](../../lib/libsys/mount.2) is issued, the syscall layer in `sys/kern/vfs_syscalls.c`
-validates the arguments and locates the `vfsconf` entry for the requested type
-(the `M_FADVISE` tag in that file shows the per-syscall `MALLOC_DEFINE` style
-used throughout the VFS syscalls):
+`namei()` is the entry point for every pathname-to-vnode translation. The core loop is worth walking in execution order.
 
-```c
-MALLOC_DEFINE(M_FADVISE, "fadvise", "posix_fadvise(2) information");
-```
-
-The `VFS_MOUNT` macro in `sys/kern/vfs_mount.c` then dispatches to the
-filesystem's `vfsops.vfs_mount` member, which is the filesystem's mount
-handler. The filesystem's handler (for example the UFS or ZFS `vfsops`)
-performs its own superblock read and initialization, and returns the root
-vnode. The VFS then allocates and populates a `struct mount`, inserts it into
-the global mount list, and links the root vnode into the tree. `VFS_ROOT` and
-`VFS_CACHEDROOT` are the corresponding macros for obtaining the root vnode,
-and `VFS_UNMOUNT` drives the teardown path (including the deferred-unmount
-queue used when a mount is busy).
-
-### Pathname resolution
-
-Resolving a path to a vnode is the job of `namei()` in
-`sys/kern/vfs_lookup.c`. The function is instrumented with SDT probes, which is
-what makes it observable from DTrace without recompiling:
+**Step 1 — decide whether to cache.** Early in `namei()` (`sys/kern/vfs_lookup.c`, around line 1300):
 
 ```c
-SDT_PROBE_DEFINE4(vfs, namei, lookup, entry, "struct vnode *", "char *",
-    "unsigned long", "bool");
+	docache = (cnp->cn_flags & NOCACHE) ^ NOCACHE;
+	if (cnp->cn_nameiop == DELETE ||
+	    (wantparent && cnp->cn_nameiop != CREATE &&
+	     cnp->cn_nameiop != LOOKUP))
+		docache = 0;
+	rdonly = cnp->cn_flags & RDONLY;
+	cnp->cn_flags &= ~ISSYMLINK;
+	ndp->ni_dvp = NULL;
+
+	cnp->cn_lkflags = LK_SHARED;
+	dp = ndp->ni_startdir;
+	ndp->ni_startdir = NULL;
 ```
 
-and a matching `vfs.namei.lookup.return` [probe](../kern/README_driver.md#glossary). The per-call `struct
-nameidata` is drawn from a dedicated UMA zone, `namei_zone`, because lookup is
-one of the hottest paths in the kernel and a per-CPU [slab](../vm/README.md#glossary) avoids contended
-allocations:
+`docache` is cleared for `DELETE` and for modifying operations because caching the result of an operation that will *change* the directory would make the cache wrong the instant it was inserted. The same reasoning drives the `MAKEENTRY` flag set later, per component.
+
+Note also the line `cnp->cn_lkflags = LK_SHARED`. `LK_SHARED` and `LK_EXCLUSIVE` are the two lock modes a vnode lock can be taken in: `LK_SHARED` admits several holders at once (readers), `LK_EXCLUSIVE` admits only one. `namei()` takes shared on every intermediate directory so that many threads can walk the same tree concurrently, and takes exclusive only on the leaf, and there only when the operation may modify it. The reason both modes exist is that a directory walk is overwhelmingly a read-only activity — dozens of threads resolving `/usr/lib/...` at the same moment contend with nothing but a shared lock — while the final component is often about to be created, deleted or written. (The mount-level `MNT_EXTENDED_SHARED()` flag, discussed under "Locking: the hard part", is the mechanism by which a filesystem can relax even that leaf exclusivity.)
+
+**Step 2 — handle the degenerate case.** A pathname of `""` or `"/"` names a directory rather than a component inside one, so it needs no lookup at all:
 
 ```c
-uma_zone_t namei_zone;
+	if (__predict_false(cnp->cn_nameptr[0] == '\0')) {
+		error = vfs_lookup_degenerate(ndp, dp, wantparent);
+		if (error == 0)
+			goto success_right_lock;
+		goto bad_unlocked;
+	}
 ```
 
-The resolution loop, driven by `namei()` and its helpers
-(`namei_setup`, `namei_handle_root`, `namei_follow_link`,
-`namei_cleanup_cnp`, and `vfs_lookup_nameidata`), walks the path one component
-at a time:
+`vfs_lookup_degenerate()` is defined a little earlier in the same file. It locks the directory, rejects non-directories with `ENOTDIR`, rejects operations that would need a non-directory target with `EISDIR`, and then sets `ndp->ni_vp = dp` with `cnp->cn_namelen = 0`. The `__predict_false` hint matters: the degenerate case is rare, and marking it keeps the common path's branch prediction clean.
 
-1. `namei_setup` initializes the `nameidata`, setting `ni_startdir` to the
-   caller's starting directory (or the logical root for an absolute path) and
-   positioning `ni_next` at the first component.
-2. For each component, the VFS asks the namecache (`cache_lookup`) whether the
-   `(parent vnode, name)` pair is already cached. On a hit it reuses the cached
-   `nc_vp` and skips the filesystem entirely.
-3. On a miss it calls `VOP_LOOKUP` on the parent directory vnode, passing the
-   `componentname` (`ni_cnd`). The filesystem's lookup handler reads the
-   directory, finds the entry, and returns the child vnode (or `ENOENT`).
-4. The result is entered into the namecache with `cache_enter_lock` so the next
-   lookup is a hit. If the name does not exist, a *negative* entry is recorded
-   (`cache_neg_insert`) so the failure is remembered.
-5. If the resolved vnode is a symbolic link, `namei_follow_link` reads the link
-   target and restarts resolution, bounded by `ni_loopcnt` to catch link loops.
-6. `namei_cleanup_cnp` releases the intermediate directory vnodes as it
-   climbs back up.
+**Step 3 — strip trailing slashes.** The source states the reason directly:
 
-The `enum nameiop` value (`LOOKUP`, `CREATE`, `DELETE`, `RENAME`) in the
-`componentname` tells the filesystem what the caller intends to do with the
-entry, which is why the same `VOP_LOOKUP` path serves `open`, `unlink`, and
-`rename`.
+```c
+	/*
+	 * Nul-out trailing slashes (e.g., "foo///" -> "foo").
+	 *
+	 * This must be done before VOP_LOOKUP() because some fs's don't know
+	 * about trailing slashes.  Remember if there were trailing slashes to
+	 * handle symlinks, existing non-directories and non-existing files
+	 * that won't be directories specially later.
+	 */
+```
 
-### The namecache
+This is the abstraction tax made visible. VFS normalises the input because the set of filesystems it must serve is heterogeneous and they do not all agree on what a trailing slash means. The `TRAILINGSLASH` flag records that the caller wrote a slash, because later code must still handle symlinks, existing non-directories and non-existing files that will not be directories specially.
 
-The namecache (`sys/kern/vfs_cache.c`) is a hash table of namecache
-entries, one per cached component, hashed by `cache_get_hash`. The key
-insight is the granularity: a full path is not cached as a whole, but as a
-chain of single-component entries, each linking a parent directory vnode to a
-child vnode. This means a long path shares its prefix with any other path that
-starts the same way, and a single rename or unlink only invalidates the
-entries it touches (`cache_purge`, `cache_purge_vgone`, `cache_purgevfs`).
+**Step 4 — the component loop.** The `dirloop:` [label](../kern/README_cred.md#glossary) begins the per-component work. The terminating NUL is temporarily overwritten with `/` so that the scan has exactly one character to test:
 
-Negative entries solve a specific performance problem: without them, every
-failed `stat` of a non-existent file would re-read the directory from disk.
-The `negstate`/`neglist` machinery (see `cache_neg_init`, `cache_neg_insert`,
-`cache_neg_promote`, `cache_neg_demote_locked`) keeps a bounded set of
-"this name is absent" records, and `cache_purge_negative` discards them when
-space is needed. Because the namecache can outlive the vnodes it points at, the
-cache holds its own reference (`cache_hold_vnode`/`cache_drop_vnode`) and
-validates entries against the vnode's `v_id` before trusting them
-(`cache_validate`).
+```c
+	nulchar = &cnp->cn_nameptr[ndp->ni_pathlen - 1];
+	KASSERT(*nulchar == '\0',
+	    ("%s: expected nul at %p; string [%s]\n", __func__, nulchar,
+	    cnp->cn_pnbuf));
+	*nulchar = '/';
+	for (cp = cnp->cn_nameptr; *cp != '/'; cp++) {
+		KASSERT(*cp != '\0',
+		    ("%s: encountered unexpected nul; string [%s]\n", __func__,
+		    cnp->cn_nameptr));
+		continue;
+	}
+	*nulchar = '\0';
+	cnp->cn_namelen = cp - cnp->cn_nameptr;
+	if (__predict_false(cnp->cn_namelen > NAME_MAX)) {
+		error = ENAMETOOLONG;
+		goto bad;
+	}
+```
+
+The comment above this block explains the trade-off: *"Store / as a temporary sentinel so that we only have one character to test for. Pathnames tend to be short so this should not be resulting in cache misses."* It is a deliberate choice to touch fewer cache lines at the cost of temporarily corrupting the caller's buffer.
+
+The same file carries a compile-time assertion enforcing an interface invariant between the POSIX limit and the BSD one:
+
+```c
+_Static_assert(MAXNAMLEN == NAME_MAX,
+    "MAXNAMLEN and NAME_MAX have different values");
+```
+
+**Step 5 — set per-component flags.** After computing `cn_namelen`, the code prepares flags that both the namecache and the filesystem will read:
+
+```c
+	cnp->cn_flags &= ~(ISDOTDOT|ISLASTCN);
+
+	cnp->cn_flags |= MAKEENTRY;
+	if (*cp == '\0' && docache == 0)
+		cnp->cn_flags &= ~MAKEENTRY;
+	if (cnp->cn_namelen == 2 &&
+	    cnp->cn_nameptr[1] == '.' && cnp->cn_nameptr[0] == '.')
+		cnp->cn_flags |= ISDOTDOT;
+	if (*ndp->ni_next == 0) {
+		cnp->cn_flags |= ISLASTCN;
+```
+
+`ISLASTCN` marks the final component — the one whose result the caller actually wants. `ISDOTDOT` is detected by string comparison rather than by a separate code path, and the source notes that `..` has *five* special cases handled afterwards, including capability checks, chroot containment and mount-point climbing.
+
+**Step 6 — lock policy.** `needs_exclusive_leaf()` (same file, around line 1000) decides whether the final component needs an exclusive vnode lock:
+
+```c
+	if ((flags & (ISLASTCN | LOCKLEAF)) != (ISLASTCN | LOCKLEAF))
+		return (0);
+
+	/* Always use exclusive locks if LOCKSHARED isn't set. */
+	if (!(flags & LOCKSHARED))
+		return (1);
+
+	/*
+	 * For lookups during open(), if the mount point supports
+	 * extended shared operations, then use a shared lock for the
+	 * leaf node, otherwise use an exclusive lock.
+	 */
+	if ((flags & ISOPEN) != 0)
+		return (!MNT_EXTENDED_SHARED(mp));
+```
+
+Intermediate directories stay shared for the whole walk, which is what lets many threads traverse the same directory tree concurrently. Only the leaf may need exclusivity, and even then only if the filesystem does not advertise `MNT_EXTENDED_SHARED()`.
+
+**Step 7 — crossing a mount.** When a component turns out to be a mount point, `vfs_lookup_cross_mount()` takes over. Its comment states the goal: *"The vnode has been mounted on, find the root of the mounted filesystem."* The loop asserts its invariants rather than assuming them:
+
+```c
+	do {
+		mp = dp->v_mountedhere;
+		ASSERT_VOP_LOCKED(dp, __func__);
+		VNPASS((vn_irflag_read(dp) & VIRF_MOUNTPOINT) != 0 && mp != NULL, dp);
+
+		crosslock = (dp->v_vflag & VV_CROSSLOCK) != 0;
+		crosslkflags = enforce_lkflags(mp, cnp->cn_lkflags);
+```
+
+`VIRF_MOUNTPOINT` is a bit in the vnode's `v_irflag` cache — `irflag` being the filesystem's per-object "interesting flags" word — meaning "a filesystem is mounted on top of this directory"; it is the flag the lookup path tests before it reads `v_mountedhere`. `VNPASS` is a debug assertion — like `KASSERT`, it panics the kernel when its condition fails, and is compiled out of a non-debug kernel — and it exists because a concurrent unmount can change the mount relationship underneath the lookup.
+
+**Step 8 — jail boundaries.** A *jail* is FreeBSD's kernel-enforced confinement of a set of processes: a process inside a jail sees a filesystem tree rooted at a directory of its own, and cannot climb out of it. The kernel structure that implements a jail is `struct prison` (defined in the jail code, `sys/kern/kern_jail.c`); a process reaches its own through the `cr_prison` field of its credentials, and the directory the confinement is rooted at is that [prison](../kern/README_jail.md#glossary)'s `pr_root`. `vfs_lookup_isroot()` is what stops `..` from escaping a chroot or a jail:
+
+```c
+bool
+vfs_lookup_isroot(struct nameidata *ndp, struct vnode *dvp)
+{
+	for (struct prison *pr = ndp->ni_cnd.cn_cred->cr_prison; pr != NULL;
+	    pr = pr->pr_parent) {
+		if (dvp == pr->pr_root)
+			return (true);
+	}
+	return (dvp == ndp->ni_rootdir || dvp == ndp->ni_topdir ||
+	    dvp == rootvnode);
+}
+```
+
+Every name in that loop is one of the three things just introduced: `ndp->ni_cnd.cn_cred` is the credentials of the caller, `cr_prison` is the `struct prison` those credentials belong to, and `pr_root` is the directory that prison is rooted at. The loop walks the whole prison chain — `pr = pr->pr_parent` — rather than checking only the immediate prison, so a nested jail cannot climb out through its parent's root. The second line covers the non-jail cases: a plain [`chroot(2)`](../../lib/libsys/chroot.2) root (`ni_rootdir`), the process's top directory (`ni_topdir`), and the system-wide root vnode.
+
+**Step 9 — the handoff to the filesystem.** Everything above is preparation. This is the line the whole walk exists to reach, in `namei()` around `sys/kern/vfs_lookup.c:1520`, preceded by the state it depends on:
+
+```c
+unionlookup:
+#ifdef MAC
+	error = mac_vnode_check_lookup(cnp->cn_cred, dp, cnp);
+#endif
+	ndp->ni_dvp = dp;
+	ndp->ni_vp = NULL;
+	ASSERT_VOP_LOCKED(dp, "lookup");
+	/*
+	 * If we have a shared lock we may need to upgrade the lock for the
+	 * last operation.
+	 */
+	if ((cnp->cn_flags & LOCKPARENT) && (cnp->cn_flags & ISLASTCN) &&
+	    dp != vp_crossmp && VOP_ISLOCKED(dp) == LK_SHARED)
+		vn_lock(dp, LK_UPGRADE|LK_RETRY);
+	if (VN_IS_DOOMED(dp)) {
+		error = ENOENT;
+		goto bad;
+	}
+	/*
+	 * If we're looking up the last component and we need an exclusive
+	 * lock, adjust our lkflags.
+	 */
+	if (needs_exclusive_leaf(dp->v_mount, cnp->cn_flags))
+		cnp->cn_lkflags = LK_EXCLUSIVE;
+	lkflags_save = cnp->cn_lkflags;
+	cnp->cn_lkflags = enforce_lkflags(dp->v_mount, cnp->cn_lkflags);
+	error = VOP_LOOKUP(dp, &ndp->ni_vp, cnp);
+	cnp->cn_lkflags = lkflags_save;
+```
+
+Three details in that block are worth naming. `vp_crossmp` is the vnode the walk resolved for the component before it crossed a mount point, so the upgrade test skips it — a vnode being passed through on the way into a freshly mounted filesystem is not the one whose lock the operation needs. The `#ifdef MAC` / `mac_vnode_check_lookup()` call is the [hook](../netgraph/README.md#glossary) into FreeBSD's Mandatory [Access](nfs/README.md#glossary) Control framework ([MAC](../kern/README_cred.md#glossary): the layer through which a security-policy module can veto an operation independently of the file's own permission bits), compiled out when the kernel is built without MAC. And `vn_lock(dp, LK_UPGRADE|LK_RETRY)` converts the shared lock just taken on the parent into an exclusive one — `LK_RETRY` means sleep and retry rather than fail with `EWOULDBLOCK` if another thread is holding it — because `CREATE` and `DELETE` modify the parent directory, not only the leaf.
+
+`VOP_LOOKUP()` is the generated wrapper for the `lookup` operation, and its three arguments are exactly the three things the `vnode_if.src` contract describes: the locked parent directory `dp`, an output pointer to fill in, and `cnp`. Note the ordering — `ndp->ni_vp` is set to `NULL` *before* the call, so that on failure the caller can distinguish "not found" from "not yet attempted".
+
+`ISLASTCN` is how the filesystem knows this is the component the caller actually wants. Every intermediate component is looked up with the flag clear; the leaf is looked up with it set, and that distinction is what the `lookup` locking contract keys off — it is why the leaf may need an exclusive lock while the intermediates stay shared, and why `needs_exclusive_leaf()` is consulted here rather than earlier. A filesystem can also see the operation the caller intends through `cn_nameiop` (`LOOKUP`, `CREATE`, `DELETE`, `RENAME`), which is what lets it return `EJUSTRETURN` instead of `ENOENT` when the component is absent but the operation would create it.
+
+The return value carries more than an error code:
+
+```c
+	if (error != 0) {
+		KASSERT(ndp->ni_vp == NULL, ("leaf should be empty"));
+```
+
+- **Success.** `VOP_LOOKUP()` has filled `ndp->ni_vp` with a referenced vnode for the component, while `ndp->ni_dvp` still holds the parent. The walk then continues: symlinks are followed, mount points are crossed, and if `*ndp->ni_next` is another `/` the loop returns to `dirloop:` with the next component.
+- **`ENOENT`.** The name does not exist. `namei()` propagates the error, and the caller — `vn_open()` in the common case — turns it into the `ENOENT` the program sees.
+- **`EJUSTRETURN`.** The component is absent but the operation can still proceed (a `CREATE`, say). `namei()` checks `rdonly`, rejects a trailing slash on something that will not be a directory, and then returns with `ni_vp` still `NULL`: *"We return with ni_vp NULL to indicate that the entry doesn't currently exist, leaving a pointer to the (possibly locked) directory vnode in ndp->ni_dvp."* The caller then creates the object itself.
+- **`ERELOOKUP`.** The filesystem asks to be called back later with a different parent — used when a component turns out to be a symlink or a mount point that must be re-entered. `namei()` handles it by making `dp` the parent and retrying.
+
+`MAKEENTRY` is the flag that connects this back to the namecache. It was set per component in Step 5, and it travels to the filesystem inside `cnp`; the filesystem is expected to have consulted the cache and, when `MAKEENTRY` is set, to leave the result in a state where the cache can record it. The cache insertion itself is driven from the lookup path rather than from the filesystem, which is what keeps the cache correct for every filesystem without asking each of them to implement it.
+
+### The vnode operation vector and the generated glue
+
+Each vnode carries `v_op`, a pointer to the per-object operation vector. The vector's layout is described indirectly by `struct vnodeop_desc` (`sys/sys/vnode.h:524`), the metadata the generated bypass routines consume:
+
+```c
+struct vnodeop_desc {
+	char	*vdesc_name;		/* a readable name for debugging */
+	int	 vdesc_flags;		/* VDESC_* flags */
+	int	vdesc_vop_offset;
+	vop_bypass_t	*vdesc_call;	/* Function to call */
+
+	/*
+	 * These ops are used by bypass routines to map and locate arguments.
+	 * Creds and procs are not needed in bypass routines, but sometimes
+	 * they are useful to (for example) transport layers.
+	 * Nameidata is useful because it has a cred in it.
+	 */
+	int	*vdesc_vp_offsets;	/* list ended by VDESC_NO_OFFSET */
+	int	vdesc_vpp_offset;	/* return vpp location */
+	int	vdesc_cred_offset;	/* cred location, if any */
+	int	vdesc_thread_offset;	/* thread location, if any */
+	int	vdesc_componentname_offset; /* if any */
+};
+```
+
+`vdesc_vop_offset` is the operation's index inside the vector. `vdesc_vp_offsets` is a list, terminated by `VDESC_NO_OFFSET`, of byte offsets telling the bypass routine where the vnode arguments sit inside the caller's argument struct. This indirection exists because the bypass routine is generic code that must work for every operation without knowing the argument struct's layout at compile time — it reads offsets out of the descriptor instead.
+
+The operations themselves are declared in a data file, `sys/kern/vnode_if.src`, whose header comment explains the format:
+
+```
+# Above each of the vop descriptors in lines starting with %%
+# is a specification of the locking protocol used by each vop call.
+# The first column is the name of the variable, the remaining three
+# columns are in, out and error respectively.  The "in" column defines
+# the lock state on input, the "out" column defines the state on successful
+# return, and the "error" column defines the locking state on error exit.
+#
+# The locking value can take the following values:
+# L: locked; not converted to type of lock.
+# E: locked with exclusive lock for this process.
+# U: unlocked.
+# -: not applicable.  vnode does not yet (or no longer) exists.
+# =: the same on input and output, may be either L or U.
+```
+
+The `lookup` entry in that file is annotated with an honest admission that its protocol is irregular:
+
+```
+%% lookup	dvp	L L L
+%% lookup	vpp	- L -
+
+# XXX - the lookup locking protocol defies simple description and depends
+#	on the flags and operation fields in the (cnp) structure.  Note
+#	especially that *vpp may equal dvp and both may be locked.
+```
+
+Encoding the locking contract in a machine-readable file rather than in prose means the same contract can generate both the dispatch code and the assertion helpers, so documentation and enforcement cannot drift apart. A separate debug-kernel check, `cache_validate_vop_vector()`, belongs to this same vnode-interface concern rather than to the namecache lock contract: it walks a filesystem's operation vector and confirms it is internally consistent — no slot left pointing at the wrong kind of routine — before that vector is ever used to dispatch an operation.
+
+Arguments to vnode operations are passed in a struct whose first member is always the descriptor pointer (`sys/sys/vnode.h:508`):
+
+```c
+struct vop_generic_args {
+	struct vnodeop_desc *a_desc;
+	/* other random data follows, presumably */
+};
+```
+
+Specific operations extend it, and all of them live in the same VFS-side vnode-interface definitions in `sys/sys/vnode.h` that produced the `struct vop_generic_args` above. `struct vop_lookup_args` is:
+
+```c
+struct vop_lookup_args {
+	struct vop_generic_args a_gen;
+	struct vnode *a_dvp;
+	struct vnode **a_vpp;
+	struct componentname *a_cnp;
+};
+```
+
+### Vnode lifecycle helpers
+
+`sys/sys/vnode.h` around line 710 declares the allocation and registration functions. The declaration of `getnewvnode()` is sketched below rather than quoted verbatim, because its third parameter's type name is not reproduced here; what matters for the argument is that the parameter *is* the per-object operation vector:
+
+```text
+int  getnewvnode(const char *tag, struct mount *mp,
+                 <per-object operation vector> *vops, struct vnode **vpp);
+void getnewvnode_reserve(void);
+void getnewvnode_drop_reserve(void);
+int  insmntque(struct vnode *vp, struct mount *mp);
+int  insmntque1(struct vnode *vp, struct mount *mp);
+```
+
+`getnewvnode()` takes the per-object operation vector as an explicit argument, which is how a filesystem's `vfs_vget` implementation ends up producing vnodes with the right `v_op` — the pointer that later dispatches every `VOP_*` call on that vnode. `insmntque()` puts the finished vnode on its mount's list. The `getnewvnode_reserve()` / `getnewvnode_drop_reserve()` pair exists because a filesystem cannot sleep while holding the vnode allocation lock — reserving a vnode up front lets the allocation happen before the sleep.
+
+The same header region declares the reference-counting API: `vhold()`, `vholdnz()`, `vget()`, `vdrop()`, `vdropl()`, `vunref()`, `vlazy()`, `vrecycle()`, `vrecyclel()`, `vgone()`, and the split-state variants `vget_prep_smr()`, `vget_prep()`, `vget_finish()`, `vget_abort()`. The split is deliberate: a single `vget()` that could block cannot be called from contexts where sleeping is forbidden, so preparation is separated from completion — do the non-blocking part under a lock, release it, block, then finish. The `_smr` variant exists for a third kind of caller still: SMR stands for *sleepable (or safe) memory reclamation*, the family of techniques that let a reader traverse a data structure without holding a traditional lock, by deferring the reclamation of freed memory until it is certain no reader can still be looking at it. `vget_prep_smr()` is the preparation half for callers in that situation, where the object being reached may be freed by another thread while the preparation is in flight.
+
+### The namecache in `sys/kern/vfs_cache.c`
+
+The structure is a hash table of `struct namecache` records, each keyed by `(nc_dvp, nc_name)` — parent vnode plus name — with the resolved result in the `n_un` union.
+
+The insertion contract is what ties this back to the lookup path, and it is stated in the flag definitions themselves. `sys/sys/namei.h` declares:
+
+```c
+#define MAKEENTRY 0x04000000 /* entry is to be added to name cache */
+```
+
+`namei()` sets that flag per component (Step 5 above) and clears it again when caching would be wrong; the flag then travels into the filesystem inside `cnp`. The cache side offers the matching entry points in `sys/kern/vfs_cache.c` — `cache_enter_lock()`, `cache_enter_lock_dd()` and `cache_enter_unlock()` — together with the `cache_enter()` convenience macro in `sys/sys/vnode.h` that wraps the lock/unlock pair.
+
+The shape matters more than the spelling: the bucket lock is taken by `cache_enter_lock()` *before* the filesystem is called, released by `cache_enter_unlock()` *after* it returns, so the filesystem's lookup runs inside the bracket rather than under a lock the cache owns. That is why the cache stays correct for every filesystem without each one implementing it — no filesystem can insert a record it did not earn from a real lookup result, and none has to know the hash table's layout.
+
+The same bracket is visible on the removal side, in `cache_remove_cnp()` (`sys/kern/vfs_cache.c`), where a record is found and destroyed while the bucket is held:
+
+```c
+	hash = cache_get_hash(cnp->cn_nameptr, cnp->cn_namelen, dvp);
+	blp = HASH2BUCKETLOCK(hash);
+retry:
+	if (CK_SLIST_EMPTY(NCHHASH(hash)))
+		goto out_no_entry;
+
+	mtx_lock(blp);
+	ncp = cache_ncp_find(dvp, cnp, hash);
+	if (ncp == NULL) {
+		mtx_unlock(blp);
+		goto out_no_entry;
+	}
+
+	error = cache_zap_locked_bucket(ncp, cnp, hash, blp);
+	if (__predict_false(error != 0)) {
+		atomic_add_long(&zap_bucket_fail, 1);
+		goto retry;
+	}
+	counter_u64_add(numposzaps, 1);
+	SDT_PROBE2(vfs, namecache, removecnp, hit, dvp, cnp);
+	cache_free(ncp);
+	return (1);
+```
+
+Three things in that excerpt are the whole locking convention in miniature. `cache_get_hash()` turns the (parent vnode, name) key into a hash value, and `HASH2BUCKETLOCK()` maps that value onto the one mutex that guards the bucket — the lock is derived from the key, not from any vnode, which is exactly why a bucket can be locked before any vnode lock is known to be needed. The work done under the lock is named with a `_locked` suffix (`cache_zap_locked_bucket()`), the kernel's convention for "the caller already holds the lock this function requires"; the same suffix appears on `cache_neg_demote_locked()` and `cache_zap_negative_locked_vnode_kl()` elsewhere in the file. And the failure path shows the bucket being retaken rather than held across a failed attempt: `cache_zap_locked_bucket()` is handed `blp` explicitly, so it can release the bucket itself before doing whatever it cannot do while holding it, and `goto retry` then re-runs the emptiness check and the `mtx_lock(blp)` before trying again. Note that `hash` is computed once, above the `retry:` label, because the bucket is a pure function of the key and does not change between attempts. The `_fail` counter and the `SDT_PROBE2(vfs, namecache, removecnp, ...)` probe are how a debug or instrumented kernel tells you the bucket was contended often enough for this retry loop to matter.
+
+The entry points relevant to lookup are `cache_lookup()`, `cache_enter_lock()`, `cache_enter_lock_dd()`, `cache_enter_unlock()`, the negative-entry family (`cache_neg_init()`, `cache_neg_insert()`, `cache_neg_promote()`, `cache_neg_hit_prep()`, `cache_neg_hit_finish()`), and the invalidation side (`cache_purge()`, `cache_purge_negative()`, `cache_purgevfs()`, `cache_zap_locked()`). Hashing is done by `cache_get_hash()` with `cache_prehash()` preparing the input, and bucket indexing by the `NCP2BUCKET()` and `NCP2BUCKETLOCK()` macros.
+
+The fast path, `cache_fplookup()`, is a subsystem of its own: `cache_fplookup_impl()`, `cache_fplookup_parse()`, `cache_fplookup_dot()`, `cache_fplookup_dotdot()`, `cache_fplookup_neg()`, `cache_fplookup_cross_mount()`, `cache_fplookup_climb_mount()`, `cache_fplookup_symlink()` and many more. Its purpose is to resolve components without acquiring vnode locks on each intermediate directory. `cache_can_fplookup()` is the gate that decides whether a given request may take that path, and `cache_lookup_fallback()` handles the ones that may not.
+
+### From a descriptor to a vnode: `sys/kern/vfs_syscalls.c`
+
+`namei()` is the engine, but nothing calls it directly from a system call. `sys/kern/vfs_syscalls.c` holds the syscall entry points, and the [`open(2)`](../../lib/libsys/open.2) family is the cleanest example of a descriptor being turned into the `nameidata` that `namei()` consumes.
+
+`sys_open()` is a thin shim over the `openat(2)` implementation, with the current directory supplied as the base:
+
+```c
+int
+sys_open(struct thread *td, struct open_args *uap)
+{
+
+	return (kern_openat(td, AT_FDCWD, uap->path, UIO_USERSPACE,
+	    uap->flags, uap->mode));
+}
+```
+
+Both [`open(2)`](../../lib/libsys/open.2) and `openat(2)` land in `openatfp()`, which is where the userspace request becomes kernel state. Three steps matter for VFS.
+
+First, the flags are validated and translated:
+
+```c
+	flags = *flagsp;
+	if ((flags & ~FUSERALLOWED) != 0)
+		return (EINVAL);
+```
+
+```c
+	cap_rights_init_one(&rights, CAP_LOOKUP);
+	flags_to_rights(flags, &rights);
+
+	error = openflags(&flags);
+	if (error != 0)
+		return (error);
+```
+
+`openflags()` rejects anything outside `FUSERALLOWED` and converts the access mode (`O_RDONLY` and friends) into the in-kernel `FREAD` / `FWRITE` representation via `FFLAGS()`. The `cap_rights_init_one()` / `flags_to_rights()` pair is the capability-mode counterpart of the permission check: FreeBSD can authorise access with *capability rights* — per-descriptor bitmasks of the operations a [file handle](nfs/README.md#glossary) is allowed to perform — instead of the traditional uid/gid mode bits, `CAP_LOOKUP` is the right a pathname lookup requires, and `flags_to_rights()` derives the set of rights the requested `O_*` flags imply.
+
+Second, the path is turned into a `nameidata` on the stack by the `NDINIT` macro family — note that this is the moment the caller's jail and credentials get attached, since `nd` carries the `componentname` that `namei()` will walk:
+
+```c
+	NDINIT_ATRIGHTS(&nd, LOOKUP, FOLLOW | AUDITVNODE1 | WANTIOCTLCAPS,
+	    pathseg, path, dirfd, &rights);
+```
+
+`LOOKUP` selects the operation, `FOLLOW` says symlinks should be followed, and `AUDITVNODE1` is the flag that makes `namei()` call `AUDIT_ARG_VNODE1(dp)` once it has resolved a vnode.
+
+Third, the initialised `nameidata` is handed down:
+
+```c
+	td->td_dupfd = -1;		/* XXX check for fdopen */
+	error = vn_open_cred(&nd, &flags, cmode, VN_OPEN_WANTIOCTLCAPS,
+	    td->td_ucred, fp);
+```
+
+`vn_open_cred()` is the layer that eventually drives `namei()` and then the open vnode operation on the result. When it returns, the descriptor's `struct file` is bound to the vnode (`fp->f_vnode = vp;`) by `finit_open()`, which also decides which operation vector the descriptor uses: `vnops` for a normal file, `path_fileops` when `O_PATH` was requested (`O_PATH` is the [`open(2)`](../../lib/libsys/open.2) flag that asks for a handle to the file without [opening](../cam/README.md#glossary) it for reading or writing — enough to `stat` it or use it as a directory reference), and the existing vector left alone when `devfs` or `fifofs` already claimed it (`devfs` is the device filesystem, whose nodes back `/dev` entries and carry their own character- and block-device operations; `fifofs` is the tiny filesystem that backs FIFOs, named pipes — files that exist only as a one-way byte channel with no on-disk content):
+
+```c
+	if (fp->f_ops == &badfileops) {
+		KASSERT(vp->v_type != VFIFO || (flags & O_PATH) != 0,
+		    ("Unexpected fifo fp %p vp %p", fp, vp));
+		if ((flags & O_PATH) != 0) {
+			finit(fp, (flags & FMASK) | (fp->f_flag & FKQALLOWED),
+			    DTYPE_VNODE, NULL, &path_fileops);
+		} else {
+			finit_vnode(fp, flags, NULL, &vnops);
+		}
+	}
+```
+
+This is the whole shape of the layer's entry points: the syscall file validates and converts, `namei()` resolves, and the descriptor is left holding a vnode plus an operation vector. The `ISOPEN` flag — the `cn_flags` bit marking a lookup performed on the [`open(2)`](../../lib/libsys/open.2) path rather than on some other path-resolving path, which is what lets `needs_exclusive_leaf()` relax the leaf lock — is set on this path, which is why `needs_exclusive_leaf()` can give `open()` a shared leaf lock on filesystems that support it.
+
+### Mounting and unmounting: `sys/kern/vfs_mount.c`
+
+The `VFS_*` wrappers introduced in Architecture are called from a small number of well-defined sites, and `sys/kern/vfs_mount.c` is where the mount path lives. `vfs_domount_first()` handles a mount that is not an update, and it arrives with the mount point vnode already locked exclusively — `ASSERT_VOP_ELOCKED(vp, __func__)` at the top is the contract.
+
+The first thing it does is the jail check, which is the code behind the `allow.mount.*` knobs and the `vfc_prison_flag` field:
+
+```c
+	if (jailed(td->td_ucred) && (!prison_allow(td->td_ucred,
+	    vfsp->vfc_prison_flag) || vp == td->td_ucred->cr_prison->pr_root)) {
+		vput(vp);
+		vfs_unref_vfsconf(vfsp);
+		return (EPERM);
+	}
+```
+
+A jailed caller may not mount a filesystem type its prison has not been granted, and may not cover its own `pr_root`. Then ownership is checked through the filesystem itself, via the get-attributes operation:
+
+```c
+	error = VOP_GETATTR(vp, &va, td->td_ucred);
+	if (error == 0 && va.va_uid != td->td_ucred->cr_uid)
+		error = priv_check_cred(td->td_ucred, PRIV_VFS_ADMIN);
+```
+
+Only after the checks does the mount point get marked, and note that the vnode lock is dropped before the filesystem is asked to do anything. `VI_MOUNT` is a bit in the vnode's `v_iflag` word (the "interlock-protected" flags, guarded by `v_interlock`) meaning "this directory is a mount point and is in the process of being claimed"; it is set here as a reservation that makes a second, concurrent mount of the same directory fail with `EBUSY`, and it is cleared again by the rollback path quoted below.
+
+```c
+	if (error == 0) {
+		VI_LOCK(vp);
+		if ((vp->v_iflag & VI_MOUNT) == 0 && vp->v_mountedhere == NULL)
+			vp->v_iflag |= VI_MOUNT;
+		else
+			error = EBUSY;
+		VI_UNLOCK(vp);
+	}
+```
+
+```c
+	vn_seqc_write_begin(vp);
+	VOP_UNLOCK(vp);
+
+	/* Allocate and initialize the filesystem. */
+	mp = vfs_mount_alloc(vp, vfsp, fspath, td->td_ucred);
+```
+
+Here is the handoff to the per-type table. Three wrappers in sequence, and the source comment above them is worth reading for what it admits:
+
+```c
+	/*
+	 * Mount the filesystem.
+	 * XXX The final recipients of VFS_MOUNT just overwrite the ndp they
+	 * get.  No freeing of cn_pnbuf.
+	 */
+	error1 = 0;
+	unmounted = true;
+	if ((error = VFS_MOUNT(mp)) != 0 ||
+	    (error1 = VFS_STATFS(mp, &mp->mnt_stat)) != 0 ||
+	    (error1 = VFS_ROOT(mp, LK_EXCLUSIVE, &newdp)) != 0) {
+```
+
+`VFS_MOUNT()` asks the filesystem to initialise the instance, `VFS_STATFS()` fills the cached `mnt_stat` that [`statfs(2)`](../../lib/libsys/statfs.2) will later serve without a trip into the filesystem, and `VFS_ROOT()` produces the root vnode of the new mount — the `newdp` that every subsequent walk into the filesystem will be handed. The failure path is a full rollback: `vfs_cache_root_clear()`, `vfs_unbusy()`, clearing `mp->mnt_vnodecovered`, `vfs_mount_destroy()`, and undoing the `VI_MOUNT` mark. If the rollback's own `VFS_UNMOUNT()` fails, the kernel prints a message and keeps going, because there is nothing left to do.
+
+On success the mount is spliced into the tree, and this is where `mnt_vnodecovered` earns its keep:
+
+```c
+	/*
+	 * VIRF_MOUNTPOINT and v_mountedhere need to be set under the
+	 * vp lock to satisfy vfs_lookup() requirements.
+	 */
+	VOP_LOCK(vp, LK_EXCLUSIVE | LK_RETRY);
+	VI_LOCK(vp);
+	vn_irflag_set_locked(vp, VIRF_MOUNTPOINT);
+	vp->v_mountedhere = mp;
+	VI_UNLOCK(vp);
+	VOP_UNLOCK(vp);
+	cache_purge(vp);
+```
+
+Setting `v_mountedhere` is what makes `vfs_lookup_cross_mount()` work: the next lookup that reaches this directory will see the flag and descend. The `cache_purge(vp)` immediately after is not optional housekeeping — the namecache entry for this directory now means something different, so it has to be thrown away or every subsequent walk would resolve the wrong vnode. Note also the comment: the mount point's vnode must be locked while these fields change, because the lookup path reads them under that lock.
+
+The two vnodes are then locked together, with an explicit note about why the pair API is used:
+
+```c
+	/*
+	 * We need to lock both vnodes.
+	 *
+	 * Use vn_lock_pair to avoid establishing an ordering between vnodes
+	 * from different filesystems.
+	 */
+	error1 = vn_lock_pair(vp, false, LK_EXCLUSIVE, newdp, false,
+	    LK_EXCLUSIVE);
+```
+
+Finally the new mount is published:
+
+```c
+	mtx_lock(&mountlist_mtx);
+	TAILQ_INSERT_TAIL(&mountlist, mp, mnt_list);
+	mtx_unlock(&mountlist_mtx);
+	vfs_event_signal(NULL, VQ_MOUNT, 0);
+```
+
+```c
+	EVENTHANDLER_DIRECT_INVOKE(vfs_mounted, mp, newdp, td);
+	VOP_UNLOCK(newdp);
+	mount_devctl_event("MOUNT", mp, false);
+	mountcheckdirs(vp, newdp);
+```
+
+`vfs_event_signal()` raises the filesystem's *event queue* — the counter that [`getfsstat(2)`](../../lib/libsys/getfsstat.2) and [`statfs(2)`](../../lib/libsys/statfs.2) readers compare before and after their work to detect that the set of mounts changed underneath them, so a caller holding a stale snapshot can retry rather than report nonsense. `EVENTHANDLER_DIRECT_INVOKE(vfs_mounted, ...)` is the kernel's synchronous notification mechanism: unlike the asynchronous `EVENTHANDLER_INVOKE()`, which queues the call to a thread, this runs every registered `vfs_mounted` listener right here, in this caller's context, which is what lets a stacked filesystem observe the new mount before [`mount(2)`](../../lib/libsys/mount.2) returns.
+
+`mountlist` is the same list the tmpfs [DDB](../README.md#glossary) (the in-kernel debugger) command in Advanced Notes walks, and `mountcheckdirs()` is what maintains the stacking relationships — the `mnt_uppers` lists of `struct mount_upper_node` heads that let `unionfs` and `nullfs` see through a stack of overlays. Those lists, together with the `vfs_reclaim_lowervp` and `vfs_unlink_lowervp` hooks in `struct vfsops`, are how a lower filesystem is told that something has been mounted on top of it.
+
+Unmounting is the mirror image, driven by `vfs_donmount()` in the same file. It walks the mount back down: the filesystem is asked to release its instance through `VFS_UNMOUNT()`, the mount is taken off `mountlist`, and the covered vnode recorded in `mnt_vnodecovered` is what lets the directory tree be stitched back together so that the underlying directory is visible again. `vfs_domount_update()` handles `MNT_UPDATE` — the [`mount(2)`](../../lib/libsys/mount.2) flag that replaces the backing source of a filesystem that is *already* mounted, as when a device node is swapped or an NFS export is remounted from a different server, rather than attaching a new instance at a new directory — on an already-mounted filesystem, and it shares the same shape, including the `VI_MOUNT` guard that stops an update racing a mount or unmount. What gates the last unmount of a type is `vfc_refcount` in `struct vfsconf`: while any instance of a filesystem type is mounted the count is non-zero, and only when it reaches zero can the module's code be unloaded — which is the situation `vfc_vfsops_sd`, the signal-deferred copy of the operations vector, exists to survive.
 
 ## Flow / Diagram
 
 ```mermaid
 classDiagram
-  class vnode {
-    +vtype v_type
+  class Vnode {
+    +short v_v2flag
+    +seqc_t v_seqc
+    +operation_vector v_op
     +void v_data
     +mount v_mount
-    +vnodeop v_op
-    +int v_usecount
-    +int v_holdcnt
-    +int v_writecount
-    +uint32 v_id
+    +mount v_mountedhere
+    +namecache v_cache_dd
+    +lock v_lock
+    +uint v_holdcnt
+    +uint v_usecount
   }
-  class mount {
+  class Mount {
+    +uint64_t mnt_flag
     +vnode mnt_rootvnode
-    +statfs mnt_statfs
+    +vnode mnt_vnodecovered
+    +vfsops mnt_op
+    +vfsconf mnt_vfc
+    +int mnt_ref
+    +statfs mnt_stat
   }
-  class vfsops {
-    +vfs_mount()
-    +vfs_unmount()
-    +vfs_root()
-    +vfs_statfs()
-    +vfs_sync()
-    +vfs_vget()
-    +vfs_fhtovp()
-  }
-  class vfsconf {
+  class Vfsconf {
+    +uint vfc_version
     +vfsops vfc_vfsops
-    +char vfc_name
+    +vfsops vfc_vfsops_sd
     +int vfc_typenum
     +int vfc_refcount
     +int vfc_flags
   }
-  class nameidata {
-    +char ni_dirp
+  class Vfsops {
+    +vfs_mount_t vfs_mount
+    +vfs_unmount_t vfs_unmount
+    +vfs_root_t vfs_root
+    +vfs_statfs_t vfs_statfs
+    +vfs_sync_t vfs_sync
+    +vfs_vget_t vfs_vget
+    +vfs_fhtovp_t vfs_fhtovp
+    +vfs_purge_t vfs_purge
+  }
+  class VnodeopDesc {
+    +char *vdesc_name
+    +int vdesc_flags
+    +int vdesc_vop_offset
+    +vop_bypass_t vdesc_call
+    +int vdesc_vpp_offset
+    +int vdesc_cred_offset
+  }
+  class Namecache {
+    +vnode nc_dvp
+    +vnode nu_vp
+    +negstate nu_neg
+    +uchar nc_flag
+    +uchar nc_nlen
+    +char nc_name[]
+  }
+  class Negstate {
+    +uchar neg_flag
+    +uchar neg_hit
+  }
+  class Nameidata {
+    +vnode ni_startdir
+    +vnode ni_rootdir
     +vnode ni_vp
     +vnode ni_dvp
-    +vnode ni_startdir
-    +componentname ni_cnd
-    +int ni_loopcnt
     +size_t ni_pathlen
+    +char *ni_next
+    +componentname ni_cnd
   }
-  class componentname {
-    +uint64 cn_flags
+  class Componentname {
+    +uint64_t cn_flags
     +ucred cn_cred
     +nameiop cn_nameiop
-    +char cn_nameptr
+    +int cn_lkflags
+    +char *cn_pnbuf
+    +char *cn_nameptr
     +long cn_namelen
   }
-  class namecache_entry {
-    +vnode nc_vp
-    +vnode nc_dvp
+  class Vattr {
+    +vtype va_type
+    +ushort va_mode
+    +uid_t va_uid
+    +gid_t va_gid
+    +ino_t va_fileid
+    +uq va_size
   }
-  class statfs {
-    +uint32 f_version
-    +uint32 f_type
-    +uint64 f_blocks
-    +uint64 f_bfree
-    +uint64 f_files
-  }
-  vnode --> mount : v_mount
-  mount --> vfsconf : type
-  vfsconf --> vfsops : vfc_vfsops
-  mount --> statfs : mnt_statfs
-  nameidata --> componentname : ni_cnd
-  nameidata --> vnode : ni_vp
-  namecache_entry --> vnode : nc_vp
-  namecache_entry --> vnode : nc_dvp
+
+  Vnode --> Mount : v_mount
+  Vnode --> Mount : v_mountedhere (VDIR)
+  Mount --> Vnode : mnt_vnodecovered
+  Mount --> Vfsconf : mnt_vfc
+  Vfsconf --> Vfsops : vfc_vfsops
+  Vnode ..> VnodeopDesc : v_op indexed by vdesc_vop_offset
+  Nameidata *-- Componentname : ni_cnd
+  Nameidata --> Vnode : ni_vp and ni_dvp
+  Namecache --> Vnode : nc_dvp parent
+  Namecache --> Negstate : n_un union
+  Vnode --> Namecache : v_cache_dd for dotdot
+  Vnode --> Vattr : filled by get attributes
 ```
+
+The diagram shows the two-level dispatch that defines the layer. A `Vnode` reaches its filesystem twice: through `v_op`, indexed by the `vdesc_vop_offset` recorded in each `VnodeopDesc`, and through `v_mount` to the `Mount`, whose `mnt_op` and `mnt_vfc` lead to the per-type `Vfsops` table. `Nameidata` is the caller-side context and owns exactly one `Componentname`, which is the only part of it that crosses into filesystem code. `Namecache` records hang off their parent vnode via `nc_dvp` and are linked back from the child vnode via `v_cache_dd`, giving the `..` direction a direct pointer instead of a search.
 
 ## Advanced Notes
 
-**Observing resolution with DTrace.** The `vfs.namei.lookup` SDT probes
-(`entry` and `return`) let you trace every component lookup without
-recompiling. A script on `vfs:namei:lookup:return` that prints the return
-code and the resolved vnode shows exactly which lookups hit the cache (fast,
-no `VOP_LOOKUP` issued) and which fell through to the filesystem. Because the
-probes fire per component, a single `open("/a/b/c")` produces several probe
-instances, which is the clearest way to see the namecache's per-component
-granularity in action.
+### Inspecting the layer in DDB
 
-**Locking and the interlock.** A vnode may sit on several lists at once (the
-mount's list, the namecache, the freelist). The header in `sys/sys/vnode.h`
-documents the canonical pattern for operating on a list-resident vnode: lock
-the list, take the vnode interlock so it cannot vanish, drop the list lock to
-avoid order reversals, then `vget` with `LK_INTERLOCK` (or check `DOOMED` if
-the lock is not needed) before acting. Getting this order wrong is the classic
-source of vnode use-after-free; the [witness](../kern/README_kdb.md#glossary) lock-order detector will flag a
-reversal.
+DDB is the in-kernel debugger built into FreeBSD: when the kernel is stopped — at a panic, at a `breakpoint` instruction, or from a serial console or the `debug.kdb.*` sysctls — DDB gives you a prompt from which you can read kernel variables, walk data structures and run the kernel's own dump commands. It is the primary way to inspect VFS state on a machine that has no other way in.
 
-**Reference-count discipline.** The three counts are easy to confuse.
-`v_usecount` is bumped by anything that returns a vnode ([`vget(9)`](../../share/man/man9/vget.9),
-[`VOP_LOOKUP(9)`](../../share/man/man9/VOP_LOOKUP.9)) and dropped with [`vrele(9)`](../../share/man/man9/vrele.9)/`vput(9)`. `v_holdcnt` is the
-longer-lived veto used across asynchronous operations (a [thread](../kern/README_process.md#glossary) that has
-started an I/O and must not let the vnode be recycled). `v_writecount` only
-matters at `close` time, where the filesystem uses it to decide whether the
-last writer's close must force a synchronous write. A leak in any of the three
-shows up as vnodes that never return to the freelist.
+The VFS code carries its own debugger support. `db_print_vpath()` and `db_show_print_syinit()` are declared alongside the rest of the vnode API in `sys/sys/vnode.h`, and individual filesystems add their own show commands. `sys/fs/tmpfs/tmpfs_vfsops.c` ends with one:
 
-**Namecache invalidation races.** Because the cache can hold a reference to a
-vnode that the filesystem is trying to free, every mutation (rename, unlink,
-rmdir) must purge the affected entries (`cache_purge`, `cache_purge_vgone`)
-while holding the right bucket locks (`NCP2BUCKET`, `NCP2BUCKETLOCK`). The
-`v_id` field exists precisely so a stale entry can be detected: if the vnode's
-`v_id` no longer matches what the entry recorded, the entry is invalid and must
-be re-resolved. Skipping the `v_id` check is a subtle correctness bug that only
-surfaces under heavy concurrent rename/unload workloads.
+```c
+DB_SHOW_COMMAND(tmpfs, db_show_tmpfs)
+{
+	struct mount *mp;
+	struct tmpfs_mount *tmp;
 
-**Connecting to textbook theory.** The VFS is a concrete instance of the
-classic "virtual" layer from the BSD literature: a uniform interface
-(vnode operations) over heterogeneous backends, a registry of backend
-implementations (`vfsconf`), and a cache of the expensive operation
-(namecache). The two-level dispatch — `vfsops` for filesystem-level calls and
-`v_op` for per-file calls — mirrors the textbook split between the
-"filesystem object" and the "open file description." The namecache is the same
-idea as the inode cache in other systems, but keyed per-component rather than
-per-path, which is why a partial path shares cache entries with other paths.
+	if (have_addr) {
+		mp = (struct mount *)addr;
+		tmp = VFS_TO_TMPFS(mp);
+		db_print_tmpfs(mp, tmp);
+		return;
+	}
+
+	TAILQ_FOREACH(mp, &mountlist, mnt_list) {
+		if (strcmp(mp->mnt_stat.f_fstypename, tmpfs_vfsconf.vfc_name) ==
+		    0) {
+			tmp = VFS_TO_TMPFS(mp);
+			db_print_tmpfs(mp, tmp);
+		}
+	}
+}
+```
+
+The pattern is worth copying: walk `mountlist` on `mnt_list`, compare `mnt_stat.f_fstypename` against the `vfsconf` name, and convert with the filesystem's `VFS_TO_*` macro. `db_print_vpath()` is filesystem-agnostic and is the faster way to find which vnodes belong to a given mount.
+
+### Where to instrument
+
+Rather than adding DTrace static (SDT) probes — the compile-time instrumentation points the kernel marks with the `DTRACE_PROBE*()` macros — to every filesystem, the useful hook points are the shared dispatch wrappers and the namecache functions. `VFS_MOUNT()`, `VFS_UNMOUNT()`, `VFS_ROOT()`, `VFS_STATFS()` and `VFS_SYNC()` in `sys/sys/mount.h` are reached by every mount regardless of type, so a probe there sees all filesystems with no per-filesystem work. On the namecache side, `cache_lookup()`, `cache_fplookup()`, `cache_neg_hit_prep()` and `cache_neg_insert()` are the functions that tell you whether a lookup was served from cache, from the fast path, or from a negative entry.
+
+### Locking: the hard part
+
+The vnode lock is the most contended object in a file-heavy workload, and the code reflects that in several places. Intermediate directories stay shared for the whole `namei()` walk; only the leaf may be exclusive, and `needs_exclusive_leaf()` downgrades to shared when the mount advertises `MNT_EXTENDED_SHARED()` — the mechanism that lets a filesystem tell VFS it tolerates several shared leaf locks held across an `open()`. Filesystems that do not support it pay for serialisation on every open.
+
+The namecache has its own lock hierarchy, and it cannot reuse the vnode locks it indexes: a namecache record is looked up by *(parent vnode, name)*, so resolving a lookup means touching the hash bucket before it is known which vnode locks will be needed, and a rename must reorder three vnodes' locks at once. The hierarchy is therefore buckets above vnodes — a bucket lock is acquired to find or insert a record, and vnode locks are taken only inside it, never the other way round. The function names encode the cardinality of the lock set: `cache_lock_vnodes()`, `cache_lock_vnodes_cel()`, and `cache_lock_vnodes_cel_3()` — the `_3` variant exists because a rename touches up to three vnodes and must acquire their locks in a fixed order to avoid deadlock. `cache_trylock_vnodes()` is the non-blocking form. `cache_lock_all_buckets()`, `cache_unlock_all_buckets()`, `cache_lock_all_vnodes()` and `cache_unlock_all_vnodes()` are the global-sweep forms used by purge and by `cache_purgevfs()`. The assertion helpers `cache_assert_bucket_locked()`, `cache_assert_bucket_unlocked()`, `cache_assert_vlp_locked()` and `cache_assert_vnode_locked()` make the contract checkable in a debug kernel.
+
+The most likely bug a newcomer will hit is calling a vnode operation with the wrong lock state. The contract for each operation is declared in `sys/kern/vnode_if.src` with the three-column in/out/error notation described above.
+
+### Negative entries are a tuning surface
+
+FreeBSD caches the absence of a name because failing lookups are common and expensive. The machinery is `cache_neg_init()`, `cache_neg_insert()`, `cache_neg_promote()`, `cache_neg_promote_cond()`, `cache_neg_demote_locked()`, `cache_neg_evict()`, `cache_neg_hit_prep()` and `cache_neg_hit_finish()`, with `cache_recalc_neg_min()` recomputing the threshold. A negative entry that gets hit repeatedly is promoted toward a longer-lived state; one that is never confirmed is evicted by `cache_neg_evict_select_list()`. `cache_purge_negative()` handles invalidation when a directory changes.
+
+The sizing functions `cache_changesize()`, `cache_changesize_set_new()` and `cache_changesize_set_temp()` let the hash table grow or shrink without a full rehash of live entries, and `cache_roundup_2()` rounds the requested size to a power of two so bucket indexing is a cheap mask. `cache_fast_lookup_enabled_recalc()` re-evaluates whether the fplookup fast path should stay active after a size change.
+
+### Why fplookup exists
+
+The classic `namei()` loop takes a shared lock on each intermediate directory. On a many-core machine where dozens of threads resolve paths sharing prefixes — `/usr/`, `/usr/local/`, `/usr/local/lib/` — those shared locks become a cache-line ping-pong target even when no writer is involved — *ping-pong* being the cost of several cores repeatedly taking exclusive ownership of the same cache line to update a lock word it is only incrementing, so each core's copy is invalidated and has to be fetched back from memory or another core's cache. `cache_fplookup()` resolves components without holding vnode locks on intermediates, which removes that contention at the cost of a state machine that can be abandoned halfway: `cache_fpl_checkpoint()`, `cache_fpl_restore_abort()`, `cache_fpl_restore_partial()`, `cache_fpl_partial_impl()` and `cache_fpl_cleanup_cnp()` all exist to unwind correctly when a fast-path attempt has to be given up.
+
+### Vnode recycling and the reason `v_holdcnt` exists
+
+A vnode that is not in use is a candidate for reuse, but "not in use" and "safe to reuse" are different conditions: a namecache entry may still point at it, and a background write may still be in flight. `v_holdcnt` separates the two — a held vnode is skipped by the recycler regardless of `v_usecount`. `vrecycle()` and `vrecyclel()` are the entry points, `vlazy()` moves a vnode onto the mount's lazy list (`mnt_lazyvnodelist`), and `vget_prep()` / `vget_finish()` split acquisition into a non-blocking part and a part that may sleep. Reading a `vget` implementation without understanding this split makes the code look needlessly complicated; it is not.
+
+### Connection to OS theory
+
+Textbook treatments of filesystem interfaces converge on the insight that `struct vfsops` and the vnode operation vector encode: the operations a filesystem must expose are the ones that are *invariant* across implementations, and everything else belongs in filesystem-private state reachable through an untyped pointer. `v_data` is that pointer, and it is why `struct vnode` has not needed a new field for every filesystem feature ever added. The namecache is the general caching principle applied to metadata: cache the *key-to-object* mapping rather than the object, so that a hit avoids the whole I/O path rather than shortening it. The `componentname` / `nameidata` split is the same idea applied to interfaces — pass the minimum across the boundary, and the filesystem never sees the caller's jail, credentials plumbing, or path buffer management.
 
 ## See Also
 - [Virtual Memory Subsystem — vm_page, UMA, and Pagers](../vm/README.md)
@@ -475,22 +992,18 @@ per-path, which is why a partial path shares cache entries with other paths.
 - [ZFS — Pooled Storage and Copy-on-Write Filesystem](../contrib/openzfs/README_freebsd.md)
 - [Network Stack — Architecture and Packet Flow](../net/README.md)
 
+- [Virtual Memory Subsystem — vm_page, UMA (the Universal Memory Allocator, FreeBSD's zone-based kernel allocator for fixed-size objects), and Pagers](../vm/README.md)
+- [ZFS — Pooled Storage and Copy-on-Write (writing modified data to new blocks instead of overwriting the existing ones in place) Filesystem](../contrib/openzfs/README_freebsd.md)
 
-
-- [`sys/kern/vfs_subr.c`](../kern/vfs_subr.c), [`sys/kern/vfs_mount.c`](../kern/vfs_mount.c), [`sys/kern/vfs_lookup.c`](../kern/vfs_lookup.c),
-  `sys/kern/vfs_syscalls.c`, `sys/kern/vfs_cache.c` — the VFS implementation.
-- [`sys/sys/vnode.h`](../sys/vnode.h), [`sys/sys/mount.h`](../sys/mount.h), [`sys/sys/namei.h`](../sys/namei.h) — the public
-  structure definitions.
-- [`sys/kern/vnode_if.src`](../kern/vnode_if.src) and [`sys/tools/vnode_if.awk`](../tools/vnode_if.awk) — the source and
-  generator for the `VOP_*` interface.
-- Man pages: [`vnode(9)`](../../share/man/man9/vnode.9), [`vref(9)`](../../share/man/man9/vref.9), [`vrele(9)`](../../share/man/man9/vrele.9), `vput(9)`, [`vget(9)`](../../share/man/man9/vget.9),
-  [`vhold(9)`](../../share/man/man9/vhold.9), `vdrop(9)`, [`getnewvnode(9)`](../../share/man/man9/getnewvnode.9), [`VOP_LOOKUP(9)`](../../share/man/man9/VOP_LOOKUP.9), `VOP_READ(9)`,
-  `VOP_WRITE(9)`, [`vfs_busy(9)`](../../share/man/man9/vfs_busy.9), [`insmntque(9)`](../../share/man/man9/insmntque.9), [`hash(9)`](../../share/man/man9/hash.9), [`hashinit(9)`](../../share/man/man9/hashinit.9),
-  [`mount(2)`](../../lib/libsys/mount.2), [`statfs(2)`](../../lib/libsys/statfs.2), [`open(2)`](../../lib/libsys/open.2), [`close(2)`](../../lib/libsys/close.2).
-- Related chapters: UFS, ZFS, tmpfs, and NFS (the backends this layer
-  abstracts), and the Buffer Cache and Virtual Memory chapters (the I/O and
-  paging layers that vnodes feed into).
+- [`sys/sys/vnode.h`](../sys/vnode.h) and [`sys/sys/mount.h`](../sys/mount.h) — the two headers that define the entire interface.
+- [`sys/kern/vfs_lookup.c`](../kern/vfs_lookup.c), [`sys/kern/vfs_vnops.c`](../kern/vfs_vnops.c), [`sys/kern/vfs_subr.c`](../kern/vfs_subr.c), [`sys/kern/vfs_mount.c`](../kern/vfs_mount.c), [`sys/kern/vfs_syscalls.c`](../kern/vfs_syscalls.c), [`sys/kern/vfs_cache.c`](../kern/vfs_cache.c) — the implementation.
+- [`sys/kern/vnode_if.src`](../kern/vnode_if.src) — the machine-readable operation and locking definitions from which the dispatch glue is generated.
+- [`sys/sys/namei.h`](../sys/namei.h) — `struct componentname` and `struct nameidata`.
+- [`sys/fs/tmpfs/`](tmpfs) — the shortest complete example of a filesystem that fills in a `struct vfsops` and calls `VFS_SET()`.
+- [`sys/fs/nullfs/`](nullfs) and [`sys/fs/unionfs/`](unionfs) — how stacking filesystems use `mnt_uppers` and the `vfs_reclaim_lowervp` / `vfs_unlink_lowervp` hooks.
+- [`sys/ufs/`](../ufs) — the in-tree filesystem whose `ufs_lookup.c` is a reference `vop_lookup` implementation.
+- Man pages: [`mount(2)`](../../lib/libsys/mount.2), `umount(2)`, [`statfs(2)`](../../lib/libsys/statfs.2), [`getfsstat(2)`](../../lib/libsys/getfsstat.2), [`open(2)`](../../lib/libsys/open.2), [`stat(2)`](../../lib/libsys/stat.2), [`vfsconf(9)`](../../share/man/man9/vfsconf.9), [`vnode(9)`](../../share/man/man9/vnode.9).
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-08-26 14:01 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-08 14:23 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b13007-8f50b1db9`). AI-generated content — verify against source before relying on it._

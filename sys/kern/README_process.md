@@ -8,59 +8,293 @@
   **All chapters:** [Source Tree — Layout and Conventions](../../README_internals.md) | [Boot Process — UEFI Bootloader to Kernel Handoff](../../stand/efi/loader/README.md) | [Kernel Core — Structure and Entry Point](../README.md) | [Build System — buildworld and buildkernel](../../share/mk/README.md) | [System Calls and Image Activation — Entry, sysent, and exec](README_syscall.md) | [Kernel Modules and the Linker — KLD, SYSINIT, and linker sets](README_kld.md) | [Virtual Memory Subsystem — vm_page, UMA, and Pagers](../vm/README.md) | [Locking Primitives — Mutexes, sx, rmlocks, and Atomics](README_locking.md) ...
 ---
 
+
+
 ## Quick Summary
 
-A FreeBSD process is the unit of address space, open files, credentials, and a process group; a [thread](#glossary) is the unit of execution that the CPU actually runs. The kernel keeps these two ideas separate but bound together: `struct proc` (defined in `sys/sys/proc.h`) holds everything shared by a process, while `struct thread` (also in `sys/sys/proc.h`) holds the per-thread [state](../netpfil/pf/README.md#glossary) — a kernel stack, the saved register frame, a state, and a priority. Every schedulable entity in the kernel, including the idle thread and interrupt threads, is a `struct thread`, so the scheduler never has to special-case kernel work. The relationship is one-to-many: a `struct thread` points at its owning `struct proc` through `td_proc`, and a single-threaded process is a process with exactly one thread.
+Every program you have ever run began as a chain of two operations: [`fork(2)`](../../lib/libsys/fork.2) made a copy of a running process, and [`execve(2)`](../../lib/libsys/execve.2) replaced that copy with a different program. FreeBSD implements the first half in `sys/kern/kern_fork.c` and the second in `sys/kern/kern_exec.c`, and it does something unusual that shapes the rest of the design: it splits the thing a user thinks of as a "process" into two separate kernel objects. A `struct proc` holds the resources that must be shared — the address space, the file descriptor table, credentials, the signal [disposition](README_ipc.md#glossary) table — and one or more `struct thread` objects hold what must be independent — a kernel stack, a register set, a scheduling priority, and a place in a run queue. A process in FreeBSD is a container of threads, not the other way around.
 
-Creating a process is a two-step act. [`fork(2)`](../../lib/libsys/fork.2) duplicates the parent's `struct proc` and its single thread, sharing the parent's address space copy-on-write (pages are shared read-only and duplicated only when either process writes to them), and returns a new process that initially runs the same code. [`execve(2)`](../../lib/libsys/execve.2) then tears down the old address space and loads a new program image into it. The entry points are `sys_fork` and `sys_pdfork` in `sys/kern/kern_fork.c`, which funnel into `fork1` and then `do_fork`; the exec path is `do_execve` in `sys/kern/kern_exec.c`. Tearing a process down is handled by `exit1` in `sys/kern/kern_exit.c`, which walks the process tree, reaps children, and frees the thread and process structures.
+That split exists because a scheduler needs a schedulable entity, and the natural schedulable entity is a thread. If the kernel scheduled processes, a multithreaded program would face two bad options: schedule the whole process, so one blocked thread stalls the others, or pretend threads are processes, which loses the sharing information. By putting priority and run-queue linkage in `struct thread` and shared [state](../netpfil/pf/README.md#glossary) in `struct proc`, FreeBSD lets one thread block on disk while another thread in the same process runs on another CPU, and lets the scheduler treat both identically.
 
-Choosing which thread runs next is the job of the scheduler, and FreeBSD ships two of them behind a single `sched(9)` KPI (Kernel Programming Interface). The default on `amd64` and `arm64` is ULE (`sys/kern/sched_ule.c`), which keeps an independent [run queue](#glossary) on every CPU, scores each thread's [interactivity](#glossary) from its voluntary-sleep-to-run ratio, and periodically rebalances threads across CPUs with an eye to their [cpuset](#glossary) and topology. The historical 4BSD scheduler (`sys/kern/sched_4bsd.c`) keeps a single global run queue and uses a simpler priority-decay model based on estimated CPU usage and sleep time. Both implement the same `sched(9)` entry points — `sched_switch`, `sched_add`, `sched_load`, and friends — so the rest of the kernel does not know which one is present; the choice is made at build time.
+The second half of this chapter is the scheduler. FreeBSD ships two complete implementations of the same interface, declared in `sys/sys/sched.h` and documented as the `sched(9)` [KPI](README_ipc.md#glossary). ULE (`sys/kern/sched_ule.c`) is the default. It gives every CPU its own run queue behind its own spin mutex, scores threads for interactivity so a thread returning from I/O runs again promptly, and moves work between CPUs using the machine's cache and core topology. The 4BSD scheduler (`sys/kern/sched_4bsd.c`) is the older design: one global run queue, with a per-CPU queue consulted only when the global queue is found empty, and a priority computed from a decayed estimate of CPU use. Both are in the tree, the kernel configuration decides which of them are compiled into a given kernel, and both are reached through the same set of interface functions.
 
-This chapter walks the lifecycle from [`fork(2)`](../../lib/libsys/fork.2) through [`execve(2)`](../../lib/libsys/execve.2) to `exit(2)`, dissects the `struct proc` / `struct thread` pair and the scheduler-private `td_sched` extension, and contrasts ULE's per-CPU queues and interactivity scoring with 4BSD's single global queue. It closes with the run-queue data structures both schedulers share and the CPU-assignment and time-slicing logic that turns a ready thread into a running one.
+Understanding this subsystem matters because scheduling policy is where operating-system theory stops being abstract. Textbook chapters describe multilevel feedback queues, priority decay and load balancing; FreeBSD shows the actual integer arithmetic, the actual spin locks and the actual trade-offs — for example that a per-CPU run queue reduces lock contention but creates the problem of one CPU idle while another has a full queue, which is why ULE contains a work-stealing [path](../cam/README.md#glossary) at all.
 
 ## Glossary
 
-**thread** — The schedulable unit of execution: a kernel stack, a saved register frame, a state, and a priority, all held in `struct thread`. A process is made of one or more threads.
+**sched(9) KPI** — the kernel programming interface declared in `sys/sys/sched.h`; the set of function names every scheduler implementation must provide, so the rest of the kernel never has to know which scheduler is compiled in.
 
-**run queue** — A priority-ordered list of threads that are ready to run but not currently on a CPU. ULE keeps one per CPU; 4BSD keeps a single global one.
+**run queue / tdq** — a per-priority array of runnable threads waiting for a CPU, one `struct rq_queue` per priority, with a status bitmap recording which queues are non-empty; ULE keeps one such queue per CPU inside `struct tdq`.
 
-**time slice** — The number of clock ticks a thread may run before the scheduler preempts it and may pick another. Held in `ts_slice` on `struct td_sched`.
+**interactivity score / estcpu** — the two schedulers' answers to "how much CPU has this thread been using?": ULE's interactivity score weighs how recently a thread slept against how long it ran, while 4BSD's `ts_estcpu` is a decayed estimate of recent consumption.
 
-**interactivity** — A heuristic score of how I/O-bound (and therefore how latency-sensitive) a thread is, derived from the ratio of time it voluntarily slept to time it ran. ULE uses it to boost interactive threads.
+**hogticks** — the CPU-time threshold, in statclock ticks, that a thread must cross before it is treated as a hog and loses priority; `sched_update_hogticks()` recomputes it from the tick rate, the current slice and the resolved statclock rate.
 
-**CPU affinity** — A bias that keeps a thread on the same CPU it last ran on, so its working set stays in that CPU's caches. ULE tracks it via `ts_cpu` and `ts_rltick`.
+**cpu_group / topology / cpuset** — `struct cpu_group`, which describes how the machine's CPUs relate to each other, so that the load balancer can pick a cheap destination; and `cpuset`, a mask of the CPUs a thread is allowed to run on, attached to it through `td_cpuset`.
 
-**cpuset** — A named set of CPUs that a thread is allowed to run on, enforced through `td_cpuset`. It is the mechanism behind [`cpuset(9)`](../../share/man/man9/cpuset.9) and task isolation.
+**copy-on-write** — parent and child map the same physical pages read-only, and the first write to a shared page traps into the kernel and duplicates that one page.
 
-**load balancing** — The periodic migration of threads from an over-loaded CPU to an under-loaded one so that no CPU idles while another is saturated. ULE does this across its per-CPU queues.
+**UMA** — the kernel's universal memory allocator, which hands out fixed-size objects of one type from per-CPU caches; **slab** — a cache of interchangeable, pre-initialised objects of the same size, as UMA maintains for a given type.
 
-**nice value** — A user-adjustable offset (from `nice(2)`) that shifts a timesharing thread's base priority; a higher nice value means lower priority.
-
-**preemption** — The scheduler forcibly removing a running thread from the CPU before it blocks, to run a higher-priority thread that just became ready.
-
-**estcpu** — 4BSD's estimate of a thread's CPU usage, used to decay the priority of threads that keep consuming CPU.
+**IPI** (inter-processor interrupt) — inter-processor interrupt: a hardware message one CPU sends to force another CPU to take an interrupt.
 
 ## Architecture
 
-The process/thread pair lives in `sys/sys/proc.h`. `struct proc` is the per-process object: it carries the process ID (`p_pid`), the flags word (`p_flag`), the command name (`p_comm`), the credentials (`p_cred`), the file descriptor table (`p_fd`), the process-group link (`p_pgrp`), the parent pointer (`p_pptr`), and a machine-dependent sub-struct. On `amd64` that sub-struct is `struct mdproc` (in `sys/amd64/include/proc.h`), which holds the process's local descriptor table (`md_ldt`) and per-process flags such as `P_MD_KPTI` and `P_MD_LA48`. `struct thread` is the per-execution object: it carries the thread ID (`td_tid`), the state (`td_state`), the priority (`td_priority`), the pointer to its process (`td_proc`), the kernel stack (`td_kstack`), the cpuset the thread may run on (`td_cpuset`), a pin flag (`td_pinned`), and the machine-dependent register frame (`td_md`, which on `amd64` is `struct mdthread`).
+Process management is spread across a handful of files in `sys/kern/`, and the split between files follows the split between the two objects:
 
-The scheduler is deliberately decoupled from the thread object. A scheduler must keep private bookkeeping for every thread — its remaining [time slice](#glossary), its last CPU, its interactivity counters — but the kernel allocates threads before it knows which scheduler will be built in. FreeBSD solves this with `struct thread0_storage` (in `sys/sys/proc.h`), which embeds a `struct thread` plus a fixed-size byte array `t0st_sched[MAX_SCHED_SIZE]`. The active scheduler's `struct td_sched` is laid over that array, so each scheduler can grow its per-thread state without changing the size of `struct thread` or forcing every thread to know its scheduler. ULE's `td_sched` and 4BSD's `td_sched` are both different layouts of the same underlying space, and both are protected by the thread lock.
+| File | Role |
+|---|---|
+| `sys/kern/kern_fork.c` | `sys_fork()`, `sys_pdfork()`, `kern_pdfork()` and the internal `fork1()` they funnel into |
+| `sys/kern/kern_exec.c` | `kern_execve()`, `exec_new_vmspace()` and the rest of the [`execve(2)`](../../lib/libsys/execve.2) path that replaces the child's image |
+| `sys/kern/kern_exit.c` | `exit1()`, `exit_onexit()`, `reaper_adopt()`, zombie reclamation |
+| `sys/kern/kern_thread.c` | `thread_exit()`, `thread_single()`, and the `thread_zone` allocation/teardown machinery behind `thread_create()` |
+| `sys/kern/kern_kthread.c` | kernel threads: `kproc_start()`, `kproc_create()` |
+| `sys/kern/kern_descrip.c` | file descriptors, including `fdcopy()` used on the fork path |
+| `sys/kern/sched_ule.c` | the ULE scheduler |
+| `sys/kern/sched_4bsd.c` | the historical 4BSD scheduler |
+| `sys/kern/sched_shim.c` | the shim that binds KPI calls to the one selected instance |
+| `sys/sys/proc.h` | `struct proc`, `struct thread`, `struct fork_req` |
+| `sys/sys/runq.h` | `struct runq`, `struct rq_status`, run queue helpers |
+| `sys/sys/sched.h` | the `sched(9)` KPI |
+| `sys/sys/priority.h` | priority ranges and scheduling [class](../geom/README.md#glossary) constants |
 
-The shared run-queue machinery is in `sys/sys/runq.h`. A `struct runq` is an array of `RQ_NQS` priority queues (`rq_queues[]`) plus a `struct rq_status` bit-array (`rq_sw[]`) that records which queues are non-empty. Priorities run from `RQ_MAX_PRIO` (255) down to 0, and with `RQ_PPQ` of 1 each priority maps to exactly one queue, so a `runq` is effectively 256 FIFO lists indexed by priority. The status bit-array lets a scheduler find the highest-priority non-empty queue with a single `ffsl` scan instead of walking 256 lists. Both schedulers build on these primitives; they differ in how many `runq` structures exist and how threads are placed on and chosen from them.
+The layering is deliberate. Nothing above the scheduler calls into it by implementation name. `sys/kern/kern_switch.c` calls `mi_switch()`, which reaches the KPI's `sched_switch()`; `sys/kern/kern_synch.c` calls `setrunnable()`, which reaches the KPI's run-queue entry points. Each scheduler file achieves this by defining a macro before including the header — `sys/kern/sched_ule.c` has
 
-The `sched(9)` KPI, declared in `sys/sys/sched.h`, is the contract both schedulers fulfill. It exposes system-wide queries (`sched_load`, `sched_runnable`, `sched_rr_interval`), per-thread placement (`sched_switch`, `sched_add`), and lifecycle hooks (`sched_fork`, `sched_exit`, `sched_fork_exit`, `sched_class`, `sched_nice`). The kernel calls these entry points and never touches a scheduler's internals. ULE implements them in `sys/kern/sched_ule.c` (with per-CPU state in `struct tdq` and load-balancing helpers like `sched_switch_migrate`, `tdq_runq_add`, `tdq_load_add`), and 4BSD implements them in `sys/kern/sched_4bsd.c` (with its global [queue set](../dev/README_nic_drivers.md#glossary) up by `setup_runqs`). The build selects one of the two by compiling exactly one of the two files into the kernel, driven by the machine's `GENERIC` config option; `amd64` and `arm64` default to ULE, while 4BSD remains selectable for platforms and developers that request it.
+```c
+#include <sys/runq.h>
+#define SCHED_IMPLEMENTATION	ule
+#include <sys/sched.h>
+```
+
+and `sys/kern/sched_4bsd.c` has the same with `4bsd`:
+
+```c
+#include <sys/runq.h>
+#define SCHED_IMPLEMENTATION	4bsd
+#include <sys/sched.h>
+```
+
+The header then expands the KPI names into implementation-prefixed symbols, and each file includes a generated namespacing header — `#include "sched_ule_ns.h"` in `sched_ule.c`, `#include "sched_4bsd_ns.h"` in `sched_4bsd.c` — with the comment in both files spelling out the intent: *"Namespacing for implementation functions to have same name as interface functions in the code while retaining namespaced symbols in the kernel ELF."* Both schedulers can therefore be written against one source-level vocabulary without their symbols colliding at link time.
+
+`sys/kern/sched_shim.c` is where the selected instance is called through. It is the file that refers to a `struct sched_instance`, the per-instance function table declared near the bottom of `sys/sys/sched.h`:
+
+```c
+struct sched_instance {
+	SCHED_ITF_NOCOMMON(_SCHED_ITF_FUN, )
+};
+```
+
+The interface has two halves, and the distinction is the contract. The `SCHED_ITF_*()` macros are X macros — the C idiom of putting a list of names in a macro whose body is invoked once per name, so that one list can be expanded several ways (here: once to declare the table members, once to emit the public symbols) without the list ever being written twice — and they list the functions an *instance* must supply: `SCHED_ITF_DISPATCH()` holds the functions called on the hot path (load and runnable counts, the proc hooks `fork`/`exit`/`fork_exit`/`class`/`nice`, and the thread state changes), `SCHED_ITF_WRAP()` holds the names that callers outside the scheduler reach through the header's common-function layer rather than straight through the instance table, and `SCHED_ITF_INTERNAL()` holds the instance functions that are not exposed to external callers at all (`setup`, `initticks`, `sysinit`). `SCHED_ITF_NOCOMMON()` is all three at once, which is why the instance table above is exactly the set of function pointers every implementation must fill in: each name in the table must resolve, or the instance is incomplete. The other half is the header's "Common functions" section — plain C declarations with a shared body, such as `sched_pin()`/`sched_unpin()` and the user-return priority fixup, which every scheduler gets for free and which may call back into instance functions. So the split is: instance functions are the policy an implementation must write; common functions are the boilerplate it shares.
+
+Each macro line names a function by its bare name, and the header derives two symbol forms from it: `sched_<instance>_` prefixed for the implementation's own function, and the bare name for the entry the instance table exposes. The second form is *not* a wrapper the header emits. The resolution order, end to end, is this:
+
+1. The kernel configuration decides which scheduler files are compiled in, and both scheduler files and the shim `#include "opt_sched.h"`, the configuration-generated header recording that choice. This is what bounds the candidate set: a scheduler whose file is not compiled in never registers an instance, so nothing at boot can select it.
+2. Each scheduler file defines `SCHED_IMPLEMENTATION`, so its functions get `sched_<instance>_` names, and registers a `struct sched_selection` in the `sched_instance_set` [linker set](../README.md#glossary) — a name string paired with a pointer to a `struct sched_instance`, the table of function pointers described above. Filling that table is how a scheduler proves it is complete.
+3. `sys/kern/sched_shim.c` defines `SCHED_SHIM` before including `sys/sched.h`, which makes the header emit, for every name in `SCHED_ITF_DISPATCH()`, a `DEFINE_IFUNC()` resolver for the public `sched_*` symbol. Each resolver body is one line: `return (active_sched->SCHED_ITF_FIELD_NAME(fn));`
+4. At boot, `sched_instance_select()` fetches the `kern.sched.name` tunable into `sched_name` and walks `sched_instance_set` for a matching name, setting `active_sched = s->instance`. The tunable therefore chooses *among the instances that were compiled in*; it cannot introduce one. If no name matches, it falls back to the first instance in the linker set — which matters only in a build that compiled in more than one, since a build with a single compiled-in scheduler has nothing else to pick; `sched_init()` panics rather than run with `active_sched == NULL`.
+
+So a call to `sched_fork()` from `kern_thread.c` reaches the `sched_fork()` implementation in `sys/kern/sched_ule.c` by way of the table, not by way of a generated wrapper. `DEFINE_IFUNC()` declares `sched_fork` as an *indirect function symbol*: not a function with a body, but a symbol the dynamic linker fills in by calling a resolver of your choosing instead. The IFUNC resolver runs once, at first call, and returns the function pointer named by the selected instance's table entry; every later call goes straight to that pointer. Resolving at first call rather than at load time is what makes this work in the kernel at all — `sched_fork()` may be called long before `sched_instance_select()` has run, and a symbol resolved at load time would have no instance to point at yet. The `SCHED_ITF_WRAP()` and `SCHED_ITF_INTERNAL()` families govern which of those names are reachable from outside the scheduler at all; neither one causes the header to emit a wrapper function.
+
+What that means concretely for a WRAP name versus a DISPATCH name is the thing sitting between the caller and the instance. A DISPATCH name gets its public `sched_<fn>` declaration from the header and a `DEFINE_IFUNC()` resolver from the shim, so the caller's indirect call lands *directly* on the instance's function pointer — that is the zero-cost dispatch the header's comment claims for the family. A WRAP name also gets its public `sched_<fn>` declaration, but no resolver: the header instead supplies an explicit body for it in the Common functions section, and that body is what calls the instance's implementation, so a caller reaches the instance one layer of ordinary C away and can be given shared behaviour before or after the call. The WRAP family currently holds exactly one name, `init` — initialising scheduler state for `proc0` and `thread0`, which is why it needs a shared body rather than a bare pointer.
+
+The two decisions are separable, and it is worth keeping them apart. *Which* schedulers exist in a given kernel is a build-time decision: the kernel configuration names them and generates `opt_sched.h`, and that header bounds the set of instances the linker set can contain. *Which of those runs* is a boot-time decision: `sched_instance_select()` picks among the compiled-in instances by name and falls back to the first. On a normal build only one scheduler is compiled in, so the boot-time choice has nothing to choose between and is effectively fixed; the mechanism is what allows a kernel built with several to be steered without a rebuild. ULE is what `GENERIC` builds for amd64 and arm64 — `GENERIC` being the do-everything kernel configuration that the build system compiles by default for a given architecture, as opposed to a custom configuration file. 4BSD remains selectable for configurations that want its behaviour — usefully as a control when comparing scheduling behaviour, and for systems whose workload or debugging needs suit a single global queue. They are not interchangeable at runtime in the sense that matters: there is no [sysctl](README_cred.md#glossary) that swaps the active scheduler once it is selected, because the run-queue organisation, the per-CPU state and the affinity model all differ.
+
+The tree also carries `sys/kern/README_process.md`, which describes the process/thread split and the lifecycle in prose; this chapter extends that coverage into the scheduler.
 
 ## Key Data Structures
 
-The scheduler-private thread state is the cleanest way to see how the two schedulers differ, because both define a `struct td_sched` that overlays the same `t0st_sched` space. ULE's version (from `sys/kern/sched_ule.c`) is built around a sliding time window and interactivity counters:
+### `struct proc` — the shared container
+
+`struct proc` is defined in `sys/sys/proc.h`, in the middle of the file, after the thread and file-descriptor definitions. The leading fields, quoted verbatim:
 
 ```c
-/* From sys/kern/sched_ule.c — per-thread state, protected by the thread lock. */
+struct proc {
+	LIST_ENTRY(proc) p_list;	/* (d) List of all processes. */
+	TAILQ_HEAD(, thread) p_threads;	/* (c) all threads. */
+	struct mtx	p_slock;	/* process spin lock */
+	struct ucred	*p_ucred;	/* (c) Process owner's identity. */
+	struct filedesc	*p_fd;		/* (b) Open files. */
+	struct filedesc_to_leader *p_fdtol; /* (b) Tracking node */
+	struct pwddesc	*p_pd;		/* (b) Cwd, chroot, jail, umask */
+	struct pstats	*p_stats;	/* (b) Accounting/statistics (CPU). */
+	struct plimit	*p_limit;	/* (c) Resource limits. */
+	struct callout	p_limco;	/* (c) Limit callout handle */
+	struct sigacts	*p_sigacts;	/* (x) Signal actions, state (CPU). */
+
+	int		p_flag;		/* (c) P_* flags. */
+	int		p_flag2;	/* (c) P2_* flags. */
+	enum p_states {
+		PRS_NEW = 0,		/* In creation */
+		PRS_NORMAL,		/* threads can be run. */
+		PRS_ZOMBIE
+	} p_state;			/* (j/c) Process status. */
+	pid_t		p_pid;		/* (b) Process identifier. */
+	LIST_ENTRY(proc) p_hash;	/* (d) Hash chain. */
+	LIST_ENTRY(proc) p_pglist;	/* (g + e) List of processes in pgrp. */
+	struct proc	*p_pptr;	/* (c + e) Pointer to parent process. */
+	LIST_ENTRY(proc) p_sibling;	/* (e) List of sibling processes. */
+	LIST_HEAD(, proc) p_children;	/* (e) Pointer to list of children. */
+	struct proc	*p_reaper;	/* (e) My reaper. */
+	LIST_HEAD(, proc) p_reaplist;	/* (e) List of my descendants
+					       (if I am reaper). */
+	LIST_ENTRY(proc) p_reapsibling;	/* (e) List of siblings - descendants of
+					       the same reaper. */
+```
+
+Two kinds of linkage macro appear throughout that listing and are worth naming once. `LIST_ENTRY(proc)` is a pair of pointers that splices this structure into a singly-linked list, and `TAILQ_ENTRY(thread)` does the same for a doubly-linked list that also supports cheap insertion at either end. Both are declared inside the structure, which is what lets one `struct proc` sit on several lists at once — `p_list`, `p_hash`, `p_pglist`, `p_sibling` are four independent `LIST_ENTRY` fields in the block above.
+
+Three things are worth pausing on. First, `p_threads` is a `TAILQ` of threads: that is the concrete answer to "what is a process" — a list. Second, `p_state` has exactly three values, and `PRS_ZOMBIE` is the state a process enters when its last thread exits but the parent has not yet collected the exit status; the kernel must keep the `struct proc` alive to answer `wait4()`, so a zombie is not a dead process but a process record with no threads. Third, the parenthesised annotations in the comments are a locking protocol legend telling you which lock protects the field. The full key lives in one comment block in `sys/sys/proc.h`, immediately above `struct proc`, under *"Below is a key of locks used to protect each member of struct proc"*; it runs to about thirty letters, and you should read that block rather than trust any summary of it. The letters most relevant to this chapter are:
+
+| Letter | Protecting lock / rule |
+|---|---|
+| `(a)` | only touched by `curproc`, or by the parent during fork/wait |
+| `(b)` | created at fork, never changes afterwards |
+| `(c)` | the process mutex (`p_lock`) |
+| `(d)` | `allproc_lock` |
+| `(e)` | `proctree_lock` |
+| `(g)` | the process group's lock, which protects the `p_pglist` linkage listing the processes in a process group |
+| `(j)` | the `p_slock` spin lock |
+| `(k)` | only accessed by `curthread` (the thread currently running on this CPU) |
+| `(l)` | the attaching proc, or the attaching proc's parent |
+| `(t)` | the thread lock |
+| `(x)` | created at fork; only changes during single-threaded `exec` |
+
+The `struct proc` excerpt above uses `(b)`, `(c)`, `(d)`, `(e)`, `(g + e)`, `(j/c)` and `(x)`; the table also carries `(a)`, `(k)`, `(l)` and `(t)`, which are not in that excerpt but are part of the same key block, and three of those four appear on the `struct thread` fields listed below. The `struct thread` listing below uses one further marker, `(*)` — on `td_proc`, `td_plist` and `td_cow` — whose rule is one of the remaining entries in that same `proc.h` key block, which is a further reason to read the block rather than any summary of it.
+
+Two conventions matter as much as the letters. A field annotated with two identifiers — `p_pptr` is `(c + e)` — may be read holding *either* lock, but both must be held to write it. And `(b)` is not a lock at all: it asserts that nothing ever writes the field after `fork1()` copies it, which is a stronger and cheaper guarantee than any mutex. Reading a field without knowing its annotation is how race conditions get written.
+
+The struct is also divided by marker macros that tell `fork1()` how to treat each region. Immediately after `p_oppid` the header opens a block commented *"The following fields are all zeroed upon creation in fork."*, and the region boundaries are named by macros of the form `p_endzero`, `p_startcopy` and `p_endcopy` — the zeroed region ends at `p_endzero`, and the copied region runs from `p_startcopy` to `p_endcopy`. These are not decoration. `fork1()` clears the region that ends at `p_endzero` and copies the region running from `p_startcopy` to `p_endcopy`, so a field's position in the struct decides whether the child inherits it. Adding a field to `struct proc` therefore means choosing a side of this boundary, and picking wrong produces a child that inherits a stale pointer. The copied region holds fields describing the *program* rather than the process instance, so they should survive; the zeroed region holds pointers the child must rebuild for itself.
+
+### `struct thread` — the schedulable entity
+
+`struct thread` is defined near the top of `sys/sys/proc.h`, just ahead of `struct proc`. The head:
+
+```c
+struct thread {
+	struct mtx	*volatile td_lock; /* replaces sched lock */
+	struct proc	*td_proc;	/* (*) Associated process. */
+	TAILQ_ENTRY(thread) td_plist;	/* (*) All threads in this proc. */
+	TAILQ_ENTRY(thread) td_runq;	/* (t) Run queue. */
+	union	{
+		TAILQ_ENTRY(thread) td_slpq;	/* (t) Sleep queue. */
+		struct thread *td_zombie; /* Zombie list linkage */
+	};
+	TAILQ_ENTRY(thread) td_lockq;	/* (t) Lock queue. */
+	LIST_ENTRY(thread) td_hash;	/* (d) Hash chain. */
+	struct cpuset	*td_cpuset;	/* (t) CPU affinity mask. */
+	struct domainset_ref td_domain;	/* (a) NUMA policy */
+	struct seltd	*td_sel;		/* Select queue/channel. */
+	struct sleepqueue *td_sleepqueue; /* (k) Associated sleep queue. */
+	struct turnstile *td_turnstile;	/* (k) Associated turnstile. */
+	void		*td_pad1;	/* Available */
+	struct umtx_q   *td_umtxq;	/* (c?) Link for when we're blocked. */
+	lwpid_t		td_tid;		/* (b) Thread ID. */
+	sigqueue_t	td_sigqueue;	/* (c) Sigs arrived, not delivered. */
+#define	td_siglist	td_sigqueue.sq_signals
+	u_char		td_lend_user_pri; /* (t) Lend user pri. */
+	u_char		td_allocdomain;	/* (b) NUMA domain backing this struct thread. */
+	u_char		td_base_ithread_pri; /* (t) Base ithread pri */
+	struct kmsan_td	*td_kmsan;	/* (k) KMSAN state */
+```
+
+And the scheduling-critical tail, inside the region the comment marks as copied during `fork1()`, `thread_create()` or `kthread_add()`:
+
+```c
+/* Copied during fork1(), thread_create(), or kthread_add(). */
+#define	td_startcopy td_endzero
+	sigset_t	td_sigmask;	/* (c) Current signal mask. */
+	u_char		td_rqindex;	/* (t) Run queue index. */
+	u_char		td_base_pri;	/* (t) Thread base kernel priority. */
+	u_char		td_priority;	/* (t) Thread active priority. */
+	u_char		td_pri_class;	/* (t) Scheduling class. */
+	u_char		td_user_pri;	/* (t) User pri from estcpu and nice. */
+	u_char		td_base_user_pri; /* (t) Base user pri */
+```
+
+`td_priority` is the number the scheduler acts on: lower is better, with `PRI_MIN` (0) the highest priority and `PRI_MAX` (255) the lowest, per `sys/sys/priority.h`. `td_base_pri` is the priority the thread would have with no boosts applied; the gap between the two is the accumulated effect of priority inheritance through turnstiles — the lock-inheritance record of which lock a thread is blocked on, so that a high-priority thread waiting behind a low-priority lock holder can boost that holder — and of scheduler boosts. `td_rqindex` caches which run-queue slot the thread occupies, so removal does not have to recompute the priority-to-index mapping.
+
+`td_pri_class` records which of the four classes the thread belongs to, defined in `sys/sys/priority.h`:
+
+```c
+#define	PRI_ITHD		1	/* Interrupt thread. */
+#define	PRI_REALTIME		2	/* Real time process. */
+#define	PRI_TIMESHARE		3	/* Time sharing process. */
+#define	PRI_IDLE		4	/* Idle process. */
+```
+
+with the numeric bounds just above them:
+
+```c
+#define	PRI_MIN			(0)	/* Highest priority. */
+#define	PRI_MAX			(255)	/* Lowest priority. */
+```
+
+Those two are the ends of the whole scale; the classes above them are slices of it, and `sys/sys/priority.h` gives the numeric bounds in a comment that is worth reproducing because the rest of this chapter's arithmetic depends on it:
+
+| Class | Kernel priority range |
+|---|---|
+| `PRI_ITHD` (interrupt threads) | 0 – 7 |
+| `PRI_REALTIME` (realtime user threads) | 8 – 39 |
+| top-half kernel threads (the "top half" of an interrupt handler: the part that runs immediately, in kernel context with interrupts blocked, as opposed to the deferred bottom half) | 40 – 55 |
+| `PRI_TIMESHARE` (timesharing user threads) | 56 – 223 |
+| `PRI_IDLE` (idle user threads) | 224 – 255 |
+
+The corresponding macros are `PRI_MIN_ITHD`/`PRI_MAX_ITHD`, `PRI_MIN_REALTIME`/`PRI_MAX_REALTIME`, `PRI_MIN_KERN`/`PRI_MAX_KERN`, `PRI_MIN_TIMESHARE` (56) / `PRI_MAX_TIMESHARE` (223) and `PRI_MIN_IDLE` (224) / `PRI_MAX_IDLE` (255). The header notes that the realtime range "must never be smaller than 32 for POSIX compliance and [`rtprio(2)`](../../lib/libsys/rtprio.2) backwards compatibility", which is why it is 32 wide rather than a round number.
+
+ULE then subdivides the timeshare span further, and those sub-ranges are what the interactivity discussion below turns on. With `PRI_TIMESHARE_RANGE` = `PRI_MAX_TIMESHARE - PRI_MIN_TIMESHARE + 1` (168 levels), ULE splits that span in half: `PRI_INTERACT_RANGE` is the higher-priority half, `PRI_MIN_INTERACT` is `PRI_MIN_TIMESHARE` (56) and `PRI_MAX_INTERACT` is the last level of that half — the *high-priority* half of the timeshare span. `PRI_MIN_BATCH` is `PRI_MIN_TIMESHARE + PRI_INTERACT_RANGE` and `PRI_MAX_BATCH` is `PRI_MAX_TIMESHARE` (223): the lower-priority remainder of the span, `PRI_BATCH_RANGE` being `PRI_TIMESHARE_RANGE - PRI_INTERACT_RANGE`. Nothing is reserved out of the front of the span: `SCHED_PRI_NRESV` is subtracted later, from `SCHED_PRI_CPU_RANGE` (see [how a thread gets a priority](#ule-how-a-thread-gets-a-priority)), to leave room for the nice scaling inside the batch range. `PRI_MIN_IDLE`/`PRI_MAX_IDLE` are the idle range unchanged. So "interactive" in ULE means "somewhere in 56 through the midpoint", and "batch" means "the rest of the timeshare span" — the four class numbers above are never subdivided further.
+
+`td_domain` is the NUMA policy for the thread — NUMA, non-uniform memory [access](../fs/nfs/README.md#glossary), being the arrangement in which some of a machine's memory is physically closer to some CPUs than to others, so that which memory a thread's data lands in affects how fast it is read. `td_allocdomain` records which [domain](README_socket.md#glossary) actually backed this `struct thread`'s own allocation.
+
+`td_runq` is the `TAILQ_ENTRY` linking the thread into whichever run queue it currently occupies — the same linkage both schedulers use, since both build on `struct runq` from `sys/sys/runq.h`. `td_cpuset` is the affinity mask, and `td_pinned` (`int td_pinned; /* (k) Temporary cpu pin count. */`) is a counter saying "do not migrate this thread right now", used by code holding per-CPU state that would break if the thread moved. Note also `u_int td_cow; /* (*) Number of copy-on-write faults */` — the counter that lets you observe the cost of the fork optimisation described below. [Copy-on-write](#glossary) means that parent and child map the same physical pages read-only, and the first write to a shared page traps into the kernel and duplicates that one page.
+
+### `struct runq` — the shared run queue representation
+
+`sys/sys/runq.h` is shared by both schedulers, which is precisely why the two implementations can coexist: the container is scheduler-neutral, only the policy around it differs.
+
+```c
+#define	RQ_MAX_PRIO	(255)	/* Maximum priority (minimum is 0). */
+#define	RQ_PPQ		(1)	/* Priorities per queue. */
+
+/*
+ * Deduced from the above parameters and machine ones.
+ */
+#define	RQ_NQS	(howmany(RQ_MAX_PRIO + 1, RQ_PPQ)) /* Number of run queues. */
+#define	RQ_PRI_TO_QUEUE_IDX(pri) ((pri) / RQ_PPQ) /* Priority to queue index. */
+```
+
+With `RQ_PPQ` equal to 1 there is exactly one queue per priority level — 256 of them. The reason for the extra indirection is worth spelling out: scanning 256 `TAILQ` heads to find a runnable thread is far too slow, so the header pairs the array with a bitmap.
+
+```c
+/*
+ * Bit array which maintains the status of a run queue.  When a queue is
+ * non-empty the bit corresponding to the queue number will be set.
+ */
+struct rq_status {
+	rqsw_t rq_sw[RQSW_NB];
+};
+
+/*
+ * Run queue structure.  Contains an array of run queues on which processes
+ * are placed, and a structure to maintain the status of each queue.
+ */
+struct runq {
+	struct rq_status	rq_status;
+	struct rq_queue		rq_queues[RQ_NQS];
+};
+```
+
+`TAILQ_HEAD(rq_queue, thread);` is declared just above, and the helpers `RQSW_BIT(idx)`, `RQSW_BSF(word)` (which wraps `ffsl()`) and `RQSW_FIRST_QUEUE_IDX(word_idx, word)` turn "find the highest-priority non-empty queue" into a scan over a few words plus one bit-scan instruction. The exported operations are `runq_init()`, `runq_is_queue_empty()`, `runq_add()`, `runq_add_idx()`, `runq_remove()` and `runq_findq()`. How a scheduler actually *consumes* that bitmap to pick the next thread to run is the [subject](README_cred.md#glossary) of [which thread runs next](#ule-which-thread-runs-next) below. The last takes a predicate callback, declared as `typedef bool runq_pred_t(int _idx, struct rq_queue *, void *_data);`, so each scheduler can express its own selection policy without reimplementing the traversal — ULE uses exactly this for work stealing.
+
+### `struct td_sched` — two incompatible answers to one question
+
+Each scheduler extends `struct thread` with private state, and both name it `td_sched`. They hold completely different things. ULE's, declared near the top of `sys/kern/sched_ule.c`:
+
+```c
 struct td_sched {
 	short		ts_flags;	/* TSF_* flags. */
 	int		ts_cpu;		/* CPU we are on, or were last on. */
 	u_int		ts_rltick;	/* Real last tick, for affinity. */
-	u_int		ts_slice;	/* Ticks of slice remaining. */
+	u_int		ts_slice;	/* Ticks of slice passed. */
 	u_int		ts_ftick;	/* %CPU window's first tick */
 	u_int		ts_ltick;	/* %CPU window's last tick */
 	/* All ticks count below are stored shifted by SCHED_TICK_SHIFT. */
@@ -73,12 +307,9 @@ struct td_sched {
 };
 ```
 
-The fields `ts_cpu` and `ts_rltick` implement [CPU affinity](#glossary): `ts_cpu` remembers the last CPU, and `ts_rltick` records the real tick it ran on so the scheduler can decide whether the thread has "drifted" far enough to justify a migration. The window pair `ts_ftick`/`ts_ltick` bounds the interval over which `ts_slptime` (voluntary sleep ticks) and `ts_runtime` (running ticks) are measured; their ratio is the interactivity score. `ts_slice` is the remaining time slice. The flags `TSF_BOUND` (thread cannot migrate) and `TSF_XFERABLE` (thread was added as transferable) gate migration.
-
-4BSD's version (from `sys/kern/sched_4bsd.c`) is smaller and keeps the classic 4BSD decay state:
+4BSD's, declared near the top of `sys/kern/sched_4bsd.c`:
 
 ```c
-/* From sys/kern/sched_4bsd.c — per-thread state, protected by the scheduler lock. */
 struct td_sched {
 	fixpt_t		ts_pctcpu;	/* %cpu during p_swtime. */
 	u_int		ts_estcpu;	/* Estimated cpu utilization. */
@@ -93,147 +324,525 @@ struct td_sched {
 };
 ```
 
-Here `ts_estcpu` is the estimated CPU utilization and `ts_slptime` is the number of seconds the thread has not been running; together they drive the priority decay. `ts_rqcpu` records which CPU's queue the thread is on, or `NOCPU` for the global queue. The flags `TDF_DIDRUN`, `TDF_BOUND`, and `TDF_SLICEEND` track whether the thread ran, whether it is bound to a CPU, and whether its slice expired.
+Read side by side and the philosophical difference is visible. 4BSD stores a *decayed estimate* (`ts_estcpu`) and a *remaining* slice (`ts_slice` counts down). ULE stores *raw tick counts over a sliding window* (`ts_ftick`/`ts_ltick`/`ts_ticks`) and an *elapsed* slice (`ts_slice` counts up), plus `ts_cpu` and `ts_rltick` for affinity decisions. ULE's comment about the shift is a precision note: ticks are stored left-shifted by `SCHED_TICK_SHIFT` so that a thread that ran briefly is not rounded to zero CPU usage.
 
-The shared run queue (from `sys/sys/runq.h`) is what both schedulers enqueue threads on:
+### `struct tdq` — ULE's per-CPU state
 
-```c
-/* From sys/sys/runq.h */
-#define	RQ_MAX_PRIO	(255)	/* Maximum priority (minimum is 0). */
-#define	RQ_PPQ		(1)	/* Priorities per queue. */
-#define	RQ_NQS	(howmany(RQ_MAX_PRIO + 1, RQ_PPQ)) /* Number of run queues. */
-#define	RQ_PRI_TO_QUEUE_IDX(pri) ((pri) / RQ_PPQ) /* Priority to queue index. */
-
-TAILQ_HEAD(rq_queue, thread);
-
-struct rq_status {
-	rqsw_t rq_sw[RQSW_NB];
-};
-
-struct runq {
-	struct rq_status	rq_status;
-	struct rq_queue		rq_queues[RQ_NQS];
-};
-```
-
-Because `RQ_PPQ` is 1, `RQ_NQS` is 256 and each priority is its own `TAILQ`. The `rq_status` bit-array is the optimization that makes "find the highest-priority ready thread" cheap: `runq_choose` scans `rq_sw` for the first set bit and descends into that one queue.
-
-The machine-dependent thread frame on `amd64` (from `sys/amd64/include/proc.h`) is what `td_md` points at:
+`struct tdq` is declared near the top of `sys/kern/sched_ule.c`:
 
 ```c
-/* From sys/amd64/include/proc.h */
-struct mdthread {
-	int	md_spinlock_count;	/* (k) */
-	register_t md_saved_flags;	/* (k) */
-	register_t md_spurflt_addr;	/* (k) Spurious page fault address. */
-	struct pmap_invl_gen md_invl_gen;
-	register_t md_efirt_tmp;	/* (k) */
-	int	md_efirt_dis_pf;	/* (k) */
-	struct pcb md_pcb;
-	void *md_stack_base;
-	void *md_usr_fpu_save;
-};
-```
-
-`md_pcb` is the saved processor context (the register set) that a context switch restores; `md_stack_base` is the top of the kernel stack; `md_usr_fpu_save` points at the lazy FPU state. The `pmap_invl_gen` field participates in the TLB invalidation-generation scheme so a thread can be woken only after pending TLB shootdowns (the process of invalidating stale translation-lookaside-buffer entries on other CPUs after a page-table change) on its address space have drained.
-
-The kernel pins the layout of `struct thread` and `struct proc` with compile-time asserts (from `sys/kern/kern_thread.c`), which is a useful map of where the key KBI (Kernel Binary Interface — the set of struct field offsets that loadable kernel modules depend on) fields sit on `amd64`:
-
-```c
-/* From sys/kern/kern_thread.c */
-#ifdef __amd64__
-_Static_assert(offsetof(struct thread, td_flags) == 0x108,
-    "struct thread KBI td_flags");
-_Static_assert(offsetof(struct thread, td_pflags) == 0x114,
-    "struct thread KBI td_pflags");
-_Static_assert(offsetof(struct thread, td_frame) == 0x4e8,
-    "struct thread KBI td_frame");
-_Static_assert(offsetof(struct thread, td_emuldata) == 0x700,
-    "struct thread KBI td_emuldata");
-_Static_assert(offsetof(struct proc, p_flag) == 0xb8,
-    "struct proc KBI p_flag");
-_Static_assert(offsetof(struct proc, p_pid) == 0xc4,
-    "struct proc KBI p_pid");
-_Static_assert(offsetof(struct proc, p_filemon) == 0x3c8,
-    "struct proc KBI p_filemon");
-_Static_assert(offsetof(struct proc, p_comm) == 0x3e4,
-    "struct proc KBI p_comm");
-_Static_assert(offsetof(struct proc, p_emuldata) == 0x4d0,
-    "struct proc KBI p_emuldata");
+struct tdq {
+	/*
+	 * tdq_lock is padded to avoid false sharing with tdq_load and
+	 * tdq_cpu_idle.
+	 */
+	struct mtx_padalign tdq_lock;	/* run queue lock. */
+	struct cpu_group *tdq_cg;	/* (c) Pointer to cpu topology. */
+	struct thread	*tdq_curthread;	/* (t) Current executing thread. */
+	int		tdq_load;	/* (ts) Aggregate load. */
+	int		tdq_sysload;	/* (ts) For loadavg, !ITHD load. */
+	int		tdq_cpu_idle;	/* (ls) cpu_idle() is active. */
+	int		tdq_transferable; /* (ts) Transferable thread count. */
+	short		tdq_switchcnt;	/* (l) Switches this tick. */
+	short		tdq_oldswitchcnt; /* (l) Switches last tick. */
+	u_char		tdq_lowpri;	/* (ts) Lowest priority thread. */
+	u_char		tdq_owepreempt;	/* (f) Remote preemption pending. */
+	u_char		tdq_ts_off;	/* (t) TS insertion offset. */
+	u_char		tdq_ts_deq_off;	/* (t) TS dequeue offset. */
+	/*
+	 * (t) Number of (stathz) ticks since last offset incrementation
+	 * correction.
+	 */
+	u_char		tdq_ts_ticks;
+	int		tdq_id;		/* (c) cpuid. */
+	struct runq	tdq_runq;	/* (t) Run queue. */
+	char		tdq_name[TDQ_NAME_LEN];
+#ifdef KTR
+	char		tdq_loadname[TDQ_LOADNAME_LEN];
 #endif
+};
 ```
 
-These asserts exist because kernel modules are compiled against the header but linked into a running kernel; if a maintainer moves a field, the assert fails at build time rather than corrupting a module at run time. New fields are conventionally appended to the end of the structures so the offsets of existing KBI fields stay stable.
+The comment at the top is a layout argument, and it is the most instructive comment in either scheduler file. `tdq_lock` is a `struct mtx_padalign` — padded to its own cache line — *because* `tdq_load` and `tdq_cpu_idle` are read constantly by the local CPU while also being written, under this queue's lock, by remote CPUs (see the `(ts)` rule in the legend below). Without padding, a remote CPU taking the lock would invalidate the cache line holding `tdq_load`, forcing the local CPU to refetch it for no reason. The field order is chosen so that the `cpu_search_lowest()` and `cpu_search_highest()` paths, and the switch path, touch few cache lines. This is what a per-CPU run queue actually costs: not merely a second lock, but a cache-line budgeting exercise.
+
+`tdq_ts_off` and `tdq_ts_deq_off` implement a rotating insertion/dequeue offset within the timeshare queues. The problem they solve: if you always insert at the tail and always dequeue from the head of one [FIFO](README_ipc.md#glossary), then with a fixed slice the *ordering* is fair but the *latency* is not — a thread that just woke goes to the back and waits behind everyone ahead of it. Rotating the offset spreads effective positions so recently-woken threads do not systematically lose.
+
+The per-CPU instances come from the dynamic per-CPU allocator, with a uniprocessor fallback so the same code compiles either way:
+
+```c
+DPCPU_DEFINE_STATIC(struct tdq, tdq);
+DPCPU_DEFINE_STATIC(uint32_t, randomval);
+
+#define	TDQ_SELF()	((struct tdq *)PCPU_GET(tdq))
+#define	TDQ_CPU(x)	(DPCPU_ID_PTR((x), tdq))
+#define	TDQ_ID(x)	((x)->tdq_id)
+```
+
+Locking goes through `TDQ_LOCK(t)`, `TDQ_TRYLOCK(t)`, `TDQ_UNLOCK(t)` and `TDQ_LOCK_ASSERT(t, type)`, all of which resolve via `TDQ_LOCKPTR(t)` to `tdq_lock`.
+
+Note that the annotations inside `struct tdq` are *not* the `proc.h` key — `(c)` and `(t)` mean something different here, and two letters appear nowhere else in the chapter. `sched_ule.c` carries its own legend in the comment above the struct, and it is worth reading as a set, because the distinction between the last two pairs is the whole reason the lockless accessors work:
+
+| Letter | Rule for `struct tdq` fields |
+|---|---|
+| `(c)` | constant after initialisation |
+| `(f)` | flag, set with the `tdq` lock held, cleared on the local CPU |
+| `(l)` | all accesses are CPU-local |
+| `(ls)` | stores are performed by the local CPU, loads may be lockless |
+| `(t)` | all accesses are protected by the `tdq` mutex |
+| `(ts)` | stores are serialized by the `tdq` mutex, loads may be lockless |
+
+The `(ts)`/`(ls)` pair is what makes `tdq_load` readable without a lock. Stores to `tdq_load` do come from other CPUs — that is exactly what `tdq_move()` does when it relocates a thread onto or off this CPU — but every such store is made under *this* CPU's `tdq_lock`, so no two stores can race and no store can be observed half-applied. A remote reader that merely wants an estimate can therefore read the field locklessly and take the value as-is, tolerating a stale one. That is exactly what the lockless accessors below the struct encode — `TDQ_LOAD(tdq)` is `atomic_load_int(&(tdq)->tdq_load)` and `TDQ_TRANSFERABLE(tdq)` is the same over `tdq_transferable` — and it is the payoff for the padding argument above: the remote CPU still has to fetch the cache line, but it never has to *take the lock* to do it.
+
+### `struct fork_req` — the fork parameter block
+
+`struct fork_req` is declared near the bottom of `sys/sys/proc.h`:
+
+```c
+struct	fork_req {
+	int		fr_flags;
+	int		fr_pages;
+	int 		*fr_pidp;
+	struct proc 	**fr_procp;
+	int 		*fr_pd_fd;
+	int 		fr_pd_flags;
+	struct filecaps	*fr_pd_fcaps;
+	int 		fr_flags2;
+#define	FR2_DROPSIG_CAUGHT	0x00000001 /* Drop caught non-DFL signals */
+#define	FR2_SHARE_PATHS		0x00000002 /* Invert sense of RFFDG for paths */
+#define	FR2_KPROC		0x00000004 /* Create a kernel process */
+};
+```
+
+This struct exists so that the several fork entry points — `sys_fork()`, `sys_pdfork()`, `kern_pdfork()`, and the kernel-side `kproc_create()` — can be thin front-ends that fill in one parameter block and call `fork1()` once. The `fr_pd_*` fields carry the process-descriptor request that [`rfork(2)`](../../lib/libsys/rfork.2) with `RFFDG` and [`closefrom(2)`](../../lib/libsys/closefrom.2) use, and `FR2_KPROC` is what distinguishes a kernel process from a user one.
 
 ## Deep Dive
 
-### [fork(2)](../../lib/libsys/fork.2): from `sys_fork` to a new thread
+### fork: from syscall to two runnable threads
 
-The [`fork(2)`](../../lib/libsys/fork.2) entry point is `sys_fork` in `sys/kern/kern_fork.c`. It fills a `struct fork_req` with the flags `RFFDG | RFPROC` (duplicate the file descriptor table and create a real process) and a pointer to receive the new PID, then calls `fork1`:
+The entry point is `fork1()` in `sys/kern/kern_fork.c`, the file that also holds `sys_fork`, `sys_pdfork` and `kern_pdfork`. Reading the path in order:
+
+**1. Validate and allocate.** `fork1()` takes a `struct fork_req *` and the parent context. It checks the process's resource limits — `p_limit` is a `struct plimit`, and the child ends up sharing it with the parent via `lim_fork()` — against the current thread count and the system-wide process count, then allocates the child `struct proc` and the child's first `struct thread`. Allocation happens with the parent's locks *not* held, because allocation can sleep and the parent must keep running; the file says so in its own comment, *"Malloc things while we don't hold any locks."*
+
+**2. Lock and link.** It takes the process-list lock, allocates a PID from the global PID space, and links the child into the global process list, into the parent's `p_children` list, and into the parent process group's list via `p_pglist`. The PID allocation is `fork_findpid()`, which scans a bitmap rather than the process table — `bit_ffc_at(&proc_id_pidmap, trypid, pid_max, &result)` — and skips any candidate that collides in the grpid, sessid or reaper maps, because those namespaces must stay in step with the PID space. The `p_pptr`, `p_pglist`, `p_sibling` and `p_children` fields quoted above are the ones being wired up here.
+
+**3. Zero and copy the proc.** The region boundaries discussed earlier do their work: everything in the zeroed region is cleared, everything in the copied region is copied from the parent. This is where the child picks up the fields that describe the program rather than the process instance. The four `__rangeof()` calls below make the boundary concrete — `do_fork()` in `sys/kern/kern_fork.c` does it for the process first, then again for the child's first thread:
 
 ```c
-/* From sys/kern/kern_fork.c */
-int
-sys_fork(struct thread *td, struct fork_args *uap)
-{
-	struct fork_req fr;
-	int error, pid;
+	PROC_LOCK(p1);
+	bcopy(&p1->p_startcopy, &p2->p_startcopy,
+	    __rangeof(struct proc, p_startcopy, p_endcopy));
+	pargs_hold(p2->p_args);
+	PROC_UNLOCK(p1);
 
-	bzero(&fr, sizeof(fr));
-	fr.fr_flags = RFFDG | RFPROC;
-	fr.fr_pidp = &pid;
-	error = fork1(td, &fr);
-	if (error == 0) {
-		td->td_retval[0] = pid;
-		td->td_retval[1] = 0;
+	bzero(&p2->p_startzero,
+	    __rangeof(struct proc, p_startzero, p_endzero));
+```
+
+```c
+	bzero(&td2->td_startzero,
+	    __rangeof(struct thread, td_startzero, td_endzero));
+
+	bcopy(&td->td_startcopy, &td2->td_startcopy,
+	    __rangeof(struct thread, td_startcopy, td_endcopy));
+```
+
+Note what is *not* copied blindly: the child's limits structure is shared rather than duplicated, under a comment that says so explicitly — *"p_limit is copy-on-write. Bump its refcount."* — followed by `lim_fork(p1, p2)`. The same region logic that decides inheritance for `struct proc` decides it for `struct thread`, and the `p_endzero`/`p_startcopy` markers quoted earlier are exactly the symbols the `__rangeof()` arguments name.
+
+**4. Duplicate the address space.** The child's `p_vmspace` is populated by creating map entries that reference the parent's physical pages with the copy-on-write flag set, in `vm_map.c` under `sys/vm/`. This is the single most important optimisation in the whole path, and it is *not* a copy. The engineering reason: `fork()` followed immediately by [`execve(2)`](../../lib/libsys/execve.2) is the standard shell idiom, and in that pattern the child never touches a single page of the parent's memory. Eagerly copying would make the common case pay for the rare one. The cost is that every write fault in the child afterwards traps into the kernel and does a page-sized copy, which is why `struct thread` carries `td_cow` — the counter that lets you observe this cost.
+
+**5. Duplicate the file descriptor table.** `fdcopy()` in `sys/kern/kern_descrip.c` builds a new `struct filedesc` for the child whose entries point at the *same* `struct file` objects as the parent's. The `struct file` is where the offset lives, which is why the classic interview question has a precise answer: after `fork()`, a `read()` in the parent moves the child's offset too, because they share the `struct file`, not because they share a `filedesc`.
+
+**6. Hand off to the scheduler.** The child's first thread is not running yet — it has no kernel stack set up for user return. `fork1()` makes it runnable through the KPI, which is where ULE's `sched_thread_priority()` and `tdq_runq_add()` path, or 4BSD's equivalent, gets invoked. The parent returns the child's PID; the child eventually returns 0 from its own `fork()`.
+
+The `sys_pdfork()`/`kern_pdfork()` pair is the `proctree(7)` path, which builds a process tree that a supervisor can `wait()` on as a unit; it reuses `fork1()` with `fr_flags2` set.
+
+### exit: the reverse, and why zombies exist
+
+`exit1()` in `sys/kern/kern_exit.c` tears a *process* down, and `exit_onexit()` runs the registered exit handlers. It begins by aborting the process's remaining threads — the same `thread_exit()` machinery the threads section below describes, driven here by the kernel rather than by the program — and only once the last thread is gone does it move the `struct proc` to `PRS_ZOMBIE` and signal the parent. The sequence that matters: abort the other threads, remove each thread from its run queue, release its locks and turnstiles, account for its CPU time through `acct_thread()`/`acct_process()` in `sys/kern/kern_acct.c`, and then drive the process to `PRS_ZOMBIE`. The function's own header comment states the contract in one place:
+
+```c
+/*
+ * ... locate address space and other resources, change proc state to
+ * zombie, and unlink proc from allproc and parent's lists.  Save exit status
+ * and rusage for wait().  Check for child processes and orphan them.
+ */
+```
+
+The unlinking is deliberately partial, and the comment says why:
+
+```c
+	/*
+	 * Remove from allproc. It still sits in the hash.
+	 */
+	sx_xlock(&allproc_lock);
+	LIST_REMOVE(p, p_list);
+
+#ifdef DDB
+	/*
+	 * Used by ddb's 'ps' command to find this process via the
+	 * pidhash.
+	 */
+	p->p_list.le_prev = NULL;
+#endif
+```
+
+The `sx_xlock()` in that snippet takes `allproc_lock` in exclusive mode; an `sx` is FreeBSD's sleepable read-mostly lock — several readers at once, one writer, and unlike a spin mutex a thread waiting on it may sleep rather than burn CPU.
+
+A zombie is removed from `allproc` but left in the PID hash on purpose: a parent calling `wait4(pid)` must still be able to find the record by number, and so must the debugger. Before that, the thread-specific pieces go away — `tidhash_remove(td)` and `lim_free(p->p_limit)` — and machine-dependent per-thread state is released by `cpu_exit(td)`. Only then does the process-level teardown proceed, including the reparenting loop that walks `p_children` and, for each child already in `PRS_ZOMBIE`, tells the new reaper that [`wait(2)`](../../lib/libsys/wait.2) has something new to report.
+
+The zombie is not sloppiness. The exit status and the `struct rusage` accumulated by the process must survive until someone calls `wait4()`, because that is the only way a parent can learn both *how* the child died and *what resources it consumed*. Deleting the `struct proc` at exit time would make `wait()` unimplementable. The cost is that a parent which never calls `wait()` leaks process table entries, which is why `sys/kern/kern_exit.c` contains `reaper_adopt()` and the `p_reaper`, `p_reaplist`, `p_reapsibling` fields quoted above — an orphaned subtree is re-parented to a designated reaper rather than to `init`, so that `wait()` semantics can still be honoured for a process tree whose original parent vanished.
+
+### threads: `sys/kern/kern_thread.c`
+
+`kern_fork.c` and `kern_exit.c` handle the two ends of a process, but the object in the middle — `struct thread` — is allocated, wired up and reclaimed by `sys/kern/kern_thread.c`. It is worth its own pass because it is where the process/thread split stops being a diagram.
+
+Thread storage comes from a [UMA](#glossary) zone rather than the general allocator, declared near the top of the file:
+
+```c
+/*
+ * thread related storage.
+ */
+static uma_zone_t thread_zone;
+
+struct thread_domain_data {
+	struct thread	*tdd_zombies;
+```
+
+`thread_zone` is the reason a thread can be created and destroyed at high rate: UMA — the kernel's universal memory allocator, which hands out fixed-size objects of one type from per-CPU caches — returns a pre-sized [slab](../vm/README.md#glossary) (a cache of interchangeable, pre-initialised objects of the same size) of `struct thread` instead of running the general malloc path. A per-type cache wins here for two reasons that both follow from how the object is used: `struct thread` is always the same size, so there is no need for a general allocator's size bookkeeping, and it is large (the KBI (kernel binary interface) assertions below pin `td_frame` at offset `0x4e8` — KBI meaning the kernel binary interface, the in-memory layout that out-of-tree kernel modules compile against, so field offsets must not move) and on the path for every `fork()` and every kernel thread, so the per-CPU cache turns a contended, variable-size allocation into an uncontended pop from a list of identical objects.
+
+Creation is `thread_create()`, the entry point that `sys/kern/kern_thr.c` and `sys/kern/kern_kthread.c` call; `kern_thread.c` supplies the machinery underneath it. The wiring it performs is the same wiring `fork1()` does for the child's first thread, and the ordering is the instructive part — link first, then initialise priorities, then hand the thread to the scheduler. The first step is the identical pair of `__rangeof()`-bounded calls quoted in the fork walkthrough above, with the same `td` and `td2` variable names: `do_fork()` in `sys/kern/kern_fork.c` clears and copies between the parent and its new child thread, and `thread_create()` clears and copies between the creating thread and the new one. The code is duplicated rather than shared because the two callers reach it from different lock states and with different bookkeeping around the call, so each keeps its own inline copy of the two statements.
+
+`td_proc` and `td_plist` are set together, because a thread that is not on its process's `p_threads` list is invisible to every process-wide operation — signal delivery, `P_HADTHREADS` accounting, the exit path. The priority fields are then initialised rather than inherited: `td_lend_user_pri` starts at `PRI_MAX` (nothing to lend), `td_flags` starts at `TDF_INMEM`, and `td_base_pri`, `td_user_pri` and `td_rqindex` are computed from the thread's own scheduling class and nice value. `td_rqindex` in particular must not be inherited, because it caches a run-queue slot in the *parent's* per-CPU queue.
+
+Finally the new thread is made runnable through the KPI, under a comment that names the hand-off exactly:
+
+```c
+	/*
+	 * Allow the scheduler to initialize the child.
+	 */
+	thread_lock(td);
+	sched_fork(td, td2);
+```
+
+`sched_fork()` is a KPI call, so it resolves to `sched_fork()` in whichever scheduler is built in. This is the point where a thread stops being a data structure and becomes a schedulable entity — and it is the same call the fork walkthrough reaches in step 6.
+
+**`thread_exit()` versus `exit1()`.** These are not two names for one thing, and conflating them is the most common misreading of the file. `thread_exit()` ends *one thread inside a live process*: it unlinks the thread from `p_threads`, removes it from its run queue, releases its turnstiles and [sleep queue](README_locking.md#glossary), and returns the `struct thread` to `thread_zone`. The `struct proc` survives, and other threads keep running. `exit1()` ends the *process*: it aborts every other thread first, then tears down the shared resources — address space, descriptor table, credentials — and drives the process to `PRS_ZOMBIE`. A single-threaded program takes both paths in sequence, which is why they look redundant; a multithreaded one takes `thread_exit()` many times for every one `exit1()`. The kernel's own naming keeps the distinction visible in the trace infrastructure: the [probe](README_driver.md#glossary) is declared as `SDT_PROBE_DEFINE(proc, , , lwp__exit);`, using the older `lwp` name for the thread-level event.
+
+**`thread_single()`.** This serialises a *single-threaded operation* — a window in which a multithreaded process must behave as though it had one thread. The clearest use is in the fork path itself, in `fork_norfproc()` in `sys/kern/kern_fork.c`:
+
+```c
+	/*
+	 * Quiesce other threads if necessary.  If RFMEM is not specified we
+	 * must ensure that other threads do not concurrently create a second
+	 * process sharing the vmspace, see vmspace_unshare().
+	 */
+	if ((p1->p_flag & (P_HADTHREADS | P_SYSTEM)) == P_HADTHREADS &&
+	    ((flags & (RFCFDG | RFFDG)) != 0 || (flags & RFMEM) == 0)) {
+		PROC_LOCK(p1);
+		if (thread_single(p1, SINGLE_BOUNDARY)) {
+			PROC_UNLOCK(p1);
+			return (ERESTART);
+		}
+		PROC_UNLOCK(p1);
 	}
-	return (error);
+```
+
+Note the guard: it only engages for a process that `P_HADTHREADS`, meaning it *used* to be multithreaded. A process that has always had one thread skips the whole dance. The matching `thread_single_end(p1, SINGLE_BOUNDARY)` closes the window. For the scheduler this is the interesting part: a process with one thread is not a degenerate case to be worked around, it is a normal state that the run queues must handle without special-casing, and `thread_single()` is how the kernel temporarily creates that state on demand rather than assuming it can never occur.
+
+The file also carries a set of `_Static_assert`s that pin the layout of both structures as exposed to modules, with a comment explaining the policy: *"On head, the KBI is allowed to drift, change to the structures must be accompanied by the assert update."* — `offsetof(struct thread, td_flags) == 0x108`, `offsetof(struct proc, p_flag) == 0xb8`, and so on. This is the same compile-time-assertion technique the schedulers use for priority-range invariants, applied to a different problem: keeping a module from reading a field at the wrong offset after a struct edit.
+
+### The sched(9) KPI: what an implementation must provide
+
+`sys/sys/sched.h` declares the interface. The visible pieces are the instance table (`struct sched_instance`, quoted above) and the macro families that scope it — `SCHED_ITF_WRAP` and `SCHED_ITF_INTERNAL`, both defined in that header. The required set is not open-ended: it is exactly the functions listed by the `SCHED_ITF_*()` macros described in the Architecture section — `SCHED_ITF_DISPATCH()`, `SCHED_ITF_WRAP()` and `SCHED_ITF_INTERNAL()` together — and every one of them must appear in the instance's function table. The header groups those names by what they are for, and the groups below are that list, with the `runq.h` helpers an implementation builds on:
+
+- **Lifecycle / initialisation**: `sched_init()`, `sched_initticks()`, `sched_sysinit()`, `sched_clock()`.
+- **Priority and policy**: `sched_priority()`, `sched_thread_priority()`, `sched_pctcpu_update()`, `sched_setpreempt()`.
+- **Run queue operations**: `runq_choose()` — the selection routine that scans `rq_status` for the highest-priority non-empty queue and returns a thread from it, described in [which thread runs next](#ule-which-thread-runs-next) — and the `sys/sys/runq.h` helpers `runq_add()`, `runq_add_idx()`, `runq_remove()`, `runq_is_queue_empty()`, `runq_findq()`.
+- **CPU selection and balancing**: `sched_pickcpu()`, `sched_balance()`, `sched_affinity()`, `cpu_search_lowest()`, `cpu_search_highest()`.
+- **Switching**: `sched_switch()`, reached from `mi_switch()`.
+
+The user-visible scheduling calls are thin wrappers over the KPI: `sched_setscheduler()`, `sched_getscheduler()`, `sched_setparam()`, `sched_getparam()` and `sched_yield()` are all present in the tree and all funnel into per-instance functions.
+
+Two of these deserve emphasis because they sit on the hottest path in the kernel. The run-queue entry points are called by `setrunnable()` whenever a thread becomes runnable and by the corresponding removal path when it stops being runnable. `sched_switch()` is called by `mi_switch()` and must return the thread to run next. Everything else is either initialisation or a user request.
+
+### ULE: which thread runs next
+
+The rest of this chapter has described the enqueue side — how a thread's priority is computed, which queue index that maps to, how the `rq_status` bit gets set. This is the other half: what happens when a CPU has to choose.
+
+The entry point is not in the scheduler file at all. `mi_switch()` in `sys/kern/kern_switch.c` is the kernel's context-switch routine — a context switch is the act of saving the running thread's CPU register state and loading another thread's, so that the CPU can resume that thread instead — called whenever the running thread is about to stop — its slice expired, it blocked, it was preempted. After saving state and doing the scheduler-agnostic bookkeeping, `mi_switch()` calls the KPI's `sched_switch()`, which for this kernel resolves through the instance table to ULE's implementation. That function's job is to return the thread that should run next on this CPU.
+
+The decision is a scan of the bitmap, not of the queues. `runq_choose()` walks `rq_sw[]` from word 0 upward, asking each word for its lowest set bit with `RQSW_BSF()` and converting that to a queue index with `RQSW_FIRST_QUEUE_IDX()`. Because index 0 is priority 0 — `PRI_MIN`, the highest priority in the system — the first set bit found is by definition the highest-priority non-empty queue. The scan stops there. This is exactly the payoff the `rq_status` bitmap was introduced for: on a machine with a full timeshare range this is a handful of word loads and one bit-scan instruction, not a walk over 256 `TAILQ` heads.
+
+Having found the index, ULE takes a thread out of `rq_queues[idx]` — and this is where the first of the two rotating offsets is consumed. Dequeue does not pop the head. It starts at position `tdq_ts_deq_off` within the queue and walks forward to the first thread that can run, so which thread in the queue actually gets picked depends on a value that is not fixed. `tdq_ts_deq_off` is incremented over time (with `tdq_ts_ticks` counting statclock ticks between corrections) so that the starting position rotates. Without it, dequeue would always begin at the head and the offset would buy nothing; with it, a thread that has been sitting in the queue is not guaranteed to be the next one out, which is the point.
+
+Then the `TDF_SLICEEND` case, which is where the second offset is consumed. If the thread just switched out did so because its slice expired rather than because it blocked, it must not keep its place — otherwise a thread that has been running would keep being picked ahead of everyone behind it. So instead of leaving it where it is, ULE re-inserts it at the tail of its queue, and this time `tdq_ts_off` governs the insertion position. The two offsets are therefore two halves of one mechanism: `tdq_ts_deq_off` rotates *who gets picked* out of a queue, `tdq_ts_off` rotates *where a returning thread lands* in one. Together they make the ordering fair over time while accepting that any single thread's latency is not.
+
+Two things can change that answer before it is acted on. A thread that is unrunnable, or whose thread's `td_pinned` state or CPU affinity rules it out for this CPU, is skipped and the scan continues. And a remote CPU that wants a thread from this one can steal from `rq_queues[]` directly through `runq_findq()` and the `runq_pred_t` callback, so the thread `runq_choose()` returns may not be the one that ends up running if a steal lands in between.
+
+### ULE: how a thread gets a priority
+
+The core of ULE's policy is the split between interactive and batch threads, and the arithmetic lives in `sys/kern/sched_ule.c`. The priority ranges are defined relative to the constants in `sys/sys/priority.h`, and ULE carves them into run-queue index ranges with this comment:
+
+```c
+/*
+ * Runqueue indices for the implemented scheduling policies' priority bounds.
+ *
+ * In ULE's implementation, realtime policy covers the ITHD, REALTIME and
+ * INTERACT (see above) ranges, timesharing the BATCH range (see above), and
+ * idle policy the IDLE range.
+ *
+ * Priorities from these ranges must not be assigned to the same runqueue's
+ * queue.
+ */
+#define	RQ_RT_POL_MIN		(RQ_PRI_TO_QUEUE_IDX(PRI_MIN_ITHD))
+#define	RQ_RT_POL_MAX		(RQ_PRI_TO_QUEUE_IDX(PRI_MAX_INTERACT))
+#define	RQ_TS_POL_MIN		(RQ_PRI_TO_QUEUE_IDX(PRI_MIN_BATCH))
+#define	RQ_TS_POL_MAX		(RQ_PRI_TO_QUEUE_IDX(PRI_MAX_BATCH))
+#define	RQ_ID_POL_MIN		(RQ_PRI_TO_QUEUE_IDX(PRI_MIN_IDLE))
+#define	RQ_ID_POL_MAX		(RQ_PRI_TO_QUEUE_IDX(PRI_MAX_IDLE))
+
+_Static_assert(RQ_RT_POL_MAX != RQ_TS_POL_MIN,
+    "ULE's realtime and timeshare policies' runqueue ranges overlap");
+_Static_assert(RQ_TS_POL_MAX != RQ_ID_POL_MIN,
+    "ULE's timeshare and idle policies' runqueue ranges overlap");
+```
+
+Those `_Static_assert`s are worth noticing: the invariant "these priority ranges must not overlap, or a thread could be inserted into a queue the policy does not expect" is checked at compile time rather than discovered as a bug. The file also defines `RQ_TS_POL_MODULO` as a helper to *"treat the timeshare range as a circular group of queues"*, which is the mechanism behind the rotating offsets in `struct tdq`.
+
+For threads that are *not* interactive, the priority comes from recent CPU use:
+
+```c
+#define	SCHED_PRI_CPU_RANGE	(PRI_BATCH_RANGE - SCHED_PRI_NRESV)
+#define	SCHED_PRI_NICE(nice)	(((nice) - PRIO_MIN) * 5 / 4)
+#define	SCHED_PRI_NRESV		SCHED_PRI_NICE(PRIO_MAX)
+```
+
+A note on the names in that block, because they are easy to misread: `PRIO_MIN` and `PRIO_MAX` are *not* the kernel priorities of the previous section. `PRI_MIN` and `PRI_MAX` (0 and 255) bound the kernel's internal priority scale; `PRIO_MIN` and `PRIO_MAX` (-20 and +20, from `sys/sys/resource.h`) bound the user-visible `nice` value that `setpriority(2)` accepts. `SCHED_PRI_NICE(nice)` subtracts `PRIO_MIN` first so that a nice value is measured from the most favourable end of the user scale, then scales it by `5 / 4` to spread the forty user levels — twenty in each direction from the midpoint — over the wider kernel range. That is the arithmetic the reservation below depends on: `SCHED_PRI_NICE(PRIO_MAX)` is 40 * 5 / 4 = 50. The `nice` argument is a user number; the result is a kernel priority.
+
+with the file's own comment explaining the intent: *"These macros determine priorities for non-interactive threads. They are assigned a priority based on their recent cpu utilization as expressed by the ratio of ticks to the tick total. NHALF priorities at the start and end of the MIN to MAX timeshare range are only reachable with negative or positive nice respectively."* The `5 / 4` factor is explicitly historical — the comment says it is *"to preserve historical nice effect on computation ratios."* The `SCHED_PRI_NRESV` reservation exists so that a thread with the worst nice value cannot be pushed entirely out of the timeshare range by its own CPU consumption.
+
+`sched_interact_score()` decides the other branch and `sched_thread_priority()` applies the result; the file also declares `sched_interact_update()` and `sched_interact_fork()` so that a newly forked thread does not inherit its parent's interactivity history. The threshold is a runtime variable rather than a constant:
+
+```c
+static u_int __read_mostly sched_interact = SCHED_INTERACT_THRESH;
+```
+
+The score itself is worth writing out, because the constants only make sense as a ratio. The file's own comment draws the distinction that motivates it: *"Interactivity differs from cpu utilization in that it expresses the voluntary time slept vs time ran while cpu utilization includes all time not running. This more accurately models the intent of the thread."* So `sched_interact_score()` forms one ratio out of the two tick counts in `struct td_sched` — how much of the thread's recent sleep-plus-run time was *voluntary* sleep, as opposed to time it was runnable but not running — and normalises that fraction onto a fixed scale:
+
+```c
+#define	SCHED_SLP_RUN_MAX	((hz * 5) << SCHED_TICK_SHIFT)
+#define	SCHED_SLP_RUN_FORK	((hz / 2) << SCHED_TICK_SHIFT)
+#define	SCHED_INTERACT_MAX	(100)
+#define	SCHED_INTERACT_HALF	(SCHED_INTERACT_MAX / 2)
+#define	SCHED_INTERACT_THRESH	(30)
+```
+
+Read against the comment above those defines, the arithmetic is: `ts_slptime` and `ts_runtime` are accumulated over the window and capped at `SCHED_SLP_RUN_MAX` — five seconds' worth of shifted ticks — *"before throttling back"*, so a thread that sleeps for an hour cannot bank credit for it; a thread inheriting state at fork is capped lower still, at `SCHED_SLP_RUN_FORK`, half a second, which is what `sched_interact_fork()` is for. The resulting fraction is scaled to `SCHED_INTERACT_MAX`, 100, which is the ceiling of the scale rather than a target to be minimised. Zero therefore means a thread that never slept and ran continuously — a hog — and 100 means a thread that slept constantly and did almost no work.
+
+`SCHED_INTERACT_THRESH`, 30, is then a plain comparison: *"Threshold for placement on the current runq."* A thread whose score is at or above `sched_interact` is treated as interactive and `sched_thread_priority()` places it in the interactive range, `PRI_MIN_INTERACT` through `PRI_MAX_INTERACT`; below the threshold it is treated as batch and gets its priority from recent CPU use through `SCHED_PRI_CPU_RANGE` and `SCHED_PRI_NICE()`. Because `RQ_PRI_TO_QUEUE_IDX()` maps priorities to queue indices, that single comparison is also what decides *which* run-queue range the thread lands in: interactive threads fall inside `RQ_RT_POL_MIN`..`RQ_RT_POL_MAX`, batch threads inside `RQ_TS_POL_MIN`..`RQ_TS_POL_MAX`. That is why the two `_Static_assert`s above matter so much — the interactive/batch split is a partition of the queue index space, so if the ranges overlapped, a thread could be inserted into a queue the policy does not expect. Raising `sched_interact` above 30 narrows the interactive range's claim on the queue space, because more threads now fail the test; lowering it widens that claim and credits threads that sleep less often.
+
+4BSD has no equivalent split, and the contrast is the cleanest way to see what the score buys. There is no score and no threshold; there is one decayed number, `ts_estcpu`, which `schedcpu_thread()` decays and `resetpriority()` feeds through `ESTCPULIM()` to clamp it and through `NICE_WEIGHT` — one priority per nice level — to place the thread somewhere inside the single timeshare span. A thread that sleeps and a thread that hogs are distinguished only by how far their decayed estimate has drifted, and the estimate lags: it takes several decay periods for a CPU-bound thread to sink far enough to matter. ULE's score is computed from the same kind of measurement but answers a different question — not "how much CPU has this thread used?" but "does this thread's behaviour look like a thread that blocks?" — and answers it with one comparison against one integer.
+
+The CPU-usage window is fixed-length and shifted:
+
+```c
+#define	SCHED_TICK_SECS			11
+#define	SCHED_TICK_MAX(hz)		((hz) * SCHED_TICK_SECS)
+#define	SCHED_TICK_SHIFT		10
+#define	SCHED_TICK_RUN_SHIFTED(ts)	((ts)->ts_ticks)
+#define	SCHED_TICK_LENGTH(ts)		(max((ts)->ts_ltick - (ts)->ts_ftick, 1))
+#define	SCHED_CPU_DECAY_NUMER		10
+#define	SCHED_CPU_DECAY_DENOM		11
+```
+
+An 11-second window with a 10/11 decay factor per sample. The comment above it notes that `SCHED_TICK_SECS` *"must be at most 20 to avoid overflow in `sched_pctcpu()`'s current formula"* — a bound enforced nowhere at runtime, which is the kind of thing worth knowing before you tune it.
+
+### ULE: time slicing
+
+Slice length is derived, not fixed:
+
+```c
+/*
+ * These parameters determine the slice behavior for batch work.
+ */
+#define	SCHED_SLICE_DEFAULT_DIVISOR	10	/* ~94 ms, 12 stathz ticks. */
+```
+
+The divisor divides the tick rate rather than naming a length, so the relationship runs inversely: a larger divisor produces a shorter slice. At 128 Hz a divisor of 10 gives 128 / 10 = 12 stathz ticks, and 12 ticks at 128 Hz is 93.75 ms — the "~94 ms, 12 stathz ticks" of that comment.
+
+Two clocks are in play in that comment, and they are not the same number. `hz` is the wall-clock tick rate the kernel was configured with; `stathz` is the statistical-clock tick — the tick the scheduler timeslices against and the one the statclock charges CPU time to. On most builds the two coincide, but `stathz` can be 0, in which case the code runs off `hz`, or a different value altogether, which is precisely why `realstathz` exists: it holds the rate the scheduler actually resolved at boot.
+
+The runtime variables are filled in at boot:
+
+```c
+static int __read_mostly tickincr = 8 << SCHED_TICK_SHIFT;
+static int __read_mostly realstathz = 127;	/* reset during boot. */
+static int __read_mostly sched_slice = 10;	/* reset during boot. */
+static int __read_mostly sched_slice_min = 1;	/* reset during boot. */
+```
+
+Note the units of `sched_slice` before carrying it across to the 4BSD section below: ULE's is a *divisor* applied to the tick rate — `SCHED_SLICE_DEFAULT_DIVISOR` is 10, giving the "~94 ms" in the comment above — not a length in ticks, whereas 4BSD's `sched_slice` is an absolute count of stathz ticks. Same name, different quantity.
+
+`realstathz` carries the comment *"stathz is sometimes 0 and run off of hz."* — a real wart in the timing infrastructure that the scheduler has to work around. The hog threshold is recomputed from the slice:
+
+```c
+static inline void
+sched_update_hogticks(void)
+{
+	hogticks = imax(1, (2 * hz * sched_slice + realstathz / 2) /
+	    realstathz);
 }
 ```
 
-The `struct fork_req` (from `sys/sys/proc.h`) is the single argument that carries the whole fork policy down to `do_fork`:
+The same function body appears in `sched_4bsd.c`, which illustrates the KPI's reach: even a shared global like `hogticks` is maintained identically by both implementations.
+
+When a thread's slice expires, a flag is set — and note where it lives:
 
 ```c
-/* From sys/sys/proc.h */
-struct fork_req {
-	int		fr_flags;
-	...
-	pid_t		*fr_pidp;
-	struct proc	**fr_procp;
-	int		*fr_pd_fd;
-	int		fr_pd_flags;
-	...
-};
+/* Flags kept in td_flags. */
+#define	TDF_PICKCPU	TDF_SCHED0	/* Thread should pick new CPU. */
+#define	TDF_SLICEEND	TDF_SCHED2	/* Thread time slice is over. */
 ```
 
-`fork1` performs the shared setup that is independent of the exact fork variant: it reserves the child's kernel stack, allocates the child `struct proc` and its initial `struct thread`, and sets up the parent-child links. `do_fork` then does the heavy lifting: it duplicates the file descriptor table when `RFFDG` is set, shares the address space so the child's pages are copy-on-write (the child gets a new `vm_map` whose objects point back at the parent's), copies the credentials and signal state, and assigns the child its PID and thread ID. The copy-on-write sharing is the key cost-avoidance: [`fork(2)`](../../lib/libsys/fork.2) does not copy the parent's memory, it only duplicates the page-table mappings, so a `fork` followed immediately by `execve` is cheap because the shared pages are never faulted in by the child.
+These alias into the `TDF_SCHED*` bits of `td_flags`, which means the scheduler-agnostic parts of the kernel can mark a thread as needing attention without knowing which scheduler will act on it.
 
-Once the child thread is constructed, the scheduler [hook](../netgraph/README.md#glossary) `sched_fork(td, childtd)` is called so the new thread's `td_sched` is initialized and (on ULE) it is placed on a run queue. The child is left in a state where it will run `ret0` to return from [`fork(2)`](../../lib/libsys/fork.2) with a return value of 0, while the parent returns with the child's PID. The `SDT` [probe](README_driver.md#glossary) `proc:::create` fires here, which is what DTrace's `pidof` and process-creation providers key off.
+### ULE: per-CPU queues, affinity, and stealing
 
-### [execve(2)](../../lib/libsys/execve.2): replacing the image
-
-[`execve(2)`](../../lib/libsys/execve.2) is the second half of process creation. `do_execve` (in `sys/kern/kern_exec.c`) validates the new image, calls the [image activator](README_syscall.md#glossary) (`exec_elf_imgact` for ELF, `exec_shell_imgact` for scripts, `exec_aout_imgact` for a.out), and then swaps the process's address space. The exec path allocates the argument and environment strings (`exec_copyin_args`), builds the new `vmspace` (`exec_new_vmspace`), maps the program's text and data (`exec_map_stack`, `exec_map_first_page`), and finally replaces the old address space. Because exec keeps the same `struct proc` and the same thread, the PID is preserved; only the address space, file-descriptor flags (`FD_CLOEXEC`), and signal dispositions change. The `proc:::exec` SDT probe marks the transition.
-
-### The thread/process relationship
-
-A `struct thread` is always owned by exactly one `struct proc`, reachable via `td_proc`. The reverse is not one-to-one: a process can have many threads (created by [`kthread(9)`](../../share/man/man9/kthread.9) in the kernel or `pthread_create` in userland), all sharing `p_fd`, `p_cred`, `p_pgrp`, and the address space, but each with its own `td_kstack`, `td_md`, `td_state`, and `td_priority`. A single-threaded process — the common case after `fork`/`exec` — is a process whose thread list has exactly one entry. The thread states live in `td_state`: a thread is `TD_RUN` when it is on a CPU, `TD_SLEEP` when it is blocked on a lock or I/O, `TD_CANRUN` when it is ready and on a run queue, `TD_ZOMBIE` when it has exited but not been reaped, and `TD_QUEUED`/`TD_UNUSED` in the transition states. The scheduler only ever looks at threads in `TD_CANRUN`.
-
-### ULE: per-CPU run queues and interactivity
-
-ULE keeps one `struct runq` per CPU, stored inside a per-CPU `struct tdq` (thread domain queue) along with that CPU's load. The per-CPU design is the core engineering decision: on an SMP machine a single global run queue is a single lock that every context switch and every wake-up must take, so it becomes a contention point exactly when the system is busiest. By giving each CPU its own queue, ULE makes the common case — a thread waking on the CPU that blocked it — a local operation that never touches another CPU's lock. The price is that threads can pile up on one CPU while another idles; ULE pays that price back with periodic [load balancing](#glossary).
-
-When a CPU needs a thread, ULE calls `runq_choose` on its local `runq`, which dispatches to a priority class: `runq_choose_realtime` for the real-time range, `runq_choose_timeshare` for the timesharing range, and `runq_choose_idle` for the idle range. The timesharing path is where interactivity scoring happens. Over the window bounded by `ts_ftick` and `ts_ltick`, ULE has accumulated `ts_slptime` (ticks the thread voluntarily slept) and `ts_runtime` (ticks it ran). A thread that sleeps a lot relative to its running is I/O-bound and interactive — think a shell waiting on a keypress — so ULE raises its effective priority; a thread that runs continuously is a CPU hog, so its priority is held low. This is the same goal as the multilevel feedback queue in textbook schedulers, but computed from an explicit sleep/run ratio rather than a fixed set of aging queues.
-
-CPU assignment in ULE is driven by affinity and cpuset. `ts_cpu` and `ts_rltick` record where and when the thread last ran, so the scheduler prefers to keep it there while its cache-warm working set is still valuable. The `ts_flags` bit `TSF_BOUND` (set when `td_pinned` is nonzero, tested by `THREAD_CAN_MIGRATE`) forbids migration, and `THREAD_CAN_SCHED` checks the thread's `td_cpuset->cs_mask` to ensure a CPU is permitted. When ULE's load balancer decides the local CPU is over-loaded relative to a neighbor, `sched_switch_migrate` moves a transferable thread (`TSF_XFERABLE`) to the other CPU's `runq`, and `tdq_load_add`/`tdq_load_rem` keep each CPU's load count accurate so the next balancing decision is informed.
-
-### 4BSD: one global queue and priority decay
-
-4BSD keeps a single global `struct runq` (set up by `setup_runqs`), so every ready thread on the machine is on the same 256-priority structure. There is no per-CPU queue and no load balancing in the ULE sense; a CPU that finishes a slice just asks the global queue for the next thread. The priority model is the classic 4BSD decay. Each thread carries `ts_estcpu` (an estimate of its CPU usage, kept as a fixed-point fraction) and `ts_slptime` (seconds not running). A thread that has been sleeping gets its effective priority raised (it is presumably waiting on I/O and will be interactive when it resumes), while a thread that keeps running has its priority decayed so it does not starve the others. The decay is bounded by `ESTCPULIM`, and the [nice value](#glossary) enters through `NICE_WEIGHT` (one priority step per nice level) and `INVERSE_ESTCPU_WEIGHT`, which maps the estimated-CPU range onto the timesharing priority band between `PRI_MIN_TIMESHARE` and `PRI_MAX_TIMESHARE`.
+The tunables controlling migration and balance are all runtime variables in `sys/kern/sched_ule.c`:
 
 ```c
-/* From sys/kern/sched_4bsd.c */
+/*
+ * Run-time tunables.
+ */
+static int rebalance = 1;
+static int balance_interval = 128;	/* Default set in sched_initticks(). */
+static int __read_mostly affinity;
+static int __read_mostly steal_idle = 1;
+static int __read_mostly steal_thresh = 2;
+static int __read_mostly always_steal = 0;
+static int __read_mostly trysteal_limit = 2;
+```
+
+alongside `sched_idlespins`, `sched_idlespinthresh` and `static_boost = PRI_MIN_BATCH`, each of which controls something the reader will have wondered about by now. `sched_idlespins` and `sched_idlespinthresh` govern what an idle CPU does before it goes to sleep: spinning is faster than sleeping — a thread that arrives shortly after finds the CPU already warm — but it burns power and stops the idle thread doing anything else, so an idle CPU spins for a bounded number of iterations set by `sched_idlespinthresh` before giving up, and `sched_idlespins` is the switch for that behaviour. `static_boost` is the priority boost applied to a thread that is statically bound to a CPU, set to `PRI_MIN_BATCH` — the boundary between the interactive and batch halves of the timeshare span, derived in the Key Data Structures section's paragraph on how ULE subdivides the timeshare span — so that a pinned thread is not starved by batch work sharing its CPU.
+
+`tickincr`, from the slicing section above, is the same kind of knob: it is how far a thread's slice counter advances per statclock tick, and because it is written as `8 << SCHED_TICK_SHIFT` it is expressed in the same shifted representation as `ts_ticks` and `ts_runtime`, so that slice accounting and CPU accounting can be compared without un-shifting either one.
+
+Affinity is expressed as a time window:
+
+```c
+#define	SCHED_AFFINITY(ts, t)	((u_int)ticks - (ts)->ts_rltick < (t) * affinity)
+```
+
+That is, a thread counts as affine to the CPU it last ran on if fewer than `t * affinity` ticks have passed since `ts_rltick`. The reason this matters: migrating a thread between CPUs throws away that CPU's caches for the thread and warms up caches on the destination for no benefit. If the thread will run again soon on the same CPU, moving it is pure loss. `affinity` [defaults](../../share/mk/README.md#glossary) to 0, which disables the check.
+
+Migration is also constrained per-thread:
+
+```c
+#define	TSF_BOUND	0x0001		/* Thread can not migrate. */
+#define	TSF_XFERABLE	0x0002		/* Thread was added as transferable. */
+
+#define	THREAD_CAN_MIGRATE(td)	((td)->td_pinned == 0)
+```
+
+`TSF_BOUND` is the sticky case (an explicit affinity restriction), `td_pinned` is the temporary case, and `tdq_transferable` in `struct tdq` counts how many threads on that CPU are eligible to be handed to someone else.
+
+When a CPU's queue is empty and others are not, ULE steals. The machinery is visible in the static declarations:
+
+```c
+static bool runq_steal_pred(const int idx, struct rq_queue *const q,
+    void *const data);
+static inline struct thread *runq_steal_range(struct runq *const rq,
+    const int lvl_min, const int lvl_max, int cpu);
+static inline struct thread *runq_steal_realtime(struct runq *const rq,
+    int cpu);
+static inline struct thread *runq_steal_timeshare(struct runq *const rq,
+```
+
+`runq_steal_pred()` is the `runq_pred_t` callback for `runq_findq()`, and `runq_steal_range()` walks a priority range on a remote queue. `steal_thresh` is the minimum remote load that makes stealing worthwhile — below it, the [IPI](#glossary) and the cache traffic it causes cost more than the parallelism gains. `trysteal_limit` bounds how many CPUs an idle CPU will try in one pass.
+
+The topology-aware part is `tdq_cg`, the `struct cpu_group *` in `struct tdq`, described in the struct as *"(c) Pointer to cpu topology."* This is what lets `sched_balance()` prefer a CPU that shares a cache with the source over one on another package — a package being a physical socket, the chip plugged into the motherboard, which may hold several cores and its own share of the cache hierarchy. `cpu_search_lowest()` and `cpu_search_highest()` are the entry points for finding the least and most loaded CPU under that topology constraint. `tdq_move()` performs the actual transfer between two `tdq`s, `tdq_idled()` asks whether a CPU is idle enough to be a destination, and `tdq_notify()` sends the [IPI](../vm/README.md#glossary).
+
+### 4BSD: one global queue and a decayed estimate
+
+`sched_4bsd.c` is a fraction of `sched_ule.c` in size, and the difference starts with the data structures:
+
+```c
+/*
+ * Global run queue.
+ */
+static struct runq runq_global;
+
+#ifdef SMP
+/*
+ * Per-CPU run queues
+ */
+DPCPU_DEFINE_STATIC(struct runq, runq_pcpu);
+DPCPU_DEFINE_STATIC(long, runq_length);
+
+static cpuset_t idle_cpus_mask;
+#endif
+```
+
+Note that 4BSD *does* have per-CPU queues under SMP — but they are a fallback consulted only when the global queue is empty, not the primary structure. Threads go on `runq_global`; a CPU that finds the global queue empty looks at its own `runq_pcpu`. The initialisation makes the relationship explicit:
+
+```c
+static void
+setup_runqs(void)
+{
+#ifdef SMP
+	int cpu;
+
+	CPU_FOREACH(cpu)
+		runq_init(DPCPU_ID_PTR(cpu, runq_pcpu));
+#endif
+
+	runq_init(&runq_global);
+}
+```
+
+and `ts_rqcpu` in 4BSD's `struct td_sched` records which queue a thread is actually on: *"That CPU's runq or NOCPU => global"*.
+
+The single lock is the obvious consequence:
+
+```c
+static struct mtx sched_lock;
+
+static int	realstathz = 127; /* stathz is sometimes 0 and run off of hz. */
+static int	sched_tdcnt;	/* Total runnable threads in the system. */
+static int	sched_slice = 12; /* Thread run time before rescheduling. */
+```
+
+One mutex, one system-wide count of runnable threads, one slice. On a two-CPU machine this is fine; on a 64-CPU machine every run-queue insertion and removal in the system serialises on `sched_lock`, and that is the entire reason ULE exists.
+
+Priority comes from `ts_estcpu`, decayed on a schedule run by a kernel thread:
+
+```c
+static struct kproc_desc sched_kp = {
+        "schedcpu",
+        schedcpu_thread,
+        NULL
+};
+
+static void
+sched_sysinit(void)
+{
+	kproc_start(&sched_kp);
+}
+```
+
+`schedcpu_thread()` wakes periodically, walks the queues and calls `updatepri()` on each thread; `resetpriority()` recomputes from `ts_estcpu` and nice, and `maybe_resched()` decides whether the priority change is large enough to warrant a reschedule. The decay weight is:
+
+```c
+/*
+ * INVERSE_ESTCPU_WEIGHT is only suitable for statclock() frequencies in the
+ * range 100-256 Hz (approximately).
+ */
 #define	INVERSE_ESTCPU_WEIGHT	8	/* 1 / (priorities per estcpu level). */
 #define	NICE_WEIGHT		1	/* Priorities per nice level. */
+_Static_assert(NICE_WEIGHT * (PRIO_MAX - PRIO_MIN)
+    <= PRI_MAX_TIMESHARE - PRI_MIN_TIMESHARE,
+    "Priority range accounting for nice values cannot exceed the including "
+    "timeshare span.");
 #define	ESTCPULIM(e)							\
 	min((e), INVERSE_ESTCPU_WEIGHT *				\
 	    (PRI_MAX_TIMESHARE - PRI_MIN_TIMESHARE -			\
@@ -241,61 +850,111 @@ CPU assignment in ULE is driven by affinity and cpuset. `ts_cpu` and `ts_rltick`
 	    + INVERSE_ESTCPU_WEIGHT - 1)
 ```
 
-The priority bands themselves are fixed for all of FreeBSD and live in `sys/sys/priority.h`:
+Again a `_Static_assert`, this time bounding the nice contribution so nice cannot push a thread out of the timeshare span. `ESTCPULIM()` clamps the decayed estimate. The comment about 100–256 Hz is a genuine limitation: the weight is a fixed constant tuned for that statclock range, so a kernel built with a very different `hz` — the wall-clock tick rate, with `stathz` the statistical-clock tick the decay is actually driven by — gets a decay rate that is wrong by construction.
+
+Under SMP, 4BSD's answer to "which CPU" is much cruder:
 
 ```c
-/* From sys/sys/priority.h */
-#define	PRI_MIN			(0)		/* Highest priority. */
-#define	PRI_MAX			(255)		/* Lowest priority. */
-#define	PRI_MIN_TIMESHARE	(56)
-#define	PRI_MAX_TIMESHARE	(PRI_MIN_IDLE - 1)
+#ifdef SMP
+static int	sched_pickcpu(struct thread *td);
+static int	forward_wakeup(int cpunum);
+static void	kick_other_cpu(int pri, int cpuid);
+#endif
 ```
 
-So interrupt threads occupy 0–7, real-time threads 8–39, top-half kernel threads 40–55, timesharing threads 56–223, and idle threads 224–255. Both schedulers honor these bands; they only differ in how a thread moves within the timesharing band and where its ready state is queued.
+with `runq_fuzz` (defaulting to 1) randomising the choice among CPUs, and an `ipiwakeup` sysctl [node](../netgraph/README.md#glossary) commented *"Enable forwarding of wakeups to all other cpus"*. There is no topology, no affinity window and no work stealing — `forward_wakeup()` and `kick_other_cpu()` broadcast, which is the opposite of ULE's targeted `tdq_notify()`.
 
-### Time slicing and CPU assignment
+### The sysctls, and how to observe either scheduler
 
-Both schedulers decrement `ts_slice` once per tick while a thread runs. When `ts_slice` reaches zero the thread is preempted: ULE sets its slice and re-queues it, and 4BSD raises `TDF_SLICEEND` so the next `runq_choose` will not return the same thread. ULE's default slice is short (on the order of a single tick) so interactivity is responsive; 4BSD's default slice is longer (several ticks) because its single global queue makes frequent [preemption](#glossary) more expensive relative to its simpler model. On a context switch the kernel saves the outgoing thread's `md_pcb` and restores the incoming thread's, and the `pmap_invl_gen` check ensures any pending [TLB shootdown](../vm/README.md#glossary) for the incoming address space has completed before the thread resumes.
+4BSD registers a node and two tunables:
+
+```c
+/* NOTE: Please keep sched_4bsd.4 in sync with sysctl knobs defined here. */
+SYSCTL_NODE(_kern_sched, OID_AUTO, 4bsd, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
+    "4BSD Scheduler");
+
+SYSCTL_PROC(_kern_sched_4bsd, OID_AUTO, quantum,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, NULL, 0,
+    sysctl_kern_4bsd_quantum, "I",
+    "Quantum for timeshare threads in microseconds");
+SYSCTL_PROC(_kern_sched_4bsd, OID_AUTO, slice,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, NULL, 0,
+    sysctl_kern_slice, "I",
+    "Quantum for timeshare threads in stathz ticks");
+```
+
+The comment *"Please keep sched_4bsd.4 in sync"* is a maintenance instruction pointing at the man page. Note that `quantum` and `slice` are the same knob expressed in two units — `sysctl_kern_4bsd_quantum()` converts microseconds to stathz ticks with `period = 1000000 / realstathz` and rounds, so writing one changes the other.
+
+For ULE, the observable state is in `struct tdq`: `tdq_load` for the load estimate, `tdq_switchcnt` and `tdq_oldswitchcnt` for switch rate, `tdq_lowpri` for the lowest priority currently queued, and `tdq_transferable` for how many threads are available to give away. `tdq_print()` and `runq_print()` are the dump helpers that render this state, and `ddb_display_bitset()` is what renders a `struct rq_status` bitmap in the debugger.
 
 ## Flow / Diagram
 
+The diagram traces a `fork()` from user request through to the child being placed on a CPU by ULE, with the 4BSD path shown as the divergence point.
+
 ```mermaid
 sequenceDiagram
-    participant U as Userland
-    participant K as sys/kern (fork1/do_fork)
-    participant E as sys/kern (do_execve)
-    participant S as Scheduler (ULE / 4BSD)
-    participant RQ as runq (sys/sys/runq.h)
+    participant U as User process (parent)
+    participant K as sys/kern/kern_fork.c
+    participant V as sys/vm/vm_map.c (COW)
+    participant D as sys/kern/kern_descrip.c
+    participant S as sched(9) KPI (sys/sys/sched.h)
+    participant ULE as sys/kern/sched_ule.c
+    participant BSD as sys/kern/sched_4bsd.c
+    participant Q as struct runq (sys/sys/runq.h)
+    participant W as sys/kern/kern_switch.c
+    participant C as CPU
 
-    U->>K: fork(2) -> sys_fork
-    K->>K: fork1() allocates proc + thread
-    K->>K: do_fork() shares vmspace (COW), dup filedesc
-    K->>S: sched_fork(td, childtd)
-    S->>RQ: runq_add(child, prio)
-    K-->>U: parent returns child pid
-    U->>K: child returns 0 from fork
-    U->>E: execve(2) -> do_execve
-    E->>E: image activator, exec_new_vmspace
-    E-->>U: new image running (same pid)
-    S->>RQ: runq_choose() on tick / preemption
-    RQ-->>S: highest-prio ready thread
-    S->>U: context switch (restore md_pcb)
-    U->>K: exit(2) -> exit1
-    K->>S: sched_exit(p, childtd)
-    K->>K: reap children, free thread + proc
+    U->>K: fork() -> sys_fork() fills struct fork_req
+    K->>K: fork1(): check p_limit, alloc child proc + thread
+    K->>K: alloc pid, link p_children / p_pptr / p_pglist
+    K->>K: clear zeroed region, copy p_startcopy..p_endcopy
+    K->>V: populate child p_vmspace
+    V-->>K: child map entries marked copy-on-write (no page copy)
+    K->>D: fdcopy() -> new filedesc, shared struct file objects
+    D-->>K: child fd table ready
+
+    K->>S: make child thread runnable
+    alt ULE built into kernel
+        S->>ULE: sched_thread_priority()
+        ULE->>ULE: sched_interact_score() -> interactive or batch range
+        ULE->>ULE: sched_pickcpu() / cpu_search_lowest() via tdq_cg topology
+        ULE->>Q: tdq_runq_add(TDQ_CPU(n), td, 0) -> rq_queues[idx]
+        ULE->>Q: set bit in rq_status.rq_sw[] for idx
+    else 4BSD built into kernel
+        S->>BSD: run-queue insertion
+        BSD->>BSD: updatepri() / resetpriority() from ts_estcpu + nice
+        BSD->>Q: insert on runq_global (runq_pcpu only if global empty)
+        BSD->>Q: set bit in rq_status.rq_sw[] for idx
+    end
+    Q-->>C: rq_status bitmap says queue idx is non-empty
+
+    Note over C: parent continues; child runs when scheduled
+    Note over W,ULE: dispatch tail shown for the ULE case;<br/>4BSD reaches sched_switch() the same way but scans runq_global
+    W->>ULE: mi_switch() -> sched_switch() picks a queue via rq_status
+    ULE-->>W: next thread; TDF_SLICEEND set when ts_slice expires
+    W-->>C: dispatch next thread on this CPU
+    C->>V: child writes shared page -> COW fault -> page copied
 ```
 
 ## Advanced Notes
 
-**Debugging with DTrace.** The `proc` SDT provider (declared in `sys/kern/kern_fork.c` and `sys/kern/kern_exit.c`) exposes `proc:::create` and `proc:::exit`, and the exec path fires `proc:::exec`. A script on `proc:::create`/`proc:::exit` gives a live view of process churn; correlating the argument `struct proc *` with the process ID shows exactly when a PID is born and reaped. To watch the scheduler itself, the ULE and 4BSD files are built with `KTR` support (`KTR_ULE` in `sched_ule.c`), and [`ktr(4)`](../../share/man/man4/ktr.4) records the `td_sched.ts_name` strings so you can trace a specific thread's queue movements. The `SCHED_STATS` option, when built in, adds per-CPU scheduling counters visible through the `sched` sysctl tree.
+**Where the contention actually is.** On a many-core machine, the first thing to measure is not "is the scheduler picking the right thread" but "how often do CPUs fight over the queue lock". In ULE that is `tdq_lock`, one per CPU, so contention is local by construction; the cross-CPU traffic shows up as IPIs from `tdq_notify()` and as cache-line transfers when `tdq_move()` relocates a thread. In 4BSD it is the single `sched_lock`, and it is global, so the symptom is that `runq_add()` and `runq_remove()` throughput stops scaling with core count. The `tdq_switchcnt` / `tdq_oldswitchcnt` pair exists precisely so this can be measured: a high switch rate with low per-thread runtime means the slice is too short relative to cache-warming cost.
 
-**Performance implications.** ULE's per-CPU queues trade a little load imbalance for a large reduction in lock contention on the fast path: a thread that sleeps and wakes on the same CPU never takes a global lock. The load balancer is the mechanism that bounds the imbalance, and its aggressiveness is the main tuning knob — too aggressive and you thrash caches by migrating warm threads, too passive and one CPU saturates while another idles. 4BSD's single global queue is the opposite: the fast path always takes the one global lock, but there is no imbalance to correct, which is why it still behaves predictably on small and single-CPU systems.
+**Reading run queues from the debugger.** `tdq_print()` and `runq_print()` in `sys/kern/sched_ule.c` render a queue; `ddb_display_bitset()` renders a `struct rq_status` bitmap. When a system appears hung, the useful question is whether the threads you expect are on the queue you expect — a thread with `td_priority` set but not present in any `rq_queues[]` entry is a thread that is neither running nor runnable, which means it is blocked, and `td_sleepqueue` and `td_turnstile` will say what it is waiting on.
 
-**Race conditions and pitfalls.** The `td_sched` fields are only valid under the thread lock (ULE) or the scheduler lock (4BSD); reading them from [DDB](README_kdb.md#glossary) or a probe without the lock can observe a thread mid-migration. The `THREAD_CAN_MIGRATE` and `THREAD_CAN_SCHED` guards exist precisely because a migration that ignores `td_pinned` or `td_cpuset` will place a thread on a CPU it is not allowed to use, which shows up as a stuck or mis-scheduled kernel thread. The `pmap_invl_gen` check on wake is a subtle correctness gate: skipping it lets a thread resume before a TLB shootdown on its address space has drained, which corrupts page-table visibility across CPUs.
+**Locking discipline is the main hazard.** Every field annotation quoted in the `struct proc` and `struct thread` listings above is a contract. `td_priority`, `td_rqindex` and `tdq_load` are all marked as protected by a specific lock, and the scheduler's own macros encode the assertions — `TDQ_LOCK_ASSERT(t, type)` is there so that a debug kernel catches a caller that forgot the lock. The subtle case is `tdq_owepreempt`, annotated `(f)`: *"flag, set with the tdq lock held, cleared on local CPU"*. A field with a different locking rule than its neighbours is where races hide.
 
-**Connection to textbook theory.** The textbook multilevel feedback queue — where a process starts in a high-priority queue and is demoted as it consumes CPU, and boosted when it blocks on I/O — is the abstract model that both schedulers instantiate. 4BSD is the literal, single-queue version: `ts_estcpu` is the "how much CPU have you used" signal and `ts_slptime` is the "you blocked, so you are probably interactive" signal, combined into one decaying priority. ULE is the distributed, per-CPU version of the same idea, where the feedback is an explicit sleep/run ratio over a sliding window and the queues are sharded across CPUs. The priority bands in `sys/sys/priority.h` (real-time 8–39, timesharing 56–223, idle 224–255) are the fixed multilevel structure both schedulers sit on top of, and the POSIX `SCHED_FIFO`/`SCHED_RR` policies map into the real-time band via [`rtprio(2)`](../../lib/libsys/rtprio.2).
+**`_Static_assert` as documentation.** Both schedulers use compile-time assertions to encode invariants that would otherwise be silent bugs: ULE asserts that the realtime and timeshare run-queue ranges do not overlap and that the timeshare and idle ranges do not overlap; 4BSD asserts that the nice contribution cannot exceed the timeshare span. If you change a priority constant in `sys/sys/priority.h`, these are the assertions that will fire first, and they will tell you which invariant you broke.
 
-**When 4BSD is still selected.** ULE is the default in the `GENERIC` config on `amd64` and `arm64`. 4BSD remains the scheduler on platforms whose default config does not select ULE, and it is always available to a developer who sets the 4BSD scheduler option in a custom kernel config. Because both schedulers satisfy the same `sched(9)` KPI, choosing one is a pure build-time decision: exactly one of `sys/kern/sched_ule.c` and `sys/kern/sched_4bsd.c` is compiled in, and the rest of the kernel is unchanged.
+**Fork cost is dominated by two things, not one.** Everyone thinks of `fork()` as "copy the page table", but the measurable costs are the copy-on-write setup for the address space and the `fdcopy()` of the descriptor table. A process with 100,000 open descriptors pays for 100,000 pointer copies on every `fork()` even if it never touches a single page. `td_cow` tells you the page side of that ledger; if it is near zero but `fork()` is still slow, look at the descriptor table.
+
+**Textbook connection.** The multilevel feedback queue from any operating-systems text is visible here as `struct runq`'s 256-entry array plus the `rq_status` bitmap: priorities are levels, and the bitmap is the accelerator that makes level selection O(words) instead of O(levels). Priority decay, which the textbooks describe as "reduce a CPU-bound thread's priority so interactive threads win", appears in ULE as the 10/11 decay applied over the `SCHED_TICK_SECS` window and in 4BSD as `ts_estcpu` updated by `schedcpu_thread()`. Load balancing appears as `sched_balance()` with `tdq_cg` supplying the topology. The difference between theory and implementation here is almost entirely about *cost*: the textbook algorithm is correct, and the source shows what it takes to run it a few million times per second — padded mutexes, rotating offsets, bitmaps, and thresholds like `steal_thresh` that exist only because an operation the algorithm calls for is not free.
+
+**Measuring it with DTrace.** DTrace is the kernel's dynamic tracing framework: it lets you attach a small script to a named probe in the running kernel and collect counters or stack traces without rebuilding or rebooting anything. The scheduler declares its own [probe](../cddl/dev/dtrace/README.md#glossary) set in `sys/sys/sched.h`, under the `sched` [provider](../geom/README.md#glossary): `enqueue` and `dequeue` fire when a thread is placed on or removed from a run queue, `on__cpu`, `off__cpu` and `remain__cpu` track CPU residence, `change__pri` and `lend__pri` fire when a thread's priority changes or is lent, `load__change` reports load-estimate movement, and `surrender` fires when a thread gives up the CPU. Because the declarations live in the interface header rather than in either scheduler file, the same script works whether the kernel was built with ULE or 4BSD — which is the practical payoff of the KPI. Counting `sched:enqueue` by queue index answers the question the `rq_status` bitmap raises: which of the 256 queues threads actually land on, and therefore whether the workload is concentrated in the timeshare range or spread across it. Rate of `change__pri` per second is a direct read on priority churn, and a high rate alongside a low `sched:surrender` rate is the signature of slices expiring before threads finish what they were doing.
+
+The process side of the same question is answered by the `proc` provider, whose thread-level probe the exit path declares as `SDT_PROBE_DEFINE(proc, , , lwp__exit)` — the older `lwp` name for the thread event. Correlating `lwp__exit` against `sched:enqueue` gives the fork/exit rate of the machine, and joining that against the per-thread `td_cow` counter and the size of the process's descriptor table separates the two costs the fork discussion above identifies: a workload with a high fork rate, near-zero `td_cow` and huge descriptor tables is paying for `fdcopy()`, not for page copying. Sampling `on__cpu`/`off__cpu` per CPU is the other useful measurement, since it shows migration directly — if threads are being moved far more often than `affinity` would suggest, the `steal_thresh` and `trysteal_limit` values are the knobs to look at first.
+
+**Pitfalls.** Do not assume a thread's CPU assignment is stable: `td_pinned` only suppresses migration temporarily, and `affinity` defaults to 0, so ULE will move threads freely unless you constrain them through `td_cpuset` and the [`cpuset(2)`](../../lib/libsys/cpuset.2) interface. Do not assume the two schedulers behave identically under the same `nice` value — ULE's `SCHED_PRI_NICE()` multiplies by `5 / 4` explicitly to preserve a historical effect, while 4BSD uses `NICE_WEIGHT` of 1 priority per nice level, so the same request produces different numbers. And do not expect `SCHED_TICK_SECS` to be tunable safely: the source comment bounds it at 20 to avoid overflow in `sched_pctcpu()`, and nothing enforces that at runtime.
 
 ## See Also
 - [Kernel Core — Structure and Entry Point](../README.md)
@@ -303,20 +962,10 @@ sequenceDiagram
 - [Locking Primitives — Mutexes, sx, rmlocks, and Atomics](README_locking.md)
 - [Jails — OS-level Isolation](README_jail.md)
 
-
-
-- [`sys/kern/kern_fork.c`](kern_fork.c) — `sys_fork`, `sys_pdfork`, `fork1`, `do_fork`, and the [`fork(2)`](../../lib/libsys/fork.2)/[`vfork(2)`](../../lib/libsys/vfork.2) entry points.
-- [`sys/kern/kern_exec.c`](kern_exec.c) — `do_execve` and the image-activation path for [`execve(2)`](../../lib/libsys/execve.2).
-- [`sys/kern/kern_exit.c`](kern_exit.c) — `exit1`, `proc_realparent`, and process-tree reaping.
-- [`sys/kern/kern_thread.c`](kern_thread.c) — thread creation and the `struct thread`/`struct proc` KBI layout asserts.
-- [`sys/kern/sched_ule.c`](sched_ule.c) — the ULE scheduler: per-CPU `struct tdq`, interactivity scoring, and load balancing.
-- [`sys/kern/sched_4bsd.c`](sched_4bsd.c) — the 4BSD scheduler: global run queue and priority decay.
-- [`sys/sys/runq.h`](../sys/runq.h) — the shared `struct runq`, `struct rq_status`, and `runq_choose` primitives.
-- [`sys/sys/sched.h`](../sys/sched.h) — the `sched(9)` KPI both schedulers implement.
-- [`sys/sys/proc.h`](../sys/proc.h) — `struct proc`, `struct thread`, `struct session`, `struct pgrp`, and `struct fork_req`.
-- [`sys/sys/priority.h`](../sys/priority.h) — the priority classes and bands (`PRI_MIN_TIMESHARE`, `PRI_MAX_TIMESHARE`).
-- Man pages: `sched(9)`, `thread(9)`, `proc(9)`, `runq(9)`, [`kthread(9)`](../../share/man/man9/kthread.9), [`cpuset(9)`](../../share/man/man9/cpuset.9), [`fork(2)`](../../lib/libsys/fork.2), [`execve(2)`](../../lib/libsys/execve.2), `exit(2)`, [`rtprio(2)`](../../lib/libsys/rtprio.2), `nice(2)`, [`wait(2)`](../../lib/libsys/wait.2).
+- **Related source directories**: [`sys/kern/`](.) (`kern_fork.c`, `kern_exit.c`, `kern_thread.c`, `kern_kthread.c`, `kern_descrip.c`, `kern_prot.c`), [`sys/vm/`](../vm) (the copy-on-write path that makes `fork()` affordable), [`sys/kern/kern_synch.c`](kern_synch.c) and [`sys/kern/kern_switch.c`](kern_switch.c) (the callers of the KPI), [`sys/conf/`](../conf) (kernel configuration and the `opt_sched.h` generation).
+- **Related chapters**: memory management and `vm_map` copy-on-write; the file descriptor and `struct file` layer; locks, turnstiles and priority inheritance; SMP, per-CPU data and `DPCPU_DEFINE_STATIC`; [`cpuset(2)`](../../lib/libsys/cpuset.2) and NUMA domain placement.
+- **Man pages**: `sched(9)`, `priority(9)`, [`fork(2)`](../../lib/libsys/fork.2), [`execve(2)`](../../lib/libsys/execve.2), `wait4(2)`, `nice(2)`, [`sched_setscheduler(2)`](../../lib/libsys/sched_setscheduler.2), [`cpuset(2)`](../../lib/libsys/cpuset.2), `proctree(7)`.
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-09-02 16:31 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-08 14:10 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b13007-8f50b1db9`). AI-generated content — verify against source before relying on it._

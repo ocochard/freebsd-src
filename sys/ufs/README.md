@@ -9,151 +9,103 @@
 ---
 
 
+
 ## Quick Summary
 
-The FreeBSD Unix File System (UFS) is the native filesystem that most FreeBSD
-installations still run. It stores a large disk partition as a collection of
-fixed-size filesystem blocks and fragments, and it keeps track of which blocks
-are free and which belong to which file using bitmap tables. On top of the
-original UFS layout sits the Fast File System (FFS) organization, which is the
-format `newfs` creates by default. FFS divides the partition into a set of
-*cylinder groups*, each of which carries its own set of inodes, its own free
-block bitmap, and its own free inode bitmap. The reason for this layout is
-mechanical: by keeping a directory's inodes and the data blocks of the files it
-contains in the same cylinder group, the disk head does not have to travel far
-to read a file after looking up its name. Tanenbaum describes the same idea in
-*Modern Operating Systems*: dividing the disk into cylinder groups, each with
-its own blocks and i-nodes, reduces the average seek between an i-[node](../netgraph/README.md#glossary) and the
-first block of the file it describes.
+UFS is the filesystem FreeBSD ships with and the one it can always fall back on. What
+most people picture when they hear "Unix filesystem" is actually the Fast Filesystem, or
+FFS — the 1980s redesign that turned a filesystem which scattered related blocks across
+the whole disk into one that keeps a file's blocks near each other and keeps each
+directory's metadata in one neighbourhood of the platter. The code lives in two
+directories that are easy to confuse: `sys/ufs/ufs/` holds the parts that depend only on
+the UFS *format* (inodes, directory lookup, quotas — per-user and per-group limits on disk space and
+inode count — extended attributes), while
+`sys/ufs/ffs/` holds the parts that depend on FFS's *layout* decisions — the cylinder
+groups, the block allocator, and [soft updates](#glossary).
 
-A single superblock (`struct fs`) describes the whole filesystem: how many
-cylinder groups there are, the block and fragment sizes, and the starting block
-number of each region (superblock, cylinder-group headers, inodes, and data).
-Because the superblock is the one structure whose loss would make the entire
-filesystem unreadable, `newfs` writes a copy of it into every cylinder group;
-only the copy in cylinder group 0 is normally read. The other cylinder groups
-hold a smaller per-group header, `struct cg`, that tracks the free space for
-that group alone.
+The central idea of FFS is the **[cylinder group](#glossary)**: the disk is chopped into vertical
+slices, and every slice carries a copy of the bookkeeping needed to allocate space inside
+it — a bitmap of free blocks, a bitmap of free inodes, and a summary of how full it is.
+Because a file's blocks are allocated from one slice rather than from a global free list,
+a file's data ends up physically close to the directory entry that points at it and close
+to its own inode. On a spinning disk that is the difference between a seek per block and
+one seek per file. On an SSD the rotational argument is gone, but the locality still pays:
+fewer bitmap updates, less metadata churn, and a smaller working set for `fsck`.
 
-FreeBSD's distinguishing contribution to UFS is *soft updates*. A traditional
-filesystem can end up in an inconsistent [state](../netpfil/pf/README.md#glossary) after a power loss: the block
-bitmap may say a block is free while a file's inode still points at it, or an
-inode may be marked free while a directory entry still names it. Soft updates
-solves this without a journal. Instead of logging every transaction, the kernel
-records, in memory, the dependencies between the pieces of metadata that a
-single operation touches, and it orders the writes so that no dependent block
-reaches the disk before the block it depends on. The result is that, after any
-crash, the on-disk state is one that `fsck` can read without finding a torn
-inode or a double-allocated block, while the steady-state cost is only the
-bookkeeping of the dependency lists.
+The second idea is **soft updates**, in `sys/ufs/ffs/softdep.h` and `ffs_softdep.c`. A
+filesystem is not a set of independent records; writing a directory entry for a new file
+requires the parent directory to have a link count bump, the inode to exist, the block
+bitmap to have the block cleared, and so on. If the machine dies between those writes you
+get a directory entry pointing at an inode that claims to have zero links. The traditional
+answer is a journal, which writes everything twice. Soft updates instead writes metadata
+in whatever order is safe, tracks the ordering constraints in memory as a dependency
+graph, and rolls back the in-memory copy of anything not yet safely on disk. You get
+crash consistency without doubling the write traffic.
 
-FreeBSD supports two on-disk formats. UFS1 uses 32-bit block numbers, which
-limits a filesystem to a few hundred gigabytes; UFS2 uses 48-bit block numbers
-and is the format `newfs` creates by default. The two differ mostly in the size
-of the on-disk inode and in the width of the block pointers, and the kernel
-selects the right code path at mount time through the function operators stored
-in the mount structure.
+Reading this code is worth the effort for two reasons. First, it is a working example of
+a design that was written down carefully — the comments in `ffs_alloc.c` and `softdep.h`
+are closer to a paper than to typical kernel commentary, and `softdep.h` even cites the
+technical report it was derived from. Second, FFS is one of the last places in the kernel
+where on-disk structure and in-memory structure are still visibly separate: `struct
+ufs2_dinode` is what lives on the platter, `struct inode` is what lives in memory, and
+every field between them is a deliberate conversion.
 
+## Glossary
+
+**Cylinder group** — a vertical slice of the filesystem that owns its own free-block
+bitmap, free-inode bitmap and summary counters, so that most allocations never touch
+global state.
+
+**Fragment** — the smallest addressable unit of space in FFS, `fs_bsize / fs_frag` bytes;
+a block is made of `fs_frag` fragments, which lets a 100-byte file avoid burning 8 KiB.
+
+**Dinode** — "disk inode": the fixed-size on-disk record for one file (`struct
+ufs2_dinode`), as distinct from the in-memory `struct inode`.
+
+**Soft updates** — the scheme that keeps metadata consistent across a crash by ordering
+writes and rolling back unsafe in-memory data, instead of writing a journal.
+
+**Worklist** — the generic dependency object (`struct worklist`) that every soft-updates
+structure embeds first, so the background cleaner can walk pending work by type.
+
+**bmsafemap** — the soft-updates dependency for one cylinder group's block-map buffer,
+which is the serialization point for allocations made in that group.
+
+**softc** — "software context": the per-instance private state a driver or filesystem hangs
+off a generic kernel object; UFS's is `struct ufsmount`, reached from a `struct mount`.
+
+**Trim** — the SSD/thin-provisioned-device operation that tells the device a range of
+blocks is no longer needed; FFS issues these asynchronously when it frees blocks.
 ## Architecture
 
-The UFS code is split across two directories. `sys/ufs/ufs/` holds the parts
-that are shared by every UFS version, and `sys/ufs/ffs/` holds the Fast File
-System specifics. The on-disk format is defined in `sys/ufs/ffs/fs.h`, which
-declares the superblock (`struct fs`), the cylinder-group header (`struct cg`),
-the per-group summary (`struct fs_summary_info`), and the helper macros
-`lbn_level()` and `lbn_offset()`. The on-disk inode is defined in
-`sys/ufs/ufs/dinode.h` as `struct ufs1_dinode` and `struct ufs2_dinode`; the
-in-memory inode that the kernel attaches to each open file is `struct inode` in
-`sys/ufs/ufs/inode.h`.
+`sys/ufs` splits into two directories, and the split is the whole story:
 
-The mount-time state for one mounted UFS filesystem is `struct ufsmount` in
-`sys/ufs/ufs/ufsmount.h`. It is the per-mount object that every UFS function
-reaches for first: it holds the [GEOM](../vm/README_bcache.md#glossary) consumer (`um_cp`), the buffer-cache
-object (`um_bo`), a pointer to the in-memory superblock (`um_fs`), the soft
-updates management structure (`um_softdep`), and the constants that differ
-between UFS1 and UFS2 such as the number of indirect pointers per block
-(`um_nindir`) and the filesystem block size (`um_bsize`). The mount arguments
-are carried in `struct ufs_args`, which holds the block special device to mount
-(`fspec`) and the network export information (`export`).
+- `sys/ufs/ufs/` — format-level code. `dinode.h` defines the on-disk inode; `inode.h`
+  defines the in-memory inode; `ufs_lookup.c` does directory lookup and entry creation;
+  `ufs_dirhash.c` hashes large directories; `ufs_quota.c` does quotas; `ufs_extattr.c`
+and `ufs_acl.c` do extended attributes and ACLs — [access](../fs/nfs/README.md#glossary) control lists, the per-file permission
+entries that name individual users or groups beyond the owner/group/other triple; POSIX.1e is the
+standard that defines their format — POSIX being the family of IEEE/Open Group standards that
+say what a conforming Unix-like system must provide, of which `.1e` is the access-control-list
+extension; `ufs_bmap.c` maps logical
+  block numbers to disk addresses; `ufsmount.h` defines the per-mount soft state.
+- `sys/ufs/ffs/` — layout-level code. `fs.h` defines the on-disk superblock and cylinder
+  group; `ffs_alloc.c` is the allocator and the free [path](../cam/README.md#glossary);
+  `ffs_balloc.c` turns a logical block number into a physical block; `ffs_subr.c` reads
+and writes the superblock; `ffs_vfsops.c` is the VFS (Virtual File System — the layer above UFS
+that presents a
+uniform file API) operation vector; `softdep.h` and
+  `ffs_softdep.c` are soft updates; `ffs_snapshot.c` implements read-only snapshots.
 
-Allocation is the heart of the FFS design and lives in
-`sys/ufs/ffs/ffs_alloc.c`. The single entry point `ffs_alloc()` decides whether
-the caller wants a data block or an inode and then routes to the right
-allocator: `ffs_valloc()` for a data block and `ffs_nodealloccg()` for an
-inode. Both consult preference functions — `ffs_blkpref_ufs1()` and
-`ffs_blkpref_ufs2()` for blocks, `ffs_dirpref()` for the directory-driven
-inode preference — to choose *where* in the cylinder group to place the new
-allocation. The free side is `ffs_blkfree()`, which marks a block free in the
-cylinder-group bitmap and, when the underlying disk supports it, queues an
-UNMAP/TRIM request through `ffs_blkfree_trim_task()`. The logical-to-physical
-block mapping (which indirect block a logical block number lives in) is built
-by `ffs_balloc_ufs1()` and `ffs_balloc_ufs2()` in `sys/ufs/ffs/ffs_balloc.c`.
-
-Soft updates is implemented in `sys/ufs/ffs/ffs_softdep.c` with its public
-declarations in `sys/ufs/ffs/softdep.h`. The VFS glue — mount, unmount,
-vnode operations, and the superblock read path — is in `sys/ufs/ffs/ffs_vfsops.c`
-and `sys/ufs/ffs/ffs_vnops.c`. The superblock search order is implemented by
-`ffs_sbget()` in `sys/ufs/ffs/ffs_subr.c`, which tries the UFS2 location, then
-the UFS1 location, then the floppy location, then the piggy location, in that
-order.
-
-## Key Data Structures
-
-### Superblock: `struct fs`
-
-The superblock is defined in `sys/ufs/ffs/fs.h`. It is the single source of
-truth for the geometry of the filesystem. The fields below are the layout
-anchors — the block numbers at which each region of the disk begins — and the
-per-group counts that let the kernel compute the size of a cylinder group:
+The mount object is `struct ufsmount` (`sys/ufs/ufs/ufsmount.h:83`). It hangs off the
+generic `struct mount` as its [softc](#glossary) and holds both the pointer to the on-disk superblock
+(`struct fs *um_fs`) and the per-format layout parameters that let the same `ufs/` code
+drive either on-disk format — the indirect-pointer count (an indirect block is a data
+block holding an array of block pointers, one level up from the inode's direct pointers),
+block-pointer width, sequence
+increment, block size and maximum short-symlink length — selected by `um_fstype`:
 
 ```c
-/* From sys/ufs/ffs/fs.h (layout fields; the full struct has many more) */
-struct fs {
-    daddr_t fs_sblkno;      /* Offset of super-block */
-    daddr_t fs_cblkno;      /* Offset of cylinder group blocks */
-    daddr_t fs_iblkno;      /* Offset of inode blocks */
-    daddr_t fs_dblkno;      /* Offset of data blocks */
-    int     fs_fpg;         /* Fragments per group */
-    int     fs_ipg;         /* Inodes per group */
-    /* ... more fields ... */
-};
-```
-
-`fs_fpg` (fragments per group) and `fs_ipg` (inodes per group) are the two
-numbers that, together with the block size, fix the size of every cylinder
-group. `newfs` chooses them so that each group holds a roughly constant amount
-of data, which is what keeps the per-group bitmaps small enough to fit in a
-handful of blocks.
-
-The superblock itself is not always at the same place on the disk. The macros
-in `sys/ufs/ffs/fs.h` define where the kernel looks for it, in the order given
-by `SBLOCKSEARCH`:
-
-```c
-/* From sys/ufs/ffs/fs.h */
-#define	SBLOCK_FLOPPY	     0
-#define	SBLOCK_UFS1	  8192
-#define	SBLOCK_UFS2	 65536
-#define	SBLOCK_PIGGY	262144
-#define	SBLOCKSIZE	  8192
-#define	SBLOCKSEARCH \
-	{ SBLOCK_UFS2, SBLOCK_UFS1, SBLOCK_FLOPPY, SBLOCK_PIGGY, -1 }
-```
-
-So `ffs_sbget()` first probes 64 KiB in (the UFS2 default, which leaves room
-for the disk label and a larger bootstrap), then 8 KiB in (the historical UFS1
-location), then block 0 (very small media where every block counts), and
-finally 256 KiB in (the "piggy" location). All values are byte offsets, so they
-do not assume a sector size, and the superblock is always `SBLOCKSIZE`
-(8192 bytes) long.
-
-### Mount structure: `struct ufsmount`
-
-The per-mount state is in `sys/ufs/ufs/ufsmount.h`. The leading fields are the
-ones most UFS code reads on every operation:
-
-```c
-/* From sys/ufs/ufs/ufsmount.h (leading fields; the full struct is longer) */
 struct ufsmount {
 	struct	mount *um_mountp;		/* (r) filesystem vfs struct */
 	struct	cdev *um_dev;			/* (r) device mounted */
@@ -172,269 +124,1443 @@ struct ufsmount {
 						       symlink */
 	struct	mtx um_lock;			/* (c) Protects ufsmount & fs */
 	struct	mount_softdeps *um_softdep;	/* (c) softdep mgmt structure */
-	/* ... quota file references and per-CPU locks follow ... */
+	struct	vnode *um_quotas[MAXQUOTAS];	/* (q) pointer to quota files */
+	struct	ucred *um_cred[MAXQUOTAS];	/* (q) quota file access cred */
+	uint64_t um_trim_inflight;		/* (i) outstanding trim count */
+	uint64_t um_trim_inflight_blks;		/* (i) outstanding trim blks */
+	uint64_t um_trim_total;			/* (i) total trim count */
+	uint64_t um_trim_total_blks;		/* (i) total trim block count */
+	struct	taskqueue *um_trim_tq;		/* (c) trim request queue */
+	struct	trimlist_hashhead *um_trimhash;	/* (i) trimlist hash table */
+	u_long	um_trimlisthashsize;		/* (i) trim hash table size-1 */
+	int	(*um_balloc)(struct vnode *, off_t, int, struct ucred *,
+		    int, struct buf **);
+	int	(*um_check_blkno)(struct mount *, ino_t, daddr_t, int);
 };
 ```
 
-The letters in the lock-reference comments (`c`, `i`, `q`, `r`) are the
-invariants the code relies on: `c` for fields that are constant after
-allocation, `i` for the ufsmount interlock, `q` for a locked quota file, and
-`r` for a held reference to the parent mount. `um_softdep` is where the soft
-updates work queues for this filesystem live; it is NULL when soft updates are
-disabled on the mount. The mount arguments that feed the mount are:
+`MAXQUOTAS` is the kernel-wide count of quota kinds UFS tracks — user and group, hence 2 —
+and is why `um_quotas[]` and `um_cred[]` are arrays indexed by quota type rather than single
+fields.
+
+The quota fields, the four `um_trim_*` counters and `um_trim_tq` are quoted in full because
+Advanced Notes refers to them; the `(q)` and `(i)` annotations mark quota-specific and
+interior-mutable fields respectively, and the function pointers at the bottom are the
+per-format hooks that let the same `ufs/` code drive either on-disk format.
+
+The two vnodes at the top of that dump name the filesystems they come from. `devfs` is the
+kernel's device filesystem, the in-memory tree that gives every device [node](../netgraph/README.md#glossary) a pathname and a
+[vnode](../kern/README_syscall.md#glossary) like any other file; `um_odevvp` is the vnode for the underlying raw device, which is
+what a [trim](#glossary) command is ultimately addressed to. `mntfs` is the kernel's internal filesystem
+that holds one private vnode per [mount point](../fs/README.md#glossary), so that a mount can be referred to as a vnode
+without living in any on-disk filesystem; `um_devvp` is that private vnode for this mount and
+is the handle every metadata write travels through.
+
+The format names appearing throughout this chapter are UFS1 (the original UFS on-disk
+format, with 32-bit block addresses) and UFS2 (the 64-bit extension that widened block
+counts and added null block pointers and birth timestamps). Which one a filesystem uses is
+not a kernel decision: it is fixed at `newfs` time and recorded on disk, and the kernel
+selects the matching set of per-mount behaviour at mount time from `um_fstype` — the field
+commented `/* (c) type of filesystem */` in the dump above. The scalar fields just below it
+are the layout parameters that choice implies.
+
+The trailing `(r)`, `(c)` comments in the header are a locking annotation scheme: `(r)`
+means the field is read under `um_lock`, and `(c)` marks the field as fixed for the
+lifetime of the mount — it is not re-derived or re-assigned after mount — which does not mean
+the field's contents are never mutated (a mutex is constant in identity, not in state). Note
+`um_lock` — a single mutex protects both the `ufsmount` and the
+superblock, which is why every mutation of allocation state in `ffs_alloc.c` is bracketed
+by `UFS_LOCK(ump)` / `UFS_UNLOCK(ump)`.
+
+The device stack below UFS is [GEOM](../geom/README.md#glossary) (the kernel's stacked disk-transformation framework
+that sits below UFS and above the driver). GEOM connects layers as a graph of providers and
+consumers: a *[provider](../geom/README.md#glossary)* is something that offers a block-device interface (a disk, a RAID
+volume, an encryption layer), and a *[consumer](../geom/README.md#glossary)* is the handle a client holds on one provider.
+One provider can serve many consumers, and each layer in the stack is both at once. `um_cp` is
+UFS's consumer handle on whatever GEOM hands it, which is also why `fs_providersize` in
+`struct fs` records the size of the underlying provider rather than of the UFS filesystem —
+the two differ once GEOM transformations are stacked. The vnode —
+the kernel's in-memory handle for a file or device, with UFS mapping one vnode per inode —
+is the handle UFS addresses I/O through, and the two vnodes in the dump split that job:
+metadata writes travel through `um_devvp`, while the raw-device I/O a trim command is
+ultimately addressed to goes through `um_odevvp`. The `devvp` field of
+`struct ffs_blkfree_trim_params` (Deep Dive Step 4) is populated from `um_odevvp`, because
+a trim is an instruction to the device and not to the filesystem. Which vnode carries which
+kind of I/O matters later when you try to trace it.
+
+Above UFS, the VFS calls into `sys/ufs/ffs/ffs_vfsops.c` for the operation vectors and
+`sys/ufs/ffs/ffs_vnops.c` for the vnode operations. An operation vector is a table of function
+pointers: the VFS layer holds no UFS-specific code, so it calls through a pointer such as
+`mp->mnt_op->vfs_mount()` and the table it lands in is the one the filesystem registered at
+mount time. That indirection is why one set of VFS code drives UFS and every other filesystem.
+`ffs_balloc.c` carries the comment
+that names the two allocation strategies explicitly:
 
 ```c
-/* From sys/ufs/ufs/ufsmount.h */
-struct ufs_args {
-	char	*fspec;			/* block special device to mount */
-	struct	oexport_args export;	/* network export information */
-};
-```
-
-### Cylinder group: `struct cg`
-
-Each cylinder group has a header, `struct cg`, also defined in
-`sys/ufs/ffs/fs.h`, that is the per-group counterpart of the superblock. Where
-`struct fs` describes the whole filesystem, `struct cg` describes one group: it
-holds the free-data-block bitmap for that group, the free-inode bitmap, the
-count of free blocks and free inodes, and a per-group summary (`struct
-fs_summary_info`) that aggregates the free-space totals across all groups so
-that a full-filesystem "how much is free" answer does not require summing every
-group. The kernel reads a group's header with `ffs_getcg()` and checks it with
-`ffs_checkcgintegrity()`. Because the bitmaps are per-group, allocating a block
-only ever touches one cylinder-group header, which is what keeps the allocation
-path from contending on a single global lock.
-
-### On-disk inode and soft updates dependency records
-
-The on-disk inode is `struct ufs1_dinode` or `struct ufs2_dinode` in
-`sys/ufs/ufs/dinode.h`; the root inode is defined there as `UFS_ROOTINO`, the
-value 2 (inode 0 is reserved and inode 1 is legacy, so the tree is rooted at 2).
-The UFS2 inode uses 48-bit block pointers, which is what lifts the size limit
-beyond UFS1's 32-bit addresses.
-
-Soft updates keeps its state in a set of dependency records declared in
-`sys/ufs/ffs/softdep.h`. The header's own comment states the model:
-
-```
-/* From sys/ufs/ffs/softdep.h (top-of-file comment) */
- * Allocation dependencies are handled with undo/redo on the in-memory copy
- * of the data.  A particular data dependency is eliminated when it is
- * ALLCOMPLETE: that is ATTACHED, DEPCOMPLETE, and COMPLETE.
-```
-
-The records are `struct inodedep` (the dependencies attached to one inode),
-`struct pagedep` (the dependencies attached to one buffer-cache page), and the
-work-list and new-block records that describe the in-flight operation. The
-reason these records exist is the crash-consistency problem: a single
-`write()` that extends a file must update the file's data block, the inode's
-size and block pointers, the cylinder-group block bitmap, and the cylinder-group
-free count, and those four writes may land on the disk in any order. The
-dependency records let the kernel hold the later writes until the earlier ones
-are on stable storage, so no intermediate disk state is ever self-contradictory.
-
-## Deep Dive
-
-### Mounting and finding the superblock
-
-When `mount` is called for a UFS device, the VFS layer builds a
-`struct ufsmount` and the UFS mount path reads the superblock through
-`ffs_sbget()` in `sys/ufs/ffs/ffs_subr.c`. That function walks the
-`SBLOCKSEARCH` order — UFS2 at 64 KiB, UFS1 at 8 KiB, floppy at 0, piggy at
-256 KiB — reading each candidate and validating it until one passes. Once a
-valid superblock is found, its fields are copied into `um_fs` and the
-UFS1/UFS2-specific constants (`um_nindir`, `um_bsize`, `um_bptrtodb`,
-`um_maxsymlinklen`) are filled in from the on-disk format so that the rest of
-the code can use a single set of field names regardless of which format is
-mounted. `readsuper()` in the same file is the helper that validates a candidate
-superblock's magic and checksums before it is accepted.
-
-### Allocating a data block
-
-The allocation path starts at `ffs_alloc()` in `sys/ufs/ffs/ffs_alloc.c`. It is
-the single funnel through which every UFS data-block allocation passes, and it
-takes the caller's preference (a starting cylinder group and a preferred block
-number) and turns it into a concrete block. The flow is:
-
-1. `ffs_alloc()` decides which cylinder group to allocate from. It starts at
-   the caller's preferred group and, if that group is out of space, walks
-   outward to the nearest group with free blocks.
-2. It calls the preference function for the on-disk format —
-   `ffs_blkpref_ufs1()` or `ffs_blkpref_ufs2()` — to pick a specific block
-   inside the chosen group. The preference logic prefers blocks that are near
-   the file's existing blocks and near the file's own inode, so that a growing
-   file stays physically contiguous and close to its metadata.
-3. If the requested size does not fill a whole block, `ffs_fragextend()` is
-   used to extend an existing fragment rather than allocating a fresh block.
-4. The chosen block is marked used in the group's free bitmap, the group's free
-   count is decremented, and — when soft updates is on — the bitmap update and
-   the inode update are tied together with a dependency so they cannot reach
-   the disk out of order.
-
-The same funnel has an inode variant, `ffs_nodealloccg()`, which allocates a
-free inode from a group's inode bitmap using `ffs_dirpref()` to prefer an inode
-close to the parent directory's inode. That is the mechanism behind the FFS
-guarantee that a new file's inode lands in the same cylinder group as the
-directory that names it.
-
-### Logical-to-physical mapping
-
-A file's data does not live in one place; the on-disk inode holds a set of
-direct block pointers plus a chain of indirect blocks (single, double, and
-triple indirect) that point at further blocks. `ffs_balloc_ufs1()` and
-`ffs_balloc_ufs2()` in `sys/ufs/ffs/ffs_balloc.c` build that structure. The
-file's own comment states the role:
-
-```
-/* From sys/ufs/ffs/ffs_balloc.c (top-of-file comment) */
+/*
  * Balloc defines the structure of filesystem storage
  * by allocating the physical blocks on a device given
  * the inode and the logical block number in a file.
  * This is the allocation strategy for UFS1. Below is
  * the allocation strategy for UFS2.
+ */
+int
+ffs_balloc_ufs1(struct vnode *vp, off_t startoffset, int size,
+    struct ucred *cred, int flags, struct buf **bpp)
 ```
 
-Given a logical block number, the mapping is computed by the `lbn_level()` and
-`lbn_offset()` macros in `sys/ufs/ffs/fs.h`: `lbn_level()` returns which level
-of indirection (direct, single, double, triple) the block lives at, and
-`lbn_offset()` returns the offset within that level's pointer array. The number
-of pointers that fit in one indirect block is `um_nindir`, which is why the
-mount structure caches it: it is the same computation the kernel does on every
-`read()` and `write()` to a file past the direct blocks.
+`ffs_balloc_ufs2()` follows. The difference between them is not the layout — both are
+cylinder-group based — but how the block pointers are stored and how a hole is handled
+when a file grows.
 
-### Freeing a block and TRIM
+## Key Data Structures
 
-The reverse path is `ffs_blkfree()` in `sys/ufs/ffs/ffs_alloc.c`. It marks the
-block free in the group's bitmap, increments the group's free count, and, if the
-block was the last reference to a run of blocks, issues an UNMAP to the device
-so that an SSD or thin-provisioned store can [reclaim](../sys/README_mbuf.md#glossary) the space. The TRIM work
-is deferred to a taskqueue: `ffs_blkfree_trim_task()` runs the queued request
-and `ffs_blkfree_trim_completed()` reaps it. The per-request state is
-`struct ffs_blkfree_trim_params`, and the lookup of a previously queued request
-is `trim_lookup()`. Deferring TRIM to a taskqueue keeps the fast allocation
-path from blocking on device I/O that the filesystem does not need for
-correctness.
+One reading note before the dumps: the type names that recur in them — `daddr_t`, `ino_t`,
+`off_t`, `ufs_lbn_t`, `nlink_t`, `ufs_time_t` — are kernel scalar typedefs, not structs. Each
+is an integer type (`daddr_t` a disk address, `ino_t` an inode number, `off_t` a byte offset,
+`ufs_lbn_t` a logical block number), defined in the kernel's global headers, so read them as
+the plain integers they are.
 
-### Soft updates in operation
+### The superblock: `struct fs`
 
-When soft updates is enabled, the allocation and free paths above do not write
-their metadata directly. Instead they register the intended change with the
-soft updates layer in `sys/ufs/ffs/ffs_softdep.c`, which attaches the change to
-the appropriate `struct inodedep` or `struct pagedep`. The layer then walks the
-dependency graph and writes out the blocks in an order that respects the
-dependencies: a block is not written until every block it depends on is already
-on stable storage. The `ALLCOMPLETE` state named in the `softdep.h` comment is
-the point at which a dependency has been attached, its own data is complete,
-and it has been written — at that point it can be freed. This is what lets
-FreeBSD skip a journal: the ordering of writes, not a log, is what guarantees
-that `fsck` never sees a torn state.
+Everything about the layout is stored once per filesystem in the superblock, `struct fs`
+at `sys/ufs/ffs/fs.h:340`. Read it as three groups: offsets into the filesystem, geometry
+derived from the device, and counters that must be recomputed after a crash.
+
+```c
+struct fs {
+	int32_t	 fs_firstfield;		/* historic filesystem linked list, */
+	int32_t	 fs_unused_1;		/*     used for incore super blocks */
+	int32_t	 fs_sblkno;		/* offset of super-block in filesys */
+	int32_t	 fs_cblkno;		/* offset of cyl-block in filesys */
+	int32_t	 fs_iblkno;		/* offset of inode-blocks in filesys */
+	int32_t	 fs_dblkno;		/* offset of first data after cg */
+	int32_t	 fs_old_cgoffset;	/* cylinder group offset in cylinder */
+	int32_t	 fs_old_cgmask;		/* used to calc mod fs_ntrak */
+	int32_t  fs_old_time;		/* last time written */
+	int32_t	 fs_old_size;		/* number of blocks in fs */
+	int32_t	 fs_old_dsize;		/* number of data blocks in fs */
+	uint32_t fs_ncg;		/* number of cylinder groups */
+	int32_t	 fs_bsize;		/* size of basic blocks in fs */
+	int32_t	 fs_fsize;		/* size of frag blocks in fs */
+	int32_t	 fs_frag;		/* number of frags in a block in fs */
+/* these are configuration parameters */
+	int32_t	 fs_minfree;		/* minimum percentage of free blocks */
+	int32_t	 fs_old_rotdelay;	/* num of ms for optimal next block */
+	int32_t	 fs_old_rps;		/* disk revolutions per second */
+/* these fields can be computed from the others */
+	int32_t	 fs_bmask;		/* ``blkoff'' calc of blk offsets */
+	int32_t	 fs_fmask;		/* ``fragoff'' calc of frag offsets */
+	int32_t	 fs_bshift;		/* ``lblkno'' calc of logical blkno */
+	int32_t	 fs_fshift;		/* ``numfrags'' calc number of frags */
+/* these are configuration parameters */
+	int32_t	 fs_maxcontig;		/* max number of contiguous blks */
+	int32_t	 fs_maxbpg;		/* max number of blks per cyl group */
+/* these fields can be computed from the others */
+	int32_t	 fs_fragshift;		/* block to frag shift */
+	int32_t	 fs_fsbtodb;		/* fsbtodb and dbtofsb shift constant */
+	int32_t	 fs_sbsize;		/* actual size of super block */
+	int32_t	 fs_spare1[2];		/* old fs_csmask */
+					/* old fs_csshift */
+	int32_t	 fs_nindir;		/* value of NINDIR */
+	uint32_t fs_inopb;		/* value of INOPB */
+	int32_t	 fs_old_nspf;		/* value of NSPF */
+/* yet another configuration parameter */
+	int32_t	 fs_optim;		/* optimization preference, see below */
+	int32_t	 fs_id[2];		/* unique filesystem id */
+/* sizes determined by number of cylinder groups and their sizes */
+	int32_t	 fs_old_csaddr;	/* blk addr of cyl grp summary area */
+	int32_t	 fs_cssize;		/* size of cyl grp summary area */
+	int32_t	 fs_cgsize;		/* cylinder group size */
+	int32_t	 fs_spare2;		/* old fs_ntrak */
+	int32_t	 fs_old_nsect;	/* sectors per track */
+	int32_t  fs_old_spc;		/* sectors per cylinder */
+	int32_t	 fs_old_ncyl;	/* cylinders in filesystem */
+	int32_t	 fs_old_cpg;		/* cylinders per group */
+	uint32_t fs_ipg;		/* inodes per group */
+	int32_t	 fs_fpg;		/* blocks per group * fs_frag */
+/* this data must be re-computed after crashes */
+	struct	csum fs_old_cstotal;	/* cylinder summary information */
+/* these fields are cleared at mount time */
+	int8_t   fs_fmod;		/* super block modified flag */
+	int8_t   fs_clean;		/* filesystem is clean flag */
+	int8_t 	 fs_ronly;		/* mounted read-only flag */
+	int8_t   fs_old_flags;	/* old FS_ flags */
+	uint8_t	 fs_fsmnt[MAXMNTLEN];	/* name mounted on */
+	uint8_t	 fs_volname[MAXVOLLEN];	/* volume name */
+/* these fields retain the current block allocation info */
+	int32_t	 fs_cgrotor;		/* last cg searched */
+	void 	*fs_ocsp[NOCSPTRS];	/* padding; was list of fs_cs buffers */
+	struct	 fs_summary_info *fs_si;/* In-core pointer to summary info */
+	int32_t	 fs_old_cpc;		/* cyl per cycle in postbl */
+	int32_t	 fs_maxbsize;		/* maximum blocking factor permitted */
+	int64_t	 fs_unrefs;		/* number of unreferenced inodes */
+	int64_t  fs_providersize;	/* size of underlying GEOM provider */
+```
+
+A few fields in the dump above are deliberately not discussed below: `fs_spare1` and
+`fs_spare2` are reserved padding left behind by renamed fields, `fs_ocsp` is dead padding,
+`fs_id` and `fs_optim` are set by `newfs` and are not part of the allocation path, `fs_unrefs`
+is maintained by `fsck`, and `fs_maxbsize` and `fs_providersize` belong to the snapshot and
+GEOM paths covered in other chapters. They appear here because the dump is the struct, not
+because each field matters to this chapter.
+
+Several design points are visible directly in the field list.
+
+`fs_bmask`, `fs_fmask`, `fs_bshift`, `fs_fshift`, `fs_fragshift` and `fs_fsbtodb` are
+labelled "can be computed from the others" — they are cached shifts and masks so the
+allocator can convert between byte offsets, logical block numbers, [fragment](#glossary) numbers and
+device sectors with shifts instead of divisions. Division is the expensive operation in a
+loop that allocates a million blocks.
+
+`fs_cgsize` and `fs_cssize` are the two numbers that define the layout. `fs_cgsize` is
+the size of one cylinder group including its metadata; `fs_cssize` is the total size of
+the summary area that holds one `struct csum` per group. `fs_fpg` — "blocks per group *
+fs_frag" — is the modulus used to decide which group a block belongs to.
+
+The `fs_old_*` prefix marks fields that survive only for compatibility with UFS1 images.
+FFS was extended to 64-bit block counts and the original 32-bit fields were renamed rather
+than removed, so an old `newfs` binary or an old `fsck` can still read the image. This is
+why `fs_old_cgoffset` and `fs_old_cgmask` exist next to their live replacements.
+
+`fs_cgrotor` is the rotating cursor. Its problem is easy to state: if every allocation
+started scanning from group 0, group 0's bitmap would be the hottest cache line in the
+kernel — a cache line is the fixed-size run of bytes (typically 64) that the CPU moves between
+memory and its registers at a time, so state that every core writes constantly is expensive
+when it shares a line with anything else — and the first groups would fill up while the rest
+stayed empty. The rotor moves
+forward after each search so that allocation load spreads across the filesystem.
+
+`fs_clean` and `fs_fmod` are the crash-consistency flags. `fs_clean` is cleared at mount
+time when the filesystem was not cleanly unmounted, which is what makes `fsck` run at
+boot; `fs_fmod` records that the superblock itself was modified since the last write.
+
+### Cylinder group summaries: `struct csum` and `struct csum_total`
+
+Each cylinder group gets one `struct csum` in the summary area (`sys/ufs/ffs/fs.h:296`):
+
+```c
+struct csum {
+	int32_t	cs_ndir;		/* number of directories */
+	int32_t	cs_nbfree;		/* number of free blocks */
+	int32_t	cs_nifree;		/* number of free inodes */
+	int32_t	cs_nffree;		/* number of free frags */
+};
+
+struct csum_total {
+	int64_t	cs_ndir;		/* number of directories */
+	int64_t	cs_nbfree;		/* number of free blocks */
+	int64_t	cs_nifree;		/* number of free inodes */
+	int64_t	cs_nffree;		/* number of free frags */
+	int64_t	cs_numclusters;		/* number of free clusters */
+	int64_t	cs_spare[3];		/* future expansion */
+};
+```
+
+Why keep a summary at all, when the bitmaps already say exactly which blocks are free?
+Because the common question is not "is block 12345 free?" but "which group has free
+space?". Answering that from bitmaps means scanning every group. Answering it from the
+summary array is a linear scan of a few dozen integers. The summary is a derived cache of
+the bitmaps, and `fsck` recomputes it from scratch — which is exactly what the comment
+"this data must be re-computed after crashes" is warning about. `struct csum_total` is
+the filesystem-wide roll-up, widened to 64 bits and given `cs_numclusters` for the
+cluster-allocation statistics.
+
+The in-core mirror of the summary area is small (`sys/ufs/ffs/fs.h:326`):
+
+```c
+struct fs_summary_info {
+	uint8_t	*si_contigdirs;		/* (u) # of contig. allocated dirs */
+	struct	csum *si_csp;		/* (u) cg summary info buffer */
+	int32_t	*si_maxcluster;		/* (u) max cluster in each cyl group */
+	uint64_t *si_active;		/* (u) used by snapshots to track fs */
+};
+```
+
+The `(u)` marker on all four fields belongs to the same header annotation scheme as the `(r)`
+and `(c)` comments in `struct ufsmount`, but unlike those it is not defined anywhere in
+`fs.h`; read it as marking pointers to in-use, mutable arrays rather than to layout
+parameters. The header's own comment above the struct says what the arrays are for, and the
+`fs_*` macros immediately below the struct alias them so existing code can keep using
+`fs_csp`, `fs_maxcluster` and friends unchanged.
+
+`si_maxcluster` records the largest free cluster in each group, which is what the
+cluster-allocation path (`ffs_clusteralloc()`) consults before it falls back to
+single-block allocation. `si_active` exists for snapshots, which need to know which
+groups a snapshot still references.
+
+### The on-disk inode: `struct ufs2_dinode`
+
+`sys/ufs/ufs/dinode.h:125` — note the byte offsets in the comments; they are part of the
+on-disk contract and `fsck` and `dump` depend on them:
+
+```c
+struct ufs2_dinode {
+	uint16_t	di_mode;	/*   0: IFMT, permissions; see below. */
+	uint16_t	di_nlink;	/*   2: File link count. */
+	uint32_t	di_uid;		/*   4: File owner. */
+	uint32_t	di_gid;		/*   8: File group. */
+	uint32_t	di_blksize;	/*  12: Inode blocksize. */
+	uint64_t	di_size;	/*  16: File byte count. */
+	uint64_t	di_blocks;	/*  24: Blocks actually held. */
+	ufs_time_t	di_atime;	/*  32: Last access time. */
+	ufs_time_t	di_mtime;	/*  40: Last modified time. */
+	ufs_time_t	di_ctime;	/*  48: Last inode change time. */
+	ufs_time_t	di_birthtime;	/*  56: Inode creation time. */
+	int32_t		di_mtimensec;	/*  64: Last modified time. */
+	int32_t		di_atimensec;	/*  68: Last access time. */
+	int32_t		di_ctimensec;	/*  72: Last inode change time. */
+	int32_t		di_birthnsec;	/*  76: Inode creation time. */
+	uint32_t	di_gen;		/*  80: Generation number. */
+	uint32_t	di_kernflags;	/*  84: Kernel flags. */
+	uint32_t	di_flags;	/*  88: Status flags (chflags). */
+	uint32_t	di_extsize;	/*  92: External attributes size. */
+	ufs2_daddr_t	di_extb[UFS_NXADDR];/* 96: External attributes block. */
+	union {
+		struct {
+			ufs2_daddr_t	di_db /* 112: Direct disk blocks. */
+			    [UFS_NDADDR];
+			ufs2_daddr_t	di_ib /* 208: Indirect disk blocks. */
+			    [UFS_NIADDR];
+		};
+		char	di_shortlink	/* 112: Embedded symbolic link. */
+		    [(UFS_NDADDR + UFS_NIADDR) * sizeof(ufs2_daddr_t)];
+	};
+	uint64_t	di_modrev;	/* 232: i_modrev for NFSv4 */
+	union {
+		uint32_t di_freelink;	/* 240: SUJ: Next unlinked inode. */
+		uint32_t di_dirdepth;	/* 240: IFDIR: depth from root dir */
+	};
+	uint32_t	di_ckhash;	/* 244: if CK_INODE, its check-hash */
+	uint32_t	di_spare[2];	/* 248: Reserved; currently unused */
+};
+```
+
+Three fields deserve comment.
+
+`di_shortlink` is a union over `di_db[]` and `di_ib[]`. A symbolic link is often shorter
+than one block, and storing it in a separate data block costs a block allocation, a
+bitmap update, and a seek. Overlapping the union with the block-pointer array means a
+short symlink costs nothing extra — the block pointers are unused, so the link bytes go
+there. `um_maxsymlinklen` in `struct ufsmount` records how long that union is.
+
+`di_freelink` and `di_dirdepth` share offset 240. A regular file and a directory never
+need both: `di_dirdepth` is the directory tree depth (used to bound recursive operations),
+while `di_freelink` is the soft-updates on-disk list of active-but-unlinked inodes. The
+comment `/* SUJ: Next unlinked inode. */` names the mechanism — SUJ stands for Soft Updates
+Journaling, the journaling framework whose record types appear as `D_J*` — and soft updates
+keeps a linked list of inodes that are unlinked but still referenced by an open descriptor, so
+that a crash cannot lose the fact that space must be reclaimed.
+
+`di_ckhash` is the checksum that `ffs_verify_dinode_ckhash()` and
+`ffs_update_dinode_ckhash()` in `sys/ufs/ffs/ffs_subr.c` maintain. It covers the inode
+fields that a directory entry points at, so that a stale directory reference can be
+detected rather than silently followed.
+
+### The in-memory inode: `struct inode`
+
+`sys/ufs/ufs/inode.h:79`. The in-memory copy deliberately duplicates the hot fields
+rather than forcing every caller to dereference the on-disk image:
+
+```c
+struct inode {
+	TAILQ_ENTRY(inode) i_nextsnap; /* Snapshot file list. */
+	struct vnode	*i_vnode; /* Vnode associated with this inode. */
+	struct ufsmount	*i_ump; /* Ufsmount point associated with this inode. */
+	struct dquot	*i_dquot[MAXQUOTAS]; /* Dquot structures. */
+	union {
+		struct dirhash *dirhash; /* Hashing for large directories. */
+		daddr_t *snapblklist;    /* Collect expunged snapshot blocks. */
+	} i_un;
+	/*
+	 * The real copy of the on-disk inode.
+	 */
+	union dinodep i_dp;	/* On-disk dinode */
+
+	ino_t	  i_number;	/* The identity of the inode. */
+	uint32_t  i_flag;	/* flags, see below */
+	int32_t	  i_effnlink;	/* i_nlink when I/O completes */
+	...
+	int	i_nextclustercg; /* last cg searched for cluster */
+
+	struct vn_clusterw i_clusterw;	/* Buffer clustering information */
+	...
+	/*
+	 * Copies from the on-disk dinode itself.
+	 */
+	uint64_t i_size;	/* File byte count. */
+	uint64_t i_gen;		/* Generation number. */
+	uint32_t i_flags;	/* Status flags (chflags). */
+	uint32_t i_uid;		/* File owner. */
+	uint32_t i_gid;		/* File group. */
+	int32_t  i_nlink;	/* File link count. */
+	uint16_t i_mode;	/* IFMT, permissions; see below. */
+};
+```
+
+`i_dp` is the actual on-disk image (`struct ufs1_dinode` or `struct ufs2_dinode`, hence
+the union); the fields at the bottom are working copies kept in native byte order and
+width so that `ufs_stat()` and the permission checks do not have to convert every time.
+`i_dquot[]` holds this inode's `struct dquot` records — the in-memory per-user and per-group
+disk quota records that back the quotas the filesystem enforces.
+`i_nextclustercg` is the per-inode analogue of `fs_cgrotor` — it remembers the last group
+searched for this file's cluster allocations, so sequential writes to one file do not
+rescan the filesystem.
+
+`i_un` is another union with a purpose: a directory needs a `struct dirhash` for hashed
+lookup, and a snapshot block list needs an array of block numbers, but no inode is ever
+both. FFS reuses the space rather than paying for two pointers on every inode.
+
+### Work queues: `struct workhead`
+
+Before the soft-updates structures themselves, one more name has to be pinned down, because
+it appears as a field in almost every struct dump below. A workhead is a queue, not a
+dependency: `softdep.h` notes that `LIST_HEAD(workhead, worklist)` is declared in `buf.h`,
+so a workhead is an ordinary kernel list whose elements are pointers to `struct worklist`.
+The distinction matters. The `struct worklist` embedded in a dependency is that [item](../netgraph/README.md#glossary)'s own
+header — its type, its state bits, its list links. The workhead is the queue that collects
+such items so somebody else can come along later and process them. The header gives the reason
+directly: work is sometimes better done in the background than inline in the calling application
+process, so the structures for that work are appended to a workitem queue and drained later by a
+dedicated kernel thread. For soft updates that thread is `softdepflush`, the per-mount flushing
+thread created by `kproc_kthread_add()` in `softdep_mount()` (Deep Dive Step 3), and the queue it
+drains is `sd_workitem_pending`. The periodic syncer is a different actor with a different job: it
+flushes dirty buffers and inode metadata on its own schedule, and it does not walk the
+soft-updates dependency lists. The dependency cleaner runs when work is pending and is woken via
+`sd_req`; the periodic syncer is a separate actor that flushes dirty buffers and does not
+walk the dependency lists.
+
+That is also why a single `inodedep` carries three of them. A dependency is not waiting on one
+thing; it has several independent reasons to be revisited, and each needs its own queue so
+that the cleaner can process them at the right moment without re-examining the whole
+structure. `id_pendinghd` holds entries awaiting the directory write, `id_bufwait` holds
+operations that may run only after the inode buffer has been written, and `id_inowait` holds
+operations waiting on the inode update itself. `sd_alldeps[D_LAST + 1]` in
+`struct mount_softdeps` is the same idea at the mount level: one workhead per dependency
+type, which is what lets the cleaner drain types in enum order.
+
+### Soft updates' worklist objects
+
+Every soft-updates structure begins with `struct worklist`
+(`sys/ufs/ffs/softdep.h:208`), which is what lets the background cleaner iterate pending
+work by type without knowing the concrete structure:
+
+```c
+struct worklist {
+	LIST_ENTRY(worklist)	wk_list;	/* list of work requests */
+	struct mount		*wk_mp;		/* Mount we live in */
+	unsigned int		wk_type:8,	/* type of request */
+				wk_state:24;	/* state flags */
+	LIST_ENTRY(worklist)	wk_all;		/* list of deps of this type */
+#ifdef INVARIANTS
+	const char		*wk_func;	/* func where added / removed */
+	int			wk_line;	/* line where added / removed */
+#endif
+};
+```
+
+`wk_type` is one of the `D_*` constants (`D_PAGEDEP`, `D_INODEDEP`, `D_BMSAFEMAP`,
+`D_NEWBLK`, `D_ALLOCDIRECT`, ... `D_JTRUNC`, `D_JFSYNC`) defined in the same header.
+`wk_state` holds the flag bits described in the header comment. The `INVARIANTS`-only
+`wk_func`/`wk_line` pair records where the structure was added and removed, which is how
+a kernel panic in the soft-updates code names the caller instead of just the function.
+
+The concrete structures then embed the [worklist](#glossary) as their first member and alias the state
+field, a pattern repeated throughout the file:
+
+```c
+struct newblk {
+	struct	worklist nb_list;	/* See comment above. */
+#	define	nb_state nb_list.wk_state
+	LIST_ENTRY(newblk) nb_hash;	/* Hashed lookup. */
+	LIST_ENTRY(newblk) nb_deps;	/* Bmsafemap's list of newblks. */
+	struct	jnewblk *nb_jnewblk;	/* New block journal entry. */
+	struct	bmsafemap *nb_bmsafemap;/* Cylgrp dep (if pending). */
+	struct	freefrag *nb_freefrag;	/* Fragment to be freed (if any). */
+	struct	indirdephd nb_indirdeps; /* Children indirect blocks. */
+	struct	workhead nb_newdirblk;	/* Dir block to notify when written. */
+	struct	workhead nb_jwork;	/* Journal work pending. */
+	ufs2_daddr_t	nb_newblkno;	/* New value of block pointer. */
+};
+```
+
+`struct newblk` represents one allocated block that has not yet been recorded in any
+inode. It exists because the block must be marked used in the bitmap *before* the inode
+that points at it is written, or a crash leaves the inode referencing a block the bitmap
+thinks is free — and `fsck` would then hand that block to a second file.
+
+`struct bmsafemap` (`sys/ufs/ffs/softdep.h:393`) is the per-cylinder-group block map
+buffer, and it is the serialization point for allocations in that group. Serialization is
+not a design preference: the group's block-map buffer is shared mutable state, so two
+concurrent allocations in the same group would race updating the same bitmap and the same
+`struct csum` counters. Hence one dependency object per group buffer, holding every
+allocation that touches it:
+
+```c
+struct bmsafemap {
+	struct	worklist sm_list;	/* cylgrp buffer */
+#	define	sm_state sm_list.wk_state
+	LIST_ENTRY(bmsafemap) sm_hash;	/* Hash links. */
+	LIST_ENTRY(bmsafemap) sm_next;	/* Mount list. */
+	int	sm_cg;
+	struct	buf *sm_buf;		/* associated buffer */
+	struct	allocdirecthd sm_allocdirecthd; /* allocdirect deps */
+	struct	allocdirecthd sm_allocdirectwr; /* writing allocdirect deps */
+	struct	allocindirhd sm_allocindirhd; /* allocindir deps */
+	struct	allocindirhd sm_allocindirwr; /* writing allocindir deps */
+	struct	inodedephd sm_inodedephd; /* inodedep deps */
+	struct	inodedephd sm_inodedepwr; /* writing inodedep deps */
+	struct	newblkhd sm_newblkhd;	/* newblk deps */
+	struct	newblkhd sm_newblkwr;	/* writing newblk deps */
+	struct	jaddrefhd sm_jaddrefhd;	/* Pending inode allocations. */
+	struct	jnewblkhd sm_jnewblkhd;	/* Pending block allocations. */
+	struct	workhead sm_freehd;	/* Freedep deps. */
+	struct	workhead sm_freewr;	/* Written freedeps. */
+};
+```
+
+The `...hd` / `...wr` pairs split dependencies into "not yet written" and "written"
+lists, so that a rollback only has to touch the former. `sm_cg` is the cylinder group
+number, `sm_buf` the bitmap buffer itself.
+
+`struct inodedep` (`sys/ufs/ffs/softdep.h:350`) tracks one inode's pending metadata work,
+and its field list is a direct [enumeration](../dev/usb/README.md#glossary) of the ordering constraints soft updates has
+to enforce:
+
+```c
+struct inodedep {
+	struct	worklist id_list;	/* buffer holding inode block */
+#	define	id_state id_list.wk_state /* inode dependency state */
+	LIST_ENTRY(inodedep) id_hash;	/* hashed lookup */
+	TAILQ_ENTRY(inodedep) id_unlinked;	/* Unlinked but ref'd inodes */
+	struct	fs *id_fs;		/* associated filesystem */
+	ino_t	id_ino;			/* dependent inode */
+	nlink_t	id_nlinkdelta;		/* saved effective link count */
+	nlink_t	id_nlinkwrote;		/* i_nlink that we wrote to disk */
+	nlink_t	id_savednlink;		/* Link saved during rollback */
+	LIST_ENTRY(inodedep) id_deps;	/* bmsafemap's list of inodedep's */
+	struct	bmsafemap *id_bmsafemap; /* related bmsafemap (if pending) */
+	struct	diradd *id_mkdiradd;		/* diradd for a mkdir. */
+	struct	inoreflst id_inoreflst;	/* Inode reference adjustments. */
+	long	id_savedextsize;		/* ext size saved during rollback */
+	off_t	id_savedsize;		/* file size saved during rollback */
+	struct	dirremhd id_dirremhd;	/* Removals pending. */
+	struct	workhead id_pendinghd;	/* entries awaiting directory write */
+	struct	workhead id_bufwait;	/* operations after inode written */
+	struct	workhead id_inowait;	/* operations waiting inode update */
+	struct	allocdirectlst id_inoupdt; /* updates before inode written */
+	struct	allocdirectlst id_newinoupdt; /* updates when inode written */
+	struct	allocdirectlst id_extupdt; /* extdata updates pre-inode write */
+	struct	allocdirectlst id_newextupdt; /* extdata updates at ino write */
+	struct	freeblklst id_freeblklst; /* List of partial truncates. */
+	union {
+	struct	ufs1_dinode *idu_savedino1; /* saved ufs1_dinode contents */
+	struct	ufs2_dinode *idu_savedino2; /* saved ufs2_dinode contents */
+	} id_un;
+};
+```
+
+`id_nlinkwrote` versus `id_nlinkdelta` is the crux of the link-count problem: the link
+count on disk may lag the in-memory count, and the difference must be tracked so a
+rollback restores the value that was actually written. `id_savedsize`, `id_savedextsize`
+and `id_savednlink` are the saved pre-rollback values; the `idu_savedino1/2` union holds
+a copy of the whole on-disk inode so that a rollback can restore it byte for byte.
+
+### The page dependency: `struct pagedep`
+
+`D_PAGEDEP` is the first entry in the dependency enum, and it is the one structure this chapter
+has referred to most often without dumping. A `pagedep` (`sys/ufs/ffs/softdep.h:290`) is the
+dependency for a single data or indirect-block buffer awaiting write — one page of one file's
+contents, identified by inode number and logical block number:
+
+```c
+struct pagedep {
+	struct	worklist pd_list;	/* page buffer */
+#	define	pd_state pd_list.wk_state /* check for multiple I/O starts */
+	LIST_ENTRY(pagedep) pd_hash;	/* hashed lookup */
+	ino_t	pd_ino;			/* associated file */
+	ufs_lbn_t pd_lbn;		/* block within file */
+	struct	newdirblk *pd_newdirblk; /* associated newdirblk if NEWBLOCK */
+	struct	dirremhd pd_dirremhd;	/* dirrem's waiting for page */
+	struct	diraddhd pd_diraddhd[DAHASHSZ]; /* diradd dir entry updates */
+	struct	diraddhd pd_pendinghd;	/* directory entries awaiting write */
+	struct	jmvrefhd pd_jmvrefhd;	/* Dependent journal writes. */
+};
+```
+
+It has to be a separate type from `inodedep` because the thing being ordered is different. An
+`inodedep` orders *metadata about a file* — link count, size, block pointers — and rolls back by
+restoring saved values into the in-memory inode. A `pagedep` orders *the file's contents*, and the
+directory blocks that point at them: `pd_ino` and `pd_lbn` say which page of which file this
+buffer is, and `pd_dirremhd` / `pd_diraddhd` hold the directory-entry updates that may not become
+durable until this page has. A directory is a file like any other, so a directory's own blocks are
+tracked by a `pagedep` too, which is why those lists live here rather than in `inodedep`. The
+`IOSTARTED` flag comment (`/* inodedep, pagedep, bmsafemap only */`) names the same three for the
+same reason: those are exactly the three structures that own a buffer of their own, so each has
+one I/O and one ordering constraint of its own. The `sd_pdhash` table in `struct mount_softdeps`
+is the lookup index for these, keyed by inode number and logical block number so that a second
+write to the same page finds the existing `pagedep` instead of creating a competing one.
+
+`struct allocdirect` (`sys/ufs/ffs/softdep.h:464`) is the dependency for one block pointer inside
+an inode:
+
+```c
+struct allocdirect {
+	struct	newblk ad_block;	/* Common block logic */
+#	define	ad_list ad_block.nb_list /* block pointer worklist */
+#	define	ad_state ad_list.wk_state /* block pointer state */
+	TAILQ_ENTRY(allocdirect) ad_next; /* inodedep's list of allocdirect's */
+	struct	inodedep *ad_inodedep;	/* associated inodedep */
+	ufs2_daddr_t	ad_oldblkno;	/* old value of block pointer */
+	int		ad_offset;	/* Pointer offset in parent. */
+	long		ad_newsize;	/* size of new block */
+	long		ad_oldsize;	/* size of old block */
+};
+```
+
+Note the inheritance: `allocdirect` *starts with* a `struct newblk`, so a block pointer
+update is also a block allocation and gets the allocation's dependency handling for free.
+`ad_oldblkno` is what gets restored on rollback; `ad_offset` says where in the parent
+inode (or indirect block) the pointer lives.
+
+`struct allocindir` (`sys/ufs/ffs/softdep.h:524`) is the analogous structure for an
+indirect block pointer, and it points at an `indirdep` rather than an `inodedep`, because
+an indirect block has its own buffer that must be written in order:
+
+```c
+struct allocindir {
+	struct	newblk ai_block;	/* Common block area */
+#	define	ai_state ai_block.nb_list.wk_state /* indirect pointer state */
+	LIST_ENTRY(allocindir) ai_next;	/* indirdep's list of allocindir's */
+	struct	indirdep *ai_indirdep;	/* address of associated indirdep */
+	ufs2_daddr_t	ai_oldblkno;	/* old value of block pointer */
+	ufs_lbn_t	ai_lbn;		/* Logical block number. */
+	int		ai_offset;	/* Pointer offset in parent. */
+};
+```
+
+### The trim path structures
+
+Freeing blocks on an SSD or thinly provisioned device should tell the device the space is
+no longer needed, or the device keeps doing write amplification for blocks nobody will ever touch
+again. Write amplification is the extra internal writing a flash device does when it has to
+relocate live data in order to erase a block: the block is never read again, but the device still
+spends real work on it. The other case is a thinly provisioned device, one handed more logical
+capacity than the physical space behind it and told which blocks are free — without a trim, space
+FFS has just released still counts as in use, so the device can never reclaim it. FFS aggregates
+free requests into trim requests. The structures are at
+`sys/ufs/ffs/ffs_alloc.c:2436` and `:2447`:
+
+```c
+struct trim_blkreq {
+	TAILQ_ENTRY(trim_blkreq) blkreqlist;
+	ufs2_daddr_t bno;
+	long size;
+	struct workhead *pdephd;
+	struct workhead dephd;
+};
+
+/*
+ * Description of a trim request.
+ */
+struct ffs_blkfree_trim_params {
+	TAILQ_HEAD(, trim_blkreq) blklist;
+	LIST_ENTRY(ffs_blkfree_trim_params) hashlist;
+	struct task task;
+	struct ufsmount *ump;
+	struct vnode *devvp;
+	ino_t inum;
+	ufs2_daddr_t bno;
+	long size;
+	long key;
+};
+```
+
+`struct trim_blkreq` is one contiguous range; `struct ffs_blkfree_trim_params` is the
+aggregated request that carries a list of those ranges, the [taskqueue](../kern/README_defer.md#glossary) entry (a kernel mechanism
+for deferring work to a context that is allowed
+to sleep) that will
+deliver it, and the `key` used to coalesce. Aggregation matters because a trim command per
+8 KiB block would be slower than the writes it is trying to avoid.
+
+## Deep Dive
+
+### Step 0: getting the superblock into memory
+
+Before anything can be allocated, the on-disk `struct fs` has to be read and validated.
+That lives in `sys/ufs/ffs/ffs_subr.c`, whose function list includes `readsuper`,
+`ffs_sbget`, `ffs_oldfscompat_read` and `ffs_oldfscompat_write`. The `fs_oldfscompat_*`
+pair is the compatibility shim: a UFS1 image has 32-bit block counts in fields that a
+UFS2 image uses differently, so the read path normalises the values into the current
+in-memory form and the write path converts back. `ffs_verify_dinode_ckhash()` and
+`ffs_update_dinode_ckhash()` are in the same file and maintain the `di_ckhash` field.
+
+The mount entry point is in `sys/ufs/ffs/ffs_vfsops.c`, which also holds `ffs_check_blkno`
+(the callback behind `um_check_blkno`), `ffs_load_inode`, and `ffs_breadz` — a variant of `bread`,
+the kernel function that fetches one device block and hands back a locked `struct buf`, reading
+it from the buffer cache if it is already resident and issuing I/O if it is not; the `z` suffix
+means it zeroes the buffer on the way back, which matters because reading a block that was never written can
+otherwise expose stale data from a deleted file.
+
+### Step 1: the allocation call chain
+
+`sys/ufs/ffs/ffs_alloc.c` is one of the largest files in `sys/ufs`, and its function list is
+the map of the whole allocator:
+
+```
+ffs_alloc            top-level entry: allocate one block or inode
+  ffs_hashalloc      try the per-cylinder-group strategies in order
+    ffs_alloccg      allocate within one cylinder group
+      ffs_alloccgblk allocate a data block in that group
+      ffs_nodealloccg allocate an inode in that group
+    ffs_clusteralloc allocate a run of blocks (cluster) in one group
+  ffs_realloccg      grow an existing fragment into a full block
+  ffs_fragextend     extend a partial block by one fragment
+  ffs_blkpref_ufs1   pick a preferred block number, UFS1 layout
+  ffs_blkpref_ufs2   pick a preferred block number, UFS2 layout
+  ffs_dirpref        pick a preferred directory block
+  ffs_mapsearch      scan a cylinder group's bitmap for a free run
+  ffs_getcg          fetch and lock a cylinder group's metadata
+  ffs_ckhash_cg      checksum-aware cylinder group handling
+  ffs_valloc         allocate an inode and create its vnode
+  ffs_freefile       free an inode and its blocks
+  ffs_blkfree        free a block, with trim handling
+    ffs_blkfree_cg   free a block in a specific cylinder group
+                     (inline, and only for SINGLETON_KEY / NOTRIM_KEY)
+    trim_lookup      find or create the aggregated trim request
+    ffs_blkfree_sendtrim   issue the device trim (BIO_DELETE)
+      ffs_blkfree_trim_completed  trim I/O completion
+      (asynchronous hop: the task below runs later, on um_trim_tq)
+        ffs_blkfree_trim_task     deferred free on the taskqueue
+          ffs_blkfree_cg   clear the bitmap for the trimmed range
+  ffs_blkrelease_start   allocate a trim key and create the request (NEW)
+  ffs_blkrelease_finish  retire the request (DONE) and send the trim
+  getinobuf           quota-aware inode/block accounting
+  ffs_checkfreeblk / ffs_checkfreefile          consistency checks
+  ffs_checkcgintegrity                          cylinder group integrity
+  ffs_fserr                                    report a filesystem error
+```
+
+`getinobuf()` lives in this file rather than in `ufs_quota.c`, which tells you where the
+coupling sits: the allocator has to consult quota state while deciding whether an
+allocation is permitted, so the [hook](../netgraph/README.md#glossary) is pulled into the allocation file rather than the
+other way around.
+
+Two helpers in `sys/ufs/ffs/fs.h` support the mapping arithmetic and are worth knowing by
+name because they appear throughout the allocator: `lbn_level()` returns which level of
+the indirect-block tree a logical block number falls in, and `lbn_offset()` returns the
+index within that level. Together they answer "does this file need an indirect block, and
+if so which one?".
+
+### Step 2: choosing a cylinder group
+
+The group number is pure arithmetic on the superblock fields, and the three macros that do
+it are all in `sys/ufs/ffs/fs.h`:
+
+```c
+#define ino_to_cg(fs, x)	(((ino_t)(x)) / (fs)->fs_ipg)
+#define dtog(fs, d)		((d) / (fs)->fs_fpg)
+#define fsbtodb(fs, b)	((daddr_t)(b) << (fs)->fs_fsbtodb)
+```
+
+`ino_to_cg()` says inode *n* lives in group *n / fs_ipg* — inodes are allocated in fixed
+runs of `fs_ipg` per group. That arithmetic is deterministic, not a locality mechanism:
+placing a new inode near its parent's inode is the caller's job, and it arrives as the same
+kind of hint the block allocator uses. `dtog()` says block *d* lives in group *d / fs_fpg*, where
+`fs_fpg` counts fragments rather than blocks, so the same modulus works at fragment
+granularity. `fsbtodb()` converts a filesystem block number to a device sector number
+using the cached shift `fs_fsbtodb`.
+
+The reason this matters is that it is *deterministic*. Given only a block number and the
+superblock, any code path can compute which group owns it without consulting any table.
+That is what allows the allocator to be restarted from scratch after a crash, and what
+allows `fsck` to rebuild the bitmaps by a single pass.
+
+`ffs_alloc()` is the entry point. Its [opening](../cam/README.md#glossary) comment lays out the strategy hierarchy:
+first try to allocate in the group the caller prefers (the hint), then in the group
+nearest to it, then in any group that has space. The hint comes from
+`ffs_blkpref_ufs1()` or `ffs_blkpref_ufs2()`, which compute a preferred block number from
+the inode number and the file's current offset — for a directory this is where
+`ffs_dirpref()` comes in, picking a block in a group that already holds directories so
+that directory blocks stay grouped together.
+
+`ffs_hashalloc()` then walks the strategy list. The name is a slight misnomer inherited
+from the original design: it is less a hash than an ordered set of allocation functions
+tried in turn, each of which either succeeds or returns failure so the next one can run.
+
+`ffs_alloccg()` performs the allocation inside one group. It calls `ffs_getcg()` to fetch
+and lock the group's metadata buffers, then `ffs_mapsearch()` to scan the free-block
+bitmap for a run of the requested length. `ffs_alloccgblk()` is the data-block variant and
+`ffs_nodealloccg()` the inode variant; they differ in which bitmap they scan and in which
+`struct csum` counter they decrement.
+
+Two refinements sit alongside the single-block path. `ffs_realloccg()` grows an existing
+partial block into a full one — this is the common case when appending to a file whose
+last block is a fragment — and avoids the allocation and copy that a fresh block would
+require. `ffs_clusteralloc()` tries to find a run of contiguous blocks before falling back
+to one block at a time, consulting `si_maxcluster` in `struct fs_summary_info` to decide
+whether a group is even worth searching for a long run.
+
+### Step 3: soft updates' state machine
+
+The header states the structural rule that makes the whole scheme work, immediately above
+`struct worklist`:
+
+```c
+/*
+ * Each request can be linked onto a work queue through its worklist structure.
+ * To avoid the need for a pointer to the structure itself, this structure
+ * MUST be declared FIRST in each type in which it appears! If more than one
+ * worklist is needed in the structure, then a wk_data field must be added
+ * and the macros below changed to use it.
+ */
+```
+
+That single rule — the worklist is always the first member — is why the cleaner can cast a
+`struct worklist *` straight to a `struct inodedep *` or `struct newblk *` with no
+container-of arithmetic (the macro that recovers an enclosing struct from a pointer to one of
+its members). The accessor macros that follow it in the header are one-line
+casts: `WK_INODEDEP(wk)`, `WK_BMSAFEMAP(wk)`, `WK_NEWBLK(wk)`, and `WK_DATA(wk)` for the
+case where the worklist is not first.
+
+The state bits are four values in `sys/ufs/ffs/softdep.h`:
+
+```c
+#define	ATTACHED	0x000001
+#define	UNDONE		0x000002
+#define	COMPLETE	0x000004
+#define	DEPCOMPLETE	0x000008
+```
+
+Read them as a small state machine. `ATTACHED` means the structure exists and is on some
+list. `UNDONE` means the work it represents has not been performed yet. `COMPLETE` means
+the work has been done. `DEPCOMPLETE` means everything this structure was waiting for has
+finished. The composite is:
+
+```c
+#define	ALLCOMPLETE	(ATTACHED | COMPLETE | DEPCOMPLETE)
+```
+
+`ALLCOMPLETE` is the condition the cleaner tests before it can release a dependency: the
+structure is still attached to something, its own work is done, and nothing it depends on
+is outstanding. Until then the in-memory copy of the affected on-disk block must be rolled
+back if the operation is undone, because it has not been safely written.
+
+The enum runs to `D_SENTINEL 28`, with `D_LAST` defined as `D_SENTINEL`. The core
+dependency types come first, and the journal work items (`D_JADDREF`, `D_JNEWBLK`,
+`D_JTRUNC`, `D_JFSYNC`) follow them. The low-to-high ordering is deliberate: `D_PAGEDEP` is
+numbered 1 and comes first, and `D_FREEDEP` is numbered 16 and comes last among the
+non-journal types, because you must not free a dependency before everything that depends on
+it has been handled. `D_SBDEP` — the dependency on the superblock itself — is numbered 25,
+after the journal work items and just below `D_SENTINEL`.
+
+`struct mount_softdeps` (`sys/ufs/ffs/softdep.h:1042`) is the per-mount container for all
+of this:
+
+```c
+struct mount_softdeps {
+	struct	rwlock sd_fslock;		/* softdep lock */
+	struct	workhead sd_workitem_pending;	/* softdep work queue */
+	struct	worklist *sd_worklist_tail;	/* Tail pointer for above */
+	struct	workhead sd_journal_pending;	/* journal work queue */
+	struct	worklist *sd_journal_tail;	/* Tail pointer for above */
+	struct	jblocks *sd_jblocks;		/* Journal block information */
+	struct	inodedeplst sd_unlinked;	/* Unlinked inodes */
+	struct	bmsafemaphd sd_dirtycg;		/* Dirty CGs */
+	struct	mkdirlist sd_mkdirlisthd;	/* Track mkdirs */
+	struct	pagedep_hashhead *sd_pdhash;	/* pagedep hash table */
+	u_long	sd_pdhashsize;			/* pagedep hash table size-1 */
+	long	sd_pdnextclean;			/* next hash bucket to clean */
+	struct	inodedep_hashhead *sd_idhash;	/* inodedep hash table */
+	u_long	sd_idhashsize;			/* inodedep hash table size-1 */
+	long	sd_idnextclean;			/* next hash bucket to clean */
+	struct	newblk_hashhead *sd_newblkhash;	/* newblk hash table */
+	u_long	sd_newblkhashsize;		/* newblk hash table size-1 */
+	struct	bmsafemap_hashhead *sd_bmhash;	/* bmsafemap hash table */
+	u_long	sd_bmhashsize;			/* bmsafemap hash table size-1*/
+	struct	indir_hashhead *sd_indirhash;	/* indir hash table */
+	uint64_t sd_indirhashsize;		/* indir hash table size-1 */
+	int	sd_on_journal;			/* Items on the journal list */
+	int	sd_on_worklist;			/* Items on the worklist */
+	int	sd_deps;			/* Total dependency count */
+	int	sd_accdeps;			/* accumulated dep count */
+	int	sd_req;				/* Wakeup when deps hits 0. */
+	int	sd_flags;			/* comm with flushing thread */
+	int	sd_cleanups;			/* Calls to cleanup */
+	struct	thread *sd_flushtd;		/* thread handling flushing */
+	TAILQ_ENTRY(mount_softdeps) sd_next;	/* List of softdep filesystem */
+	struct	ufsmount *sd_ump;		/* our ufsmount structure */
+	uint64_t sd_curdeps[D_LAST + 1];	/* count of current deps */
+	struct	workhead sd_alldeps[D_LAST + 1];/* Lists of all deps */
+};
+```
+
+Three things to notice. `sd_fslock` is an `rwlock` — a reader/writer lock, which unlike the
+plain mutex behind `um_lock` admits any number of concurrent readers but only one writer at a
+time — not the `mtx` that guards `um_lock`,
+because the cleaner reads dependency lists concurrently while writers add to them.
+`sd_flushtd` is a dedicated thread — soft updates runs its own flushing thread rather than
+relying on the syncer, which is why `sd_flags` is annotated `/* comm with flushing thread
+*/`. And `sd_curdeps[]` / `sd_alldeps[]` are sized `[D_LAST + 1]`, so there is one counter
+and one list per dependency type; that is what lets the cleaner drain types in enum order.
+
+The state vocabulary is wider than the four flags above. The same header defines
+`IOSTARTED 0x000200` (`/* inodedep, pagedep, bmsafemap only */`), `ONWORKLIST 0x008000`,
+`ONDEPLIST 0x020000` (`/* Structure is on a dependency list. */`), `IOWAITING 0x010000`,
+`WRITESUCCEEDED 0x400000`, and the four unlink flags `UNLINKED 0x040000`, `UNLINKNEXT
+0x080000`, `UNLINKPREV 0x100000`, `UNLINKONLIST 0x200000`, whose composite is
+`UNLINKLINKS (UNLINKNEXT | UNLINKPREV)`. `PRINT_SOFTDEP_FLAGS` is an octal translation
+table for a debugger, mapping each bit to its name.
+
+The declarations above say what the state machine *is*; `ffs_softdep.c` is where it is
+driven. Two excerpts show the two ends of it.
+
+First, the thread that does the driving. `softdep_mount()` in `sys/ufs/ffs/ffs_softdep.c`
+creates the per-mount dependency container and starts the flush thread:
+
+```c
+	sdp = malloc(sizeof(struct mount_softdeps), M_MOUNTDATA,
+	    M_WAITOK | M_ZERO);
+	rw_init(&sdp->sd_fslock, "SUrw");
+	sdp->sd_ump = ump;
+	LIST_INIT(&sdp->sd_workitem_pending);
+	LIST_INIT(&sdp->sd_journal_pending);
+	TAILQ_INIT(&sdp->sd_unlinked);
+	LIST_INIT(&sdp->sd_dirtycg);
+	sdp->sd_worklist_tail = NULL;
+	sdp->sd_on_worklist = 0;
+	sdp->sd_deps = 0;
+```
+
+Note that `sd_deps` starts at zero and every list is initialised to empty: the dependency
+count that `sd_req` sleeps on is the same counter that later gates the wakeup. The excerpt above
+stops at the `struct mount_softdeps` allocation and the list initialisations; the hash tables
+referenced by `sd_pdhash`, `sd_idhash`, `sd_newblkhash` and `sd_bmhash` are set up in the same
+function but are not shown here, so this chapter does not claim a sizing rule for them. What the
+visible code does establish is that the container itself is allocated once, up front, with
+`M_WAITOK | M_ZERO` — which is why the initialisation below it can ignore failure returns
+entirely.
+
+Two of those flags are worth naming. `M_MOUNTDATA` is the malloc type this allocation is
+charged to — the per-subsystem name, of which `M_TRIM` in the trim path is another example.
+A malloc type is a named allocation category in the
+kernel's [`malloc(9)`](../../share/man/man9/malloc.9) subsystem, which exists so memory can be attributed to the subsystem
+that allocated it — a reader coming from userspace `malloc()`, where there is one anonymous
+heap, will not find this obvious. And `M_WAITOK` is the allocator's sleep-behaviour flag: it
+says the caller may sleep until memory is available, and the allocation is then guaranteed to
+succeed. The alternative, `M_NOWAIT`, returns NULL immediately instead, and is what a caller in
+interrupt context — code running in response to a device interrupt rather than on behalf of a
+process, so there is no process to park while it waits — or one already holding a spin lock must
+use, since such a caller cannot be put to sleep. A spin lock is the kernel's busy-wait lock: the
+holder does not sleep, and neither may any other thread waiting on it, because a sleeping thread
+could be descheduled with the lock still held. That is the distinction from the `mtx` behind
+`um_lock`: a mutex is a sleeping lock, so it may legitimately be held across a call that blocks,
+whereas a spin lock may never be. The chapter relies on that difference later, when
+`ffs_blkfree()` pushes its device I/O out to a taskqueue instead of doing it inline. Mount is a
+process-context operation with no lock held across these calls,
+so `M_WAITOK` is the right choice here — and it is what lets the code above ignore a failure
+return entirely.
+
+Then the flush thread itself is started, and mount does not return until it is up:
+
+```c
+	/*
+	 * Start our flushing thread in the bufdaemon process.
+	 */
+	ACQUIRE_LOCK(ump);
+	ump->softdep_flags |= FLUSH_STARTING;
+	FREE_LOCK(ump);
+	error = kproc_kthread_add(&softdep_flush, mp, &bufdaemonproc,
+	    &ump->softdep_flushtd, 0, 0, "softdepflush", "%s worker",
+	    mp->mnt_stat.f_mntonname);
+	ACQUIRE_LOCK(ump);
+	if (error != 0) {
+		printf("%s: failed to start softdepflush thread: %d\n",
+		    mp->mnt_stat.f_mntonname, error);
+		ump->softdep_flags &= ~FLUSH_STARTING;
+		FREE_LOCK(ump);
+		softdep_unmount(mp);
+		return (error);
+	}
+	while ((ump->softdep_flags & FLUSH_STARTING) != 0) {
+		msleep(&ump->softdep_flushtd, LOCK_PTR(ump), PVM, "sdstart",
+		    hz / 2);
+	}
+	FREE_LOCK(ump);
+```
+
+Four names in that excerpt are worth pinning down first. `ACQUIRE_LOCK(ump)` and
+`FREE_LOCK(ump)` are the macros that take and drop `um_lock`, the mount's mutex; they are
+macros rather than direct calls so the locking can be recorded for [`witness(4)`](../../share/man/man4/witness.4).
+`LOCK_PTR(ump)` is the matching macro that yields the lock structure itself as a pointer,
+which is what `msleep()` wants as its first argument — the lock the caller sleeps on, so
+that the lock is released and re-taken atomically around the sleep. `PVM` is the sleep
+priority [class](../geom/README.md#glossary) passed alongside it: the kernel's priority classes rank sleepers so that a
+thread is woken in a defined order relative to others, and `PVM` is the class for
+filesystem-vnode work.
+
+Three things are worth reading off this. The thread is created under `bufdaemonproc`, the
+same process that owns the buffer-cache daemons (the buffer cache is the kernel's
+cache of disk blocks; every metadata write in this chapter becomes one `struct buf`), because soft
+updates' work is fundamentally
+"get these buffers to disk". `FLUSH_STARTING` is set *before* `kproc_kthread_add()` and
+cleared by the new thread once it is ready, and the caller sleeps on it — so a mount cannot
+succeed while the cleaner is still coming up, and a failure to start it unwinds the mount
+rather than leaving a filesystem with no one to flush it. The `hz / 2` timeout in the `msleep()`
+call is a safety net rather than the normal exit path — `hz` is the kernel's tick-frequency
+constant, so that is half a second — because the new thread clears the flag itself. The
+`ump->softdep_flags` and `ump->softdep_flushtd` spellings above are not extra fields on `struct
+ufsmount`: `softdep.h` defines them as macros that alias into the fields already visible in
+`struct mount_softdeps` — `#define softdep_flags um_softdep->sd_flags` and `#define
+softdep_flushtd um_softdep->sd_flushtd`. So one structure owns the thread handle and the
+`FLUSH_STARTING` flag, `struct mount_softdeps`, and the `sd_flags` comment `/* comm with flushing
+thread */` is that same channel. The macros exist only so the soft-updates code can be written
+against a `struct mount *` rather than reaching through `um_softdep` at every use.
+
+Second, how a dependency gets added to a group. `handle_written_jnewblk()` in the same file
+is called once a journal record has been written, and its job is to hand the block off to
+the cylinder group's `bmsafemap` and mark it as waiting on that buffer:
+
+```c
+	case D_NEWBLK:
+	case D_ALLOCDIRECT:
+	case D_ALLOCINDIR:
+		/*
+		 * Add the written block to the bmsafemap so it can
+		 * be notified when the bitmap is on disk.
+		 */
+		newblk = WK_NEWBLK(jnewblk->jn_dep);
+		newblk->nb_jnewblk = NULL;
+		if ((newblk->nb_state & GOINGAWAY) == 0) {
+			bmsafemap = newblk->nb_bmsafemap;
+			newblk->nb_state |= ONDEPLIST;
+			LIST_INSERT_HEAD(&bmsafemap->sm_newblkhd,
+			    newblk, nb_deps);
+		}
+```
+
+This is the state machine being driven rather than declared. `WK_NEWBLK()` is the cast the
+"worklist first" rule makes legal — a generic `struct worklist *` becomes a `struct newblk *`
+with no container-of arithmetic. `ONDEPLIST` is set as the structure is linked, so the list
+membership and the state bit never disagree, and the `GOINGAWAY` test skips structures that
+have already been retired. The insert is onto `sm_newblkhd`, the "not yet written" list of
+the group's `bmsafemap` — the same list the rollback path walks, which is why the `...hd` /
+`...wr` split matters.
+
+### Step 4: the free path and trim aggregation
+
+Freeing is not the mirror image of allocating, because of the device. `ffs_blkfree()` is
+the entry point, and whether it clears the group's bitmap inline depends on the key it is
+handed. For `SINGLETON_KEY` and `NOTRIM_KEY` — the two sentinel keys described below —
+there is no aggregation to wait for, so `ffs_blkfree()` calls `ffs_blkfree_cg()` itself to
+clear the bit in the group's bitmap and update the summary counters under `um_lock`. For a
+real range key the block is not cleared there: the range is handed to `trim_lookup()`,
+which extends the aggregated request, and the bitmap bit is cleared later, by
+`ffs_blkfree_trim_task()`, once the device command has finished.
+
+`trim_lookup()` in `sys/ufs/ffs/ffs_alloc.c` is a hash lookup with an explicit mode
+argument, and the modes are documented in the same file:
+
+```c
+#define NEW 1	/* if found, error else allocate and hash it */
+#define OLD 2	/* if not found, error, else return it */
+#define REPLACE 3	/* if not found, error else unhash and reallocate it */
+#define DONE 4	/* if not found, error else unhash and return it */
+#define SINGLE 5	/* don't look up, just allocate it and don't hash it */
+```
+
+The hash key is built from the block range, and `FIRST_VALID_KEY 3` (`sys/ufs/ffs/ffs_extern.h`)
+is the first key value that actually describes a block range — the lower values are
+reserved. They are reserved because they are not keys at all but two sentinel values the same
+header defines alongside it: `NOTRIM_KEY 1`, meaning the block was never written so there is
+nothing to trim, and `SINGLETON_KEY 2`, meaning a single block is being freed and should be
+trimmed immediately rather than aggregated. Both are values a caller passes in place of a
+range key, so they must not collide with a real one — hence the key generator in
+`ffs_blkrelease_start()` increments from zero and discards anything below
+`FIRST_VALID_KEY`.
+
+The mode argument exists because the caller's intent differs at each stage of a trim request's
+lifecycle, and the function is deliberately one entry point for all of them. It has to be able
+to create a request when none exists yet, to fetch an existing one without disturbing it, to
+re-key it when the range changes, to retire it once the device has been told, and to handle a
+one-shot range that should never enter the hash at all. A single "look up or insert" routine
+could not express those five, and pushing the differences out to callers would mean every
+call site re-implementing the hash walk and the lock dance around it. So each mode names one
+stage: `NEW` insists nothing is present and creates it, `OLD` insists something is and returns
+it untouched, `REPLACE` unlinks the entry so the caller can reallocate it, `DONE` unlinks it
+and returns it, and `SINGLE` skips the hash entirely for a range that will not be aggregated.
+
+The free path never allocates its own request; it is created for it.
+`ffs_blkrelease_start()` — already in the call tree above — draws a fresh key and calls
+`trim_lookup()` with the `NEW` mode, and that single call is what allocates the first
+`struct ffs_blkfree_trim_params` under the `M_TRIM` malloc type and hashes it. Every block
+freed under that key then arrives at `ffs_blkfree()`, which retrieves the entry with `OLD`
+and extends it with another `struct trim_blkreq`. If a block turns out not to be contiguous
+with the range already collected, the same function switches to `REPLACE`, which unhashes the
+finished range so it can be sent while a new range starts under the same key. `SINGLE` is used
+only for `SINGLETON_KEY` — a lone block that will never be aggregated — and `NOTRIM_KEY` skips
+the hash entirely. `ffs_blkrelease_finish()` retires the request with `DONE` and only then
+dispatches it. So the mode table connects to real callers like this: `NEW` in
+`ffs_blkrelease_start()`, `OLD` and `REPLACE` in `ffs_blkfree()`, `DONE` in
+`ffs_blkrelease_finish()`, `SINGLE` for the singleton case.
+
+The `KASSERT` — the kernel's assertion macro, which panics the machine when
+its condition is false in a kernel built with `INVARIANTS` — in the `OLD` case reads "missing call
+to
+`ffs_blkrelease_start()`", which is the point: for the free path a missing entry is a
+programming error, not a signal to allocate, so the mode asserts the pairing rather than
+papering over it. Once dispatched, the order is fixed and is the one drawn in the
+diagram below: `ffs_blkfree_sendtrim()` posts the `BIO_DELETE` buffer — `BIO_DELETE` is the [bio](../vm/README_bcache.md#glossary) (the kernel's block I/O request descriptor, `struct bio`) flag
+meaning "this range of blocks is no longer needed, tell the device" — with its `b_iodone`
+callback (the function pointer the I/O layer calls when a request finishes) set to
+`ffs_blkfree_trim_completed()`; that completion handler initialises the task
+and enqueues it on `um_trim_tq`; and only when that task runs does `ffs_blkfree_trim_task()`
+call `ffs_blkfree_cg()` for each collected range, clearing the bitmap bits and restoring the
+summary counters. For an aggregated range the bitmap is deliberately not cleared before the device command
+finishes:
+the comment above `ffs_blkfree_sendtrim()` explains that disk-queue reordering could otherwise
+let the trim arrive after the block has been reallocated and written again.
+
+The reason for the whole detour is context. `ffs_blkfree()` is often called with `um_lock`
+held or from a context that cannot block. Issuing a device command there would either
+sleep while holding a mutex or stall the caller. Deferring to a taskqueue moves the
+blocking operation somewhere it is allowed.
+
+### Step 5: logical to physical block mapping
+
+`ffs_balloc_ufs1()` and `ffs_balloc_ufs2()` in `sys/ufs/ffs/ffs_balloc.c` are where a
+logical block number becomes a disk address. The path is: use `lbn_level()` to find the
+depth, read or allocate each indirect block along the way, then use `lbn_offset()` to find
+the slot. Each indirect block that has to be created is itself an allocation, which means
+it goes back through `ffs_alloc()` — and therefore through soft updates, which is why
+`struct allocindir` and `struct indirdep` exist.
+
+The UFS1 and UFS2 variants differ in how they treat a hole. In UFS1 a hole in the middle
+of a file had to be filled with a block that reads as zeroes; UFS2 allows a null block
+pointer, so a hole costs nothing until something is written into it. That is a change in
+the on-disk contract, not just in the code, which is why there are two functions rather
+than one with a flag.
 
 ## Flow / Diagram
 
-The on-disk hierarchy, from the single superblock down to the per-group
-bitmaps:
+The diagram below covers a single write that extends a file — from the VFS down through the
+FFS allocator into a cylinder group, and then sideways into soft updates, which holds the
+ordering constraint until the metadata is durable — plus the free path that shares those same
+structures on its way out to the device.
 
 ```mermaid
 flowchart TD
-  SB[struct fs superblock] --> CG0[cylinder group 0]
-  SB --> CGN[cylinder group N]
-  CG0 --> CGB[cg header struct cg]
-  CG0 --> I0[inode table]
-  CG0 --> D0[free block bitmap]
-  CG0 --> X0[free inode bitmap]
-  CGN --> CGB2[cg header struct cg]
-  CGN --> IN[inode table]
-  CGN --> DN[free block bitmap]
-  CGN --> XN[free inode bitmap]
-  I0 --> INODE[struct ufs2_dinode]
-  IN --> INODE
-  INODE --> DATA[data blocks and fragments]
+  APP[application write] --> VFS[VFS layer]
+
+  subgraph UFSLayerGroup ["sys/ufs/ufs - format layer"]
+    VNOPS[ffs_vnops.c vnode ops]
+    LOOKUP[ufs_lookup.c directory lookup]
+    BMAP[ufs_bmap.c lbn to disk address]
+    QUOTA[ufs_quota.c space accounting]
+    INODE[inode.h struct inode]
+  end
+
+  subgraph FFSGroup ["sys/ufs/ffs - layout layer"]
+    BALLOC[ffs_balloc.c ffs_balloc_ufs1/ufs2]
+    PREF[ffs_blkpref_ufs1/ufs2 preferred block]
+    ALLOC[ffs_alloc.c ffs_alloc]
+    HASH[ffs_hashalloc strategy chain]
+    CCG[ffs_alloccg / ffs_alloccgblk]
+    CLUS[ffs_clusteralloc cluster run]
+    MAPS[ffs_mapsearch bitmap scan]
+    SUBR[ffs_subr.c readsuper]
+    SOFT[softdep.h / ffs_softdep.c]
+    CLEANER[background worklist cleaner]
+  end
+
+  subgraph DiskGroup ["on-disk image"]
+    SB[struct fs superblock]
+    CSTOT[struct csum_total]
+    CSUM[struct csum per cylinder group]
+    CGMAP[cylinder group free bitmaps]
+    DINODE[struct ufs2_dinode]
+    DATA[data blocks and fragments]
+  end
+
+  GEOM[GEOM g_consumer um_cp]
+  DEVICE[block device]
+
+  VFS --> VNOPS
+  VNOPS --> LOOKUP
+  VNOPS --> BMAP
+  VNOPS --> QUOTA
+  VNOPS --> INODE
+  VNOPS --> BALLOC
+
+  BALLOC --> PREF
+  PREF --> ALLOC
+  ALLOC --> HASH
+  HASH --> CCG
+  HASH --> CLUS
+  CCG --> MAPS
+  CLUS --> MAPS
+  MAPS --> CGMAP
+
+  ALLOC --> SOFT
+  SOFT --> CLEANER
+  CLEANER --> CGMAP
+
+  SUBR --> SB
+  SUBR --> CSTOT
+  CGMAP --> |recomputed by fsck| CSUM
+  INODE --> DINODE
+  BALLOC --> DATA
+
+  ALLOC --> GEOM
+  SOFT --> GEOM
+  GEOM --> DEVICE
+
+  VNOPS --> FREE[ffs_blkfree]
+  RELEASE[ffs_blkrelease_start / ffs_blkrelease_finish] --> TRIMLOOK[trim_lookup aggregate by key]
+  FREE --> TRIMLOOK
+  TRIMLOOK --> |OLD extends range| SEND[ffs_blkfree_sendtrim]
+  RELEASE --> |DONE retires and dispatches| SEND
+  SEND --> |BIO_DELETE iodone| DONE[ffs_blkfree_trim_completed]
+  DONE --> |enqueue on um_trim_tq| TASK[ffs_blkfree_trim_task]
+  TASK --> CGMAP
 ```
 
-The allocation path through the FFS code:
-
-```mermaid
-flowchart TD
-  A[ffs_alloc] --> B{inode or block}
-  B -->|block| C[ffs_valloc]
-  B -->|inode| D[ffs_nodealloccg]
-  C --> E[ffs_blkpref_ufs1 or ffs_blkpref_ufs2]
-  D --> F[ffs_dirpref]
-  E --> G[mark used in cg bitmap]
-  F --> H[mark inode used in cg bitmap]
-  G --> I[softdep dependency]
-  H --> I
-  I --> J[write ordered by ffs_softdep]
-```
+Read the diagram as two loops. The upper loop is the allocation path: a request arrives
+with a *hint* (the preferred block from `ffs_blkpref_ufs1()`/`ffs_blkpref_ufs2()`), the
+hint is narrowed to a cylinder group, and the group's bitmap is scanned. The lower loop is
+the consistency path: every mutation registers a dependency with soft updates, and the
+background cleaner drains the worklists once the dependencies they wait on are
+`ALLCOMPLETE`. The trim branch at the bottom right is the third path — freeing — which
+leaves the allocation code entirely and goes to a taskqueue. Its edges are labelled because
+the ordering is the part that is easy to get backwards: `ffs_blkrelease_start()` creates the
+aggregated request, `ffs_blkfree()` extends it, `ffs_blkrelease_finish()` dispatches it via
+`ffs_blkfree_sendtrim()`, the completion handler queues the task, and only the task clears the
+cylinder group's bitmaps.
 
 ## Advanced Notes
 
-**Debugging with DTrace.** The soft updates layer and the allocation path are
-instrumented with SDT probes, so a DTrace script can watch allocation
-decisions live. The [probe](../kern/README_driver.md#glossary) definitions follow the standard `SDT_PROBE_DEFINE`
-form used throughout the kernel (see [`SDT(9)`](../../share/man/man9/SDT.9)), and the module is the UFS
-provider, so scripts key off the `ufs` probe module. Tracing the
-`ffs_alloc`/`ffs_valloc` boundary shows which cylinder group and block the
-preference functions chose, which is the fastest way to diagnose why a file
-grew non-contiguously. The buffer-cache side is observable through the
-`buf` and `bio` probes described in the [Buffer Cache](../vm/README_bcache.md#glossary) chapter, which lets you
-correlate a soft updates write ordering with the actual `g_bio` submission
-order to GEOM.
+### What you can actually observe
 
-**Performance implications.** The cylinder-group size is the single biggest
-knob. A group that is too small forces the free bitmaps to be rewritten often
-and scatters a single file's blocks across many groups; a group that is too
-large makes the per-group bitmaps big enough to thrash the buffer cache and
-defeats the locality the design is meant to buy. `newfs` picks a default, but
-[`tunefs(8)`](../../sbin/tunefs/tunefs.8) can retune the free-space thresholds on a mounted filesystem, and it
-is also the tool that enables or disables soft updates and the soft updates
-journal. Clustering of related blocks is what `ffs_clusteralloc()` optimizes:
-when a caller asks for several blocks at once, it tries to place them in a run
-so the device sees a sequential write.
+The most reliable observability hooks in this subsystem are not probes but counters and
+malloc types, both of which are visible in the source. As defined in Deep Dive Step 3, a
+malloc type is a named allocation category in [`malloc(9)`](../../share/man/man9/malloc.9), which is what makes per-subsystem
+attribution of kernel memory possible.
 
-**Crash consistency and the journal.** Plain soft updates keeps the dependency
-state only in memory, which is enough for the kernel to order writes but means
-the ordering information is lost in a crash. The soft updates journal (the
-[`gjournal(8)`](../../lib/geom/journal/gjournal.8) GEOM class) persists that ordering information to a dedicated
-journal partition so that, after a crash, the kernel can resume the in-flight
-metadata operations instead of relying on `fsck` to reconstruct them. The
-FreeBSD Handbook recommends soft updates with journaling for both desktop and
-general-purpose server use, and notes that [`dump(8)`](../../sbin/dump/dump.8) does not work on a
-filesystem with the soft updates journal enabled — [`tunefs(8)`](../../sbin/tunefs/tunefs.8) is used to
-detect and disable it before a `dump`.
+The trim path allocates its bookkeeping under a dedicated malloc type, `M_TRIM`, rather
+than a generic one. Because `M_TRIM` is its own type, `mallocstat` output separates trim
+bookkeeping from general kernel allocation, and a leak of trim requests shows up as a
+growing count for that type alone. The same subsystem maintains counters in `struct ufsmount` —
+`um_trim_inflight` and `um_trim_inflight_blks` for trims in flight, `um_trim_total` and
+`um_trim_total_blks` for trims completed, in both requests and blocks — all four quoted in the
+`struct ufsmount` dump in Architecture. If
+the in-flight block count grows without bound, trimming is not keeping up with the free
+rate, and that is a measurable statement rather than a guess.
 
-**Race conditions and locking.** The per-mount `um_lock` protects the
-`struct ufsmount` and the in-memory `struct fs`, and the cylinder-group
-headers are protected per-group so that two allocations in different groups do
-not serialize. The soft updates dependency records carry their own locking,
-because a single in-flight operation can touch records in several groups at
-once. The classic UFS pitfall is a writer that assumes a block it just
-allocated is immediately visible to a concurrent reader; with soft updates the
-metadata that makes the block visible is deliberately held back until its
-dependencies are satisfied, so code that bypasses the dependency layer can
-observe a block that the on-disk state does not yet describe.
+For the soft-updates code, build a kernel with `INVARIANTS`. `struct worklist` then
+carries two extra fields:
 
-**Connection to OS theory.** The cylinder-group layout is the concrete
-implementation of the locality principle in Tanenbaum's *Modern Operating
-Systems* and in the free-space-management discussion in *Operating System
-Concepts* (bitmap and grouping strategies). Soft updates is an alternative to
-the journaling approach those texts describe: instead of logging a transaction
-and replaying it, it orders the writes so that no log is needed. The trade-off
-is that the ordering state must be kept in memory (or persisted by the
-journal), and that the write path carries the cost of maintaining the
-dependency graph — a cost that shows up as extra bookkeeping on every metadata
-change but no cost on a pure data write.
+```c
+#ifdef INVARIANTS
+	const char		*wk_func;	/* func where added / removed */
+	int			wk_line;	/* line where added / removed */
+#endif
+```
+
+This turns a panic in the dependency code into a message naming the function and line that
+created the structure, which is the difference between a two-hour debug session and a
+ten-minute one. The header also defines `PRINT_SOFTDEP_FLAGS`, a printable octal
+translation table for the state bits, so a kernel debugger can render a `wk_state` value
+as flag names instead of a number.
+
+`ffs_fserr()` in `sys/ufs/ffs/ffs_alloc.c` is the reporting path for detected filesystem
+inconsistencies, and `sysctl_ffs_fsck()` is the hook that asks userspace `fsck` to repair
+them. `ffs_checkcgintegrity()`, `ffs_checkfreeblk()` and `ffs_checkfreefile()` are the
+in-kernel checks that feed those paths. The `struct fsck_cmd` in `sys/ufs/ffs/fs.h` is the
+command structure used when the kernel hands a repair request to `fsck`. The problem it solves
+is that the kernel has detected damage but must not repair it itself: repairing a free-block
+bitmap or a link count correctly means running the full consistency algorithm, which is far too
+large and too delicate to live in the allocation path, and running it against a mounted
+filesystem means the repair has to be coordinated with the state the kernel is already holding.
+So the kernel describes the damage as data and hands it out; the structured form matters because
+a repair request has to say which filesystem, which object, and how much is affected, and a
+bare error string cannot be acted on programmatically:
+
+```c
+struct fsck_cmd {
+	int32_t	version;	/* version of command structure */
+	int32_t	handle;		/* reference to filesystem to be changed */
+	int64_t	value;		/* inode or block number to be affected */
+	int64_t	size;		/* amount or range to be adjusted */
+	int64_t	spare;		/* reserved for future use */
+};
+```
+
+The `version` field is there because the kernel and the userspace tool are upgraded
+independently and must be able to agree on the layout of the structure before either interprets
+it. `handle` is a reference to the filesystem rather than a device identifier because the
+kernel is naming a mounted instance it already has open, not a path or device number the
+userspace tool would have to resolve back to it: with GEOM transformations stacked underneath,
+or several filesystems sharing one provider, a device identifier would not say which mounted
+filesystem is meant, whereas the reference does.
+
+DTrace is the kernel's dynamic tracing framework: [probe](../cddl/dev/dtrace/README.md#glossary) points are compiled into the
+kernel, and a script attaches to them at runtime to collect data without rebuilding or
+rebooting.
+
+This chapter deliberately does not name DTrace probes. The probe surface changes between
+releases and is not declared in any of the files covered here, so rather than hand you probe
+names that may not exist in your tree, the hooks above — `M_TRIM`, the `INVARIANTS`-only
+`wk_func`/`wk_line` pair, `PRINT_SOFTDEP_FLAGS`, `ffs_fserr()` and `sysctl_ffs_fsck()` — are the
+ones actually declared in the source you can read. If you want the probe surface for your own tree
+anyway, `dtrace -l` lists every probe the running kernel was built with, and piping that through
+`grep -i ufs` or `grep -i ffs` narrows it to the filesystem's own — worth doing before writing a
+script that depends on a probe name.
+
+### Performance: where the cylinder group pays and where it does not
+
+The rotational argument for cylinder groups is obsolete on SSDs, but three of the original
+benefits survive. First, allocation is local: a group's bitmap fits in a small buffer, so
+the common case touches one bitmap rather than a global free list, and `um_lock` is held
+for a short time. Second, the summary array (`struct csum`) answers "where is there
+space?" in a scan of a few dozen integers instead of a bitmap walk. Third, metadata
+density improves `fsck` time, because a group's inode bitmap and block bitmap are near
+each other.
+
+The cost is fragmentation and the `fs_minfree` policy. `fs_minfree` in `struct fs` is the
+minimum percentage of free blocks the allocator will accept before it starts refusing
+allocations that would push the filesystem past that threshold. A nearly-full filesystem
+with `fs_minfree` set high will fail allocations that a raw block count says should
+succeed — this is deliberate, because a filesystem with no free blocks in a group cannot
+extend anything without a full scan.
+
+Fragmentation from the fragment mechanism is the other cost. `MAXFRAG 8` is the
+compile-time maximum number of fragments per block, so the smallest allocation unit on a
+mounted filesystem is `fs_bsize / fs_frag`, and `fs_frag = 8` is the worst case that maximum
+permits: a filesystem with `fs_frag = 8` and
+`fs_bsize = 8192` allocates in 1024-byte steps. Many small files therefore waste up to
+7/8 of a block each. `newfs` chooses `fs_frag` from the ratio of average file size to
+block size, which is why `tunefs` can change it only on an empty filesystem.
+
+Cluster allocation (`ffs_clusteralloc()`, consulting `si_maxcluster` in
+`struct fs_summary_info`) is the mitigation for large files: it tries to find a run of
+contiguous blocks in one group before falling back to one block at a time. `fs_maxcontig`
+in the superblock caps the run length, because an unbounded search for a long free run is
+itself expensive.
+
+### Locking and the pitfalls that follow from it
+
+`um_lock` is a single mutex covering the whole mount. Every allocation and free in
+`ffs_alloc.c` takes it. That makes the allocator simple and correct, and it also means
+allocation is a serialisation point: on a machine with many cores doing many small file
+creations, `um_lock` contention shows up directly. Soft updates was designed partly to
+shrink this window — by moving the ordering work off the critical path and into the
+background cleaner, the time spent holding `um_lock` per operation drops.
+
+The second lock is `sd_fslock`, an `rwlock` in `struct mount_softdeps`, held for reading
+by the cleaner and for writing when dependencies are added or removed. Two different locks
+guard two different sets of state, and code that touches both has an ordering obligation.
+The rule is: if every code path takes lock A before lock B, then a path that takes B before
+A is a latent deadlock — each thread waits for the lock the other already holds.
+[`witness(4)`](../../share/man/man4/witness.4), the kernel's lock-order validator, records the order in which locks are
+actually taken at runtime and warns when it sees an inversion, which is the kind of thing
+it exists to catch.
+
+The third pitfall is rollback. When an operation fails after metadata has been modified in
+memory but before it is safely on disk, the affected structures must be restored — which
+is why `struct inodedep` carries `id_savednlink`, `id_savedsize`, `id_savedextsize` and
+the `idu_savedino1`/`idu_savedino2` union, and why `struct allocdirect` carries
+`ad_oldblkno`. Miss one of those saved values and a failed operation leaves the filesystem
+inconsistent in memory, which a later `fsck` will find on disk.
+
+### Connection to the theory
+
+The design decisions here map directly onto the standard textbook treatment of filesystem
+implementation. Cylinder groups are the concrete answer to "how do you keep the
+allocation data structures from becoming the bottleneck?" — the answer is to partition
+them by disk geometry so that each partition is small enough to stay cached. The summary
+array is a textbook derived aggregate: redundant with the bitmaps, kept because the
+common query is cheap against it and expensive against the source of truth, and
+recomputable from it.
+
+Soft updates is the concrete answer to "how do you get crash consistency without
+doubling writes?" The dependency graph is the formalism; the `ATTACHED`/`UNDONE`/
+`COMPLETE`/`DEPCOMPLETE` state machine is its implementation; and the saved-value fields
+in `struct inodedep` are what makes rollback possible. The header in
+`sys/ufs/ffs/softdep.h` cites the source directly:
+
+```c
+/*
+ * The soft updates code is derived from the appendix of a University
+ * of Michigan technical report (Gregory R. Ganger and Yale N. Patt,
+ * "Soft Updates: A Solution to the Metadata Update Problem in File
+ * Systems", CSE-TR-254-95, August 1995).
+ */
+```
+
+That citation is the best starting point for the theory. The alternative — journaling —
+appears in the same code as the `D_J*` dependency types (`D_JADDREF`, `D_JNEWBLK`,
+`D_JTRUNC`, `D_JFSYNC`) and the `jblkrec`, `jmvrec`, `jrefrec`, `jsegrec`, `jtrncrec`
+structures, which is a reminder that FreeBSD's UFS supports both schemes and that the
+journal path reuses much of the soft-updates machinery.
 
 ## See Also
 - [VFS — Virtual File System Layer](../fs/README.md)
 - [Buffer Cache — Block I/O Subsystem](../vm/README_bcache.md)
 - [GEOM — Storage Framework](../geom/README.md)
 
+**Source directories to read next**
 
+- [`sys/ufs/ufs/ufs_lookup.c`](ufs/ufs_lookup.c) — directory entry lookup and creation, including the
+  directory-hash path for large directories.
+- [`sys/ufs/ufs/ufs_bmap.c`](ufs/ufs_bmap.c) — the logical-to-physical mapping from the other direction,
+  used by read rather than write.
+- [`sys/ufs/ufs/ufs_quota.c`](ufs/ufs_quota.c) — the quota subsystem, and the quota state the allocator
+  consults; `getinobuf()` itself is defined in `ffs_alloc.c` (Deep Dive Step 1), so read
+  this file for what the hook is accounting against rather than for the hook.
+- [`sys/ufs/ffs/ffs_snapshot.c`](ffs/ffs_snapshot.c) — read-only snapshots, and what `si_active` in
+  `struct fs_summary_info` is for.
+- [`sys/ufs/ffs/ffs_extern.h`](ffs/ffs_extern.h) — the declarations that tie the allocator's internal
+  functions together, including `FIRST_VALID_KEY`.
 
-- Source directories: [`sys/ufs/ffs/`](ffs) (allocation, soft updates, on-disk format) and [`sys/ufs/ufs/`](ufs) (shared inode, directory, and mount code).
-- Man pages: [`newfs(8)`](../../sbin/newfs/newfs.8), [`tunefs(8)`](../../sbin/tunefs/tunefs.8), [`fsck(8)`](../../sbin/fsck/fsck.8), [`gjournal(8)`](../../lib/geom/journal/gjournal.8), `mount_ufs(5)`, [`SDT(9)`](../../share/man/man9/SDT.9).
+**Kernel subsystems this chapter depends on**
+
+- The buffer cache and `struct buf` — every metadata write in this chapter eventually
+  becomes a buffer, and `sm_buf` in `struct bmsafemap` is a buffer like any other.
+- The VFS vnode layer — `struct vnode` and the inode/vnode conversion macros are used
+  throughout `ffs_balloc.c` and `ffs_alloc.c`.
+- GEOM — `um_cp` is a `struct g_consumer`; understanding the class framework explains
+  where a trim command actually goes.
+- Taskqueues — `um_trim_tq` (the `struct taskqueue *um_trim_tq` field in `struct
+  ufsmount`) and the soft-updates cleaner are both taskqueue consumers. A taskqueue
+  defers work to a kernel thread chosen by the taskqueue code rather than running it in the
+  caller's context, and thread-affinity rules are the constraints on which CPU a given kernel
+  thread may run on: keeping a thread on the same CPU as the data it touches avoids bouncing
+  cache lines between cores. That matters for a queue whose work is dominated by a few hot
+  structures.
+- The malloc subsystem — `M_TRIM` is one of many per-subsystem malloc types, and reading
+  it in context explains how to attribute kernel memory to a subsystem.
+- [`witness(4)`](../../share/man/man4/witness.4) — lock-order checking: if every path takes `um_lock` before `sd_fslock`,
+  a path that takes them the other way round is a latent deadlock, and witness detects
+  that inversion at runtime. This is how you find the code paths that take `um_lock` and
+  `sd_fslock` in the wrong order.
+
+**Man pages**
+
+- [`newfs(8)`](../../sbin/newfs/newfs.8), [`tunefs(8)`](../../sbin/tunefs/tunefs.8), [`fsck_ffs(8)`](../../sbin/fsck_ffs/fsck_ffs.8), [`dumpfs(8)`](../../sbin/dumpfs/dumpfs.8), [`ffsinfo(8)`](../../sbin/ffsinfo/ffsinfo.8) — the userspace tools
+  that create, tune, check and inspect the on-disk structures described above.
+- [`mount(8)`](../../sbin/mount/mount.8) — the mount options that select soft updates, journaling, and read-only
+  snapshots.
+- [`taskqueue(9)`](../../share/man/man9/taskqueue.9), [`buf(9)`](../../share/man/man9/buf.9), [`g_geom(9)`](../../share/man/man9/g_geom.9), [`lock(9)`](../../share/man/man9/lock.9), [`malloc(9)`](../../share/man/man9/malloc.9) — the kernel interfaces
+  this subsystem is built on.
+
+**Reference material cited by the source itself**
+
+The same header gives the maintainer's contact details and a URL for further information
+on soft updates, which is a useful reminder that the most authoritative commentary on this
+code is in the code. When a comment in `ffs_alloc.c` or `softdep.h` explains a decision,
+read it before second-guessing it — these files have had more design scrutiny than almost
+anything else in the tree.
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-08-26 15:39 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-08 15:15 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b13007-8f50b1db9`). AI-generated content — verify against source before relying on it._

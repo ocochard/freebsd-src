@@ -9,39 +9,40 @@
 ---
 
 
+
 ## Quick Summary
 
-`ipfw` is FreeBSD's native IP firewall. It is a stateful packet-inspection framework that combines filtering, in-kernel NAT (Network Address Translation), and traffic shaping in one subsystem. When a packet crosses the input or output path of the network stack, the `pfil` [hook](../../netgraph/README.md#glossary) framework hands it to `ipfw`, which walks its rule set from the lowest rule number upward. The first rule whose match criteria are all satisfied is executed and the search stops for that packet — this is the "first match wins" model. This is the opposite of `pf`, which walks all rules and applies the last matching one. The default rule, number `65535` (`IPFW_DEFAULT_RULE` in `netinet/ip_fw.h`), is always present and is the last rule evaluated, so a packet that matches nothing earlier falls through to it.
+ipfw is FreeBSD's own packet [filter](../../kern/README_ipc.md#glossary), and dummynet is the traffic-shaping engine that sits underneath it. They live together in `sys/netpfil/ipfw/` because they were designed as one system: a firewall rule does not merely permit or deny a packet, it can also hand that packet to a shaper, which holds it in a queue for a computed number of milliseconds, polices it against a bandwidth limit, and then re-injects it into the network stack as if it had just arrived from the wire. Few subsystems in the tree demonstrate the separation between *policy* (should this packet be allowed?) and *mechanism* (when is it allowed to leave?) as cleanly.
 
-Coupled with `ipfw` is `dummynet`, the traffic-shaping and Active Queue Management ([AQM](#glossary)) subsystem. When an `ipfw` rule matches a packet and specifies a `pipe` action, the packet is diverted into a `dummynet` pipe. A pipe holds a scheduler — FIFO, WF2Q+ (work-conserving weighted fair queueing), FQ-CoDel, FQ-PIE, round-robin, priority, or QFQ (queue fair queuing) — which in turn owns one or more queues. Packets are enqueued, held in memory, and released at a configured rate until their bandwidth and buffer limits are met, then re-injected into the stack. A periodic task driven by a binary min-heap of expiry events moves packets out of queues at the right time.
+Both ipfw and pf attach to the same interception framework, `pfil`, which sits in `sys/net/pfil.c`. A *[pfil head](#glossary)* is an interception point in the network stack (IPv4 input, IPv6 input, and so on); a *[pfil hook](#glossary)* is a filter that registers itself on one or more heads. The comment in `sys/net/pfil.h` states this directly: "A pfil head is created by a packet intercept point. A pfil hook is created by a packet filter. Hooks are chained on heads." ipfw and pf are therefore peers, not layers of one another — and because each [hook](../../netgraph/README.md#glossary) returns one of a small set of verdicts (`PFIL_PASS`, `PFIL_DROPPED`, `PFIL_CONSUMED`, `PFIL_REALLOCED`), the order in which the two filters happen to sit on a shared head decides which one gets to act on a packet first.
 
-`ipfw` also provides in-kernel NAT built on `libalias`, the same address-translation library used by `ipfilter`. NAT is configured per interface and keeps stateful mappings for port redirections and address pools. Dynamic [state](../pf/README.md#glossary) tracking is a separate feature: when a rule carries the `state` flag, `ipfw` generates temporary state entries for each observed session, so subsequent packets of that session are matched without re-evaluating the full rule set.
+The single most important semantic difference between the two filters is rule evaluation. pf evaluates the whole [ruleset](../pf/README.md#glossary) and lets the *last* matching rule's action win; ipfw stops at the *first* rule that matches and executes its action, then leaves. This inverts the design discipline: with ipfw, ordering is the entire program, and a broad `allow ip from any to any` placed near the top of the ruleset silently swallows everything below it. With pf, a broad rule can be placed early and overridden later. ipfw also provides explicit control-flow opcodes — `skipto`, `jump`, `return`, `tee`, `divert` — that let a rule author write what looks like structured control flow into a linear rule list, because the default first-match semantics alone cannot express "check this packet against a second list of rules, then come back here."
 
-Together, `ipfw` and `dummynet` have shipped in FreeBSD since the late 1990s. `pf` has become the more common choice for declarative rule sets and last-match semantics, but `ipfw` remains the only native FreeBSD stack that unifies stateful filtering, NAT, and a full queueing discipline in a single kernel subsystem. The FreeBSD Handbook notes that the in-kernel NAT implementation is only compatible with `ipfw`, which is why a machine running NAT plus stateful rules typically uses `ipfw` rather than `pf`.
+Finally, ipfw is stateful and does its own NAT, but with different machinery than pf. Dynamic rules (`check-state`) create per-flow state objects — the dynamic state, `struct dyn_data` plus a hash entry in `ip_fw_dynamic.c` — keyed by a 5-tuple hash (source and destination address, source and destination port, and protocol — the five tuple fields carried by `struct ipfw_flow_id`, quoted below), with TCP state machine tracking and keepalive generation. NAT is implemented in `ip_fw_nat.c` on top of libalias, the address-translation library that ipfw's NAT opcodes drive, which pf does not use at all — pf has its own translation engine in `sys/netpfil/pf/`. Reading ipfw and pf side by side is one of the better ways to learn that there is more than one correct answer to "how do you build a firewall in an operating system."
 
 ## Glossary
 
-**pfil head** — an intercept point in the network stack (for example "IPv4 input") on which one or more packet filters register.
+**mbuf** — the kernel's fixed-size packet buffer; a packet is a chain of them, and every function in this chapter passes one around ([`mbuf(9)`](../../../share/man/man9/mbuf.9)).
 
-**pfil hook** — a registered packet filter (for example `ipfw` or `pf`) attached to a pfil head; hooks are chained in list order and each may pass, drop, or consume the packet.
+**netisr** — FreeBSD's network-interrupt-service layer, which defers packet processing from the hardware interrupt thread to a per-CPU software thread; the reason a lock on the packet path in this chapter has to work with several CPUs at once.
 
-**flowset** — a named set of flows in dummynet, identified by a flowset id, that shares a scheduler and a flow mask; it is the unit to which a `pipe` or `queue` rule refers.
+**pfil head** — an interception point in the network stack (for example IPv4 input) that packet filters register against; defined in `sys/net/pfil.c` as `struct pfil_head` holding `head_in` and `head_out` hook chains.
 
-**scheduler instance** — one concrete copy of a scheduler (FIFO, WF2Q+, FQ-CoDel, ...) selected by a `sched_mask` applied to the flow; a single scheduler id can expand into many instances.
+**pfil hook** — the registration record a packet filter creates to have its check function called at a head; `PFIL_IN`/`PFIL_OUT`/`PFIL_FWD` flags in `sys/net/pfil.h` say which directions it wants. One of the verdicts it returns, `PFIL_CONSUMED`, is the one ipfw hands back when the matched rule handed the packet to dummynet and the mbuf has been queued: the filter has taken ownership of it, and the stack must not touch it.
 
-**AQM** — Active Queue Management, a per-queue policy (RED, CoDel, PIE) that drops or marks packets before a queue overflows, instead of only dropping on overflow.
+**flowset** — the user-visible dummynet object that binds a bandwidth link, a scheduler, and a packet mask together; the kernel-side form is `struct dn_fsk` in `sys/netpfil/ipfw/ip_dn_private.h`.
 
-**first match wins** — ipfw's rule-evaluation model: the first rule whose criteria are all true is executed and the search stops, in contrast to pf's last-match-wins.
+**scheduler instance (`sch_inst`)** — one live, mutable copy of a scheduler template, holding the token-bucket credit and the delay line for a specific set of flows; `struct dn_sch_inst`. The **delay line** it holds is a small queue of packets that have been admitted by the bandwidth check but not yet released by the elapsed-time check — the reason a shaper can hold a packet without blocking the caller.
 
-**eaction** — an external action object (an `eaction_obj`) referenced by a rule, used to hold per-rule state such as connection limits and counters.
+**AQM (Active Queue Management)** — a per-queue algorithm that drops or marks packets before the queue fills, to avoid the tail-drop synchronisation (dropping whichever packet happens to be sitting at the back of a full queue) that a pure FIFO queue produces; in dummynet these are pluggable via `struct dn_aqm` in `sys/netpfil/ipfw/dn_aqm.h`. The two classic ones are **RED (Random Early Detection)**, which drops probabilistically as the average queue length approaches a threshold, and **GRED (Green RED)**, its per-traffic-class generalisation.
 
-**evheap** — the binary min-heap of scheduled expiry events that dummynet's periodic task drains each tick to decide when to dequeue packets.
+**skipto** — an ipfw opcode that unconditionally moves the rule cursor to a named rule number, letting one rule list be split into sections that a packet may or may not visit.
 
 ## Architecture
 
-### The pfil hook and packet entry path
+### The interception layer: pfil
 
-`ipfw` does not call into the network stack directly. It registers itself on the `pfil` framework, the same mechanism `pf` uses. `sys/net/pfil.h` defines the two roles:
+Everything in this chapter hangs off `sys/net/pfil.c`, the packet-filter interception layer. A pfil head is an interception point in the stack; a pfil hook is a filter's registration on one or more heads. The framework comment in `sys/net/pfil.h` spells out the relationship:
 
 ```c
 /*
@@ -53,11 +54,25 @@ Together, `ipfw` and `dummynet` have shipped in FreeBSD since the late 1990s. `p
  * automatically, e.g. ipfw(4), pf(4) and ipfilter(4) would register
  * theirselves on IPv4 and IPv6 input/output.
  */
-typedef struct pfil_hook *	pfil_hook_t;
-typedef struct pfil_head *	pfil_head_t;
 ```
 
-The split into *head* (the intercept point, e.g. "IPv4 input") and *hook* (the filter, e.g. "ipfw") is the engineering reason the framework exists: one intercept point can carry several filters, so `ipfw` and `pf` can both observe the same packet without either hard-coding a call into the other. A filter registers by filling in a `pfil_hook_args` structure:
+The head itself is small — a pair of hook chains, one for inbound and one for outbound traversal, plus counters and a type:
+
+```c
+struct pfil_head {
+	int		 head_nhooksin;
+	int		 head_nhooksout;
+	pfil_chain_t	 head_in;
+	pfil_chain_t	 head_out;
+	int		 head_flags;
+	enum pfil_types	 head_type;
+	LIST_ENTRY(pfil_head) head_list;
+	const char	*head_name;
+};
+```
+(`sys/net/pfil.c:94`)
+
+A filter describes itself with `struct pfil_hook_args` (`sys/net/pfil.h:125`), supplying the check function and metadata used for introspection:
 
 ```c
 struct pfil_hook_args {
@@ -72,40 +87,7 @@ struct pfil_hook_args {
 };
 ```
 
-`pa_type` selects the head family (`PFIL_TYPE_IP4`, `PFIL_TYPE_IP6`, or `PFIL_TYPE_ETHERNET`), and `pa_mbuf_chk` is the function the framework invokes for each packet. `ipfw` installs its hook from `ipfw_attach_hooks()` in `sys/netpfil/ipfw/ip_fw_pfil.c`, and the entry point it hands over is `ipfw_check_packet()`:
-
-```c
-static pfil_return_t
-ipfw_check_packet(struct mbuf **m0, struct ifnet *ifp, int flags,
-    void *ruleset __unused, struct inpcb *inp)
-{
-	struct ip_fw_args args;
-	struct m_tag *tag;
-	pfil_return_t ret;
-	int ipfw;
-
-	args.flags = (flags & PFIL_IN) ? IPFW_ARGS_IN
-```
-
-`ipfw_check_packet()` fills a `struct ip_fw_args` (described below), calls `ipfw_chk()` to walk the rules, and then dispatches on the return code. The possible outcomes are enumerated in `sys/netpfil/ipfw/ip_fw_private.h`:
-
-```c
-/* Return values from ipfw_chk() */
-enum {
-	IP_FW_PASS = 0,
-	IP_FW_DENY,
-	IP_FW_DIVERT,
-	IP_FW_TEE,
-	IP_FW_DUMMYNET,
-	IP_FW_NETGRAPH,
-	IP_FW_NGTEE,
-	IP_FW_NAT,
-	IP_FW_REASS,
-	IP_FW_NAT64,
-};
-```
-
-The `pfil` framework translates the filter's decision back into one of the four `pfil_return_t` values defined in `sys/net/pfil.h`:
+Two things matter here for the ipfw/pf comparison. First, `pa_flags` carries the direction bits `PFIL_IN`, `PFIL_OUT`, `PFIL_FWD` and the `PFIL_APPEND` bit, which says whether a new hook is chained behind or in front of the existing ones — that is the knob that decides which of two co-resident filters sees a packet first. Second, the check function returns one of four verdicts, defined in the same header:
 
 ```c
 typedef enum {
@@ -116,142 +98,151 @@ typedef enum {
 } pfil_return_t;
 ```
 
-`PFIL_PASS` lets the packet continue to the next hook and then to the rest of the stack; `PFIL_DROPPED` frees it; `PFIL_CONSUMED` means the filter took ownership (as `dummynet` does when it queues a packet); `PFIL_REALLOCED` means the filter replaced the [mbuf](../../sys/README_mbuf.md#glossary) chain.
+`PFIL_CONSUMED` is the verdict ipfw returns when a [pipe](../../dev/usb/README.md#glossary)/queue rule consumed the packet: the filter has taken ownership of the [mbuf](#glossary) and the stack must not touch it. `PFIL_REALLOCED` exists because a filter that rewrites a header may have had to reallocate the [mbuf cluster](../../sys/README_mbuf.md#glossary), in which case the caller must adopt the new pointer.
 
-### First match wins, and what it means for rule design
+The head structure itself is the introspection point: `head_list` chains all heads in the system, `head_name` labels each one, and `head_nhooksin` / `head_nhooksout` count how many filters are attached in each direction.
 
-`ipfw_chk()` in `sys/netpfil/ipfw/ip_fw2.c` walks the rule chain from the lowest rule number toward `IPFW_DEFAULT_RULE` (65535). For each rule it evaluates every match instruction; the moment one rule matches, its action runs and the walk stops. The default rule is always present, so a packet that matches nothing earlier is resolved by it. This is the mirror image of `pf`, whose `pf_match()` walks the entire rule list and remembers the last matching rule's action.
+### ipfw's file layout
 
-The practical consequence is the order in which you write rules. With `pf` you typically write a broad allow first and narrow denies later, because the last match wins. With `ipfw` you must write the most specific rule first: a `deny` placed above a broad `allow` will shadow it for the packets it matches, and nothing below the first match is ever consulted. The `skipto` and `call`/`return` primitives exist to manage this ordering explicitly — `skipto` jumps to a later rule number, `call` pushes the current position onto a 16-deep call stack (`IPFW_CALLSTACK_SIZE` in `netinet/ip_fw.h`) and jumps to a subroutine rule, and `return` pops back — so a shared block of rules can be invoked from several places without being duplicated. The `jump()` and `jump_lookup_pos()` helpers in `ip_fw2.c` implement these transfers.
+`sys/netpfil/ipfw/` splits cleanly by responsibility:
 
-### Rule tables and dynamic state
+- `ip_fw_pfil.c` — the pfil glue. `ipfw_attach_hooks()` and `ipfw_detach_hooks()` register and unregister the hooks; `ipfw_check_packet()` and `ipfw_check_frame_mbuf()` are the mbuf-shaped check entry points, with `ipfw_check_frame_mem()` behind them for the non-mbuf (raw memory) [path](../../cam/README.md#glossary) used by bpf (FreeBSD's packet-capture tap, [`bpf(4)`](../../../share/man/man4/bpf.4)). `ipfw_divert()` implements the `divert` opcode's re-entry into the stack.
+- `ip_fw2.c` — the rule evaluator. `ipfw_chk()` is the main loop; the long switch over opcodes (`O_MAC_TYPE`, `O_FRAG`, and so on) lives in the matching code in the same file. `jump_lookup_pos()` resolves jump targets.
+- `ip_fw_dynamic.c` — dynamic state: `dyn_classify()`, `dyn_lookup_ipv4_state()`, `dyn_install_state()`, `dyn_update_tcp_state()`, `dyn_expire_states()`, `dyn_enqueue_keepalive_ipv4()`.
+- `ip_fw_table.c` — the table subsystem: `create_table()`, `add_table_entry()`, `find_table_entry()`, `modify_table()`, `destroy_table_locked()`, with pluggable algorithms registered via `ipfw_add_table_algo()` and `ipfw_del_table_algo()`.
+- `ip_fw_nat.c` — the NAT opcodes: `nat44_config()`, `nat44_check_cfg()`, `nat44_destroy()`, `nat44_list_nat()`, `ipfw_nat()`, `lookup_nat()`, `free_nat_instance()`.
+- `ip_dummynet.c`, `ip_dn_io.c`, `ip_dn_ctl.c` — the dummynet core, the packet I/O path, and the ioctl interface.
+- `dn_sched_*.c` and `dn_aqm_*.c` — the pluggable schedulers and AQMs.
+- `ip_fw_bpf.c` — the `tee` opcode's tap implementation (`ipfw_tap_alloc()`, `ipfw_bpf_tap()`), and `ip_fw_sockopt.c` — the socket-option interface used by the [`ipfw(8)`](../../../sbin/ipfw/ipfw.8) utility.
 
-Match criteria can be static (a literal address or mask) or indirect, via a *table*. Tables live in `sys/netpfil/ipfw/ip_fw_table.c` and are described by `struct table_config` in `sys/netpfil/ipfw/ip_fw_table.h`; the lookup backend is pluggable through a `struct table_algo` (hash, radix, or the legacy single-value form), so a rule can test membership against a set of addresses, interfaces, or UIDs without rewriting the rule. A `table()` lookup leaves its result in the rule argument slot `IP_FW_TARG` (0), which a later `tablearg` action consumes — this is how a single rule can both classify and act on the same lookup.
+### Running pf and ipfw at the same time
 
-Dynamic state is a separate mechanism in `sys/netpfil/ipfw/ip_fw_dynamic.c`. When a rule carries the `state` flag, the first packet of a session creates a temporary state entry; later packets of the same session hit that entry and skip the full rule walk. The design is documented in the file header:
+Because both filters are pfil hooks on the same heads, FreeBSD can load both at once, and the `pfil` framework is what makes that possible without either filter knowing about the other. Each registers independently via `struct pfil_hook_args`, and the pfil layer chains them onto the head.
 
-```c
-/*
- * Description of dynamic states.
- *
- * Dynamic states are stored in lists accessed through a hash tables
- * whose size is curr_dyn_buckets. This value can be modified through
- * the sysctl variable dyn_buckets.
- *
- * Currently there are four tables: dyn_ipv4, dyn_ipv6, dyn_ipv4_parent,
- * and dyn_ipv6_parent.
- * ...
- * Each state holds a pointer to the parent ipfw rule so we know what
- * action to perform. Dynamic rules are removed when the parent rule is
- * deleted.
-```
+The ordering question is answered by three things in `sys/net/pfil.h` and `sys/net/pfil.c`:
 
-The four hash tables separate IPv4 and IPv6 states from their *parent* states (used for connection limits and NAT). `dyn_classify()` hashes a packet's address fields, `dyn_create()` allocates a new state, `dyn_expire_states()` and `dyn_tick()` run from a periodic task to reap idle entries, and `dyn_update_tcp_state()` tracks the TCP state machine so that, for example, a `state` rule only accepts packets consistent with the observed handshake.
+1. **Direction flags.** `pa_flags` carries `PFIL_IN`, `PFIL_OUT` and `PFIL_FWD`. Two filters that register for different directions never contend — a filter on `PFIL_IN` only sees inbound packets.
+2. **The `PFIL_APPEND` bit.** `pa_flags` also carries `PFIL_APPEND`, which controls whether a newly registered hook is chained behind or in front of the hooks already on the head. This is the knob that decides which of two co-resident filters is called first on a shared head and direction.
+3. **The verdict.** Whichever filter runs first returns a `pfil_return_t`. `PFIL_PASS` means "continue to the next hook"; `PFIL_DROPPED` ends the traversal and the mbuf is freed. So a filter that drops a packet prevents any later filter on that head from ever seeing it.
 
-### In-kernel NAT
+The practical consequences are worth stating plainly:
 
-`ipfw`'s NAT lives in `sys/netpfil/ipfw/ip_fw_nat.c` and is built on `libalias` (`sys/netinet/libalias/`), the same address-translation library `ipfilter` uses. Each NAT instance is anchored to an interface and owns a `struct libalias` handle plus chains of redirection and spool (port-pool) entries:
+- **A drop is final.** If pf drops a packet at the input head, ipfw's input hook does not run, and vice versa. Counters in the second filter will under-report relative to the first.
+- **Ordering is configuration, not code.** Which filter sees a packet first depends on load order and the append bit, not on any built-in priority between pf and ipfw. Check `head_nhooksin` / `head_nhooksout` and the `head_in` / `head_out` chains in the pfil head structure to see what is actually attached: a count of two means both filters are live, and the chains give the order in which they will be called.
+- **NAT interacts badly with stacking.** Both filters can rewrite headers. ipfw's NAT goes through libalias (`struct cfg_nat::lib`), pf's through its own translation code. If both are configured to translate the same traffic, the second one sees already-rewritten addresses. This is a configuration error, not a kernel bug, but it is the most common reason for confusing behaviour when both filters are loaded.
 
-```c
-struct cfg_nat {
-	/* chain of nat instances */
-	LIST_ENTRY(cfg_nat)	_next;
-	int			id;		/* nat id  */
-	struct in_addr		ip;		/* nat ip address */
-	struct libalias		*lib;		/* libalias instance */
-	int			mode;		/* aliasing mode */
-	int			redir_cnt; /* number of entry in spool chain */
-	/* chain of redir instances */
-	LIST_HEAD(redir_chain, cfg_redir) redir_chain;
-	char			if_name[IF_NAMESIZE];	/* interface name */
-	u_short			alias_port_lo;	/* low range for port aliasing */
-	u_short			alias_port_hi;	/* high range for port aliasing */
-};
-```
+The usual reason to run both is migration or specialisation: pf for its rule language and stateful policy, ipfw for dummynet shaping. In that arrangement the two are usually pointed at different traffic — pf handles the filtering decision, ipfw's rules carry pipe numbers for shaping — rather than both trying to decide the fate of the same packet.
 
-The per-interface [anchor](../pf/README.md#glossary) is why NAT is configured with an `interface` argument rather than a global rule: the translation depends on which interface a packet leaves on. `ifaddr_change()` (registered as an event handler) re-validates every NAT entry when an interface's address changes, so a NAT bound to a now-absent address is dropped. `ipfw_nat()` is the per-packet entry point that hands the mbuf to the matching `struct libalias` instance.
+### Where dummynet sits
 
-This differs from `pf`'s NAT in two ways. First, `pf`'s translation is built into its rule language (`nat on ...`) and is tightly coupled to its state table, whereas `ipfw`'s NAT is a separate `libalias`-based engine keyed by interface. Second, because `libalias` is shared with `ipfilter`, the port-mapping state and the address-pool logic are the same code both filters rely on, which is why the in-kernel NAT is only wired to `ipfw` and not to `pf`.
+dummynet is not a pfil hook of its own in the usual sense; it is invoked *by* ipfw when a rule carries a pipe or queue number. `dummynet_io()` in `sys/netpfil/ipfw/ip_dn_io.c` is the single entry point, and it is called with a direction and a packet. It walks from a [flowset](#glossary) to a scheduler instance to a queue, enqueues, and then either returns the packet for immediate transmission or consumes it. The re-injection path is `dummynet_send()`, which puts the packet back into the stack.
 
-### dummynet: pipes, flowsets, schedulers, queues
-
-`dummynet` is configured through a separate object model, described in `sys/netpfil/ipfw/dummynet.txt` (the design note by Panicucci and Rizzo). The object hierarchy is:
-
-- **link** — the physical link (bandwidth, delay, burst) a scheduler is attached to.
-- **scheduler** (`dn_sch`) — a named scheduler of a given type, with a `sched_mask` that expands one scheduler id into many instances.
-- **[flowset](#glossary)** (`dn_fs`) — a named set of flows, with a `flow_mask`, a queue size, a weight, and a pointer to its scheduler.
-- **queue** — a per-flow queue created on demand when a packet's flow matches a flowset.
-
-The two masks are the heart of the design, as the design note explains:
-
-```
-There are in fact two masks applied to each packet:
-+ the "sched_mask" sends packets arriving to a scheduler_id to
-  one of many instances.
-+ the "flow_mask" together with the flowset_id is used to
-  collect packets into independent flows on each scheduler.
-```
-
-So `sched 10 config type WF2Q+ sched_mask src-ip 0xffffff00` gives one [scheduler instance](#glossary) per /24 source subnet, and within each instance `flow_mask src-ip 0x000000ff` makes each individual source its own queue. The reason for the split is fairness granularity: the `sched_mask` decides how the link's bandwidth is divided among groups, and the `flow_mask` decides how each group's share is divided among the flows inside it.
-
-The kernel-side representation lives in `sys/netpfil/ipfw/ip_dn_private.h`. The basic packet queue is trivial:
-
-```c
-struct mq {	/* a basic queue of packets*/
-        struct mbuf *head, *tail;
-	int count;
-};
-```
-
-On top of it sit `struct dn_queue` (one per flow, holding the `mq` plus per-queue accounting and an AQM status pointer), `struct dn_fsk` (the per-flowset key, which counts how many live queues point at it so the flowset can be freed when its last queue dies), `struct dn_schk` (the scheduler template), and `struct dn_sch_inst` (one live scheduler instance, holding its delay line `dline` and the `when` timestamp of its next scheduled dequeue).
-
-The scheduler and AQM algorithms are pluggable through two vtables. `struct dn_alg` in `sys/netpfil/ipfw/dn_sched.h` is the scheduler interface:
-
-```c
-struct dn_alg {
-	uint32_t type;           /* the scheduler type */
-	const char *name;   /* scheduler name */
-	uint32_t flags;	/* DN_MULTIQUEUE if supports multiple queues */
-
-	/*
-	 * The following define the size of 3 optional data structures
-	 * that may need to be allocated at runtime, and are appended
-	 * to each of the base data structures: scheduler, sched.inst,
-	 * and queue. We don't have a per-flowset structure.
-	 */
-```
-
-It carries the `enqueue`, `dequeue`, `config`, `destroy`, `new_sched`, and `free_sched` callbacks plus the sizes of the per-template, per-instance, and per-queue data areas that each algorithm appends to the base structures. The built-in schedulers are `dn_sched_fifo.c`, `dn_sched_wf2q.c`, `dn_sched_fq_codel.c`, `dn_sched_fq_pie.c`, `dn_sched_prio.c`, `dn_sched_rr.c`, and `dn_sched_qfq.c`. The AQM interface, `struct dn_aqm` in `sys/netpfil/ipfw/dn_aqm.h`, is analogous and is implemented by `dn_aqm_codel.c` (CoDel) and `dn_aqm_pie.c` (PIE); the `DN_IS_AQM` flag in `netinet/ip_dummynet.h` marks a queue as using one.
-
-### The shaping loop: enqueue, tick, dequeue, re-inject
-
-When `ipfw_chk()` returns `IP_FW_DUMMYNET`, `ipfw_check_packet()` calls `dummynet_io()` in `sys/netpfil/ipfw/ip_dn_io.c`. `dummynet_io()` classifies the packet to a flowset (via `dn_fsk` and the flow mask), finds or creates the per-flow `dn_queue`, and calls the scheduler's `enqueue` (for example `wf2qp_enqueue()` or `fq_codel_enqueue()`). The packet is now owned by dummynet; `dummynet_io()` returns control to the caller with the mbuf consumed.
-
-Release is driven by a periodic task, `dummynet_task()`, which runs on a tick. Each tick it drains the `evheap` — a binary min-heap of expiry events defined in `sys/netpfil/ipfw/dn_heap.h`:
-
-```c
-struct dn_heap_entry {
-	uint64_t key;	/* sorting key, smallest comes first */
-	void *object;	/* object pointer */
-};
-
-struct dn_heap {
-	int size;	/* the size of the array */
-	int elements;	/* elements in use */
-	int ofs;	/* offset in the object of heap index */
-	struct dn_heap_entry *p;	/* array of "size" entries */
-};
-```
-
-The heap is why the tick is cheap: instead of scanning every queue to find which ones are allowed to send, the tick pops the entries whose `key` (an absolute timestamp) has arrived, in O(log n) per event. For each ready scheduler instance the task calls the scheduler's `dequeue` to pull a packet, applies any AQM drop/mark decision, and hands the packet to `dummynet_send()` for re-injection. `dn_reschedule()` recomputes each instance's next `when` and re-inserts it into the heap, so the rate limit is enforced across ticks rather than per packet.
-
-Re-injection is the step that closes the loop. `dummynet_send()` re-enters the stack: for an input packet it calls `ip_input()`/`ip6_input()`, for an output packet it calls `ip_output()`/`ip6_output()`, and for a forwarding packet it uses the saved next-hop information. The packet is re-checked by `ipfw` on the way in unless it is tagged to skip the firewall a second time, which is why the `ip_fw_args` carries direction bits (`IPFW_ARGS_IN`/`IPFW_ARGS_OUT`) and a drop flag (`IPFW_ARGS_DROP`) that dummynet sets when a shaped packet must not be re-filtered into an infinite loop.
+Because dummynet can hold a packet across a timer, it has to come back when the timer fires, and it does that in two stages. A [callout](../../netinet/README_transport.md#glossary) (a kernel timer that invokes a callback once, re-armed by the callback itself) fires on the softclock thread — the kernel's timer-soft-interrupt context, where sleeping is not allowed — and is armed with `C_DIRECT_EXEC`, so its callback runs there directly. That callback does nothing but queue a task; `dummynet_task()` — defined in `ip_dn_io.c`, the same file that holds the packet path, while the callout and task plumbing it is queued from lives in `ip_dummynet.c` — and the `dn_drain_queue()` / `dn_drain_scheduler()` calls it makes, which are defined in `ip_dummynet.c`, then run on the [taskqueue](../../kern/README_defer.md#glossary) thread, off the softclock thread. The indirection is the point: the drain work is long enough that it cannot be done where sleeping is forbidden. `dummynet_sched_lock()` / `dummynet_sched_unlock()` serialise the scheduler registration lists (Deep Dive §7). Lock ordering between the ipfw rule lock and the dummynet bottom-half lock (the packet-path lock, taken by `DN_BH_WLOCK()` and released by `DN_BH_WUNLOCK()`) is a real constraint in this code — the comment in the fast-I/O path of `ip_dn_io.c` says that avoiding a call back into `dummynet_send()` "avoid[s] a lock order reversal."
 
 ## Key Data Structures
 
-### `struct ip_fw_args` — the per-packet context
+### The rule: `struct ip_fw`
 
-Defined in `sys/netpfil/ipfw/ip_fw_private.h`, this structure is the single argument bundle passed to both `ipfw_chk()` and `dummynet_io()`, which is why it carries both firewall and shaping state:
+There are two definitions of `struct ip_fw` in the tree. The one in `sys/netinet/ip_fw.h` is the userland/kernel interchange format that [`ipfw(8)`](../../../sbin/ipfw/ipfw.8) builds and the kernel parses; the kernel-side one in `sys/netpfil/ipfw/ip_fw_private.h` is what the evaluator actually walks. Both are quoted here because the difference between them is the whole story of how ipfw is structured.
+
+The interchange form (`sys/netinet/ip_fw.h:763`) is a variable-length record — the `cmd[1]` at the end is a flexible array, and `cmd_len` says how many 32-bit words follow:
+
+```c
+struct ip_fw {
+	struct ip_fw	*x_next;	/* linked list of rules		*/
+	struct ip_fw	*next_rule;	/* ptr to next [skipto] rule	*/
+	/* 'next_rule' is used to pass up 'set_disable' status		*/
+
+	uint16_t	act_ofs;	/* offset of action in 32-bit units */
+	uint16_t	cmd_len;	/* # of 32-bit words in cmd		*/
+	uint16_t	rulenum;	/* rule number			*/
+	uint8_t		set;		/* rule set (0..31)		*/
+	uint8_t		_pad;		/* padding			*/
+	uint32_t	id;		/* rule id */
+
+	/* These fields are present in all rules.			*/
+	uint64_t	pcnt;		/* Packet counter		*/
+	uint64_t	bcnt;		/* Byte counter			*/
+	uint32_t	timestamp;	/* tv_sec of last match		*/
+
+	ipfw_insn	cmd[1];		/* storage for commands		*/
+};
+```
+
+The kernel form (`sys/netpfil/ipfw/ip_fw_private.h:287`) drops the linked list of live rules — the kernel keeps rules in an array instead — and adds three things the evaluator needs per-packet:
+
+```c
+struct ip_fw {
+	uint16_t	act_ofs;	/* offset of action in 32-bit units */
+	uint16_t	cmd_len;	/* # of 32-bit words in cmd	*/
+	uint32_t	rulenum;	/* rule number			*/
+	uint8_t		set;		/* rule set (0..31)		*/
+	uint8_t		flags;		/* currently unused		*/
+	uint16_t	_pad;
+	counter_u64_t	cntr;		/* Pointer to rule counters	*/
+	struct ip_fw_jump_cache	cache;	/* used by jump_fast            */
+	uint32_t	timestamp;	/* tv_sec of last match		*/
+	uint32_t	id;		/* rule id			*/
+	uint32_t	refcnt;		/* number of references		*/
+
+	struct ip_fw	*next;		/* linked list of deleted rules */
+	ipfw_insn	cmd[1];		/* storage for commands		*/
+};
+```
+
+`act_ofs` is the reason a rule is not a C struct with named fields: a rule is a flat array of 32-bit instruction words, and `act_ofs` is the index of the *action* word within that array. Everything before `act_ofs` is a match condition, everything from `act_ofs` on is what to do. This layout exists so that a rule can be serialised, sent over a socket option, and parsed without any pointer fixups — and so that adding a new opcode does not change the size of `struct ip_fw`.
+
+`cntr` is a pointer, not an inline counter, because rule counters are allocated in batches and must survive a rule being replaced: the counter has a longer lifetime than the rule that points at it.
+
+`refcnt` counts the references to the rule held by other kernel objects, and is adjusted when such a reference is created or released — at configuration time, not on the packet path. It is not what keeps a rule alive during evaluation; that is the deleted-rule list described next.
+
+`next` is only for *deleted* rules. When [`ipfw(8)`](../../../sbin/ipfw/ipfw.8) replaces a ruleset, old rules are unlinked from the array but cannot be freed while a packet is being evaluated against them; they go on this list and are reclaimed later. This is a classic reader-writer problem solved by deferred free rather than reference counting every rule on every packet.
+
+### The ruleset: `struct ip_fw_chain`
+
+`sys/netpfil/ipfw/ip_fw_private.h:308`:
+
+```c
+struct ip_fw_chain {
+	struct ip_fw	**map;		/* array of rule ptrs to ease lookup */
+	uint32_t	id;		/* ruleset id */
+	int		n_rules;	/* number of static rules */
+	void		*tablestate;	/* runtime table info */
+	void		*valuestate;	/* runtime table value info */
+	int		*idxmap;	/* skipto array of rules */
+	void		**srvstate;	/* runtime service mappings */
+#if defined( __linux__ ) || defined( _WIN32 )
+	spinlock_t rwmtx;
+#else
+	struct rmlock	rwmtx;
+#endif
+	uint32_t	gencnt;		/* NAT generation count */
+	LIST_HEAD(nat_list, cfg_nat) nat;       /* list of nat entries */
+	struct ip_fw	*default_rule;
+	struct tables_config *tblcfg;	/* tables module data */
+	void		*ifcfg;		/* interface module data */
+	int		*idxmap_back;	/* standby skipto array of rules */
+	struct namedobj_instance	*srvmap; /* cfg name->number mappings */
+	RB_HEAD(tap_tree, ipfw_tap) taps;	/* see ip_fw_bpf.c */
+#if defined( __linux__ ) || defined( _WIN32 )
+	spinlock_t uh_lock;
+#else
+	struct sx	uh_lock;	/* lock for upper half */
+#endif
+};
+```
+
+Three fields deserve comment.
+
+`map` is a sparse array indexed by rule slot, which is what makes `skipto` and `jump` O(1): a jump target is a rule *number*, and the number is an index into `map`. Without it, resolving a jump would require a linear scan.
+
+`idxmap` and `idxmap_back` are the [skipto](#glossary) indirection arrays. They exist so that a rule can say "go to rule 100" and the kernel can translate that into "slot 7 in the current ruleset" — the translation is recomputed when the ruleset changes, and `idxmap_back` is the standby copy so that a rebuild can be prepared off to the side and swapped in.
+
+`rwmtx` is a *read-mostly* lock (`struct rmlock`), because the packet path takes it in read mode on every single packet while rule changes are rare. This is the same reasoning as in the VFS and VM: when readers vastly outnumber writers and each reader holds the lock only briefly, a lock that lets readers proceed in parallel is worth the extra write-side cost.
+
+### Per-packet state: `struct ip_fw_args`
+
+`sys/netpfil/ipfw/ip_fw_private.h:86` — this is the argument block threaded through the whole evaluator, and it doubles as the return channel:
 
 ```c
 struct ip_fw_args {
@@ -280,197 +271,926 @@ struct ip_fw_args {
 
 	struct ifnet		*ifp;	/* input/output interface	*/
 	struct inpcb		*inp;
-```
-
-The `flags` word packs the direction, the address family, and whether a link-layer header is present. The `rule` field is a `struct ipfw_rule_ref` (defined in `sys/netinet/ip_var.h`) that records which rule matched on return and, on entry, where to resume the walk after a `call`/`return`. The `ifp` and `inp` pointers let a rule test the interface and, for connected packets, the socket. The `IPFW_ARGS_DROP` bit is set by dummynet so a shaped packet is not re-filtered when it is re-injected.
-
-### `struct dn_id` — the dummynet object header
-
-Every object in the userland-to-kernel dummynet API (a link, flowset, scheduler, or queue) begins with this header, defined in `sys/netinet/ip_dummynet.h`:
-
-```c
-struct dn_id {
-	uint16_t	len;	/* total obj len including this header */
-	uint8_t		type;
-	uint8_t		subtype;
-	uint32_t	id;	/* generic id */
+	union {
+		/*
+		 * next_hop[6] pointers can be used to point to next hop
+		 * stored in rule's opcode to avoid copying into hopstore.
+		 * Also, it is expected that all 0x1-0x10 flags are mutually
+		 * exclusive.
+		 */
+		struct sockaddr_in	*next_hop;
+		struct sockaddr_in6	*next_hop6;
+		/* ipfw next hop storage */
+		struct sockaddr_in	hopstore;
+		struct ip_fw_nh6 {
+			struct in6_addr sin6_addr;
+			uint32_t	sin6_scope_id;
+			uint16_t	sin6_port;
+		} hopstore6;
+	};
+	union {
+		struct mbuf	*m;	/* the mbuf chain		*/
+		void		*mem;	/* or memory pointer		*/
+	};
+	struct ipfw_flow_id	f_id;	/* grabbed from IP header	*/
 };
 ```
 
-A configuration request is a batch of such objects passed through `setsockopt()`; the first object carries `type = DN_CMD_*` and `id = DN_API_VERSION`, and the rest name the objects to create or modify. The `type` values (`DN_LINK`, `DN_FS`, `DN_SCH`, `DN_QUEUE`, ...) and the scheduler subtypes are enumerated in the same header, where `DN_SCHED_FIFO = 1` and `DN_SCHED_WF2QP = 2` are the two built-in schedulers and the rest (FQ-CoDel, FQ-PIE, ...) are registered by their modules.
+The `IPFW_ARGS_NH4` versus `IPFW_ARGS_NH4PTR` distinction is a small allocation-avoidance trick: a NAT or `fork`-style rule may need to hand a next-hop address to the routing code. If the address came from a rule opcode, the kernel can just point at it (`NH4PTR`); only when it had to be synthesised does it copy into the embedded `hopstore`. On a 10 Gb/s path, avoiding a `struct sockaddr_in` copy per packet is measurable.
 
-### `struct table_config` — a rule table
+The `IPFW_ARGS_IP4` and `IPFW_ARGS_IP6` flags record which *ISR* — interrupt-service routine, here the per-protocol packet-processing entry point the packet arrived on, as in `netisr`, the network-interrupt-service layer — owns the packet, so the evaluator knows which protocol's conventions apply. `IPFW_ARGS_DROP` is how dummynet talks back to ipfw: the shaper sets it, and the evaluator's action handling turns it into a drop verdict.
 
-Defined in `sys/netpfil/ipfw/ip_fw_table.h`, this is the kernel-side record for one named table:
+### The flow key: `struct ipfw_flow_id`
 
-```c
-struct table_config {
-	struct named_object	no;
-	uint8_t		tflags;		/* type flags */
-	uint8_t		locked;		/* 1 if locked from changes */
-	uint8_t		linked;		/* 1 if already linked */
-	uint8_t		ochanged;	/* used by set swapping */
-	uint8_t		vshared;	/* 1 if using shared value array */
-	uint8_t		spare[3];
-	uint32_t	count;		/* Number of records */
-	uint32_t	limit;		/* Max number of records */
-	uint32_t	vmask;		/* bitmask with supported values */
-	uint32_t	ocount;		/* used by set swapping */
-	uint64_t	gencnt;		/* generation count */
-	char		tablename[64];	/* table name */
-	struct table_algo	*ta;	/* Callbacks for given algo */
-	void		*astate;	/* algorithm state */
-```
-
-The `ta` pointer is the pluggable backend (hash, radix, or legacy), and `ti_copy` (just below the quoted region) holds the live lookup function and its state. The `gencnt` generation counter is what lets a rule that has cached a table reference detect that the table has been swapped or destroyed. `create_table()`, `find_table()`, `add_table_entry()`, and `del_table_entry()` in `ip_fw_table.c` manage these records.
-
-### `struct cfg_redir` — a NAT redirection
-
-From `sys/netpfil/ipfw/ip_fw_nat.c`, this is one port-redirection entry inside a `cfg_nat`:
+`sys/netinet/ip_fw.h:797` — the 5-tuple used for dynamic state lookup, for dummynet flow classification, and for table lookups:
 
 ```c
-/* Nat redirect configuration. */
-struct cfg_redir {
-	LIST_ENTRY(cfg_redir)	_next;	/* chain of redir instances */
-	uint16_t		mode;	/* type of redirect mode */
-	uint16_t		proto;	/* protocol: tcp/udp */
-	struct in_addr		laddr;	/* local ip address */
-	struct in_addr		paddr;	/* public ip address */
-	struct in_addr		raddr;	/* remote ip address */
-	uint16_t		lport;	/* local port */
-	uint16_t		pport;	/* public port */
-	uint16_t		rport;	/* remote port	*/
-	uint16_t		pport_cnt;	/* number of public ports */
-	uint16_t		rport_cnt;	/* number of remote ports */
-	struct alias_link	**alink;
-	u_int16_t		spool_cnt; /* num of entry in spool chain */
-	/* chain of spool instances */
-	LIST_HEAD(spool_chain, cfg_spool) spool_chain;
+struct ipfw_flow_id {
+	uint32_t	dst_ip;
+	uint32_t	src_ip;
+	uint16_t	dst_port;
+	uint16_t	src_port;
+	uint8_t		fib;	/* XXX: must be uint16_t */
+	uint8_t		proto;
+	uint8_t		_flags;	/* protocol-specific flags */
+	uint8_t		addr_type; /* 4=ip4, 6=ip6, 1=ether ? */
+	struct in6_addr dst_ip6;
+	struct in6_addr src_ip6;
+	uint32_t	flow_id6;
+	uint32_t	extra; /* queue/pipe or frag_id */
 };
 ```
 
-The `laddr`/`paddr`/`raddr` triple with their port fields describes a DNAT/SNAT mapping; the `spool_chain` of `struct cfg_spool` entries (each an `addr`/`port` pair) is the address pool used when the NAT has more clients than fixed ports. `add_redir_spool_cfg()` and `del_redir_spool_cfg()` maintain these chains.
+The `fib` field names a *[FIB](../../netinet/README_ip.md#glossary)* — a Forwarding Information Base, the routing table a packet's lookup is run against; a system can hold more than one, which is what lets separate routing domains coexist. Note that the IPv4 and IPv6 addresses are *both* present in the same struct. That looks wasteful but it is deliberate: `addr_type` discriminates, and having one struct type means the same hash function, the same table lookup code, and the same dummynet flow classification code works for both families. `extra` is overloaded — it carries the pipe/queue number on the dummynet path and a [fragment](../../ufs/README.md#glossary) identifier on the reassembly path.
+
+### Dynamic state
+
+The state model is split into three pieces, which is the interesting part. `sys/netpfil/ipfw/ip_fw_dynamic.c:120`:
+
+```c
+struct dyn_data {
+	void		*parent;	/* pointer to parent rule */
+	uint32_t	chain_id;	/* cached ruleset id */
+	uint32_t	f_pos;		/* cached rule index */
+
+	uint32_t	hashval;	/* hash value used for hash resize */
+	uint16_t	fibnum;		/* fib used to send keepalives */
+	uint8_t		_pad;
+	uint8_t		flags;
+#define	DYN_REFERENCED	0x01		/* holds reference to named object */
+	uint32_t	rulenum;	/* parent rule number */
+	uint32_t	ruleid;		/* parent rule id */
+
+	uint32_t	state;		/* TCP session state and flags */
+	uint32_t	ack_fwd;	/* most recent ACKs in forward */
+	uint32_t	ack_rev;	/* and reverse direction (used */
+					/* to generate keepalives) */
+	uint32_t	sync;		/* synchronization time */
+	uint32_t	expire;		/* expire time */
+
+	uint64_t	pcnt_fwd;	/* packets counter in forward */
+	uint64_t	bcnt_fwd;	/* bytes counter in forward */
+	uint64_t	pcnt_rev;	/* packets counter in reverse */
+	uint64_t	bcnt_rev;	/* bytes counter in reverse */
+};
+```
+
+`chain_id` and `f_pos` cache where the parent rule lives, so a state hit does not have to re-resolve the rule. `hashval` is stored because the hash table can be resized (`dyn_grow_hashtable()`), and a state must be rehashable without recomputing the hash from the tuple. `ack_fwd`/`ack_rev` exist to generate TCP keepalives: if a connection is idle, the state machine can emit a keepalive derived from the last observed ACK numbers rather than guessing.
+
+The hash *entry* is separate (`sys/netpfil/ipfw/ip_fw_dynamic.c:161`):
+
+```c
+struct dyn_ipv4_state {
+	uint8_t		type;		/* State type */
+	uint8_t		proto;		/* UL Protocol */
+	uint16_t	spare;
+	uint32_t	kidx;		/* named object index */
+	uint16_t	sport, dport;	/* ULP source and destination ports */
+	in_addr_t	src, dst;	/* IPv4 source and destination */
+
+	union {
+		struct dyn_data	*data;
+		struct dyn_parent *limit;
+	};
+	CK_SLIST_ENTRY(dyn_ipv4_state)	entry;
+	SLIST_ENTRY(dyn_ipv4_state)	expired;
+};
+```
+
+The union is the point. A state entry is either a real per-flow state (`data`) or a *limit* — a `struct dyn_parent` counting how many states a given rule has open. The same hash bucket holds both, so a `limit` rule and a `check-state` rule for the same tuple are resolved by one lookup, and the limit check cannot be raced by a state installation.
+
+Two list links, not one: `entry` chains the state into the hash bucket, and `expired` chains it onto the expiry list. Keeping them separate means the expiry scan in `dyn_expire_states()` walks only states that are actually near expiry, rather than walking the entire hash table on every timer tick — the same "don't scan what you don't need to scan" reasoning that drives inactive queues in the VM [page daemon](../../vm/README.md#glossary).
+
+`struct dyn_parent` (`sys/netpfil/ipfw/ip_fw_dynamic.c:152`) is the limit side of that union:
+
+```c
+struct dyn_parent {
+	void		*parent;	/* pointer to parent rule */
+	uint32_t	count;		/* number of linked states */
+	uint32_t	rulenum;	/* parent rule number */
+	uint32_t	ruleid;		/* parent rule id */
+	uint32_t	hashval;	/* hash value used for hash resize */
+	uint32_t	expire;		/* expire time */
+};
+```
+
+Named states are `struct dyn_state_obj` (`sys/netpfil/ipfw/ip_fw_dynamic.c:565`), a `struct named_object` plus a 64-byte name, which is what `ipfw show` and the `dyn_findbyname()` / `dyn_findbykidx()` lookups resolve.
+
+### Dummynet objects
+
+The dummynet object model is a chain of templates and instances, and understanding *why* the split exists is the key to reading the code.
+
+A **flowset** (`struct dn_fsk`, `sys/netpfil/ipfw/ip_dn_private.h:202`) is the user-visible "pipe" configuration. It does not hold the bandwidth parameters itself: it points at a scheduler, and the scheduler carries the link:
+
+```c
+struct dn_fsk { /* kernel side of a flowset */
+	struct dn_fs fs;
+	SLIST_ENTRY(dn_fsk) fsk_next;	/* hash chain for fshash */
+
+	struct ipfw_flow_id fsk_mask;
+
+	/* qht is a hash table of queues, or just a single queue
+	 * a bit in fs.flags tells us which one
+	 */
+	struct dn_ht	*qht;
+	struct dn_schk *sched;		/* Sched we are linked to */
+	SLIST_ENTRY(dn_fsk) sch_chain;	/* list of fsk attached to sched */
+
+	/* bucket index used by drain routine to drain queues for this
+	 * flowset
+	 */
+	int drain_bucket;
+	/* Parameter realted to RED / GRED */
+	/* original values are in dn_fs*/
+	int w_q ;		/* queue weight (scaled) */
+	int max_th ;		/* maximum threshold for queue (scaled) */
+	int min_th ;		/* minimum threshold for queue (scaled) */
+	int max_p ;		/* maximum value for p_b (scaled) */
+
+	u_int c_1 ;		/* max_p/(max_th-min_th) (scaled) */
+	u_int c_2 ;		/* max_p*min_th/(max_th-min_th) (scaled) */
+	u_int c_3 ;		/* for GRED, (1-max_p)/max_th (scaled) */
+	u_int c_4 ;		/* for GRED, 1 - 2*max_p (scaled) */
+	u_int * w_q_lookup ;	/* lookup table for computing (1-w_q)^t */
+	u_int lookup_depth ;	/* depth of lookup table */
+	int lookup_step ;	/* granularity inside the lookup table */
+	int lookup_weight ;	/* equal to (1-w_q)^t / (1-w_q)^(t+1) */
+	int avg_pkt_size ;	/* medium packet size */
+	int max_pkt_size ;	/* max packet size */
+#ifdef NEW_AQM
+	struct dn_aqm *aqmfp;	/* Pointer to AQM functions */
+	void *aqmcfg;	/* configuration parameters for AQM */
+#endif
+};
+```
+
+`fsk_mask` is the packet mask: dummynet hashes the packet's `ipfw_flow_id` *after* masking it, so two flows that differ only in a field the mask zeroes land in the same queue. This is how you say "shape all HTTP from this subnet together" rather than "shape every TCP connection separately."
+
+`c_1`..`c_4` and `w_q_lookup` are the RED/GRED arithmetic precomputed. RED (Random Early Detection: drop probabilistically as the average queue length approaches a threshold) needs `(1-w_q)^t` per packet to estimate average queue length; a floating-point exponentiation per packet is unaffordable — and unavailable, since the kernel has no libm (the userland math library, which the kernel does not link against) — so it is turned into a fixed-point lookup table indexed by elapsed time. `c_1`..`c_4` collapse the drop-probability formula into a few multiply-adds. This is the standard embedded-systems move of replacing a transcendental function with a table in the hot path. GRED (Green RED) is the variant RED was generalised into: instead of one drop-probability curve it keeps several, one per traffic [class](../../geom/README.md#glossary), and picks among them from the packet's own DSCP marking — the Differentiated Services code point, the six bits in the IP header's ToS byte that name the packet's traffic class — which is why `c_3` and `c_4` in the struct above are labelled "for GRED" rather than for RED.
+
+A **scheduler** (`struct dn_schk`) is the template; a **scheduler instance** (`struct dn_sch_inst`) is the live, mutable copy:
+
+```c
+struct dn_sch_inst {
+	struct dn_flow	ni;	/* oid, flowid and stats */
+	SLIST_ENTRY(dn_sch_inst) si_next; /* hash chain for siht */
+	struct delay_line dline;
+	struct dn_schk *sched;		/* the template */
+	int		kflags;	/* DN_ACTIVE */
+
+	int64_t	credit;		/* bits I can transmit (more or less). */
+	uint64_t sched_time;	/* time link was scheduled in ready_heap */
+	uint64_t idle_time;	/* start of scheduler instance idle time */
+
+	/* q_count is the number of queues that this instance is using.
+	 * The counter is incremented or decremented when
+	 * a reference from the queue is created or deleted.
+	 * It is used to make sure that a scheduler instance can be safely
+	 * deleted by the drain routine. See notes below.
+	 */
+	int q_count;
+
+};
+```
+
+The template/instance split exists because a configuration can be shared by many flowsets while the *state* — token-bucket credit, delay line, timer position — must be per-flowset-group. `credit` is the token bucket: a signed count of bits the instance is allowed to have sent, which grows with elapsed time at `link.bandwidth` and shrinks by each packet's size. `q_count` is a drain-safety counter, explained in the header's own note: an instance can only be freed when no queue still points at it, and counting references is cheaper than scanning.
+
+The **delay line** (`sys/netpfil/ipfw/ip_dn_private.h:185`) is what makes shaping possible without blocking:
+
+```c
+struct delay_line {
+	struct dn_id oid;
+	struct dn_sch_inst *si;
+	struct mq mq;
+};
+```
+
+A packet that passes the bandwidth check but has not yet earned the right to be sent (because the link's delay has not elapsed) goes here. The `struct mq` field is dummynet's own minimal queue type — a head pointer, a tail pointer and a count, defined in `ip_dn_private.h` — not FreeBSD's message queue; it is what both the delay line and the packet queue below are built from. Without it, shaping would require sleeping in the packet-filter path, which is unacceptable — the stack cannot block while holding a pfil hook.
+
+The **queue** (`struct dn_queue`) is where packets actually wait:
+
+```c
+struct dn_queue {
+	struct dn_flow ni;	/* oid, flow_id, stats */
+	struct mq mq;	/* packets queue */
+	struct dn_sch_inst *_si;	/* owner scheduler instance */
+	SLIST_ENTRY(dn_queue) q_next; /* hash chain list for qht */
+	struct dn_fsk *fs;		/* parent flowset. */
+
+	/* RED parameters */
+	int avg;		/* average queue length est. (scaled) */
+	int count;		/* arrivals since last RED drop */
+	int random;		/* random value (scaled) */
+	uint64_t q_time;	/* start of queue idle time */
+#ifdef NEW_AQM
+	void *aqm_status;	/* per-queue status variables*/
+#endif
+
+};
+```
+
+`avg`, `count` and `random` are the RED state kept per queue rather than per scheduler, because the average queue length is a property of one queue. `aqm_status` is an opaque per-queue blob sized by the AQM's `q_datalen`, which is how CoDel (Controlled Delay: drop a packet whose sojourn time — the time a packet spends sitting in the queue — has exceeded a target for long enough) and PIE (Proportional Integral controller Enhanced: a feedback controller on queue delay) keep their own per-queue state (sojourn-time histograms, filtered delay estimates) without the core knowing anything about them.
+
+The **link** (`sys/netinet/ip_dummynet.h:123`) carries the shaping parameters:
+
+```c
+struct dn_link {
+	struct dn_id oid;
+
+	/*
+	 * Userland sets bw and delay in bits/s and milliseconds.
+	 * The kernel converts this back and forth to bits/tick and ticks.
+	 * XXX what about burst ?
+	 */
+	int32_t		link_nr;
+	uint32_t	bandwidth;	/* bit/s or bits/tick.   */
+	int		delay;		/* ms and ticks */
+	uint64_t	burst;		/* scaled. bits*Hz  XXX */
+};
+```
+
+The comment about unit conversion is important: userland speaks bits/s and milliseconds, the kernel converts to bits/tick and ticks so that the hot path is integer arithmetic against `V_dn_cfg.curr_time` rather than floating-point time.
+
+### The plugin interfaces
+
+Schedulers and AQMs are registered as function tables, which is why `dn_sched_fifo.c`, `dn_sched_wf2q.c`, `dn_sched_fq_codel.c` and `dn_sched_fq_pie.c` can be added without touching the core.
+
+`struct dn_alg` (`sys/netpfil/ipfw/dn_sched.h:45`) is the scheduler vtable, and its own comments define the contract:
+
+```c
+struct dn_alg {
+	uint32_t type;           /* the scheduler type */
+	const char *name;   /* scheduler name */
+	uint32_t flags;	/* DN_MULTIQUEUE if supports multiple queues */
+
+	/*
+	 * The following define the size of 3 optional data structures
+	 * that may need to be allocated at runtime, and are appended
+	 * to each of the base data structures: scheduler, sched.inst,
+	 * and queue. We don't have a per-flowset structure.
+	 */
+	/*    + parameters attached to the template, e.g.
+	 *	default queue sizes, weights, quantum size, and so on;
+	 */
+	size_t schk_datalen;
+
+	/*    + per-instance parameters, such as timestamps,
+	 *	containers for queues, etc;
+	 */
+	size_t si_datalen;
+
+	size_t q_datalen;	/* per-queue parameters (e.g. S,F) */
+
+	/* ... the function-pointer members (enqueue, dequeue, ...)
+	 *     are elided here ... */
+};
+```
+
+The `*_datalen` fields are the trick that keeps the core generic: the core allocates `sizeof(struct dn_schk) + alg->fp->schk_datalen` and the scheduler stashes its private data in the tail. That is the same variable-length-tail idiom as `ipfw_insn cmd[1]` in `struct ip_fw`, and it avoids a pointer indirection on every [access](../../fs/nfs/README.md#glossary).
+
+The enqueue contract, quoted from the same header, is worth reading in full because it explains a non-obvious permission:
+
+```
+	 * enqueue	enqueue packet 'm' on scheduler 's', queue 'q'.
+	 *	q is NULL for !MULTIQUEUE.
+	 *	Return 0 on success, 1 on drop (packet consumed anyways).
+	 *	Note that q should be interpreted only as a hint
+	 *	on the flow that the mbuf belongs to: while a
+	 *	scheduler will normally enqueue m into q, it is ok
+	 *	to leave q alone and put the mbuf elsewhere.
+```
+
+That permission is exactly what FQ-CoDel and FQ-PIE need: the core hands them a queue computed from the masked flow id, and they are free to re-hash the packet into a different internal flow bucket.
+
+`struct dn_aqm` (`sys/netpfil/ipfw/dn_aqm.h:60`) is the AQM vtable:
+
+```c
+ struct dn_aqm {
+#define DN_AQM_NAME_MAX 50
+	char			name[DN_AQM_NAME_MAX];	/* name of AQM algorithm */
+	uint32_t	type;	/* AQM type number */
+```
+
+with `enqueue`, `dequeue`, `config`, `deconfig`, `init` and `cleanup` methods documented in the following comment block. `aqm_codel_init()`, `aqm_pie_config()` and their siblings are the concrete implementations.
+
+### NAT configuration
+
+`struct cfg_nat` (`sys/netpfil/ipfw/ip_fw_nat.c:83`) is the kernel-side NAT instance, and the `struct libalias *lib` field is the whole difference between ipfw NAT and pf NAT:
+
+```c
+struct cfg_nat {
+	/* chain of nat instances */
+	LIST_ENTRY(cfg_nat)	_next;
+	int			id;		/* nat id  */
+	struct in_addr		ip;		/* nat ip address */
+	struct libalias		*lib;		/* libalias instance */
+	int			mode;		/* aliasing mode */
+	int			redir_cnt; /* number of entry in spool chain */
+	/* chain of redir instances */
+	LIST_HEAD(redir_chain, cfg_redir) redir_chain;  
+	char			if_name[IF_NAMESIZE];	/* interface name */
+	u_short			alias_port_lo;	/* low range for port aliasing */
+```
+
+ipfw delegates address and port translation to libalias, a library that was written to be usable outside the kernel and is shared with [`natd(8)`](../../../sbin/natd/natd.8). pf, by contrast, implements translation directly in `sys/netpfil/pf/`. The consequence is that ipfw's NAT configuration is a *translation database* (which internal address maps to which external address and port range) rather than a set of rules embedded in the filter logic.
 
 ## Deep Dive
 
-### Tracing a packet through `ipfw_chk()`
+### 1. Getting into the stack: the pfil registration path
 
-The entry is `ipfw_check_packet()` in `sys/netpfil/ipfw/ip_fw_pfil.c`. It builds the `ip_fw_args`, sets `args.flags` from the `PFIL_IN`/`PFIL_OUT` bits, and then calls `ipfw_chk()`. `ipfw_chk()` in `sys/netpfil/ipfw/ip_fw2.c` is the rule walker. Its contract, visible in the `ip_fw_args.rule` comment, is: on entry, if `rule.slot > 0` and the chain id matches, resume at that slot (this is how `call`/`return` and dynamic-state restarts work); otherwise start at the first rule at or above the given rule number. It then loops rule by rule, and for each rule evaluates the match instructions in order.
+ipfw's entry point into the network stack is `sys/netpfil/ipfw/ip_fw_pfil.c`. The module registers a `struct pfil_hook_args` describing itself — the check function, the direction flags (`PFIL_IN`, `PFIL_OUT`, `PFIL_FWD`), the type, and the module and ruleset names — and calls into the pfil layer through `ipfw_attach_hooks()`. `ipfw_detach_hooks()` is the symmetric teardown, and `ipfw_unhook()` removes a single hook.
 
-Each match is a small function in `ip_fw2.c` — `icmptype_match()`, `flags_match()`, `ipopts_match()`, `tcpopts_match()`, `iface_match()`, `flow6id_match()`, and the table-lookup path — and the first rule for which every match succeeds has its action executed. The action is one of the `IP_FW_*` codes from `ip_fw_private.h`. For `IP_FW_PASS` the packet is returned to `pfil` as `PFIL_PASS`; for `IP_FW_DENY` it is `PFIL_DROPPED`; for `IP_FW_DIVERT` and `IP_FW_TEE` it goes to a [`divert(4)`](../../../share/man/man4/divert.4) socket (the difference being that `tee` also lets the packet continue); for `IP_FW_DUMMYNET` it is handed to dummynet and consumed.
+The check functions come in two shapes, and the split is not accidental:
 
-The control-flow opcodes are handled inside the same loop. `skipto` sets the next rule number directly. `call` pushes the return position onto the call stack and jumps; `return` pops it. Both are implemented by `jump()` and `jump_lookup_pos()` in `ip_fw2.c`, and the stack depth is bounded by `IPFW_CALLSTACK_SIZE` (16) in `netinet/ip_fw.h`. This is what makes first-match-wins usable for large rulesets: a common deny block can be written once and `call`ed from many points, rather than the last-match model of `pf` where the same block would have to be reached by every path.
+- **mbuf-shaped** — `ipfw_check_packet()`, the entry point called by the pfil machinery with an `mbuf **`, and `ipfw_check_frame_mbuf()` behind it for link-layer frames, which is what the `O_MAC_TYPE` and `O_MAC` opcodes need.
+- **raw-memory** — `ipfw_check_frame_mem()`, used when the caller has a contiguous buffer rather than an mbuf chain (the bpf tap path).
 
-When a rule matches, the SDT [probe](../../kern/README_driver.md#glossary) fires so the match is observable from userland:
+All of them funnel into the same evaluator, `ipfw_chk()`, with a `struct ip_fw_args` describing the packet. Keeping the mbuf-specific extraction separate from the rule evaluation is what lets the same rule list be applied to packets arriving on an interface, to packets being diverted, and to frames seen by a bpf tap.
 
-```c
-SDT_PROVIDER_DEFINE(ipfw);
-SDT_PROBE_DEFINE6(ipfw, , , rule__matched,
-    "int",			/* retval */
-    "int",			/* af */
-    "void *",			/* src addr */
-    "void *",			/* dst addr */
-    "struct ip_fw_args *",	/* args */
-    "struct ip_fw *"		/* rule */);
-```
+### 2. First match wins: the evaluation loop
 
-### Tracing a packet through dummynet
+`ipfw_chk()` in `sys/netpfil/ipfw/ip_fw2.c` walks `chain->map` from a starting slot forward. The loop is a `while` over rules; for each rule it walks the rule's instruction words, and each match opcode either sets a local `match` variable or breaks out. The action word — the one at `act_ofs` — is only reached if every preceding condition matched.
 
-`dummynet_io()` in `sys/netpfil/ipfw/ip_dn_io.c` is the shaping entry. It takes the `ip_fw_args` (which now carries the pipe/queue number the rule selected), classifies the packet to a flowset, and resolves the per-flow queue. The classification uses the flowset's `flow_mask` against the packet's 5-tuple; the result indexes a hash table of `dn_queue` structures owned by the flowset. If no queue exists for this flow, one is created and attached to the scheduler instance selected by the scheduler's `sched_mask`.
-
-The packet is then enqueued by the scheduler's `enqueue` callback. For FIFO this is `fifo_enqueue()`; for WF2Q+ it is `wf2qp_enqueue()`, which also updates the per-queue virtual time `V` and the backlog `F` used by the work-conserving fair-queueing calculation; for FQ-CoDel it is `fq_codel_enqueue()`, which places the packet in a per-flow sub-queue and tracks the flow's sojourn time. The enqueue may drop the packet if the queue is full or if an AQM policy (CoDel or PIE) decides to drop early; in that case the dummynet `drop` SDT probe fires:
+Here is the tail of a match opcode, `O_MAC_TYPE`, showing the shape (`sys/netpfil/ipfw/ip_fw2.c`, around line 2002):
 
 ```c
-SDT_PROVIDER_DEFINE(dummynet);
-SDT_PROBE_DEFINE2(dummynet, , , drop, "struct mbuf *", "struct dn_queue *");
+			case O_MAC_TYPE:
+				if (args->flags & IPFW_ARGS_ETHER) {
+					u_int16_t *p =
+					    ((ipfw_insn_u16 *)cmd)->ports;
+					int i;
+
+					for (i = cmdlen - 1; !match && i>0;
+					    i--, p += 2)
+						match =
+						    (ntohs(eh->ether_type) >=
+						    p[0] &&
+						    ntohs(eh->ether_type) <=
+						    p[1]);
+				}
+				break;
 ```
 
-After enqueue, `dummynet_io()` schedules the scheduler instance's next dequeue in the `evheap` (via `dn_reschedule()`) and returns with the mbuf consumed. The packet now sits in a `dn_queue`'s `mq`, holding its place in line.
+Note the loop condition `!match && i > 0`: it stops as soon as one range matches. A range list opcode (`ipfw_insn_u16`) is a sorted array of `[low, high]` pairs scanned linearly, which is fine for the handful of ranges a rule usually carries but is why ipfw has a separate *table* subsystem for large sets — a linear scan of 100k ranges per packet would be unusable, whereas `ip_fw_table.c` gives you a hash or radix lookup.
 
-The release happens in `dummynet_task()`, the periodic tick. Each tick it advances the simulated clock, drains all `evheap` entries whose key has expired, and for each ready scheduler instance calls its `dequeue` callback. `wf2qp_dequeue()` picks the queue with the smallest virtual finish time among the non-empty queues (the WF2Q+ selection), `fifo_dequeue()` takes the head of the single queue, and `fq_codel_dequeue()` round-robins the per-flow sub-queues while applying the CoDel target-latency drop. The dequeued mbuf is passed to `dummynet_send()`, which re-injects it: `ip_input()`/`ip6_input()` for input, `ip_output()`/`ip6_output()` for output, using the saved next-hop for forwarding. Because the re-injected packet carries `IPFW_ARGS_DROP` in its `ip_fw_args`, it is not re-filtered by `ipfw` on the way back in, which would otherwise loop it through the same `pipe` rule forever.
+`O_FRAG` shows the same code handling a subtle encoding problem (`sys/netpfil/ipfw/ip_fw2.c`, around line 2019):
 
-### How the tick keeps the rate
+```c
+			case O_FRAG:
+				if (is_ipv4) {
+					/*
+					 * Since flags_match() works with
+					 * uint8_t we pack ip_off into 8 bits.
+					 * For this match offset is a boolean.
+					 */
+					/* ... match computed via flags_match() ... */
+```
 
-The rate limit is not enforced per packet but per tick. `dn_reschedule()` computes, from the link bandwidth and the scheduler instance's weight, the number of bytes the instance may send in the next interval, sets the instance's `when` field to the absolute time it may next dequeue, and inserts that into the `evheap`. On the next tick, only instances whose `when` has arrived are dequeued, and each is rescheduled for the interval after that. The `evheap` is a binary min-heap precisely because the tick must find "the next instance to run" in O(log n) rather than scanning every instance; the heap's `ofs` field points at the in-object index so an instance can be re-prioritized or removed out of order when its configuration changes.
+The comment is the interesting part: the generic `flags_match()` helper operates on `uint8_t`, so the 13-bit IPv4 fragment offset has to be packed down and the match becomes a boolean. Every opcode in the switch has a similar local trick, which is why `ip_fw2.c` is one of the larger files in the tree.
+
+**Why first-match matters for rule design.** Because the loop stops at the first rule whose conditions all match, the ruleset is a *program*, not a *set*. Two consequences follow:
+
+1. A broad rule placed early shadows everything after it. `allow ip from any to any` at rule 10 makes rules 11 onward dead code for any packet that matches it. pf has the opposite problem: since the last matching rule wins, a broad rule can sit anywhere and be overridden by a later specific one.
+2. Ordering must be specific-to-general. The conventional ipfw ruleset is `deny` rules first, then `allow` rules, then a final default action — the reverse of the common pf idiom of writing `block` rules after `pass` rules.
+
+ipfw compensates with explicit control flow, because pure first-match semantics cannot express "evaluate this packet against a second list and then continue here." The opcodes are `skipto` (unconditional reposition of the cursor), `jump` (push a return point and reposition), `return` (pop and resume), `tee` (copy the packet to a bpf tap and continue), and `divert` (hand the packet to another ruleset or back into the stack).
+
+`jump_lookup_pos()` in `ip_fw2.c` resolves a jump target. The per-rule jump cache, `struct ip_fw_jump_cache` (`sys/netpfil/ipfw/ip_fw_private.h:277`), exists because a `jump`/`return` pair inside a loop would otherwise re-resolve its target on every iteration and every packet:
+
+```c
+struct ip_fw_jump_cache {
+	union {
+		struct {
+			uint32_t	id;
+			uint32_t	pos;
+		};
+		uint64_t	raw_value;
+	};
+};
+```
+
+The union lets the evaluator test both fields with one 64-bit comparison against the ruleset generation — if the cached `id` still matches the current chain, the cached `pos` is still valid. This is a generation-counter invalidation pattern: cheap to check, no pointer chasing, and correct across ruleset reloads because a reload changes the id.
+
+### 3. Tables: replacing the linear scan
+
+`sys/netpfil/ipfw/ip_fw_table.c` implements the table subsystem. Tables are created by `create_table()` (with `create_table_internal()` and `create_table_compat()` for the ioctl-version-specific paths), populated by `add_table_entry()`, and queried from the packet path by `find_table_entry()` / `ipfw_lookup_table()`. Algorithms are pluggable: `ipfw_add_table_algo()` and `ipfw_del_table_algo()` register them, and `find_table_algo()` resolves a name to an implementation.
+
+The module-wide configuration is `struct tables_config` (`sys/netpfil/ipfw/ip_fw_table.h:68`), which is what `chain->tblcfg` points at:
+
+```c
+struct tables_config {
+	struct namedobj_instance	*namehash;
+	struct namedobj_instance	*valhash;
+	uint32_t			val_size;
+	uint32_t			algo_count;
+	struct table_algo 		*algo[256];
+	struct table_algo		*def_algo[IPFW_TABLE_MAXTYPE + 1];
+};
+```
+
+Two of the six fields carry the whole design. `namehash` and `valhash` are the two `struct namedobj_instance` databases — one for table *names* (`ipfw table foo add ...`) and one for table *values* (the `table(int, me)` form) — which is why a table is a named object rather than an inline array. `algo[256]` is indexed by table type, so the per-type implementation registered by `ipfw_add_table_algo()` is found by a single array index, with `def_algo[]` as the fallback for types that did not register one; `algo_count` is what `ipfw_del_table_algo()` decrements before it refuses to unload a table algorithm still in use.
+
+`chain->tablestate` and `chain->valuestate` in `struct ip_fw_chain` hold the per-ruleset runtime state for tables and for table *values* (the `table(int, me)` form that maps a source address to an arbitrary value used by other opcodes). That module-wide configuration is shared across rulesets, which is what lets two rulesets use the same table.
+
+The reason tables exist as a subsystem rather than as "a big rule" is straightforward: a rule list is scanned linearly, so an ipfw ruleset with 10,000 rules costs 10,000 opcode evaluations in the worst case. A table gives O(1) or O(log n) membership testing, and — because the table is a separate object — it can be updated with `modify_table()` or `manage_table_ent_v1()` without touching the rules that reference it. That matters operationally: a blocklist update should not require reloading the whole ruleset, which would briefly expose the `idxmap`/`map` arrays to in-flight packets.
+
+### 4. Dynamic state: `check-state` and the TCP tracker
+
+`sys/netpfil/ipfw/ip_fw_dynamic.c` implements stateful filtering. The entry point from the evaluator is `dyn_classify()`, which builds a `struct ipfw_flow_id` for the packet and looks it up. For IPv4 that is `dyn_lookup_ipv4_state()`, with `dyn_lookup_ipv4_state_locked()` behind it for callers already holding the lock. IPv6 has the parallel `dyn_lookup_ipv6_state()`.
+
+The lookup does double duty. Because `struct dyn_ipv4_state` unions `struct dyn_data *data` with `struct dyn_parent *limit`, one hash [probe](../../cddl/dev/dtrace/README.md#glossary) answers both "does a state exist for this flow?" and "how many states does this rule have open?" — the second question is what enforces a `limit` rule. Folding them together removes a race: a state cannot be installed between the limit check and the state lookup, because they are the same lookup.
+
+State installation is `dyn_install_state()` / `ipfw_dyn_install_state()`, allocation is `dyn_alloc_dyndata()` plus `dyn_alloc_ipv4_state()` or `dyn_alloc_ipv6_state()`, and parent bookkeeping is `dyn_add_ipv4_parent()` / `dyn_add_ipv6_parent()`.
+
+The TCP state machine is `dyn_update_tcp_state()`, driven by `dyn_update_proto_state()`. It tracks the fields in `struct dyn_data`: `state` holds the session state and flags, `ack_fwd` and `ack_rev` the most recent ACK numbers seen in each direction. Those two ACK fields exist for keepalives: `dyn_make_keepalive_ipv4()` and `dyn_enqueue_keepalive_ipv4()` can synthesise a keepalive packet from the last observed sequence numbers, and `dyn_send_keepalive_ipv4()` sends it. Without a real TCP stack state, the only way to keep an idle connection's state alive is to probe it, and probing requires knowing where the sequence numbers are.
+
+Expiry is `dyn_expire_states()`, reached from the periodic `ipfw_expire_dyn_states()`. It walks the `expired` SLIST rather than the hash table, which is why every state carries both an `entry` link (hash chain) and an `expired` link (expiry chain). `dyn_tick()` advances the clock used for expiry comparisons.
+
+`dyn_grow_hashtable()` resizes the hash, and `hashval` is stored in both `dyn_data` and `dyn_parent` precisely so that rehashing does not require recomputing hashes from the tuple fields.
+
+`dyn_handle_orphaned()` deals with states whose parent rule has been deleted, and `ipfw_reset_eaction()` / `ipfw_reset_eaction_instance()` reset extended-action state.
+
+### 5. NAT: libalias behind an opcode
+
+`sys/netpfil/ipfw/ip_fw_nat.c` implements the `nat` and `redirect` opcodes. Configuration arrives through `nat44_config()` and is validated by `nat44_check_cfg()` before it is committed; `nat44_destroy()` and `free_nat_instance()` tear it down, `nat44_get_cfg()` and `nat44_get_log()` read it back, and `nat44_list_nat()` enumerates instances.
+
+The kernel object is `struct cfg_nat` (quoted in the previous section), and the field that defines the architecture is `struct libalias *lib`. ipfw does not implement address translation itself. It builds a translation database in libalias — the same library [`natd(8)`](../../../sbin/natd/natd.8) uses in userland — and the `nat` opcode calls into it to rewrite source or destination addresses and ports.
+
+This is the sharpest contrast with pf. pf's translation is implemented inside the filter, in `sys/netpfil/pf/`, and is expressed as part of the rule (`nat on em0 from 10.0.0.0/24 to any -> (external)`). ipfw's NAT is a separate configuration object referenced by rule number, which means:
+
+- The NAT database can be queried and modified independently of the ruleset (`nat44_get_cfg()`, `ipfw_nat_get_cfg()`).
+- The same libalias code serves both in-kernel NAT and the userland [`natd(8)`](../../../sbin/natd/natd.8) daemon, so behaviour is consistent between them.
+- Rule evaluation and translation are two separate lookups on the packet path, rather than one.
+
+`chain->gencnt` in `struct ip_fw_chain` is the NAT generation count, and `flush_nat_ptrs()` exists to clear stale pointers when the NAT configuration changes underneath in-flight packets.
+
+### 6. The dummynet packet path
+
+This is the path the chapter's central question is about: from an ipfw rule with a pipe number, through to a scheduler dequeue.
+
+`dummynet_io()` in `sys/netpfil/ipfw/ip_dn_io.c` is the entry point. The tail of the enqueue path, quoted verbatim, shows the whole sequence (`sys/netpfil/ipfw/ip_dn_io.c`, lines 906 onward):
+
+```c
+		goto dropit;
+	/* find scheduler instance, possibly applying sched_mask */
+	si = ipdn_si_find(fs->sched, &(fwa->f_id));
+	if (si == NULL)
+		goto dropit;
+	/*
+	 * If the scheduler supports multiple queues, find the right one
+	 * (otherwise it will be ignored by enqueue).
+	 */
+	if (fs->sched->fp->flags & DN_MULTIQUEUE) {
+		q = ipdn_q_find(fs, si, &(fwa->f_id));
+		if (q == NULL)
+			goto dropit;
+	}
+	if (fs->sched->fp->enqueue(si, q, m)) {
+		/* packet was dropped by enqueue() */
+		m = *m0 = NULL;
+
+		/* dn_enqueue already increases io_pkt_drop */
+		V_dn_cfg.io_pkt_drop--;
+
+		goto dropit;
+	}
+
+	if (si->kflags & DN_ACTIVE) {
+		m = *m0 = NULL; /* consumed */
+		goto done; /* already active, nothing to do */
+	}
+
+	/* compute the initial allowance */
+	if (si->idle_time < V_dn_cfg.curr_time) {
+	    /* Do this only on the first packet on an idle pipe */
+	    struct dn_link *p = &fs->sched->link;
+
+	    si->sched_time = V_dn_cfg.curr_time;
+	    si->credit = V_dn_cfg.io_fast ? p->bandwidth : 0;
+	    if (p->burst) {
+		uint64_t burst = (V_dn_cfg.curr_time - si->idle_time) * p->bandwidth;
+		if (burst > p->burst)
+			burst = p->burst;
+		si->credit += burst;
+	    }
+	}
+	/* pass through scheduler and delay line */
+	m = serve_sched(NULL, si, V_dn_cfg.curr_time);
+
+	/* optimization -- pass it back to ipfw for immediate send */
+	/* XXX Don't call dummynet_send() if scheduler return the packet
+	 *     just enqueued. This avoid a lock order reversal.
+	 *     
+	 */
+	if (/*V_dn_cfg.io_fast &&*/ m == *m0 && (dir & PROTO_LAYER2) == 0 ) {
+		/* fast io, rename the tag * to carry reinject info. */
+		struct m_tag *tag = m_tag_first(m);
+
+		tag->m_tag_cookie = MTAG_IPFW_RULE;
+		tag->m_tag_id = 0;
+		V_dn_cfg.io_pkt_fast++;
+		if (m->m_nextpkt != NULL) {
+			printf("dummynet: fast io: pkt chain detected!\n");
+			m->m_nextpkt = NULL;
+		}
+		m = NULL;
+	} else {
+		*m0 = NULL;
+	}
+done:
+	DN_BH_WUNLOCK();
+	if (m)
+		dummynet_send(m);
+	return 0;
+
+dropit:
+	V_dn_cfg.io_pkt_drop++;
+	SDT_PROBE2(dummynet, , , drop, m, q);
+	DN_BH_WUNLOCK();
+	if (m)
+		FREE_PKT(m);
+	*m0 = NULL;
+	return (fs && (fs->fs.flags & DN_NOERROR)) ? 0 : ENOBUFS;
+}
+```
+
+Read this carefully, because it answers the question in five steps:
+
+**Step 1 — find the flowset.** Earlier in the function (above the quoted region), the pipe number from the rule selects a `struct dn_fsk`. The flowset points at the scheduler, which carries the bandwidth link, and carries the flow mask.
+
+**Step 2 — find the scheduler instance.** `ipdn_si_find(fs->sched, &(fwa->f_id))` looks up the instance in the scheduler's `siht` hash, applying the scheduler's mask so that flows which should share an instance do. The instance is where `credit` lives, so the mask determines the bandwidth-sharing granularity.
+
+**Step 3 — find the queue, if the scheduler is multi-queue.** The `DN_MULTIQUEUE` flag in `fs->sched->fp->flags` — a field of `struct dn_alg` — says whether this scheduler keeps per-flow queues. [FIFO](../../kern/README_ipc.md#glossary) does not; WF2Q+, FQ-CoDel and FQ-PIE do. `ipdn_q_find()` hashes the masked flow id in the flowset's `qht`.
+
+**Step 4 — enqueue.** `fs->sched->fp->enqueue(si, q, m)` calls the scheduler's method. Returning non-zero means "dropped, and I have consumed the packet," which is why the code resets `*m0` to NULL and *decrements* `V_dn_cfg.io_pkt_drop` — the counter was already incremented by `dn_enqueue()`, and the comment says so explicitly. This kind of double-accounting correction is a good reminder that the drop counter is maintained in two places.
+
+**Step 5 — the `DN_ACTIVE` check and the token bucket.** If the instance is already `DN_ACTIVE`, the packet was enqueued into a scheduler that is already scheduled to run, so nothing more needs to happen and the mbuf is marked consumed. Otherwise the code computes the *initial allowance*: on the first packet after an idle period, `si->credit` is seeded from the link bandwidth, plus any accumulated `burst` credit capped at `p->burst`. That is the token bucket being refilled — `burst` lets an idle pipe send a burst up to the configured limit rather than starting from zero.
+
+Then `serve_sched(NULL, si, V_dn_cfg.curr_time)` runs the scheduler and delay line: it releases packets from the delay line whose delay has elapsed and whose bandwidth credit permits, and returns the mbuf to hand back.
+
+**The fast-I/O optimisation.** If `serve_sched()` returned the *same* mbuf that was just enqueued (`m == *m0`) — meaning the packet was not actually delayed — the code does not call `dummynet_send()`. Instead it retags the mbuf with `MTAG_IPFW_RULE` and returns it to ipfw for immediate transmission. The comment gives the reason: "Don't call dummynet_send() if scheduler return the packet just enqueued. This avoid a lock order reversal." Re-entering the stack from inside the dummynet lock while holding the ipfw rule lock would create an AB-BA cycle (two paths acquiring the same two locks in opposite orders, deadlocking when they interleave) against any path that takes those locks in the other order. This is the single most instructive comment in the file.
+
+**The drop path.** `dropit:` increments `V_dn_cfg.io_pkt_drop`, fires `SDT_PROBE2(dummynet, , , drop, m, q)`, releases the bottom-half lock (dummynet's packet-path lock, taken by `DN_BH_WLOCK()` and released by `DN_BH_WUNLOCK()`; it is held across the whole flowset-to-queue walk above, which is why the scheduler implementations need no internal locking — and it matters because [netisr](#glossary), FreeBSD's network-interrupt-service layer, which defers packet processing from the hardware interrupt thread to a per-CPU software thread, can run this same path on several CPUs at once), and frees the packet. The return value is `ENOBUFS` unless the flowset has `DN_NOERROR` set — meaning "queue full" is reported as an error to ipfw unless the configuration says to ignore it.
+
+### 7. The dummynet core: timers, drains and the per-vnet configuration
+
+`sys/netpfil/ipfw/ip_dummynet.c` is the file that makes the previous section's story work over time. One file split is worth naming up front, because it trips up everyone reading this subsystem for the first time: the timer plumbing — the callout, the `struct task`, the taskqueue pointer, the `dummynet()` callout handler and `dn_reschedule()` — lives in `ip_dummynet.c`, but the task function itself, `dummynet_task()`, is defined in `ip_dn_io.c`, the file that also holds the packet path. Every reference below names its file explicitly rather than leaving the split implicit. Almost everything it manages is keyed on a *[vnet](../../kern/README_jail.md#glossary)* (a virtualized network-stack instance; each [jail](../../fs/README.md#glossary) gets one), which is what the `V_` prefix in `V_dn_cfg` means. `ip_dn_io.c` explains what happens when a packet arrives; this file explains what happens to a packet that was *held*, and how the whole object database is torn down and rebuilt.
+
+**The callout that re-arms itself.** A *taskqueue* is FreeBSD's deferred-work mechanism: a `struct task` is a named unit of work with a function attached to it, and a taskqueue is the list it sits on, drained by a kernel *taskqueue thread* that is allowed to sleep where the softclock thread is not. Enqueuing a packet never sleeps and never waits. Instead, when a scheduler instance is left `DN_ACTIVE`, it is inserted into a ready heap with the time it should next be served, and a callout is armed to come back later. The callout hooks are at the top of the file:
+
+```c
+/*---- callout hooks. ----*/
+static struct callout dn_timeout;
+static int dn_tasks_started = 0;
+static int dn_gone;
+static struct task	dn_task;
+static struct taskqueue	*dn_tq = NULL;
+```
+
+The callout handler does almost nothing — it only queues a task:
+
+```c
+static void
+dummynet(void *arg)
+{
+
+	(void)arg;	/* UNUSED */
+	taskqueue_enqueue(dn_tq, &dn_task);
+}
+```
+
+and the task it queues, `dummynet_task()` (in `ip_dn_io.c`, as noted above), ends by re-arming the callout, so the timer is self-sustaining for as long as dummynet is loaded:
+
+```c
+	/* Schedule our next run. */
+	dn_reschedule();
+```
+
+```c
+void
+dn_reschedule(void)
+{
+
+	if (dn_gone != 0)
+		return;
+	callout_reset_sbt(&dn_timeout, tick_sbt, 0, dummynet, NULL,
+	    C_HARDCLOCK | C_DIRECT_EXEC);
+}
+```
+
+The `dn_gone` guard is the shutdown race: `ip_dn_destroy()` sets it before draining the callout, so a task that is already queued cannot re-arm a timer that is being torn down.
+
+**What the task actually does.** `dummynet_task()`, defined in `ip_dn_io.c`, walks every vnet, takes the bottom-half lock per vnet, advances `V_dn_cfg.curr_time` with tick-coalescing corrections, and then drains the ready heap for everything whose time has come:
+
+```c
+		/* serve pending events, accumulate in q */
+		for (;;) {
+			struct dn_id *p;    /* generic parameter to handler */
+
+			if (V_dn_cfg.evheap.elements == 0 ||
+			    DN_KEY_LT(V_dn_cfg.curr_time, HEAP_TOP(&V_dn_cfg.evheap)->key))
+				break;
+			p = HEAP_TOP(&V_dn_cfg.evheap)->object;
+			heap_extract(&V_dn_cfg.evheap, NULL);
+			if (p->type == DN_SCH_I) {
+				serve_sched(&q, (struct dn_sch_inst *)p, V_dn_cfg.curr_time);
+			} else { /* extracted a delay line */
+				transmit_event(&q, (struct delay_line *)p, V_dn_cfg.curr_time);
+			}
+		}
+```
+
+This is the other half of the `dn_sch_inst::sched_time` field: the packet path inserts the instance into `V_dn_cfg.evheap` keyed on the time it will next have credit, and this loop is what pops it off when that time arrives. The packets released are accumulated into a local `mq` and sent with `dummynet_send()` *after* `DN_BH_WUNLOCK()` — the same lock-scope discipline the fast-I/O path in `ip_dn_io.c` follows, for the same lock-order reason.
+
+**Drain buckets.** Idle objects are not collected in one sweep, because a full hash-table scan under the bottom-half lock would stall the packet path. Instead each pass collects exactly one bucket, and the bucket index is stored in the object being scanned. For queues that is `dn_fsk::drain_bucket`:
+
+```c
+/* Called every tick, try to delete a 'bucket' of queue */
+void
+dn_drain_queue(void)
+{
+	/* scan a bucket of flowset */
+	dn_ht_scan_bucket(V_dn_cfg.fshash, &V_dn_cfg.drain_fs,
+                               drain_queue_fs_cb, NULL);
+	V_dn_cfg.drain_fs++;
+}
+```
+
+`drain_queue_fs_cb()` passes `&fs->drain_bucket` to `dn_ht_scan_bucket()` and then increments it, so successive passes walk the queue hash one bucket at a time until it wraps. `dn_drain_scheduler()` does the same over the scheduler hash with `V_dn_cfg.drain_sch` and `dn_schk::drain_bucket`, calling `drain_scheduler_cb()`, which is where the `q_count` field quoted earlier is consulted: a multi-queue instance is only destroyed when `si->q_count` has dropped to zero, i.e. when no queue still points at it. Both are invoked from `dummynet_task()` every `V_dn_cfg.expire` ticks.
+
+**What the scheduler lock serialises.** `dummynet_sched_lock()` / `dummynet_sched_unlock()` are thin wrappers over one mutex, and it is *not* the packet-path lock:
+
+```c
+void
+dummynet_sched_lock(void)
+{
+	mtx_lock(&sched_mtx);
+}
+
+void
+dummynet_sched_unlock(void)
+{
+	mtx_unlock(&sched_mtx);
+}
+```
+
+`sched_mtx` guards the module registration lists `schedlist` and `aqmlist` — the `CK_LIST_INSERT_HEAD` / `CK_LIST_REMOVE` operations in `load_dn_sched()`, `unload_dn_sched()`, `load_dn_aqm()` and `unload_dn_aqm()`, plus the `ref_count` checks that make unloading a still-in-use scheduler return `EBUSY`. The per-packet structures are protected by the bottom-half lock (`DN_BH_WLOCK()` / `DN_BH_WUNLOCK()`), which is why the scheduler implementations need no internal locking.
+
+**The per-vnet configuration object.** Every `V_dn_cfg` reference in the packet path resolves against a per-vnet instance built by `ip_dn_vnet_init()`, registered with `VNET_SYSINIT(vnet_dn_init, ...)` so it runs for each existing vnet and for each one created later:
+
+```c
+	/* create hash tables for schedulers and flowsets.
+	 * In both we search by key and by pointer.
+	 */
+	V_dn_cfg.schedhash = dn_ht_init(NULL, V_dn_cfg.hash_size,
+		offsetof(struct dn_schk, schk_next),
+		schk_hash, schk_match, schk_new);
+	V_dn_cfg.fshash = dn_ht_init(NULL, V_dn_cfg.hash_size,
+		offsetof(struct dn_fsk, fsk_next),
+		fsk_hash, fsk_match, fsk_new);
+
+	/* bucket index to drain object */
+	V_dn_cfg.drain_fs = 0;
+	V_dn_cfg.drain_sch = 0;
+
+	heap_init(&V_dn_cfg.evheap, 16, offsetof(struct dn_id, id));
+	SLIST_INIT(&V_dn_cfg.fsu);
+
+	DN_LOCK_INIT();
+```
+
+That single function is where the three hash lookups of the packet path (`fshash`, `schedhash`, and each flowset's `qht`), the drain-bucket counters, and the ready heap `evheap` all come from. `ip_dn_vnet_destroy()` is the mirror image — flush under the bottom-half lock, then free the two hashes, free the heap and destroy the lock. It is registered with `VNET_SYSUNINIT(vnet_dn_uninit, ...)`, so a vnet that goes away takes its shaping configuration with it.
+
+### 8. Schedulers and AQMs
+
+The scheduler implementations are one file each, all conforming to `struct dn_alg`:
+
+- `dn_sched_fifo.c` — `fifo_enqueue()`, `fifo_dequeue()`, `fifo_new_sched()`, `fifo_free_sched()`. A plain `struct mq` FIFO; no `DN_MULTIQUEUE`.
+- `dn_sched_prio.c` — `prio_enqueue()`, `prio_dequeue()`, with `prio_si` holding the priority classes.
+- `dn_sched_qfq.c` — `qfq_sched`, `qfq_class`, `qfq_group`, implementing Stochastic Fair Queuing with the `S` and `F` per-queue parameters that `dn_alg::q_datalen` reserves space for.
+- `dn_sched_wf2q.c` — `wf2qp_si`, `wf2qp_queue`, implementing WF2Q+ (Worst-case Fair Weighted Fair Queuing), which gives weighted fair sharing with a deterministic bound rather than QFQ's probabilistic one.
+- `dn_sched_rr.c` — `rr_schk`, `rr_si`, `rr_queue`, round-robin.
+- `dn_sched_fq_codel.c` — `fq_codel_schk`, `fq_codel_si`, `fq_codel_flow`, with `fq_codel_classify_flow()`, `fq_codel_enqueue()`, `fq_codel_dequeue()`, `fq_codel_extract_head()`.
+- `dn_sched_fq_pie.c` — `fq_pie_schk`, `fq_pie_si`, `fq_pie_si_extra`, `fq_pie_flow`, with `fq_pie_classify_flow()`, `fq_pie_enqueue()`, `fq_pie_dequeue()`, `fq_pie_extract_head()`.
+
+The `*_extract_head()` functions are a dummynet-specific detail: when a scheduler needs to look at the head of a queue without committing to dequeueing it, it calls the extract method, which peeks and updates statistics without removing the packet.
+
+The AQMs are separate and can be attached to any queue:
+
+- `dn_aqm_codel.c` — `aqm_codel_init()`, `aqm_codel_config()`, `aqm_codel_enqueue()`, `aqm_codel_dequeue()`, `aqm_codel_deconfig()`, `aqm_codel_cleanup()`, with `codel_status` as the per-queue state.
+- `dn_aqm_pie.c` — the PIE equivalents, with `pie_status`.
+- `dn_aqm_red.c` — the older RED implementation, `config_red()`, `calculate_drop_prob()`, `drop_early()`.
+
+`config_aqm()` and `find_aqm_type()` bind an AQM to a flowset; `load_dn_aqm()` and `load_dn_sched()` are the module-load entry points, and `dn_aqm_modevent()` / `dn_sched_modevent()` handle load/unload events.
+
+The FQ-CoDel and FQ-PIE schedulers *contain* an AQM rather than merely using one — CoDel (Controlled Delay: drop when sojourn time, the time a packet spends sitting in the queue, exceeds a target for long enough) and PIE (Proportional Integral controller Enhanced: a feedback controller on queue delay) both appear in dummynet as standalone AQMs and fused into these schedulers: `fq_activate_pie()`, `fq_deactivate_pie()`, `init_activate_pie()` and `aqm_cleanup_deconfig_fs()` show the FQ scheduler driving the PIE state machine per flow. That is the point of flow queuing — CoDel and PIE only work per-flow, because a single bulk flow's queue delay says nothing about a competing interactive flow's.
+
+The CoDel control law itself is in `control_law()` and `codel_dodequeue()` / `fqc_dodequeue()`, with `codel_sysctl_interval_handler()` and `codel_sysctl_target_handler()` exposing the tunables. `ecn_mark()` implements explicit congestion notification marking, used by the PIE path.
 
 ## Flow / Diagram
 
+The diagram below traces one packet from the network stack through the pfil layer, into ipfw's rule evaluator, and — if the matched rule carries a pipe number — through dummynet's flowset/scheduler/queue chain and back out.
+
 ```mermaid
 flowchart TD
-  subgraph PfilGroup ["pfil framework (sys/net/pfil.h)"]
-    H[Packet at pfil head] --> HW{ipfw hook: ipfw_check_packet}
+  STACK["Network stack<br/>(ip_input / ip_output)"] --> PFILHEAD["pfil head<br/>struct pfil_head<br/>sys/net/pfil.c"]
+
+  subgraph FilterGroup ["Packet filters registered on the head"]
+    PF["pf hook<br/>sys/netpfil/pf/"]
+    IPFW["ipfw hook<br/>ipfw_check_packet()<br/>ip_fw_pfil.c"]
   end
 
-  subgraph IpFwGroup ["ipfw (sys/netpfil/ipfw/ip_fw2.c)"]
-    HW --> CHK[ipfw_chk walks rules low to high]
-    CHK --> M{rule matches?}
-    M -->|no| NXT[next rule]
-    NXT --> M
-    M -->|allow| PASS[PFIL_PASS]
-    M -->|deny| DROP[PFIL_DROPPED]
-    M -->|call / skipto| JUMP[jump / jump_lookup_pos]
-    JUMP --> CHK
+  PFILHEAD --> PF
+  PF -->|PFIL_PASS| IPFW
+  PF -->|PFIL_DROPPED| FREE["mbuf freed"]
+  IPFW -->|PFIL_DROPPED| FREE
+  PFILHEAD -.->|"order set by PFIL_APPEND / load order"| IPFW
+
+  IPFW --> CHK["ipfw_chk()<br/>ip_fw2.c<br/>first matching rule wins"]
+  CHK --> MAP["chain map slot<br/>struct ip_fw<br/>variable-length cmd[]"]
+
+  MAP --> MATCH{"match opcodes<br/>everything before act_ofs"}
+  MATCH -->|check-state| DYN["dyn_classify()<br/>ip_fw_dynamic.c"]
+  DYN --> DYNHASH["dyn_ipv4_state / dyn_ipv6_state<br/>union: dyn_data *data<br/>dyn_parent *limit"]
+  MATCH -->|table| TBL["find_table_entry()<br/>ip_fw_table.c"]
+
+  MATCH -->|all conditions matched| CTRL{"action opcodes<br/>everything from act_ofs on"}
+  CTRL -->|skipto / jump / return| JUMP["jump_lookup_pos()<br/>+ ip_fw_jump_cache"]
+  JUMP --> MAP
+  CTRL -->|tee| TAP["ipfw_tap_alloc()<br/>ip_fw_bpf.c"]
+  CTRL -->|divert| DIVERT["ipfw_divert()<br/>ip_fw_pfil.c"]
+  DIVERT --> STACK
+  CTRL -->|nat / redirect| NAT["libalias translation<br/>struct cfg_nat::lib<br/>ip_fw_nat.c"]
+  CTRL -->|pipe / queue number| DN["dummynet_io()<br/>ip_dn_io.c"]
+
+  subgraph DnGroup ["dummynet shaping path"]
+    DN --> FSK["pipe number selects flowset<br/>struct dn_fsk<br/>fsk_mask, sched, and its link"]
+    FSK --> SI["ipdn_si_find()<br/>struct dn_sch_inst<br/>credit, delay_line"]
+    SI --> MQCHK{"DN_MULTIQUEUE?"}
+    MQCHK -->|yes| Q["ipdn_q_find()<br/>struct dn_queue"]
+    ENQ["fp enqueue(si, q, m)<br/>fifo / prio / qfq / wf2q / rr /<br/>fq_codel / fq_pie"]
+    MQCHK -->|no| ENQ
+    Q --> ENQ
+    SI -->|si == NULL| DROPIT["dropit:<br/>io_pkt_drop++<br/>SDT_PROBE2 dummynet drop"]
+    Q -->|q == NULL| DROPIT
+    ENQ -->|enqueue returned non-zero| DROPIT
+    ENQ -->|aqm enqueue called from within| AQM["AQM (optional)<br/>aqm_codel / aqm_pie<br/>per-queue aqm_status"]
+
+    subgraph ServeGroup ["serve_sched(NULL, si, V_dn_cfg.curr_time)"]
+      AQM -->|aqm dequeue called from within| SERVE["serve_sched()<br/>runs the scheduler and the delay line"]
+      SERVE --> DLINE["delay_line<br/>hold until delay elapses"]
+      DLINE --> TOKEN{"credit sufficient for pkt bits?"}
+    end
+
+    TOKEN -->|no| HOLD["stay queued<br/>woken by dummynet_task()"]
+    TOKEN -->|yes| RELEASE["packet released<br/>by serve_sched()"]
   end
 
-  subgraph DynGroup ["dynamic state (ip_fw_dynamic.c)"]
-    M -->|state flag| DYN[dyn_classify / dyn_create]
-  end
-
-  subgraph DnGroup ["dummynet (ip_dn_io.c, ip_dummynet.c)"]
-    M -->|pipe N| DIO[dummynet_io]
-    DIO --> CLS[classify flowset by flow_mask]
-    CLS --> Q[dn_queue per flow]
-    Q --> SCH[scheduler dn_schk: fifo / wf2qp / fq_codel / fq_pie]
-    SCH --> HEAP[evheap: dn_reschedule]
-    HEAP --> TICK[dummynet_task tick]
-    TICK --> DEQ[scheduler dequeue]
-    DEQ --> SEND[dummynet_send re-inject]
-  end
-
-  SEND --> STACK[ip_input / ip_output]
-  STACK --> H
+  RELEASE --> FAST{"same mbuf returned?<br/>m == *m0"}
+  FAST -->|yes| FASTIO["retag MTAG_IPFW_RULE<br/>return to ipfw<br/>(io_pkt_fast++)"]
+  FASTIO --> STACK
+  FAST -->|no| SEND["dummynet_send()<br/>re-inject into stack"]
+  SEND --> STACK
 ```
+
+Two things in this diagram are worth reading twice.
+
+The first is the `FAST` decision [node](../../netgraph/README.md#glossary). When the scheduler hands back the very mbuf that was just enqueued, dummynet does *not* call `dummynet_send()`; it retags the mbuf and returns it to ipfw, which transmits it directly. The comment in `ip_dn_io.c` says this is to avoid a [lock order](../../vm/README_bcache.md#glossary) reversal. The unshaped fast path therefore never leaves ipfw's lock scope, while the shaped path does.
+
+The second is the `union` inside `dyn_ipv4_state`. A single hash probe resolves both "is there a state for this flow" and "has this rule hit its limit", because the same bucket slot holds either a `dyn_data *` or a `dyn_parent *`. That is why the `limit` opcode cannot be raced by a concurrent state installation.
 
 ## Advanced Notes
 
-### Debugging with DTrace and SDT
+### Observing the shaping path
 
-Both subsystems export SDT probes. The `ipfw` provider's `rule__matched` probe (defined in `sys/netpfil/ipfw/ip_fw2.c`) fires for every rule that matches, with the return code, address family, source and destination addresses, the `ip_fw_args`, and the matching `struct ip_fw`. A D script can use it to answer "which rule did this flow hit and what was the verdict" without adding `printf`s. The `dummynet` provider's `drop` probe (in `sys/netpfil/ipfw/ip_dn_io.c`) fires with the dropped mbuf and the `dn_queue`, which is the direct way to confirm that drops you are seeing are AQM/queue-full drops inside dummynet rather than firewall denies. For per-packet tracing of the shaping path, the `D()`, `D1()`, and `DX(level, ...)` macros in `sys/netpfil/ipfw/ip_dn_private.h` gate on `V_dn_cfg.debug`, so raising the dummynet debug sysctl turns on the internal trace lines.
+DTrace is FreeBSD's in-kernel dynamic tracing framework: probes are written into the source, are inert until a script attaches to them at run time, and cost nothing while idle. The one DTrace probe visible in the dummynet packet path is the drop probe in `sys/netpfil/ipfw/ip_dn_io.c`, fired on the `dropit:` [label](../../kern/README_cred.md#glossary):
 
-### Locking and the two dummynet mutexes
+```c
+	V_dn_cfg.io_pkt_drop++;
+	SDT_PROBE2(dummynet, , , drop, m, q);
+```
 
-Dummynet keeps two mutexes, initialized by `DN_LOCK_INIT()` in `ip_dn_private.h`: `uh_mtx` ("dn_uh") and `bh_mtx` ("dn_bh"). The `dummynet_sched_lock()`/`dummynet_sched_unlock()` pair (in `sys/netpfil/ipfw/ip_dummynet.c`) serialize the scheduler structure against concurrent reconfiguration from userland while the tick runs. The reason there are two locks at all is that a `setsockopt()` reconfiguration can run on one CPU while `dummynet_task()` is dequeuing on another; the `id` field in `struct dn_parms` is incremented on every configuration change so a worker can detect a stale pointer it cached before the lock was taken. A common pitfall is holding the scheduler lock across a call that re-enters dummynet (for example an enqueue that triggers a reschedule); the lock macros are non-reentrant, so such a path deadlocks.
+It passes both the mbuf and the queue, so a probe on the `dummynet` [provider](../../geom/README.md#glossary)'s `drop` probe can correlate a drop with the queue object it happened in — useful for telling "the whole pipe is saturated" apart from "one flow's queue filled." Because the probe fires *before* `DN_BH_WUNLOCK()`, the scheduler structures are still consistent when the probe runs, which means you can safely walk `q->fs->sched` from the probe context.
 
-### Interaction with pf and hook ordering
+The statistics counters live in `V_dn_cfg`, a per-vnet instance of the dummynet configuration. The ones the packet path touches are `io_pkt_drop`, `io_pkt_fast` (incremented on the fast-I/O path), `io_fast` (the mode flag), and `curr_time` (the tick clock every time comparison is made against). `ipdn_bound_var()` is the accessor that binds a variable into the vnet [namespace](../../dev/acpica/README.md#glossary), and `ip_dn_vnet_init()` / `ip_dn_vnet_destroy()` set up and tear it down per jail (a jail is an OS-level virtualization container with its own network stack state, so per-vnet variables are per-jail). If you are debugging in a jail, remember that these counters are per-vnet: a global read will not show a jail's shaping traffic.
 
-FreeBSD can load `pf` and `ipfw` at the same time; both register hooks on the same `PFIL_TYPE_IP4` and `PFIL_TYPE_IP6` heads. The `pfil` framework calls the hooks in the order they were linked onto the head, and a hook returning `PFIL_DROPPED` or `PFIL_CONSUMED` short-circuits the remaining hooks for that packet. In practice this means the two filters are not redundant but sequential: a packet that `ipfw` passes is still offered to `pf`, and vice versa, so the effective policy is the composition of both rulesets in hook order rather than either one alone. Because the ordering is by registration order on the head rather than by a fixed priority, the relative order of `ipfw` and `pf` is something to verify on a given system (via the [`pfil(9)`](../../../share/man/man9/pfil.9) ioctls that list heads and hooks) before assuming which filter sees a packet first. The practical guidance is to run one or the other as the authoritative policy and use the other only for a narrow, non-overlapping purpose (for example `ipfw` for NAT plus shaping and `pf` for a separate deny list), so that the composition is predictable.
+The AQM tunables are exposed as sysctls, with one handler per parameter: `codel_sysctl_interval_handler()` and `codel_sysctl_target_handler()` for standalone CoDel, `fqcodel_sysctl_interval_handler()` and `fqcodel_sysctl_target_handler()` for the FQ-CoDel variant, and `pie_sysctl_alpha_beta_handler()`, `pie_sysctl_max_ecnth_handler()` and `pie_sysctl_target_tupdate_maxb_handler()` for PIE. The duplicated standalone-versus-FQ handlers exist because the same algorithm can be configured either as a queue-level AQM or from inside a flow scheduler, and the two paths store their parameters in different places.
+
+### Locking, and the one comment that explains it
+
+Three locks matter here.
+
+`chain->rwmtx` is a `struct rmlock` taken in read mode on every packet, because rule evaluation is read-mostly. `chain->uh_lock` is a `struct sx` guarding the "upper half" — the parts of the chain that change on a ruleset reload. An `sx` (shared/exclusive lock) is close to a mutex but unlike one it can be held recursively by the thread that already owns it, which is what lets a reload routine take it, call a helper that takes it again, and not deadlock itself.
+
+`DN_BH_WUNLOCK()` appears at both exits of the dummynet enqueue path, bracketing the whole flowset-to-scheduler-to-queue walk. Everything in that walk — `ipdn_si_find()`, `ipdn_q_find()`, the `enqueue()` call, `serve_sched()` — happens under that one lock, which is why the scheduler implementations need no internal locking. It is also why the lock has to exist at all: netisr (FreeBSD's network-interrupt-service layer, which defers packet processing from the hardware interrupt thread to a per-CPU software thread) can run the same path on several CPUs at once.
+
+The lock-order constraint is stated in `ip_dn_io.c` and is worth quoting again because it explains a code path that otherwise looks like a pointless special case:
+
+```c
+	/* optimization -- pass it back to ipfw for immediate send */
+	/* XXX Don't call dummynet_send() if scheduler return the packet
+	 *     just enqueued. This avoid a lock order reversal.
+	 */
+```
+
+The situation: `dummynet_io()` is called from inside ipfw's rule evaluation, which holds the rule lock. `dummynet_send()` re-enters the network stack, which can reach code that takes the rule lock again. Calling it while already holding the dummynet bottom-half lock creates an AB-BA cycle against any path that takes those two in the opposite order. So when the packet was not actually delayed, dummynet hands it back to ipfw instead of re-entering the stack, and the fast path completes entirely inside the original lock scope.
+
+The practical consequence for anyone reading or modifying this code: any new early-return path added to `dummynet_io()` must decide explicitly whether it returns the mbuf to ipfw or re-injects it, and the lock scope of the answer differs. Getting this wrong will not fail at low packet rates.
+
+### Where first-match-wins bites
+
+The most common ipfw misconfiguration is a shadowed rule, and it is invisible in `ipfw show` output because the ruleset *looks* correct. A rule that can never match is still listed, still counted at zero, and still occupies a slot in `chain->map`.
+
+Because ipfw stops at the first match, the correct discipline is:
+
+- Order rules from most specific to least specific.
+- Put the default action last, and make it explicit rather than relying on an implicit default.
+- Use `skipto` to section a long ruleset rather than hoping the linear order happens to be right. `skipto` costs one indirection through `chain->idxmap` and makes the intended control flow visible in the ruleset text.
+
+The contrast with pf is not just stylistic. With pf's last-match semantics, adding a rule is a *local* change: you append it and it takes effect for the packets it matches, regardless of what else is in the ruleset. With ipfw's first-match semantics, adding a rule is a *positional* change: inserting at rule 5 can change the outcome for packets that previously matched rule 50. Anyone porting a pf ruleset to ipfw should expect to reorder, not just translate.
 
 ### Performance characteristics
 
-The rule walk is O(number of rules) in the worst case, which is why `ipfw` provides the `skipto`/`call`/`return` primitives and rule *sets* (`IPFW_MAX_SETS` is 32 in `netinet/ip_fw.h`) to keep the hot path short: a set groups rules so that a non-matching set can be skipped as a unit. Dynamic state exists for the same reason — once a session has a state entry, its packets bypass the full walk and are resolved by a hash lookup in `dyn_classify()`. On the shaping side, the cost per tick is dominated by the `evheap` drain, which is O(k log n) for k expired events out of n scheduled instances, so adding more pipes and schedulers scales the tick cost logarithmically rather than linearly. The `byte_limit` and `slot_limit` sysctls (handled by `sysctl_limits()` in `ip_dn_io.c`) cap total queue memory and the number of live queues, which bounds both memory use and the per-tick scan of the flowset hash tables.
+The cost of an ipfw ruleset on the packet path is proportional to the number of rules *scanned before the first match*, not the total number of rules — but the worst case (no match, or a match at the end) is the full scan. This is why the table subsystem exists: `ip_fw_table.c` turns an N-entry linear scan into a hash or radix lookup, and `manage_table_ent_v1()` lets the table change without a ruleset reload.
 
-### Pitfalls
+Range-list opcodes are still linear. The `O_MAC_TYPE` loop shown earlier scans `[low, high]` pairs until one matches, so a rule with many ranges is slow in a way that a table is not.
 
-The first-match-wins model is the most common source of rule bugs: a broad `allow` written above a specific `deny` will shadow the deny, the opposite of the intuition someone coming from `pf` brings. The second is the re-injection loop: a `pipe` rule that also matches the re-injected packet will loop the packet through dummynet; the `IPFW_ARGS_DROP` bit is what prevents this, and it is set only on the dummynet path, so a rule that `tee`s or `divert`s and then re-enters the firewall does not get the same protection. The third is NAT interface binding: a `cfg_nat` is tied to an interface name, and `ifaddr_change()` drops the entry when that interface loses the bound address, so a NAT configured against a virtual or renamed interface can silently stop translating. The fourth is AQM misconfiguration: CoDel and PIE are only active when the `DN_IS_AQM` flag is set on the flowset, and their parameters (target, interval, alpha/beta) come through the `DN_AQM_PARAMS`/`DN_SCH_PARAMS` subtypes, so a flowset created without those parameters runs the plain queue discipline and will buffer to the `byte_limit` before dropping.
+On the dummynet side, the per-packet cost is dominated by three hash lookups (flowset, scheduler instance, queue) plus the scheduler's own enqueue and dequeue. The RED/GRED arithmetic in `struct dn_fsk` is precomputed into `c_1`..`c_4` and `w_q_lookup` precisely because the alternative — computing `(1-w_q)^t` per packet — would cost more than the hashing. The token bucket in `dn_sch_inst::credit` is integer arithmetic against `V_dn_cfg.curr_time`; `struct dn_link`'s comment records that userland's bits/s and milliseconds are converted to bits/tick and ticks at configuration time so that the hot path never does floating-point time.
 
-### Connection to OS theory
+The `DN_ACTIVE` check is another optimisation worth noting. If the scheduler instance is already marked active, the packet is enqueued and the function returns immediately without running `serve_sched()`. Under sustained load this is the common case, so the dequeue work is amortised across many arrivals rather than done per packet.
 
-The dummynet scheduler hierarchy is a direct implementation of the weighted fair queueing (WFQ) and generalized processor sharing (GPS) models from the queueing-theory literature: the `sched_mask`/`flow_mask` split is the two-level hierarchy in which the link is shared among groups (the scheduler instances) and each group is shared among its flows (the queues), with WF2Q+ providing the work-conserving approximation of the ideal fluid fair-queueing. The `evheap` is the standard event-driven simulation clock used in discrete-event network simulators: rather than servicing every queue every tick, it services only the queues whose quantum has elapsed, which is what makes a software shaper feasible at line rate. The `pfil` head/hook split is the observer pattern applied to the packet path: the network stack defines the intercept points (heads) and the filters [attach](../../kern/README_driver.md#glossary) to them (hooks) without the stack needing to know which filters exist, which is the same decoupling that `hook(9)` and the eventhandler framework provide elsewhere in the kernel.
+### Connection to textbook queueing theory
+
+Dummynet is a working implementation of the classic traffic-shaper decomposition: a *policer/meter* (the token bucket, `dn_sch_inst::credit`), a *shaper* (the delay line, which converts a burst into a smooth stream by holding packets), and a *discipline* (the scheduler, which decides among competing queued packets). Textbooks usually present these as three separate topics; dummynet composes them, and the composition is what makes the combination useful.
+
+The scheduler lineage is visible in the file names. `dn_sched_qfq.c` implements Stochastic Fair Queuing, which approximates fair queuing by hashing flows into a fixed number of round-robin queues — cheap, but the fairness is statistical. `dn_sched_wf2q.c` implements WF2Q+, which achieves weighted fairness with a deterministic worst-case bound at higher per-packet cost. `dn_sched_fq_codel.c` and `dn_sched_fq_pie.c` go further: they combine per-flow queuing with an active queue management algorithm, on the reasoning that fair queuing alone still lets a full queue build up delay, and that delay — not loss — is what interactive applications suffer from.
+
+That last point is the reason CoDel and PIE exist at all. A pure FIFO queue with tail drop synchronises all its flows: when the queue fills, every flow loses its newest packet at the same moment, and every TCP flow's congestion window collapses together. CoDel (`control_law()`, `codel_dodequeue()`) drops based on how long a packet has *waited*, not on queue length, and PIE uses a feedback controller on queue delay. Both are per-flow algorithms, which is why the FQ schedulers embed them rather than the core applying them to a shared queue — a bulk flow's queue delay tells you nothing about an interactive flow competing with it.
+
+### Common pitfalls
+
+**Queue-full is reported as an error.** `dummynet_io()` returns `ENOBUFS` when the enqueue fails, unless the flowset has `DN_NOERROR` set in `fs->fs.flags`. If you configure a small queue and see drops, the `DN_NOERROR` flag decides whether ipfw treats that as a silent drop or as a rule-level error.
+
+**The mask changes your fairness.** `dn_fsk::fsk_mask` is applied before the flow hash. A mask that zeroes the port fields collapses all connections between two hosts into one queue, which may be what you want for per-host shaping and definitely not what you want for per-connection fairness.
+
+**Idle pipes start with a burst.** The `initial allowance` computation seeds `si->credit` from the link bandwidth plus accumulated burst credit on the first packet after an idle period, capped at `p->burst`. A pipe that has been idle for a long time will therefore transmit a burst immediately. If you are measuring shaping behaviour on a lightly loaded test path, you may be measuring the burst allowance rather than the steady-state rate.
+
+**Deleted rules outlive their slot.** `struct ip_fw::next` chains deleted rules so they can be freed after in-flight evaluations finish. A ruleset reload that also flushes dynamic state or NAT configuration has to respect that ordering; `flush_nat_ptrs()` and `dyn_handle_orphaned()` exist for exactly this.
 
 ## See Also
 - [Network Stack — Architecture and Packet Flow](../../net/README.md)
 - [pf — OpenBSD-derived Packet Filter](../pf/README.md)
 - [VNET — Virtual Network Stacks](../../net/README_vnet.md)
 
+### Source directories
 
+- [`sys/net/`](../../net) — `pfil.c` and `pfil.h`, the interception framework this chapter is built on. Read `pfil.c` first if the hook-chain and verdict semantics are new.
+- [`sys/netpfil/pf/`](../pf) — pf, for the last-match evaluator and its own translation engine. The comparison in this chapter is only meaningful alongside it.
+- [`sys/netpfil/ipfw/`](.) — everything named in this chapter. The files worth reading in order are `ip_fw_pfil.c` (registration), `ip_fw2.c` (the evaluator), `ip_fw_dynamic.c` (state), `ip_fw_table.c` (tables), `ip_fw_nat.c` (NAT), then `ip_dn_io.c` and `ip_dummynet.c` (shaping).
+- `sys/netpfil/ipfw/dn_sched_*.c` and `dn_aqm_*.c` — the scheduler and AQM plugins. Start with `dn_sched_fifo.c` as the minimal example of the `struct dn_alg` contract before reading `dn_sched_fq_codel.c`.
+- [`sys/netinet/`](../../netinet) — `ip_fw.h` (the interchange rule format and `struct ipfw_flow_id`), `ip_var.h` (`struct ipfw_rule_ref`), `ip_dummynet.h` (`struct dn_link`, `struct dn_flow`), and `ip_dummynet.c` for the user-facing dummynet ioctl surface.
+- [`sys/net/if_ethersubr.c`](../../net/if_ethersubr.c) and the IPv4/IPv6 input paths — where the pfil heads are actually called from, if you want to see the traversal in context.
 
-- [`sys/netpfil/pf/`](../pf) — the `pf` packet filter, for the contrasting last-match-wins model and its NAT/state design.
-- [`sys/net/pfil.h`](../../net/pfil.h) and [`pfil(9)`](../../../share/man/man9/pfil.9) — the hook framework both filters register on.
-- [`sys/netinet/libalias/`](../../netinet/libalias) — the address-translation library backing `ipfw`'s NAT.
-- [`sys/netinet/ip_fw.h`](../../netinet/ip_fw.h) and [`sys/netinet/ip_dummynet.h`](../../netinet/ip_dummynet.h) — the kernel-userland ABI for rules and dummynet objects.
-- [`sys/netpfil/ipfw/dummynet.txt`](dummynet.txt) — the design note describing the dummynet object model.
-- [`ipfw(8)`](../../../sbin/ipfw/ipfw.8), `ipfw(4)`, [`pf(4)`](../../../share/man/man4/pf.4), [`mbuf(9)`](../../../share/man/man9/mbuf.9), `if(9)` — the operator and kernel interfaces.
+### Man pages
+
+- [`ipfw(8)`](../../../sbin/ipfw/ipfw.8) — the configuration utility and its rule syntax.
+- `ipfw.conf(5)` — the ruleset configuration format.
+- `ipfwd(8)` — the dynamic-rules daemon.
+- [`dummynet(4)`](../../../share/man/man4/dummynet.4) — the traffic shaper interface.
+- [`pf.conf(5)`](../../../share/man/man5/pf.conf.5) — pf's rule language, for the last-match comparison.
+- [`natd(8)`](../../../sbin/natd/natd.8) — the userland daemon that shares libalias with ipfw's NAT.
+- [`bpf(4)`](../../../share/man/man4/bpf.4) — the tap target for the `tee` opcode.
+- [`mbuf(9)`](../../../share/man/man9/mbuf.9) — the packet buffer every function in this chapter passes around.
+- [`VNET(9)`](../../../share/man/man9/VNET.9) — the per-jail variable mechanism behind `V_dn_cfg`.
+
+### Related chapters
+
+- The pf chapter, for the last-match evaluator, its state tables, and its own NAT implementation.
+- The mbuf chapter, for `struct mbuf`, mbuf chains, `m_tag`, and the cluster reallocation that `PFIL_REALLOCED` exists to report.
+- The routing chapter, for how a rewritten next hop from a NAT or `divert` rule reaches the forwarding decision.
+- The netisr chapter (netisr is FreeBSD's network-interrupt-service layer, which defers packet processing from the hardware interrupt thread to a per-CPU software thread), for how packet processing is distributed and why the dummynet bottom-half lock (`DN_BH_WUNLOCK()`) matters in a multi-CPU system.
+- A scheduling chapter covering turnstiles and wakeup queues, for contrast with dummynet's delay line — dummynet solves the same "hold work without blocking the caller" problem, but for packets in a filter path that cannot sleep.
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-09-02 01:34 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-08 17:09 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b13007-8f50b1db9`). AI-generated content — verify against source before relying on it._

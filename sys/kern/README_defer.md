@@ -4,115 +4,210 @@
 ---
 **Navigation:**
   **Up:** [Kernel Core — Structure and Entry Point](../README.md) ▸ [Source Tree — Layout and Conventions](../../README_internals.md)
-  **Related:** [Locking Primitives — Mutexes, sx, rmlocks, and Atomics](README_locking.md) | [Device Driver Framework — newbus and devclass](README_driver.md) | [Interrupt Handling — Threads, Filters, and Dispatch](README_intr.md)
+  **Related:** [Locking Primitives — Mutexes, sx, rmlocks, and Atomics](README_locking.md) | [Device Driver Framework — newbus and devclass](README_driver.md) | [Interrupt Handling — Threads, Filters, and Dispatch](README_intr.md) | [LinuxKPI — Linux Kernel API Compatibility for Drivers](../compat/linuxkpi/README.md)
   **All chapters:** [Source Tree — Layout and Conventions](../../README_internals.md) | [Boot Process — UEFI Bootloader to Kernel Handoff](../../stand/efi/loader/README.md) | [Kernel Core — Structure and Entry Point](../README.md) | [Build System — buildworld and buildkernel](../../share/mk/README.md) | [System Calls and Image Activation — Entry, sysent, and exec](README_syscall.md) | [Kernel Modules and the Linker — KLD, SYSINIT, and linker sets](README_kld.md) | [Virtual Memory Subsystem — vm_page, UMA, and Pagers](../vm/README.md) | [Process Management — Scheduling and Lifecycle](README_process.md) ...
 ---
 
 
+
 ## Quick Summary
 
-Kernel code often cannot do its real work in the context it is called from. An
-interrupt filter runs with interrupts masked and may not sleep; a device's
-detach path must guarantee that no callback is still touching its memory; a
-subsystem needs to clean itself up when the system shuts down without the
-caller knowing its name. FreeBSD answers these with three cooperating
-mechanisms: **callouts** let a piece of code run once, after a delay, on a
-specified CPU; **taskqueues** let a piece of code run later on a [thread](README_process.md#glossary) that is
-free to sleep and take heavy locks; and **EVENTHANDLER** lets a subsystem
-subscribe to a named lifecycle event so it is invoked in priority order when
-that event fires.
+Almost nothing interesting in an operating system kernel happens the instant it should. A device raises an interrupt, but the kernel cannot spend the next fifty microseconds inside it: interrupts are disabled or nearly so, memory allocation may be forbidden, and sleeping is certainly forbidden. (The code that runs at that moment is the *interrupt [filter](README_ipc.md#glossary)*, and the deferred work this chapter covers is work pushed *out* of it — see the Interrupt Handling chapter.) A filesystem wants to flush dirty buffers, but not while the caller holds a lock that cannot be released for an unbounded time. A protocol wants to retry a transmission after a delay, but there is no such thing as a function that "returns and comes back later." FreeBSD solves this with a small set of deferral mechanisms, and this chapter is about all of them: **callouts** (scheduled callbacks, `sys/kern/kern_timeout.c`), **taskqueues** (deferred work handed to a kernel thread, `sys/kern/subr_taskqueue.c`), **[EVENTHANDLER](#glossary)** (named publish/subscribe hooks, `sys/kern/subr_eventhandler.c`), and the **timekeeping** machinery that decides when "later" has arrived (`sys/kern/kern_clock.c`, `sys/kern/kern_tc.c`, `sys/kern/kern_clocksource.c`).
 
-Callouts are the timer. A driver stores a `struct callout` in its [softc](README_driver.md#glossary), arms
-it with `callout_reset()`, and the kernel's per-CPU "callout wheel" — scanned
-by the softclock thread and the hardclock interrupt — dequeues it when its time
-arrives and runs the driver's callback. Because the callback can run from
-interrupt context or from a kernel thread, and because `callout_stop()` does not
-wait for a callback that has already started, the classic teardown race lives
-right here: stop the wrong way and a freed softc is dereferenced.
+A *[callout](../netinet/README_transport.md#glossary)* is a callback plus a deadline. A driver embeds a `struct callout` in its per-device state — the driver's *[softc](#glossary)*, short for "software context", the structure that holds everything one device instance needs and that the callout or task is embedded in rather than separately allocated — arms it with `callout_reset()`, and the kernel runs the callback when the deadline passes. The remarkable thing is scale: a busy system may have tens of thousands of pending callouts, spread over many CPUs, and arming one must be cheap. FreeBSD's answer is a per-CPU **[callout wheel](#glossary)** — an array of buckets indexed by a hash of the expiration time. Arming is a hash and a list insert; each tick scans only a short window of buckets around "now" — never the whole pending set — and reaches a little way past "now" so that timers sharing the current bucket are not left for the next pass. Because the wheel is per-CPU, `callout_reset()` on CPU 0 never touches CPU 1's lock, which is the whole point.
 
-Taskqueues are the work-deferral. An interrupt filter that has more work than it
-can finish before re-enabling interrupts enqueues a `struct task` on a
-taskqueue and returns; a kernel thread (or the software-interrupt path) later
-runs the task in a context where sleeping and `sx` locks are legal. This is
-FreeBSD's split of what Linux divides into softirq (fast, interrupt context)
-and workqueue (thread context).
+Taskqueues are the other half of the story. A callout gives you "later"; a [taskqueue](#glossary) gives you "somewhere safer." `taskqueue_enqueue()` takes a `struct task` — a function pointer, an argument, and a pending count — and puts it on a queue serviced either by a software interrupt or by a real kernel thread. A software interrupt — the **SWI**, a kernel mechanism that raises a named, priority-ordered interrupt handler to run at a lower priority than a device interrupt — is the older way to defer work out of an interrupt handler. In the threaded case the callback runs in a context where ordinary mutexes, `sx` locks (FreeBSD's sleeping read/write lock: shared acquisition for readers, exclusive for writers, and unlike a spin mutex it may be taken by a thread that is allowed to block), and even sleeping are legal, which an interrupt filter cannot do. The reason is mechanical rather than conventional: a `tq_threads[]` worker is an ordinary schedulable kernel thread with its own kernel stack, so blocking it is just a context switch (the CPU switching from one thread's register state to another's) the scheduler handles like any other. An interrupt filter runs at an elevated interrupt priority on whatever stack the CPU happened to be on, and has neither the option of a context switch nor a stack it could safely block on. This is FreeBSD's equivalent of Linux's split between softirqs and workqueues, though the shapes differ: FreeBSD exposes both ends as the same `taskqueue_enqueue()` call and lets you choose the queue.
 
-EVENTHANDLER is the in-kernel publish/subscribe bus. A subsystem registers a
-handler on a named list (`shutdown`, `mountroot`, `lowmem`, process-exit, and
-many more); the code that owns the event calls the `EVENTHANDLER_INVOKE` macro,
-which walks the list by priority and calls each handler. No caller hard-codes a
-list of subsystems to notify.
+Underneath everything sits the clock. A hardware timer — the *event timer* — fires; `handleevents()` in `sys/kern/kern_clocksource.c` runs `hardclock()`, which advances time, counts the tick, and drives `callout_process()` to collect expired callouts; the companion tick `statclock()` is what charges those counted ticks to the running thread's CPU-time accumulators. The same tick is what wakes a thread sleeping on a timeout, so a single piece of hardware drives both deferred execution and the `sleep()`-with-a-deadline [path](../cam/README.md#glossary) covered in the Locking chapter. The catch, and the reason this chapter exists, is teardown: stopping a callout is not the same as waiting for one to finish, and confusing the two produces the classic use-after-free that crashes a kernel during module unload or device detach. `callout_stop()` and `callout_drain()` are one macro argument apart in `sys/sys/callout.h` and mean very different things.
 
-All three ride on the same heartbeat. The timecounter machinery converts raw
-hardware counter reads into nanoseconds; `hardclock()` fires at `hz` and advances
-the [callout](../netinet/README_transport.md#glossary) wheel and does per-thread accounting; `statclock()` fires more
-slowly and does the slower bookkeeping. Understanding what advances a callout is
-understanding what makes all of deferred execution tick.
+## Glossary
+
+**softc** — "software context": the per-device-instance state structure a driver allocates at attach time. Callouts and tasks are embedded *inside* it rather than allocated separately, which is why freeing the softc while a handler still runs is a use-after-free.
+
+**ithread** — "interrupt thread": a kernel thread that runs deferred work raised by an interrupt handler, at an elevated scheduling class (`PRI_ITHD`) and priority.
+
+**callout wheel** — a per-CPU array of buckets indexed by a hash of an expiration time, so that arming a timer is one list insert and each tick scans only the near-future buckets instead of every pending timer.
+
+**softclock / direct callout** — the per-CPU kernel thread (`cc_thread`) that runs expired callouts, versus a *direct callout* (`CALLOUT_DIRECT`) whose handler runs straight from the timer interrupt instead.
+
+**sbintime_t** — a 64-bit fixed-point time value counting units of 2^-32 second, used for callout deadlines because it is an integer the wheel can hash directly.
+
+**event timer / timecounter** — the hardware that fires the kernel's tick (`struct eventtimer`) and the hardware that measures elapsed time, snapshotted into `struct timehands` once per tick.
+
+**taskqueue** — a queue of `struct task` items drained by kernel threads or by a software interrupt, providing a context in which sleeping is legal.
+
+**EVENTHANDLER** — an in-kernel publish/subscribe list keyed by event name, letting a subsystem react to a lifecycle event without the triggering code naming any subscriber.
 
 ## Architecture
 
-The callout subsystem lives in `sys/kern/kern_timeout.c`, with its public
-interface in `sys/sys/callout.h` (which pulls in `sys/sys/_callout.h` for the
-`struct callout` layout). Each CPU owns a `struct callout_cpu` (defined in
-`kern_timeout.c`); `callout_cpu_init()` builds it and `callout_cpu_switch()`
-rebuilds the per-CPU [state](../netpfil/pf/README.md#glossary) when a thread migrates. The per-CPU wheel is indexed
-by time: `callout_hash()` computes a hash of a callout, `callout_get_bucket()`
-maps an absolute expiration time to a wheel bucket, and `callout_cc_add()`
-inserts the callout into that bucket under the per-CPU `cc_lock`. When time
-advances, `callout_process()` walks the wheel from the current bucket forward,
-collects every callout whose time has passed, and runs their callbacks.
-`callout_schedule()` / `callout_schedule_on()` are the internal entry points that
-`callout_reset_sbt_on()` calls after computing the absolute target time;
-`callout_when()` returns the time a pending callout will fire.
+Four subsystems, one clock. The dependency order, from the hardware outward, is: event timer hardware → `kern_clocksource.c` → `kern_clock.c` → `kern_timeout.c` → drivers.
 
-The wheel exists for a specific engineering reason. A driver can have many
-timers, and the whole system can have tens of thousands of pending callouts. A
-sorted linked list would make every `callout_reset()` an O(n) insert and every
-tick an O(n) scan of everything that has not expired. A wheel turns both into
-cheap operations: scheduling is a hash into a bucket (O(1)), and processing only
-examines the buckets from "now" onward, not the entire pending set. Making the
-wheel per-CPU removes a global lock from the fast path — `callout_reset()` on
-CPU 0 never touches CPU 1's wheel — which is why the migration case
-(`callout_cpu_switch()`, the `CALLOUT_DFRMIGRATION` flag) is the one path that
-needs extra care.
+### The tick: `kern_clocksource.c` and `kern_clock.c`
 
-Taskqueues live in `sys/kern/subr_taskqueue.c`, with the interface in
-`sys/sys/taskqueue.h` and the task type in `sys/sys/_task.h`. A `struct
-taskqueue` owns a lock-protected queue of `struct task`, a mutex
-(`tq_mutex`), a sequence counter (`tq_seq`) used to implement cancel/drain, and
-a pointer to the kernel threads that service it (`tq_threads`). The four global
-queues are created at boot: `taskqueue_swi` (fast, software-interrupt context),
-`taskqueue_fast` (fast, interrupt context), `taskqueue_thread` (a real kernel
-thread), and `taskqueue_slow` (slow, threaded). A driver can also build its own
-private queue with `taskqueue_create()` and start dedicated threads with
-`taskqueue_start_threads()`.
+The hardware timer is described by `struct eventtimer` (`sys/sys/timeet.h`), which advertises whether it can run periodically or must be re-armed for each deadline (`ET_FLAGS_PERIODIC`, `ET_FLAGS_ONESHOT`) and whether it stops while the CPU is in a low power state (`ET_FLAGS_C3STOP`). `getnextevent()` computes the next deadline the kernel cares about, and the timer interrupt handler `hardclockintr()` calls `handleevents()`, which runs `hardclock()`.
 
-EVENTHANDLER lives in `sys/kern/subr_eventhandler.c`, with the interface in
-`sys/sys/eventhandler.h` and the base entry type in `sys/sys/_eventhandler.h`.
-A global list of `struct eventhandler_list`, each keyed by a name string, is
-guarded by `eventhandler_mutex`; `eventhandler_find_or_create_list()` locates or
-creates the list for a name, and `eventhandler_register()` inserts a handler at
-the right priority. The `EVENTHANDLER_INVOKE` macro (in the header) walks the
-list and calls each handler, dropping the list lock around each call so a
-handler may take other locks.
+`hardclock()` in `sys/kern/kern_clock.c` does several jobs that happen to share a deadline: it counts ticks, and it calls `tc_ticktock()` to advance the timecounter snapshot and dispatch the clock event handlers, which is where `callout_process()` gets run to collect expired callouts. The same file exposes per-CPU time accounting through the sysctls `sysctl_kern_cp_time` and `sysctl_kern_cp_times`, and hosts the lock/livelock detector helpers `deadlkres()`, `deadlres_td_on_lock()` and `deadlres_td_sleep_q()` — the latter two are how the watchdog notices a thread stuck in a long callout. Only the tick-counting and callout-driving part is this chapter's [subject](README_cred.md#glossary); charging those counted ticks to a thread is `statclock()`'s job, described next. Both halves are driven by the same piece of hardware, which is why "what advances a callout" and "what charges CPU time to a thread" have the same answer.
 
-The timekeeping substrate is in `sys/kern/kern_clock.c` (the `hardclock()` /
-`statclock()` tick handlers and CPU-time accounting), `sys/kern/kern_tc.c`
-(the timecounter, `struct timehands`), and `sys/kern/kern_clocksource.c` (the
-event-timer hardware abstraction, `struct eventtimer`). The event timer either
-runs in periodic mode (fire every `timerperiod`) or one-shot mode (re-arm for
-the next nearest event, `getnextevent()`), and each interrupt calls
-`handleevents()` which in turn drives `hardclock()` and, at the right cadence,
-`statclock()`.
+### The tick, continued: `hardclock()` and `statclock()`
+
+One hardware event drives two different kernels, and the split is spelled out in the comment at the top of the clock section of `sys/kern/kern_clock.c`:
+
+```c
+/*
+ * The main timer, running hz times per second, is used to trigger interval
+ * timers, timeouts and rescheduling as needed.
+ *
+ * The second timer handles kernel and user profiling,
+ * and does resource use estimation.  If the second timer is programmable,
+ * it is randomized to avoid aliasing between the two clocks.  For example,
+ * the randomization prevents an adversary from always giving up the cpu
+ * just before its quantum expires.  Otherwise, it would never accumulate
+ * cpu ticks.  The mean frequency of the second timer is stathz.
+ */
+```
+
+Three terms in those two comments need glossing before they are useful. `hz` is the kernel tick frequency in hertz — the nominal rate of the first timer, i.e. how many times per second the kernel *intends* to run `hardclock()`; on a busy system that is `hz` times per second, and on an idle one the kernel deliberately lets it fall (see "Where the tick comes from" below). `stathz`, in the second, is the nominal frequency of the second timer in hertz — the mean rate at which `statclock()` is called, deliberately independent of `hardclock()`'s rate. `rusage`, short for *resource usage*, is the kernel's accounting record of how much CPU a process and its threads have consumed, broken down by mode; it is the structure behind [`getrusage(2)`](../../lib/libsys/getrusage.2) and the CPU columns of [`top(1)`](../../usr.bin/top/top.1).
+
+The first timer is `hardclock()`, the one this chapter cares about: it counts ticks, bumping `pcputicks` — the per-CPU counter of hardclock ticks this CPU has taken, kept per-CPU so that no two CPUs contend on it — and reconciling it against the global `ticksl`, the system-wide tick count that timed waits convert into an absolute wake-up time, with a compare-and-set loop (read the global, recompute, and retry the write only if nobody changed the global in between, so the update is safe without holding a lock). It also runs any `ITIMER_VIRTUAL` / `ITIMER_PROF` timers the current process has set — per-process timers that fire once *that process* has consumed so much CPU time, `ITIMER_VIRTUAL` counting its user time only and `ITIMER_PROF` counting user plus system time — and then — when it owes new ticks — calls `tc_ticktock()` to advance the timecounter snapshot and dispatches the clock event handlers, which is where `callout_process()` gets run.
+
+The second timer is `statclock()`, and it is the half of the tick that charges CPU time to whatever thread was running. Its own comment reads: *"Statistics clock. Updates rusage information and calls the scheduler to adjust priorities of the active thread."* It looks at `curthread` (the per-CPU variable holding the thread currently running on this CPU) and adds the tick count to that thread's accumulators, sorting the time by what was actually being executed:
+
+```c
+	cp_time = (long *)PCPU_PTR(cp_time);
+	if (usermode) {
+		td->td_uticks += cnt;
+		if (p->p_nice > NZERO)
+			cp_time[CP_NICE] += cnt;
+		else
+			cp_time[CP_USER] += cnt;
+	} else {
+		if ((td->td_pflags & TDP_ITHREAD) ||
+		    td->td_intr_nesting_level >= 2) {
+			td->td_iticks += cnt;
+			cp_time[CP_INTR] += cnt;
+		} else {
+			td->td_pticks += cnt;
+			td->td_sticks += cnt;
+```
+
+The `NZERO` in that snippet is the POSIX "zero" of the nice scale, defined in `sys/sys/param.h` as `0`; a process's `p_nice` is an offset from it, so `p_nice > NZERO` means the process has been nice'd *down* (de-prioritised) and its time is charged to the `CP_NICE` bucket rather than `CP_USER`. The `TDP_ITHREAD` bit in the same snippet is a per-thread flag marking the thread as an *interrupt thread* — one created to run interrupt-handler work rather than as an ordinary timesharing thread — and it is how the accounting code knows to charge this tick to the `CP_INTR` bucket instead of to the process's own kernel time.
+
+So per-thread CPU time is accumulated by *sampling*: nothing records start and stop times; each tick lands on whichever thread the CPU happens to be running and asks "who was on this CPU right now, and in which mode?" — user time, nice'd user time, kernel time on behalf of the process, or interrupt work. Interrupt time is charged to whatever process happened to be running when the interrupt arrived, which the source comment justifies explicitly: *"we charge interrupts to the current process, regardless of whether they are ``for'' that process, so that we know how much of its real time was spent in ``non-process'' (i.e., interrupt) work."*
+
+Those per-CPU counters are exactly what the `sysctl_kern_cp_time` and `sysctl_kern_cp_times` sysctls in the same file expose. `read_cpu_time()` is the whole of it — it walks every CPU and sums that CPU's `pc_cp_time[]` buckets into the array handed to the caller, which is what [`top(1)`](../../usr.bin/top/top.1) and `ps` are reading.
+
+The two ticks are independent, and `struct pcpu_state` in `sys/kern/kern_clocksource.c:113` is where that independence is recorded. It is the per-CPU timer state that `handleevents()` consults on every timer interrupt, and it carries a separate next-deadline field for each [consumer](../geom/README.md#glossary):
+
+```c
+struct pcpu_state {
+	struct mtx	et_hw_mtx;	/* Per-CPU timer mutex. */
+	u_int		action;		/* Reconfiguration requests. */
+	u_int		handle;		/* Immediate handle resuests. */
+	sbintime_t	now;		/* Last tick time. */
+	sbintime_t	nextevent;	/* Next scheduled event on this CPU. */
+	sbintime_t	nexttick;	/* Next timer tick time. */
+	sbintime_t	nexthard;	/* Next hardclock() event. */
+	sbintime_t	nextstat;	/* Next statclock() event. */
+	sbintime_t	nextprof;	/* Next profclock() event. */
+	sbintime_t	nextcall;	/* Next callout event. */
+	sbintime_t	nextcallopt;	/* Next optional callout event. */
+	int		ipi;		/* This CPU needs IPI. */
+	int		idle;		/* This CPU is in idle mode. */
+};
+```
+
+In the snippet above, `ipi` is the flag for an *inter-processor interrupt* — a hardware signal one CPU sends to another to force it out of whatever it is doing and into a handler, which is how a CPU asks an idle one to wake up and re-read a shared deadline.
+
+`nexthard` and `nextstat` are the two fields that matter here: they are programmed to different instants, which is why the accounting tick can be randomised away from the deferred-execution tick without either one disturbing the other. `nextcall` is the callout side of the same structure — it is derived from the callout subsystem's earliest pending deadline, which is the link between this section and `cc_firstevent` discussed below.
+
+### The wheel: `kern_timeout.c`
+
+`sys/kern/kern_timeout.c` keeps one `struct callout_cpu` per CPU, allocated as a per-CPU variable (`DPCPU_DEFINE_STATIC(struct callout_cpu, cc_cpu)`) and built by `callout_cpu_init()`. Each one owns a spin mutex `cc_lock`, a wheel `cc_callwheel` of `callwheelsize` buckets, an expiry queue `cc_expireq`, and a pointer to its softclock thread. A *spin mutex* is the mutex [class](../geom/README.md#glossary) that busy-waits instead of blocking: a thread that finds it held spins on the CPU checking again rather than being put to sleep. That is the only kind of mutex legal to take at interrupt priority, where there is no thread that could be scheduled away, and it carries the matching discipline: the holder must never block, and must never take anything else that can block, because every one of those waits would freeze the CPU it is spinning on.
+
+The wheel size is computed at boot from the expected timer population:
+
+```c
+ncallout = imin(16 + maxproc + maxfiles, 18508);
+TUNABLE_INT_FETCH("kern.ncallout", &ncallout);
+
+/*
+ * Calculate callout wheel size, should be next power of two higher
+ * than 'ncallout'.
+ */
+callwheelsize = 1 << fls(ncallout);
+callwheelmask = callwheelsize - 1;
+```
+
+`callout_callwheel_init()` is registered with `SYSINIT(callwheel_init, SI_SUB_CPU, SI_ORDER_ANY, callout_callwheel_init, NULL)`, and `start_softclock()` is registered at `SI_SUB_SOFTINTR`. `SYSINIT` is the kernel's boot-time ordering mechanism: each subsystem declares a `SI_SUB_*` stage and an order within that stage, and the kernel runs every registration in ascending stage order, so the stage numbers are a guarantee about *which runs first*. `SI_SUB_CPU` (0x2100000, "CPU resource(s)") comes before `SI_SUB_SOFTINTR` (0x2A00000, "start soft interrupt thread"), which is what guarantees the wheel exists before any thread tries to use it and creates one `softclock_thread` per CPU via `kproc_kthread_add()` — a *kproc* is a kernel thread that runs one fixed function forever with no user process behind it, created by that call, which is exactly the shape a per-CPU timer thread needs — then sets its scheduling class to `PRI_ITHD` (the class reserved for interrupt threads, which the scheduler treats as high-priority and non-preemptible by ordinary timesharing threads) and its priority within that class to `PI_SOFTCLOCK` — defined in `sys/sys/priority.h` as an alias for `PI_SOFT`, i.e. `PRI_MIN_ITHD + 2`, within the interrupt-thread priority band (0 to 7) that runs below the `PI_INTR` band device interrupt threads use, and optionally pins it with `cpuset_setithread()` when `kern.pin_default_swi` or `kern.pin_pcpu_swi` is set.
+
+The two functions that map a deadline to a bucket are small enough to quote in full:
+
+```c
+#define	CC_HASH_SHIFT	8
+
+static inline u_int
+callout_hash(sbintime_t sbt)
+{
+
+	return (sbt >> (32 - CC_HASH_SHIFT));
+}
+
+static inline u_int
+callout_get_bucket(sbintime_t sbt)
+{
+
+	return (callout_hash(sbt) & callwheelmask);
+}
+```
+
+`callout_hash()` shifts right by `32 - 8 = 24` bits. Because `sbintime_t` is a fixed-point integer counting 2^-32 second units, discarding the low 24 bits leaves a granularity of 2^24 units, i.e. 2^-8 second — about 3.9 ms. Two deadlines falling in the same 3.9 ms window hash to the same value; deadlines separated by more than 3.9 ms do not. That is exactly the locality a wheel wants: timers that will fire near each other sit together, so a scan of the near-future buckets finds them and everything else is skipped. The mask `callwheelmask` then folds that much larger hash space down to `callwheelsize` buckets. `CC_HASH_SHIFT` is 8, so 256 is the number of distinct hash values inside a single one-second window, not the size of the hash space: a `sbintime_t` spans far more than a second, so the hash has many more possible values than even the largest wheel (16384 buckets). That is why the wheel size is forced to a power of two — the `&` is a modulo — and it also means the mapping is not one-to-one: deadlines separated by more than `callwheelsize` / 256 seconds (about 64 s at a 16384-bucket wheel) wrap around and collide in the same bucket. The wheel tolerates that, because a bucket is only a holding pen — a collision costs a slightly longer list walk, never correctness.
+
+### The two execution paths
+
+`callout_process(sbintime_t now)` walks the wheel from the bucket of the last scan out to a lookahead window that reaches *past* "now" (the size of that window is computed inside the function and explained in the Deep Dive), and for each expired callout does one of two things. From `sys/kern/kern_timeout.c`:
+
+```c
+if (c->c_time <= now) {
+	/*
+	 * Consumer told us the callout may be run
+	 * directly from hardware interrupt context.
+	 */
+	if (c->c_iflags & CALLOUT_DIRECT) {
+		...
+		LIST_REMOVE(c, c_links.le);
+		softclock_call_cc(c, cc, 1);
+		next = cc_exec_next(cc);
+		cc_exec_next(cc) = NULL;
+	} else {
+		LIST_REMOVE(c, c_links.le);
+		TAILQ_INSERT_TAIL(&cc->cc_expireq, c, c_links.tqe);
+		c->c_iflags |= CALLOUT_PROCESSED;
+	}
+```
+
+A `CALLOUT_DIRECT` callout is removed from the wheel and executed *inline*, in the timer interrupt, by `softclock_call_cc()` with `direct = 1`. Everything else is moved onto `cc_expireq` and left for the per-CPU softclock thread. (The `softclock_call_cc()` declaration has three additional parameters — `mpcalls`, `lockcalls` and `gcalls` — that exist only in kernels built with `CALLOUT_PROFILING`; the three-argument form shown here is the normal one, and the Deep Dive quotes the full declaration.) The `cc_exec_entity[2]` array in `struct callout_cpu` exists precisely because these two contexts need separate "what is currently running" slots — index 0 is the softclock thread, index 1 is the interrupt path.
+
+### Taskqueues: `subr_taskqueue.c`
+
+`sys/kern/subr_taskqueue.c` implements `struct taskqueue`, which owns a singly-linked tail queue — a `STAILQ`, FreeBSD's minimal singly-linked queue that supports O(1) push to the tail and O(1) pop from the head but no backward traversal — of `struct task` guarded by `tq_mutex`, a sequence counter `tq_seq`, and an array of kernel threads `tq_threads` of length `tq_tcount`. The queue knows how it is drained through the function pointer `tq_enqueue`: for a threaded queue it wakes a thread; for the software-interrupt queues it raises a `SWI` soft interrupt. That single indirection is what lets a driver write `taskqueue_enqueue()` once and get either semantics depending on which queue it passed.
+
+### EVENTHANDLER: `subr_eventhandler.c`
+
+`sys/kern/subr_eventhandler.c` maintains a global list of `struct eventhandler_list`, one per named event, each guarded by its own `el_lock`. `eventhandler_find_or_create_list()` locates or creates the list for a name; `eventhandler_register()` inserts an entry at the requested priority. `EVENTHANDLER_INVOKE(name, ...)` in `sys/sys/eventhandler.h` finds the list and walks it. The value of the indirection is that the *caller* names an event without knowing who is listening, so a new subsystem can react to a lifecycle event without any change to the subsystem that triggers it. [`kern_reboot(9)`](../../share/man/man9/kern_reboot.9) documents two of these in the shutdown path: `shutdown_post_sync`, invoked "immediately after the filesystem sync has finished" so disk drivers can flush their caches, and `shutdown_final`, invoked "as the very last step of kern_reboot" so drivers can perform the actual reboot, power-off, or halt.
 
 ## Key Data Structures
 
-`struct callout` (`sys/sys/_callout.h`) is the unit a driver embeds in its
-softc. Note the union of three list entries — a callout is simultaneously
-capable of sitting on the wheel's per-bucket list, on the per-CPU expiry
-queue, or on a processing list, depending on its current state:
+### `struct callout` — the timer handle
+
+The whole of a callout is one small structure, defined in `sys/sys/_callout.h`. The reason it is this small is that a driver embeds it directly in its own softc rather than allocating it, and because the same 40-odd bytes must be touched on every arm, every tick scan, and every handler invocation.
 
 ```c
+LIST_HEAD(callout_list, callout);
+SLIST_HEAD(callout_slist, callout);
+TAILQ_HEAD(callout_tailq, callout);
+
+typedef void callout_func_t(void *);
+
 struct callout {
 	union {
 		LIST_ENTRY(callout) le;
@@ -130,11 +225,25 @@ struct callout {
 };
 ```
 
-`c_flags` and `c_iflags` are deliberately split: `c_flags` holds the
-caller-visible state (the driver's own flags, e.g. `CALLOUT_DIRECT`), while
-`c_iflags` holds the internal state the callout subsystem depends on (e.g.
-`CALLOUT_PENDING`, `CALLOUT_ACTIVE`, `CALLOUT_PROCESSED`) and is only touched
-under the internal locks. The relevant flags, verbatim from `sys/sys/callout.h`:
+Three things here are worth pausing on.
+
+The `c_links` union exists because a callout needs to be on three different lists at three different moments in its life — the wheel bucket, a migration list, and the expiry queue — and it can only ever be on one at a time. A union of the three `LIST_ENTRY`/`SLIST_ENTRY`/`TAILQ_ENTRY` fields means the callout pays for one linkage field, not three — and since a union costs its largest member, that is the two-pointer `LIST_ENTRY`/`TAILQ_ENTRY` size (`SLIST_ENTRY` alone would be a single pointer), not the sum of all three.
+
+`c_time` and `c_precision` are both `__sbintime_t`, a 64-bit fixed-point count of 2^-32 second units. Using integers here rather than a float or a `timeval` pair is what makes the wheel hashable: `callout_hash()` can shift the value and get a bucket index with no arithmetic. `c_precision` is the slack the caller allows — a callout that is due within `c_precision` of now is close enough — which lets `callout_process()` round its scan boundaries to bucket edges instead of tracking exact instants.
+
+`c_flags` and `c_iflags` are deliberately split, and `sys/sys/callout.h` says so explicitly:
+
+```c
+ * Note the flags field is actually *two* fields. The c_flags
+ * field is the one that caller operations that may, or may not have
+ * a lock touches i.e. callout_deactivate(). The other, the c_iflags,
+ * is the internal flags that *must* be kept correct on which the
+ * callout system depend on e.g. callout_pending().
+```
+
+`c_flags` is the driver's to set (is this callout active?), `c_iflags` is the callout subsystem's (is it pending, in the wheel, processed, direct?). A driver that pokes `c_iflags` corrupts the wheel's own bookkeeping.
+
+The flags themselves, from `sys/sys/callout.h`:
 
 ```c
 #define	CALLOUT_TRYLOCK		0x0001 /* try semantic in softclock_call_cc */
@@ -148,20 +257,108 @@ under the internal locks. The relevant flags, verbatim from `sys/sys/callout.h`:
 #define	CALLOUT_DIRECT 		0x0100 /* allow exec from hw int context */
 ```
 
-`struct callout_cpu` (`sys/kern/kern_timeout.c`) is the per-CPU state. Its
-fields, as extracted from the source, are `cc_lock`, `cc_exec_entity[2]`,
-`cc_next`, `cc_callwheel`, `cc_expireq`, `cc_firstevent`, `cc_lastscan`,
-`cc_thread`, and `cc_bucket`. `cc_callwheel` holds the wheel; `cc_expireq` is
-the queue of callouts pulled out for the current processing pass; `cc_thread`
-is the softclock thread that drains it; `cc_firstevent` / `cc_lastscan` record
-how far the wheel has been scanned so the next pass does not re-examine
-already-expired buckets.
+`CALLOUT_DIRECT` is the one that decides the execution path; `CALLOUT_ACTIVE` is the one `callout_drain()` watches.
 
-`struct task` (`sys/sys/_task.h`) is the unit enqueued on a taskqueue. The
-`(q)` / `(c)` comments mark fields protected by the queue lock versus constant
-after init:
+### `struct callout_cpu` — the per-CPU wheel
+
+`sys/kern/kern_timeout.c:167`. The comment above it states the design intent: *"There is one struct callout_cpu per cpu, holding all relevant state for the callout processing thread on the individual CPU."*
 
 ```c
+struct callout_cpu {
+	struct mtx_padalign	cc_lock;
+	struct cc_exec 		cc_exec_entity[2];
+	struct callout		*cc_next;
+	struct callout_list	*cc_callwheel;
+	struct callout_tailq	cc_expireq;
+	sbintime_t		cc_firstevent;
+	sbintime_t		cc_lastscan;
+	struct thread		*cc_thread;
+	u_int			cc_bucket;
+#ifdef KTR
+	char			cc_ktr_event_name[20];
+#endif
+};
+```
+
+`cc_lock` is initialised with `MTX_SPIN` (`mtx_init(&cc->cc_lock, "callout", NULL, MTX_SPIN)` at `kern_timeout.c:324`) because it is taken from inside the timer interrupt as well as from the softclock thread. `cc_callwheel` is a pointer to an array of `callwheelsize` `LIST_HEAD(callout_list, callout)` buckets, allocated in `callout_cpu_init()` with `malloc_domainset()` and a `DOMAINSET_PREF(pcpu_find(cpu)->pc_domain)` preference — on a NUMA machine (non-uniform memory [access](../fs/nfs/README.md#glossary): a system where some cores reach some banks of RAM faster than others) the wheel for a CPU lives in that CPU's NUMA [domain](README_socket.md#glossary), because it will be scanned by that CPU's interrupt handler thousands of times a second.
+
+The one field left unexplained above is `cc_next`, a scratch pointer used inside the scan machinery to hold a saved list position while a callout is handed off; nothing outside `kern_timeout.c` depends on it, which is why it carries no driver-visible contract.
+
+`cc_lastscan` is the watermark that makes the wheel cheap: `callout_process()` starts scanning from `callout_hash(cc->cc_lastscan)` rather than from bucket 0, so a tick that follows the previous tick one too closely does almost no work. `cc_firstevent` tracks the earliest pending deadline on this CPU, which is what `kern_clocksource.c` asks for when it computes the next one-shot timer deadline. `cc_thread` is the softclock thread for this CPU.
+
+`cc_exec_entity[2]` is the two-slot execution record, and the comment at `kern_timeout.c:139` explains why there are two:
+
+```c
+ * The callout cpu exec entities represent informations necessary for
+ * describing the state of callouts currently running on the CPU and the ones
+ * necessary for migrating callouts to the new callout cpu. In particular,
+ * the first entry of the array cc_exec_entity holds informations for callout
+ * running in SWI thread context, while the second one holds informations
+ * for callout running directly from hardware interrupt context.
+```
+
+```c
+struct cc_exec {
+	struct callout		*cc_curr;
+	void			*cc_last_func;
+	void			*cc_last_arg;
+#ifdef SMP
+	callout_func_t		*ce_migration_func;
+	void			*ce_migration_arg;
+	sbintime_t		ce_migration_time;
+	sbintime_t		ce_migration_prec;
+	int			ce_migration_cpu;
+#endif
+	bool			cc_cancel;
+	bool			cc_waiting;
+};
+```
+
+`cc_curr` names the callout currently running in that context, and `cc_cancel`/`cc_waiting` are the handshake that makes `callout_drain()` work — the contract is documented at `kern_timeout.c:222`:
+
+```c
+ * Locked by cc_lock:
+ *   cc_curr         - If a callout is in progress, it is cc_curr.
+ *                     If cc_curr is non-NULL, threads waiting in
+ *                     callout_drain() will be woken up as soon as the
+ *                     relevant callout completes.
+ *   cc_cancel       - Changing to 1 with both callout_lock and cc_lock held
+ *                     guarantees that the current callout will not run.
+ *                     The softclock_call_cc() function sets this to 0 before it
+ *                     drops callout_lock to acquire c_lock, and it calls
+ *                     the handler only if curr_cancelled is still 0 after
+ *                     cc_lock is successfully acquired.
+ *   cc_waiting      - If a thread is waiting in callout_drain(), then
+ *                     callout_wait is nonzero.  Set only when
+ *                     cc_curr is non-NULL.
+```
+
+The five `ce_migration_*` fields exist for **callout migration**, which is worth defining because the term is used loosely. Migration is the movement of a *pending* callout from one CPU's wheel to a different CPU's wheel. It happens when the CPU a callout should run on stops being the CPU it is actually on: the driver re-arms it from a different CPU than the one it was armed on before, the arming thread is moved by the scheduler, or the kernel is rebalancing initial CPU assignments after SMP startup (the `kern.callout_spread` tunable in the Debugging section below). The reason the kernel bothers is that a callout is only ever scanned by the interrupt handler of the CPU whose wheel it sits in. A timer left on the wheel of an idle CPU is harvested by an interrupt handler that has nothing else to do, while the CPU actually doing the driver's work never sees the deadline and the work is delayed until some tick happens to run on the wrong CPU. Migration fixes the placement; `callout_cpu_switch()` is the routine that performs it, taking the old CPU's `cc_lock` and the new CPU's `cc_lock` to remove the callout from one wheel and insert it into the other, and `CALLOUT_DFRMIGRATION` is the `c_iflags` bit that marks a callout as being in that state so that other code does not mistake a callout mid-move for one still sitting on its original CPU's wheel, waiting for that CPU's next timeout interrupt to harvest it.
+
+The wheel instance is a per-CPU variable, `kern_timeout.c:198`:
+
+```c
+DPCPU_DEFINE_STATIC(struct callout_cpu, cc_cpu);
+#define	CPUBLOCK	MAXCPU
+#define	CC_CPU(cpu)	DPCPU_ID_PTR(cpu, cc_cpu)
+#define	CC_SELF()	CC_CPU(PCPU_GET(cpuid))
+```
+
+### `struct task` and `struct taskqueue`
+
+`sys/sys/_task.h` defines the unit of deferred work. The header comment states the calling convention that makes `ta_pending` interesting:
+
+```c
+/*
+ * Each task includes a function which is called from
+ * taskqueue_run().  The first argument is taken from the 'ta_context'
+ * field of struct task and the second argument is a count of how many
+ * times the task was enqueued before the call to taskqueue_run().
+ *
+ * List of locks
+ * (c)	const after init
+ * (q)	taskqueue lock
+ */
 typedef void task_fn_t(void *context, int pending);
 
 struct task {
@@ -172,10 +369,29 @@ struct task {
 	task_fn_t *ta_func;		/* (c) task handler */
 	void	*ta_context;		/* (c) argument for handler */
 };
+
+#define	TASK_ENQUEUED		0x1
 ```
 
-`struct timeout_task` (`sys/sys/_task.h`) fuses a callout and a task so a task
-can be scheduled "run this task once, after a delay":
+The header defines exactly three `ta_flags` bits:
+
+```c
+#define	TASK_ENQUEUED		0x1
+#define	TASK_NOENQUEUE		0x2
+#define	TASK_NETWORK		0x4
+```
+
+`TASK_ENQUEUED` is the only one of the three this chapter's mechanisms depend on: it is the bit `taskqueue_enqueue_flags()` tests to decide whether a task is already on the queue (see below), and it is set and cleared under `tq_mutex`. The other two are opt-ins for callers outside this chapter's scope. `TASK_NETWORK` marks a task as network work, and the header exposes it through a test macro:
+
+```c
+#define	TASK_IS_NET(ta)		((ta)->ta_flags & TASK_NETWORK)
+```
+
+`TASK_NOENQUEUE` is the remaining bit, set by callers that want the task to be linked onto a queue without the normal enqueue path running.
+
+The `(c)`/`(q)` annotations are a lock-ordering convention written in the header: fields marked `(q)` are only safe to touch with the taskqueue lock held, fields marked `(c)` are constant after initialisation and need no lock. This matters because `ta_pending` is the whole coalescing story — if a task is enqueued five times before the queue gets around to running it, the handler is called *once* with `pending == 5`, and it is the handler's job to loop or to re-drain whatever work accumulated. That is why a taskqueue task must be written to be *idempotent* under batching — that is, running it once for a batch of five enqueues must leave the system in the same state as running it five times, with no work lost and no work duplicated.
+
+`struct timeout_task` in the same header is the combination of the two mechanisms — a callout that enqueues a task:
 
 ```c
 struct timeout_task {
@@ -186,30 +402,49 @@ struct timeout_task {
 };
 ```
 
-`struct taskqueue` (`sys/kern/subr_taskqueue.c`) fields, as extracted, are
-`tq_queue`, `tq_active`, `tq_hint`, `tq_seq`, `tq_callouts`, `tq_mutex`,
-`tq_enqueue`, `tq_context`, `tq_name`, and `tq_threads`. The companion
-`struct taskqueue_busy` (`tb_running`, `tb_seq`, `tb_canceling`, `tb_wanted`,
-`tb_link`) is the per-task record used to implement `taskqueue_cancel()` and
-`taskqueue_drain()` without a global lock: the `tb_seq` sequence number lets a
-draining thread detect whether a task is currently executing.
+Four members, and the relationship is the whole idea: the queue the task belongs to, the task itself, the callout that will enqueue it, and `int f`, a flags word `subr_taskqueue.c` uses for its own bookkeeping — the two bits defined in that file are `DT_CALLOUT_ARMED` (the callout is currently armed) and `DT_DRAIN_IN_PROGRESS` (a drain is waiting on this timeout task). Nothing outside that file touches `f`.
 
-`struct eventhandler_entry` (`sys/sys/_eventhandler.h`) is the base of every
-handler; each named event defines a derived struct, appending its own
-function pointer (see `EVENTHANDLER_DECLARE`):
+`sys/kern/subr_taskqueue.c:65` defines the queue:
 
 ```c
-struct eventhandler_entry {
-	TAILQ_ENTRY(eventhandler_entry)	ee_link;
-	int				ee_priority;
-#define	EHE_DEAD_PRIORITY	(-1)
-	void				*ee_arg;
+struct taskqueue {
+	STAILQ_HEAD(, task)	tq_queue;
+	LIST_HEAD(, taskqueue_busy) tq_active;
+	struct task		*tq_hint;
+	u_int			tq_seq;
+	int			tq_callouts;
+	struct mtx_padalign	tq_mutex;
+	taskqueue_enqueue_fn	tq_enqueue;
+	void			*tq_context;
+	char			*tq_name;
+	struct thread		**tq_threads;
+	int			tq_tcount;
+	int			tq_spin;
+	int			tq_flags;
+	taskqueue_callback_fn	tq_callbacks[TASKQUEUE_NUM_CALLBACKS];
+	void			*tq_cb_contexts[TASKQUEUE_NUM_CALLBACKS];
 };
-
-typedef struct eventhandler_entry	*eventhandler_tag;
 ```
 
-`struct eventhandler_list` (`sys/sys/eventhandler.h`) is one named event:
+`tq_queue` is the pending work, `tq_mutex` guards it, and `tq_threads` / `tq_tcount` are the workers. `tq_callbacks` and `tq_cb_contexts` are the queue's notification slots, filled in by `taskqueue_set_callback()` so that a queue can tell its owner when it becomes busy and when it drains. The remaining fields are internal: `tq_hint` remembers the last task dequeued so a busy queue can resume near it, `tq_callouts` counts live `timeout_task` callouts on this queue, `tq_spin` selects a spin mutex rather than a sleeping one for `tq_mutex` — a spin mutex busy-waits rather than blocking, so it is the class a software-interrupt-backed queue must use, since a SWI handler runs at interrupt priority where blocking is illegal (the `TQ_LOCK()` / `TQ_UNLOCK()` macros branch on it), and `tq_flags` holds `TQ_FLAGS_ACTIVE`, `TQ_FLAGS_BLOCKED` and `TQ_FLAGS_UNLOCKED_ENQUEUE`. None of them are part of the enqueue/drain contract a driver writes against.
+
+`tq_enqueue` is the function pointer that makes one API cover both the software-interrupt and threaded flavours: for a threaded queue it is a routine that wakes a `tq_threads` member, for a SWI-backed queue it raises a software interrupt. `tq_active` is a list of `struct taskqueue_busy` records, which is how `taskqueue_drain()` and `taskqueue_cancel()` know whether a task is currently executing:
+
+```c
+struct taskqueue_busy {
+	struct task		*tb_running;
+	u_int			 tb_seq;
+	bool			 tb_canceling;
+	bool			 tb_wanted;
+	LIST_ENTRY(taskqueue_busy) tb_link;
+};
+```
+
+`tq_seq` and `tb_seq` are a sequence-number pair: `taskqueue_cancel()` bumps the queue's sequence and marks the busy record `tb_canceling`, and a worker that notices the mismatch between `tq_seq` and `tb_seq` stops pulling more work off the queue. That is the taskqueue analogue of the callout `cc_cancel` flag.
+
+### `struct eventhandler_list` and `struct eventhandler_entry`
+
+`sys/sys/eventhandler.h:47`:
 
 ```c
 struct eventhandler_list {
@@ -222,90 +457,623 @@ struct eventhandler_list {
 };
 ```
 
-`el_deadcount` and `el_runcount` implement deferred deletion: a handler that is
-deregistered while the list is being invoked is not freed immediately; it is
-marked dead (`ee_priority = EHE_DEAD_PRIORITY`) and pruned only after the
-current invocation finishes, so a running `EVENTHANDLER_INVOKE` never walks a
-freed entry.
+`sys/sys/_eventhandler.h`:
 
-`struct eventtimer` (from [`eventtimers(9)`](../../share/man/man9/eventtimers.9)) is the hardware timer abstraction
-used by `kern_clocksource.c`:
+```c
+struct eventhandler_entry {
+	TAILQ_ENTRY(eventhandler_entry)	ee_link;
+	int				ee_priority;
+#define	EHE_DEAD_PRIORITY	(-1)
+	void				*ee_arg;
+};
+
+typedef struct eventhandler_entry	*eventhandler_tag;
+```
+
+`EHE_DEAD_PRIORITY` is the interesting one. A module cannot free its handler function while an `EVENTHANDLER_INVOKE()` may be walking the list and about to call it. Instead, unregistering sets the entry's priority to `EHE_DEAD_PRIORITY` under `el_lock`, and `eventhandler_prune_list()` removes entries at that priority once no invocation is in flight — the same mark-then-reap pattern the callout code uses with `cc_cancel`.
+
+`el_runcount` and `el_deadcount` are the counters that make that safe: the invoker increments `el_runcount` on entry and decrements it on exit, and the deregister path waits for it to drain.
+
+The mark-then-reap decision is made in `_eventhandler_deregister()` in `sys/kern/subr_eventhandler.c`, which branches on whether any invocation is in flight:
+
+```c
+	if (list->el_runcount == 0) {
+		CTR3(KTR_EVH, "%s: removing item %p from \"%s\"", __func__, ep,
+		    list->el_name);
+		TAILQ_REMOVE(&list->el_entries, ep, ee_link);
+		free(ep, M_EVENTHANDLER);
+	} else {
+		CTR3(KTR_EVH, "%s: marking item %p from \"%s\" as dead", __func__,
+		    ep, list->el_name);
+		KASSERT(ep->ee_priority != EHE_DEAD_PRIORITY,
+		    ("%s: handler for %s is dead", __func__, list->el_name));
+		ep->ee_priority = EHE_DEAD_PRIORITY;
+		list->el_deadcount++;
+	}
+```
+
+With `el_runcount` at zero the entry is unlinked and freed immediately, because no invoker can be holding a pointer into it. Otherwise the entry is only *marked* dead and counted in `el_deadcount`; the function then parks the caller until the count drains:
+
+```c
+	while (wait && list->el_deadcount > 0)
+		mtx_sleep(list, &list->el_lock, 0, "evhrm", 0);
+	EHL_UNLOCK(list);
+```
+
+The reaping half is `eventhandler_prune_list()`, which runs on the invoke path once the last in-flight invocation has left the list:
+
+```c
+	TAILQ_FOREACH_SAFE(ep, &list->el_entries, ee_link, en) {
+		if (ep->ee_priority == EHE_DEAD_PRIORITY) {
+			TAILQ_REMOVE(&list->el_entries, ep, ee_link);
+			free(ep, M_EVENTHANDLER);
+			pruned++;
+		}
+	}
+	KASSERT(pruned == list->el_deadcount,
+	    ("%s: pruned %u entries from \"%s\" but expected %u",
+		__func__, pruned, list->el_name, list->el_deadcount));
+	list->el_deadcount = 0;
+	wakeup(list);
+```
+
+Note that a marked entry is inert but still linked, and is freed only by this prune pass: `eventhandler_register_internal()` treats `EHE_DEAD_PRIORITY` as a barrier while sorting new entries in, so no new handler is ever inserted past a dead one. That is the same shape as the callout `cc_cancel` handshake: never free something that a concurrent walker may still be about to dereference; mark it, then free it when the last walker is gone.
+
+### `struct timehands` and `struct eventtimer`
+
+`sys/kern/kern_tc.c:68` — the snapshot that turns a raw hardware register read into kernel time:
+
+```c
+struct timehands {
+	/* These fields must be initialized by the driver. */
+	struct timecounter	*th_counter;
+	int64_t			th_adjustment;
+	uint64_t		th_scale;
+	u_int			th_large_delta;
+	u_int	 		th_offset_count;
+	long			th_tai_offset;
+	struct bintime		th_offset;
+	struct bintime		th_bintime;
+	struct timeval		th_microtime;
+	struct timespec		th_nanotime;
+	struct bintime		th_boottime;
+	/* Fields not to be copied in tc_windup start with th_generation. */
+	u_int			th_generation;
+	struct timehands	*th_next;
+};
+```
+
+The problem this solves: reading the hardware counter and converting it to wall-clock time involves a multiply and a divide, and `binuptime()` is called from everywhere, including inside locks. So the expensive conversion is done once per tick into this pre-baked snapshot, and readers just read `th_bintime` plus a delta. `struct bintime` is a binary time value — a 64-bit count of 2^-64 second units paired with a 64-bit second count — chosen so that two `bintime`s can be added without any division; `th_bintime` is the snapshot's binary representation of "now", and `th_microtime` / `th_nanotime` / `th_boottime` are the same instant pre-converted into the formats callers usually want. `th_generation` is a sequence number so a reader can detect that the snapshot was rewritten underneath it and retry.
+
+`sys/sys/timeet.h:53` — the hardware timer that fires the tick:
 
 ```c
 struct eventtimer {
-SLIST_ENTRY(eventtimer)	et_all;
-char			*et_name;
-int			et_flags;
+	SLIST_ENTRY(eventtimer)	et_all;
+		/* Pointer to the next event timer. */
+	const char		*et_name;
+		/* Name of the event timer. */
+	int			et_flags;
+		/* Set of capabilities flags: */
 #define ET_FLAGS_PERIODIC	1
 #define ET_FLAGS_ONESHOT	2
 #define ET_FLAGS_PERCPU		4
 #define ET_FLAGS_C3STOP		8
 #define ET_FLAGS_POW2DIV	16
-int			et_quality;
-int			et_active;
-uint64_t		et_frequency;
-sbintime_t		et_min_period;
-sbintime_t		et_max_period;
-et_start_t		*et_start;
-et_stop_t		*et_stop;
-et_event_cb_t		*et_event_cb;
-et_deregister_cb_t	*et_deregister_cb;
-void 			*et_arg;
-void			*et_priv;
-struct sysctl_oid	*et_sysctl;
+	int			et_quality;
+		/*
+		 * Used to determine if this timecounter is better than
+		 * another timecounter. Higher means better.
+		 */
+	int			et_active;
+	u_int64_t		et_frequency;
+		/* Base frequency in Hz. */
+	sbintime_t		et_min_period;
+	sbintime_t		et_max_period;
+	et_start_t		*et_start;
+	et_stop_t		*et_stop;
+	et_event_cb_t		*et_event_cb;
+	et_deregister_cb_t	*et_deregister_cb;
+	void 			*et_arg;
+	void			*et_priv;
+	struct sysctl_oid	*et_sysctl;
+		/* Pointer to the event timer's private parts. */
 };
 ```
 
-`struct timehands` (`sys/kern/kern_tc.c`) is the cached, lock-free time state
-that `getmicrouptime()` / `getnanouptime()` read without taking the timecounter
-lock; its fields, as
-extracted, are `th_counter`, `th_adjustment`, `th_scale`, `th_large_delta`,
-`th_offset_count`, `th_tai_offset`, `th_offset`, `th_bintime`, `th_microtime`,
-and `th_nanotime`.
+`ET_FLAGS_PERIODIC` vs `ET_FLAGS_ONESHOT` is the distinction that matters for this chapter. A periodic timer fires at a fixed rate and the kernel does nothing between fires. A one-shot timer must be re-armed for each deadline, so `kern_clocksource.c` asks the callout subsystem for the next pending deadline and programs the hardware to fire exactly then. `ET_FLAGS_C3STOP` marks a timer that stops counting while the CPU is in a deep idle state, which forces the kernel to re-program it on every wake rather than trusting it to keep running.
 
 ## Deep Dive
 
 ### Arming a callout
 
-A driver arms a callout with `callout_reset()` (a wrapper over
-`callout_reset_sbt_on()`, which takes an absolute `sbintime_t` and a target
-CPU). The path is: `callout_reset_sbt_on()` computes the absolute target time,
-calls `callout_schedule_on()` to pick the CPU and the per-CPU
-`struct callout_cpu`, and that calls `callout_cc_add()` to insert the callout
-into the wheel. `callout_hash()` and `callout_get_bucket()` decide which bucket
-the callout lands in; `c_time` is set to the target and `c_iflags` is marked
-`CALLOUT_PENDING | CALLOUT_PROCESSED`. The whole insert is under the per-CPU
-`cc_lock`, so it is short and does not contend with other CPUs.
+Every public timer API in `sys/sys/callout.h` funnels into one function. The macro layer is worth reading because it shows what the "simple" API actually passes:
 
-The `C_PREL(x)` / `C_PRELGET(x)` macros in `callout.h` encode a small relative
-offset into a field with a sign bit, used to keep the wheel compact for
-near-term events; `C_HARDCLOCK` aligns a callout to the `hardclock()` tick, and
-`C_ABSOLUTE` / `C_PRECALC` tell the scheduler the time is already absolute or
-pre-computed.
+```c
+int	callout_reset_sbt_on(struct callout *, sbintime_t, sbintime_t,
+	    void (*)(void *), void *, int, int);
+#define	callout_reset_sbt(c, sbt, pr, fn, arg, flags)			\
+    callout_reset_sbt_on((c), (sbt), (pr), (fn), (arg), -1, (flags))
+#define	callout_reset_sbt_curcpu(c, sbt, pr, fn, arg, flags)		\
+    callout_reset_sbt_on((c), (sbt), (pr), (fn), (arg), PCPU_GET(cpuid),\
+        (flags))
+#define	callout_reset_on(c, to_ticks, fn, arg, cpu)			\
+    callout_reset_sbt_on((c), tick_sbt * (to_ticks), 0, (fn), (arg),	\
+        (cpu), C_HARDCLOCK)
+#define	callout_reset(c, on_tick, fn, arg)				\
+    callout_reset_on((c), (on_tick), (fn), (arg), -1)
+```
 
-### Firing a callout: direct vs deferred
+Note that `callout_reset()` — the tick-based form — is just `callout_reset_sbt_on()` with the tick count multiplied by `tick_sbt`, the constant holding the number of 2^-32-second units in one tick period (that is, the [sbintime_t](#glossary) value of 1/hz), and the `C_HARDCLOCK` flag set, meaning "align this deadline to a hardclock boundary rather than to the current instant." The `-1` in the CPU argument means "whichever CPU this callout is currently on, or any."
 
-When the timer interrupt fires, `kern_clocksource.c` runs `handleevents()`,
-which calls `hardclock()`. `hardclock()` advances the per-CPU wheel and calls
-`callout_process()` to pull out every callout that has expired. Each expired
-callout is moved from the wheel onto `cc_expireq`, and then one of two things
-happens:
+The absolute-time form is `C_ABSOLUTE`, and the relative form is the default — this is visible in the flag set in `sys/sys/callout.h`:
 
-- **Direct** (`CALLOUT_DIRECT` / `C_DIRECT_EXEC`): the callback runs in the
-  hardclock interrupt context itself. This is the low-latency path — the timer
-  fires and the work happens immediately, with no thread switch. It is only
-  safe for callbacks that are short and cannot sleep.
-- **Deferred**: the expired callout is left on `cc_expireq` and the per-CPU
-  softclock thread (the `cc_thread`, woken by the tick) runs it. The
-  `softclock_thread()` function (static in `kern_timeout.c`) is the deferred
-  executor. This is the default and the safe path: the callback runs in a
-  kernel thread that may take locks and, depending on its flags, may even be
-  allowed to sleep.
+```c
+#define	C_DIRECT_EXEC		0x0001 /* direct execution of callout */
+#define	C_PRELBITS	7
+#define	C_PRELRANGE		((1 << C_PRELBITS) - 1)
+#define	C_PREL(x)		(((x) + 1) << 1)
+#define	C_PRELGET(x)		(int)((((x) >> 1) & C_PRELRANGE) - 1)
+#define	C_HARDCLOCK		0x0100 /* align to hardclock() calls */
+#define	C_ABSOLUTE		0x0200 /* event time is absolute. */
+#define	C_PRECALC		0x0400 /* event time is pre-calculated. */
+#define	C_CATCH			0x0800 /* catch signals, used by pause_sbt(9) */
+```
 
-`callout_process()` acquires the callout's `c_lock` (the lock the driver passed
-to `callout_init_mtx()`) around the callback unless `CALLOUT_RETURNUNLOCKED`
-says the handler returns with it already unlocked. The SDT probes in
-`kern_timeout.c` bracket each execution so DTrace can observe every callout:
+`C_PREL(x)` packs a precision value into the flag word as a biased 7-bit field. Note that this packing is a property of the *tick-based* macros, not of the API as a whole: `callout_reset_sbt*()` takes precision as its own `pr` argument and passes it straight through to `callout_reset_sbt_on()`, while `callout_reset()` and `callout_reset_on()` have no `pr` parameter at all, so `C_PREL()` is how a caller smuggles a precision into the flags word those forms do have. The subsystem then decodes deadline, precision, and mode out of one integer with `C_PRELGET()`.
+
+### Stopping and draining
+
+The two teardown entry points are one function and one flag:
+
+```c
+#define	callout_stop(c)		_callout_stop_safe(c, 0)
+int	_callout_stop_safe(struct callout *, int);
+#define	callout_drain(c)	_callout_stop_safe(c, CS_DRAIN)
+
+/* Flags for callout_stop_safe() */
+#define	CS_DRAIN		0x0001 /* callout_drain(), wait allowed */
+```
+
+`callout_stop()` asks "is this callout still in the wheel? if so remove it" and returns immediately. `callout_drain()` asks the same question but, if the callout is *already running*, blocks until the running instance finishes. The header states the caller's obligation plainly:
+
+```c
+ * The caller must hold its own lock while manipulating or reading external
+ * flags via callout_active(), callout_deactivate(), callout_reset*(), or
+ * callout_stop() to avoid races.
+```
+
+That sentence is the entire content of the classic teardown bug, and it is discussed in Advanced Notes below.
+
+### The scan: `callout_process()`
+
+This is the function `hardclock()` calls, and it is the only place in the kernel where a pending timer becomes a running handler. From `sys/kern/kern_timeout.c:429`:
+
+```c
+void
+callout_process(sbintime_t now)
+{
+	struct callout_entropy {
+		struct callout_cpu *cc;
+		struct thread *td;
+		sbintime_t now;
+	} entropy;
+	struct callout *c, *next;
+	struct callout_cpu *cc;
+	struct callout_list *sc;
+	struct thread *td;
+	sbintime_t first, last, lookahead, max, tmp_max;
+	u_int firstb, lastb, nowb;
+...
+	cc = CC_SELF();
+	mtx_lock_spin_flags(&cc->cc_lock, MTX_QUIET);
+
+	/* Compute the buckets of the last scan and present times. */
+	firstb = callout_hash(cc->cc_lastscan);
+	cc->cc_lastscan = now;
+	nowb = callout_hash(now);
+
+	/* Compute the last bucket and minimum time of the bucket after it. */
+	if (nowb == firstb)
+		lookahead = (SBT_1S / 16);
+	else if (nowb - firstb == 1)
+		lookahead = (SBT_1S / 8);
+	else
+		lookahead = SBT_1S;
+	first = last = now;
+	first += (lookahead / 2);
+	last += lookahead;
+	last &= (0xffffffffffffffffLLU << (32 - CC_HASH_SHIFT));
+	lastb = callout_hash(last) - 1;
+	max = last;
+```
+
+The `struct callout_entropy` at the top is only a bundle of locals — the per-CPU wheel this scan is working on, the thread running it, and the present time — collected into one record so the profiling and debugging hooks that the `CALLOUT_PROFILING` build option compiles in can be handed everything they need about the current scan in a single pointer. It is not part of the algorithm.
+
+`MTX_QUIET` in that call is a lock-operation flag meaning "do not log a lock event" — it suppresses the lock-order validation logging that debug kernels perform, which the tick path cannot afford to do on every interrupt. It changes no locking behaviour.
+
+The `lookahead` computation is the part that is easy to misread. The function does not scan only up to "now"; it scans a window *beyond* now, sized according to how much time has passed since the last scan. If the previous scan was very recent (`nowb == firstb`) the lookahead is 1/16 second; if a full bucket has elapsed it is 1/8 second; if a lot of time has passed it is a whole second. The reason is that the wheel is a coarse hash and the buckets are unordered: a bucket holds every callout whose deadline hashes into it, expired or not, so the scan has to cover every bucket that could still hold an already-expired callout rather than stopping at the bucket "now" falls in. At 2^-8 s per bucket, a callout whose deadline is a few milliseconds out can already share the current bucket, and leaving it there would mean waiting for the scan to wrap all the way around. So `callout_process()` extends the range over the whole coarse window and records in `cc_lastscan` where it stopped, and the next pass picks up from there.
+
+The wrap handling follows:
+
+```c
+	/*
+	 * Check if we wrapped around the entire wheel from the last scan.
+	 * In case, we need to scan entirely the wheel for pending callouts.
+	 */
+	if (lastb - firstb >= callwheelsize) {
+		lastb = firstb + callwheelsize - 1;
+		if (nowb - firstb >= callwheelsize)
+			nowb = lastb;
+	}
+```
+
+If the wheel is small enough that the lookahead window wraps past bucket zero, clamp the range rather than scanning bucket zero twice.
+
+Then the harvest itself:
+
+```c
+	/* Iterate callwheel from firstb to nowb and then up to lastb. */
+	do {
+		sc = &cc->cc_callwheel[firstb & callwheelmask];
+		LIST_FOREACH_SAFE(c, sc, c_links.le, next) {
+			/* Run the callout if present time within allowed. */
+			if (c->c_time <= now) {
+				/*
+				 * Consumer told us the callout may be run
+				 * directly from hardware interrupt context.
+				 */
+				if (c->c_iflags & CALLOUT_DIRECT) {
+					cc_exec_next(cc) = next;
+					cc->cc_bucket = firstb & callwheelmask;
+					LIST_REMOVE(c, c_links.le);
+					softclock_call_cc(c, cc, 1);
+					next = cc_exec_next(cc);
+					cc_exec_next(cc) = NULL;
+				} else {
+					LIST_REMOVE(c, c_links.le);
+					TAILQ_INSERT_TAIL(&cc->cc_expireq,
+					    c, c_links.tqe);
+					c->c_iflags |= CALLOUT_PROCESSED;
+```
+
+Two details matter here.
+
+First, `LIST_FOREACH_SAFE` with the saved `next` is not defensive coding — it is required, because the body removes `c` from the very list being iterated. For the direct path the saved `next` has to be stashed in `cc_exec_next(cc)` and read back afterwards, because `softclock_call_cc()` runs a driver callback that could itself reset callouts and disturb the iteration state.
+
+Second, the two branches differ in *who runs the handler*. The direct branch calls `softclock_call_cc(c, cc, 1)` — the `direct` argument, matching the declaration at `kern_timeout.c:214`:
+
+```c
+static void	softclock_call_cc(struct callout *c, struct callout_cpu *cc,
+#ifdef CALLOUT_PROFILING
+		    int *mpcalls, int *lockcalls, int *gcalls,
+#endif
+		    int direct);
+```
+
+The non-direct branch does not call anything at all. It just moves the callout from the wheel onto `cc_expireq` and marks it `CALLOUT_PROCESSED`. The softclock thread, woken by the interrupt, drains `cc_expireq` in thread context. That is the whole difference: `CALLOUT_DIRECT` trades interrupt-context restrictions for latency.
+
+### Where the tick comes from
+
+`hardclock()` is called from `handleevents()` in `sys/kern/kern_clocksource.c`, which is called from the timer interrupt handler `hardclockintr()`. The [`hardclock(9)`](../../share/man/man9/hardclock.9) man page describes the resulting rate precisely: *"The hardclock function is called periodically based on pending work. The rate ranges from hz times per second on a very busy system, to twice a second on an idle system. The cnt argument reports an estimate of the number of ticks since the last call."*
+
+This is not a fixed-rate timer. On an idle machine the kernel deliberately lets the tick rate fall, because a tick that wakes a CPU from an idle state costs more in energy than the accounting it performs. [`hz(9)`](../../share/man/man9/hz.9) adds that *"That routine may be called once every 1 / hz seconds, though the call is omitted if no work is needed."*
+
+Which of two regimes you are in decides how much the deadline is worth, so it is worth stating once. When the kernel has programmed a *one-shot* event timer from `cc_firstevent` — the case described next — the hardware is armed to fire at the earliest pending deadline and that deadline is honoured: a callout armed for a known instant runs at that instant, give or take the resolution of the event timer. The bound applies to the other regime, where work is delivered by the periodic `hz` tick: there a callout's deadline is a *lower bound* on when it runs, not an upper bound, and the lateness is bounded by the interval between successive `hardclock()` calls rather than by the nominal 1/hz period. On a busy system that interval is 1/hz and the lateness is small; on an idle one the kernel lets it stretch toward the "twice a second" the [`hardclock(9)`](../../share/man/man9/hardclock.9) text describes, so a callout can be late by up to about half a second. Where this chapter says "a tick" it means one nominal 1/hz interval of tick time — the unit the `cnt` argument counts — not the wall-clock gap between two calls.
+
+For a one-shot event timer, the kernel needs to know when to re-arm the hardware. That is what `cc_firstevent` in `struct callout_cpu` is for: it holds the earliest pending deadline on that CPU, and `kern_clocksource.c` consults it when deciding the next deadline to program. `getnextevent()` in `sys/kern/kern_clocksource.c` performs that computation across the registered event timers, and `handleevents()` dispatches whatever came due.
+
+### Taskqueues: enqueue and drain
+
+`sys/sys/taskqueue.h` gives the API:
+
+```c
+struct taskqueue *taskqueue_create(const char *name, int mflags,
+				    taskqueue_enqueue_fn enqueue,
+				    void *context);
+int	taskqueue_start_threads(struct taskqueue **tqp, int count, int pri,
+	    const char *name, ...) __printflike(4, 5);
+int	taskqueue_enqueue(struct taskqueue *queue, struct task *task);
+int	taskqueue_enqueue_flags(struct taskqueue *queue, struct task *task,
+	    int flags);
+int	taskqueue_enqueue_timeout(struct taskqueue *queue,
+	    struct timeout_task *timeout_task, int ticks);
+int	taskqueue_cancel(struct taskqueue *queue, struct task *task,
+	    u_int *pendp);
+void	taskqueue_drain(struct taskqueue *queue, struct task *task);
+void	taskqueue_drain_all(struct taskqueue *queue);
+```
+
+The `enqueue` callback passed to `taskqueue_create()` is documented in `sys/sys/taskqueue.h` as the mechanism by which the queue arranges to run:
+
+```c
+/*
+ * A notification callback function which is called from
+ * taskqueue_enqueue().  The context argument is given in the call to
+ * taskqueue_create().  This function would normally be used to allow the
+ * queue to arrange to run itself later (e.g., by scheduling a software
+ * interrupt or waking a kernel thread).
+ */
+typedef void (*taskqueue_enqueue_fn)(void *context);
+```
+
+A `struct task` is not allocated and there is no init function: like `struct callout`, it is embedded in the driver's softc and zeroed before first use, which is what gives it an empty `ta_link`, a `ta_pending` of 0, and a clear `TASK_ENQUEUED` bit. `taskqueue_start_threads()` is what turns a queue into a threaded one: it allocates `count` kernel threads into `tq_threads` and sets `tq_tcount`. A queue created without it stays a software-interrupt queue. The two enqueue flags that change teardown semantics are:
+
+```c
+/* taskqueue_enqueue flags */
+#define	TASKQUEUE_FAIL_IF_PENDING	(1 << 0)
+#define	TASKQUEUE_FAIL_IF_CANCELING	(1 << 1)
+```
+
+`TASKQUEUE_FAIL_IF_PENDING` is how a caller avoids double-queueing a task that is already on `tq_queue` — the check is against the `TASK_ENQUEUED` bit in `ta_flags`, done under `tq_mutex`.
+
+The dequeue side is where the coalescing contract becomes concrete. `taskqueue_run()` takes `tq_mutex` and hands the queue to `taskqueue_run_locked()`, which loops draining `tq_queue`; the inner loop is the whole of it:
+
+```c
+	while ((task = STAILQ_FIRST(&queue->tq_queue)) != NULL) {
+		STAILQ_REMOVE_HEAD(&queue->tq_queue, ta_link);
+		if (queue->tq_hint == task)
+			queue->tq_hint = NULL;
+		pending = task->ta_pending;
+		task->ta_pending = 0;
+		tb.tb_running = task;
+		tb.tb_seq = ++queue->tq_seq;
+		tb.tb_canceling = false;
+		TQ_UNLOCK(queue);
+
+		KASSERT(task->ta_func != NULL, ("task->ta_func is NULL"));
+		...
+		task->ta_func(task->ta_context, pending);
+		...
+		wakeup(task);
+
+		TQ_LOCK(queue);
+		if (__predict_false(tb.tb_wanted)) {
+			tb.tb_wanted = false;
+			wakeup(&tb);
+		}
+	}
+```
+
+Three things to notice. `pending` is read out of `ta_pending` and the field is zeroed *before* `TQ_UNLOCK(queue)`, so the count is handed to `ta_func` and the task is left idle in one critical section — which is why the handler may sleep: by the time it is called, no lock is held and the task is no longer on the queue. `tb_running` / `tb_seq` are published under the same lock, which is what lets `taskqueue_drain()` and `taskqueue_cancel()` see a running task at all. And the `TQ_UNLOCK` / `TQ_LOCK` pair straddling the callback is the reason a worker can be descheduled mid-batch without blocking the rest of the queue.
+
+`taskqueue_drain()` is the mirror image — it takes `tq_mutex` and waits until neither half of that handshake still names the task:
+
+```c
+	TQ_LOCK(queue);
+	for (;;) {
+		if (task->ta_pending != 0)
+			TQ_SLEEP(queue, task, "tq_drain");
+		else if ((tb = task_get_busy(queue, task)) != NULL)
+			TQ_SLEEP_BUSY(queue, tb, "tq_drain");
+		else
+			break;
+	}
+	TQ_UNLOCK(queue);
+```
+
+`TQ_SLEEP()` and `TQ_SLEEP_BUSY()` are the wait macros `subr_taskqueue.c` uses for those two cases — waiting on the queue's pending count and on a busy record respectively.
+
+### EVENTHANDLER: register and invoke
+
+`sys/sys/_eventhandler.h` explains the declaration side and offers an optimisation for high-frequency events:
+
+```c
+/*
+ * You can optionally use the EVENTHANDLER_LIST and EVENTHANDLER_DIRECT macros
+ * to pre-define a symbol for the eventhandler list. This symbol can be used by
+ * EVENTHANDLER_DIRECT_INVOKE, which has the advantage of not needing to do a
+ * locked search of the global list of eventhandler lists. At least
+ * EVENTHANDLER_LIST_DEFINE must be used for EVENTHANDLER_DIRECT_INVOKE to
+ * work. EVENTHANDLER_LIST_DECLARE is only needed if the call to
+ * EVENTHANDLER_DIRECT_INVOKE is in a different compilation unit from
+ * EVENTHANDLER_LIST_DEFINE. If the events are even relatively high frequency
+ * it is suggested that you directly define a list for them.
+ */
+struct eventhandler_list;
+#define	EVENTHANDLER_LIST_DECLARE(name)					\
+extern struct eventhandler_list *_eventhandler_list_ ## name		\
+```
+
+The performance argument is concrete: `EVENTHANDLER_INVOKE()` must find the named list by searching the global list under a lock, which is fine for `shutdown_final` (called once) and wasteful for something invoked per-packet. `EVENTHANDLER_LIST_DEFINE` hoists the list into a direct symbol so the invoke path is a pointer dereference.
+
+The registration side is a declaration macro, not a definition macro. `EVENTHANDLER_DECLARE(name, type)` declares a *type* — a structure that pairs the generic `struct eventhandler_entry` linkage and priority fields with a function pointer of the event's own signature — and then ends with `struct __hack` so the declaration can sit in a header alongside other code. Nothing is defined and no variable is created; the macro only gives the event's handler a name in the type system. A module then uses that name to define a function matching `type`, and registers it with `eventhandler_register()`, which returns an `eventhandler_tag`. The tag is what `eventhandler_deregister()` takes, and `_eventhandler_deregister()` / `_eventhandler_find_list()` are the internal helpers in `sys/kern/subr_eventhandler.c`.
+
+## Flow / Diagram
+
+The state machine of a single callout, from the driver's point of view. The transitions marked `callout_stop` versus `callout_drain` are the ones that cause teardown bugs.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Unarmed: callout_init()
+
+    Unarmed --> Pending: callout_reset_sbt_on()
+    Pending --> Pending: callout_reset_sbt_on() (re-arm)
+
+    state "In wheel bucket" as Pending {
+        [*] --> Hashed
+        Hashed: c_iflags |= CALLOUT_PENDING
+        Hashed: hashed by callout_hash(c_time)
+    }
+
+    Pending --> Running_Direct: hardclock -> callout_process() CALLOUT_DIRECT set
+    Pending --> Queued: hardclock -> callout_process() CALLOUT_DIRECT clear
+    Pending --> Unarmed: callout_stop() removes from wheel bucket
+
+    Queued --> Running_Thread: softclock_thread drains cc_expireq
+    Queued --> Unarmed: callout_stop() removes from cc_expireq
+    Queued --> Cancelling: callout_drain() waits, the softclock thread either runs it or it is discarded
+
+    Running_Direct --> Unarmed: softclock_call_cc(direct=1) returns
+    Running_Thread --> Unarmed: softclock_call_cc(direct=0) returns
+
+    Running_Direct --> Cancelling: callout_drain() sets cc_cancel under callout_lock + cc_lock
+    Running_Thread --> Cancelling: callout_drain() sets cc_cancel under callout_lock + cc_lock
+
+    Cancelling --> Unarmed: handler skipped, cc_curr = NULL, drain waiter woken
+    Cancelling --> Running_Thread: handler was already entered; drain waits for cc_curr to clear
+
+    Running_Direct --> Running_Direct: driver re-arms itself
+    Running_Thread --> Running_Thread: driver re-arms itself
+
+    note right of Running_Direct
+        Runs in the timer interrupt.
+        Cannot sleep, cannot take a
+        sleeping lock. cc_exec_entity[1].
+    end note
+
+    note right of Running_Thread
+        Runs on the per-CPU softclock
+        thread. May sleep, may take an
+        sx lock. cc_exec_entity[0].
+    end note
+
+    note right of Cancelling
+        The race: if cc_cancel is set
+        AFTER softclock_call_cc has
+        passed its check, the handler
+        runs anyway and the caller has
+        already freed the softc.
+    end note
+```
+
+The same lifecycle for a taskqueue task, which is shorter because there is no wheel and no interrupt-context variant:
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle: driver embeds task in softc, zeroed
+
+    Idle --> Enqueued: taskqueue_enqueue() takes tq_mutex, sets TASK_ENQUEUED
+    Enqueued --> Enqueued: taskqueue_enqueue() again, ta_pending++ (coalesced)
+    Enqueued --> Enqueued: TASKQUEUE_FAIL_IF_PENDING returns error, task unchanged
+
+    Enqueued --> Running: taskqueue_run() dequeues, pending = ta_pending
+    Running --> Canceling: taskqueue_cancel() bumps tq_seq, marks tb_canceling
+    Running --> Idle: handler returns
+
+    Canceling --> Idle: worker sees tq_seq != tb_seq, stops pulling work
+
+    Idle --> Draining: taskqueue_drain() waits while tb_running == task
+    Running --> Draining: taskqueue_drain() blocks on tb_running
+    Draining --> Idle: no longer running
+
+    note right of Running
+        Runs on a tq_threads[] kernel
+        thread, or in a SWI if the queue
+        was created without
+        taskqueue_start_threads().
+        Because it is an ordinary
+        thread, the handler may sleep
+        and may take an sx lock.
+    end note
+```
+
+## Advanced Notes
+
+### The `callout_stop` versus `callout_drain` race
+
+This is the single most common source of use-after-free panics in FreeBSD drivers, and the mechanism is worth understanding precisely rather than memorising as a rule.
+
+The problem is not that `callout_stop()` is unreliable. It is that `stop` and `drain` answer two different questions, and drivers routinely ask the wrong one during teardown.
+
+`callout_stop()` answers: *is the callout still pending?* If yes, remove it and return. That covers the whole of the wheel *and* the expiry queue: when `callout_process()` moves a non-direct callout onto `cc_expireq` it only sets `CALLOUT_PROCESSED` and never clears `CALLOUT_PENDING`, so a callout sitting in the expiry queue is still pending and `callout_stop()` does remove it from there — which is the transition `Queued --> Unarmed` in the diagram above, alongside the `Pending --> Unarmed` edge that covers the case where it never left its wheel bucket.
+
+The window that `callout_stop()` cannot cover is narrower, and it is worth being precise about it. It is not "the callout has left the wheel"; it is "the handler has already been entered." Once `softclock_call_cc()` has passed its re-check of `cc_cancel` and called the function pointer, nothing about the callout's state can prevent the handler from running to completion. `callout_stop()` returns having done nothing, the driver's detach path frees the softc, and the handler dereferences freed memory — while the callout is still, from the subsystem's point of view, `cc_curr`.
+
+`callout_drain()` answers: *is the callout pending **or running**, and if running, wait until it is not.* That is the correct call during detach.
+
+The reason `callout_stop()` cannot just always wait is that waiting is not always legal — it may be called from a context that cannot block. And the reason `callout_drain()` cannot be used everywhere instead is that a callout handler very often re-arms itself: if `callout_drain()` waited for the callout to become inactive, a handler that re-arms itself would keep it active forever and the drain would never return.
+
+The kernel's actual protection lives in `struct cc_exec`, and the contract is spelled out in the comment at `sys/kern/kern_timeout.c:222`:
+
+```c
+ *   cc_cancel       - Changing to 1 with both callout_lock and cc_lock held
+ *                     guarantees that the current callout will not run.
+ *                     The softclock_call_cc() function sets this to 0 before it
+ *                     drops callout_lock to acquire c_lock, and it calls
+ *                     the handler only if curr_cancelled is still 0 after
+ *                     cc_lock is successfully acquired.
+```
+
+Read that carefully, because it describes a check-then-act with a lock drop in the middle. Three distinct locks appear in that paragraph, and telling them apart is the whole trick. `c_lock` is the driver's own lock, the one named in the `c_lock` field of `struct callout` at `callout_init()` time, which the driver owns and which the handler may also take. `cc_lock` is the per-CPU spin mutex inside `struct callout_cpu` that guards that CPU's wheel and execution slots. And `callout_lock` is the callout subsystem's own global lock, held by the callout code on behalf of every caller — it is not the driver's and it is not the per-CPU `cc_lock`, it is a third lock the subsystem takes to serialise state changes across all CPUs.
+
+With those straight: `softclock_call_cc()` clears `cc_cancel` under `callout_lock`, drops `callout_lock`, acquires the driver's `c_lock`, and only then re-checks. The guarantee holds only because the drain side sets `cc_cancel` while holding *both* `callout_lock` and `cc_lock`. If a driver calls `callout_drain()` without holding its own lock, the two sides are not synchronised on anything the handler respects, and the handler can be past its re-check when the caller proceeds to free the softc.
+
+So the correct detach sequence is:
+
+1. Take the driver's own lock (`c_lock`, which the callout was initialised with via `callout_init()`'s `c_lock` field). The caller holds `c_lock` from here on.
+2. Call `callout_drain()`. Inside, the callout code takes `callout_lock` and the per-CPU `cc_lock`, sets `cc_cancel`, and — if a handler is already running — waits on `cc_waiting` until the handler finishes and `cc_curr` is cleared.
+3. Release the driver's `c_lock`.
+4. Only then free the softc.
+
+The driver's `c_lock` is what closes the window, and it is worth seeing why. The handler acquires the same `c_lock` before it touches any driver state, so as long as the caller holds `c_lock` across the drain, the handler and the caller are serialised against each other: either the handler is already running and the drain waits for it, or the handler has not started and it blocks on `c_lock` until the caller has finished and released it. Drop that lock early and there is nothing left synchronising the two sides.
+
+And the sequence that fails is: `callout_stop()` (wrong verb), or `callout_drain()` without the driver lock held, or freeing the softc before the drain returns. `sys/sys/callout.h` states the requirement in one sentence: *"The caller must hold its own lock while manipulating or reading external flags via callout_active(), callout_deactivate(), callout_reset*(), or callout_stop() to avoid races."*
+
+There is a second-order version of the same bug. Even with `callout_drain()` correctly used, a handler that re-arms itself *after* the drain has returned will fire against a freed softc. The standard fix is a "stopping" flag in the softc, checked at the top of the handler, set by the detach path before the drain and protected by the same driver lock.
+
+### Choosing: callout, taskqueue, or direct ithread work
+
+The decision is mostly about three axes: does the work need a timer, does it need to sleep, and how much latency does it need.
+
+**Direct interrupt work** — do it where the interrupt is taken, and be precise about which of the two interrupt-side contexts you mean, because they are not the same. The *interrupt filter* is the code that runs at the device's interrupt priority, on whatever stack the CPU happened to be on, before any thread is involved: it may not sleep, may not take a sleeping lock, and may not block for memory (`M_WAITOK` is the malloc flag meaning "block and wait for memory if the pool is empty", which is exactly what you must not do here — use `M_NOWAIT`). The `ithread(9)` *handler* is the kernel thread the filter wakes to do the rest of the interrupt's work; it may not sleep either, and the reason is its scheduling class: it runs at `PRI_ITHD`, in the interrupt-priority band the scheduler treats as non-preemptible by ordinary threads, so blocking it would stall the CPU rather than descheduling one thread. Cost of doing the work in the filter itself: nothing extra; no deferral, no queue, no thread wake. Choose the filter when the work is a few instructions — acknowledge an interrupt, copy a register, hand a descriptor to the next stage. If you find yourself writing a loop in an interrupt filter, stop.
+
+**Callout** — choose when the work is *time*-triggered: retry after a delay, expire an entry after a timeout, poll a register every N milliseconds. A callout is a timer and nothing else. Context depends on `CALLOUT_DIRECT`: without it, the handler runs on the per-CPU softclock thread and may sleep and take sleeping locks; with it, the handler runs in the timer interrupt and may do neither. The cost of a callout is one wheel insert on arm, one hash-and-test per tick for every pending callout, and — for the non-direct case — a thread wake. Because the softclock thread is shared by every non-direct callout on the CPU, one slow handler delays every other callout on that CPU. That is the real argument for `CALLOUT_DIRECT` on handlers that are short and latency-sensitive, and the real argument against it for handlers that are not.
+
+**Taskqueue** — choose when the work is *event*-triggered rather than time-triggered, and needs to sleep. A taskqueue is not a timer; it is a queue with worker threads. Cost: `tq_mutex` acquisition on enqueue, a thread wake or SWI raise, and a context switch (the kernel swapping the CPU from one thread's saved execution state to another's) to the worker. Context: a `tq_threads[]` kernel thread for a threaded queue, or a software interrupt for a SWI-backed queue. The distinguishing feature is coalescing: `ta_pending` counts how many times a task was queued before it ran, and the handler is called once with that count. For a workload like "process whatever arrived on this ring," that is exactly right — you drain the ring in a loop regardless of `pending`, and the coalescing saves the queue overhead. For a workload where each event must be handled individually, coalescing is wrong and you need per-event allocation instead.
+
+`struct timeout_task` in `sys/sys/_task.h` is the bridge for the case where you need both: a callout that enqueues a task on a deadline, with `taskqueue_drain_timeout()` handling the teardown.
+
+### Debugging
+
+The callout subsystem exposes counters through sysctls. From `sys/kern/kern_timeout.c:100`, under `CALLOUT_PROFILING` — a kernel build option, written `options CALLOUT_PROFILING` in the kernel configuration file, that compiles in the per-path counters and the extra `softclock_call_cc()` parameters that feed them; a production kernel is usually built without it, in which case none of this code exists and the sysctls below are absent:
+
+```c
+SYSCTL_INT(_debug, OID_AUTO, to_avg_lockcalls_dir, CTLFLAG_RD,
+    &avg_lockcalls_dir, 0, "Average number of lock direct callouts made per "
+    "callout_process call. Units = 1/1000");
+static int avg_mpcalls_dir;
+SYSCTL_INT(_debug, OID_AUTO, to_avg_mpcalls_dir, CTLFLAG_RD, &avg_mpcalls_dir,
+    0, "Average number of MP direct callouts made per callout_process call. "
+    "Units = 1/1000");
+```
+
+The `CTLFLAG_*` constants in those declarations say how the entry may be used: `CTLFLAG_RD` marks it readable, `CTLFLAG_RDTUN` readable and settable as a boot-time tunable, `CTLFLAG_RWTUN` readable and writable at runtime, and `CTLFLAG_NOFETCH` means the kernel should not try to read the current value back from the variable when userland asks for it. `kern.ncallout` is therefore read-only and tunable-only at boot, while `kern.callout_spread` can be flipped on a running system.
+
+These measure how much work the direct path is doing per `callout_process()` call, in thousandths. A high value means many direct callouts are being run inline in the timer interrupt, which is exactly the situation where a slow handler will hurt interrupt latency.
+
+Two tunables are visible at `kern_timeout.c:110` and `:114`:
+
+```c
+static int ncallout;
+SYSCTL_INT(_kern, OID_AUTO, ncallout, CTLFLAG_RDTUN | CTLFLAG_NOFETCH, &ncallout, 0,
+    "Number of entries in callwheel and size of timeout() preallocation");
+
+static bool __read_mostly callout_spread;
+SYSCTL_BOOL(_kern, OID_AUTO, callout_spread, CTLFLAG_RWTUN,
+    &callout_spread, 0,
+    "Distribute initial callout CPU assignments after SMP startup");
+```
+
+`kern.ncallout` is the knob that sizes the wheel: it is fetched by `TUNABLE_INT_FETCH("kern.ncallout", &ncallout)` in `callout_callwheel_init()`, and the wheel size becomes the next power of two above it. Raising it widens the wheel, which spreads callouts over more buckets and reduces per-bucket scan length at the cost of memory. `kern.callout_spread` moves callouts off the CPU they were first armed on, which matters when a driver arms all its timers from one CPU during attach and then processes traffic on all of them.
+
+The softclock threads run `softclock_thread()`, one per CPU, created by `start_softclock()` via `kproc_kthread_add(softclock_thread, cc, &p, &td, RFSTOPPED, 0, "clock", "clock (%d)", cpu)`; `RFSTOPPED` among those flags means "create the thread already stopped", so the creator can finish setting it up before it is allowed to run; the last two arguments are the thread's name strings, and they are what `ps -H` displays. They run at `PRI_ITHD` class with `PI_SOFTCLOCK` priority. If `kern.pin_default_swi` or `kern.pin_pcpu_swi` is set (both default to 1 on a kernel built with `RSS` — *Reliable, Scalable System Architecture*, the 32-bit-era config that added per-CPU interrupt-thread pinning — and to 0 otherwise), `cpuset_setithread()` pins them, and a failure to pin prints a message at boot.
+
+When a callout handler hangs, the lock/livelock detector in `sys/kern/kern_clock.c` is what notices: `deadlkres()` walks blocked threads via `deadlres_td_on_lock()` and `deadlres_td_sleep_q()`. A thread stuck inside a callout handler shows up there with the callout's `c_lock` held, which is why taking `c_lock` in the handler rather than in the caller is often the difference between a diagnosable hang and an unexplained one.
+
+### Performance: what the wheel actually buys
+
+Textbooks present timer management as a sorted list or a min-heap. A sorted list is O(n) to insert in the middle and O(n) to scan; a min-heap is O(log n) to insert and O(log n) to pop, under a global lock. The wheel trades that for O(1) arm and amortised-O(1) disarm, at the cost of firing callouts slightly late — a callout is run when the scan reaches its bucket, not at its exact deadline.
+
+That trade is correct for a kernel timer because the alternative cost is asymmetric. A sorted list is cheap to arm only at the tail; a timer expiring in the middle of the list costs an O(n) walk to find its place, and every tick walks from the head until it finds a non-expired entry, which is O(1) when few timers are due and O(n) when the list is scanned to prove nothing is due. A min-heap makes the O(log n) sift per arm unavoidable and performs it under a global lock, on every timer operation in the system. The wheel makes the common case — arm a timer, tick, find nothing — cost one hash and one empty-list test.
+
+The `lookahead` logic in `callout_process()` is the refinement that keeps the wheel from degenerating. Without it, the scan would stop at the bucket "now" falls in, and a callout that shares that bucket but is due a few milliseconds later would not be picked up until the scan wrapped a full wheel revolution. By covering every bucket that could still hold an already-expired callout — 1/16 s when the last scan was recent, up to 1 s when it was not — the code takes the whole coarse window in one pass and keeps `cc_lastscan` so the next tick resumes where this one stopped.
+
+### Observability: measuring callouts with DTrace
+
+**DTrace** is FreeBSD's dynamic tracing framework: it attaches to named points in the *running* kernel and runs small user-supplied programs there, collecting and aggregating data in kernel space, so no rebuild and no reboot is needed to instrument a live system. **[sysctl](README_cred.md#glossary)** is the kernel's runtime interface to named variables — a hierarchy of entries under `kern.` and `debug.` that can be read and, for tunables, written from userland with the [`sysctl(8)`](../../sbin/sysctl/sysctl.8) command — and it is the mechanism the counters and knobs above are exposed through.
+
+The sysctl counters above are averages over the whole subsystem, which is enough to tell you that the direct path is busy but not *which* callout is responsible. For that, `sys/kern/kern_timeout.c` declares its own [probe](../cddl/dev/dtrace/README.md#glossary) [provider](../geom/README.md#glossary):
 
 ```c
 SDT_PROVIDER_DEFINE(callout_execute);
@@ -313,249 +1081,53 @@ SDT_PROBE_DEFINE1(callout_execute, , , callout__start, "struct callout *");
 SDT_PROBE_DEFINE1(callout_execute, , , callout__end, "struct callout *");
 ```
 
-### The callout_stop-versus-callout_drain race
+A probe is a named point in the code that a tracing tool can attach to; the kernel pays nothing for it unless something is attached, and `callout__start` / `callout__end` bracket the handler invocation, each carrying the `struct callout *`. The measurement a reader will want is the pairing of those two probes on the same `c` — the elapsed time between them is the handler's duration, and because the direct path runs handlers inside the timer interrupt, that duration is also a direct contribution to interrupt latency on that CPU. The distinction the sysctls only imply becomes explicit here: a handler that takes hundreds of microseconds is harmless on the softclock thread and a latency problem on the direct path.
 
-This is the teardown bug that has taken down more drivers than any other
-single mechanism. The two stop paths are one macro apart
-(`sys/sys/callout.h`):
+```dtrace
+callout_execute__start
+{
+    @start[arg0] = timestamp;
+}
 
-```c
-#define callout_stop(c)		_callout_stop_safe(c, 0)
-#define callout_drain(c)	_callout_stop_safe(c, CS_DRAIN)
+callout_execute__end
+/@start[arg0]/
+{
+    @us[arg0] = (timestamp - @start[arg0]) / 1000;
+    delete(@start[arg0]);
+}
 ```
 
-`callout_stop()` removes the callout from the wheel *if it is still pending*.
-It does not wait. Consider a driver detach:
+Read that as a histogram of handler durations in microseconds, bucketed by callout. Assigning an expression to an aggregation variable like `@us[...]` is all DTrace needs: it turns the raw microsecond values into a power-of-two histogram on its own, so the script accumulates a distribution rather than a list of raw values. Two things to watch for. The probes fire for both execution paths, so a heavy tail could mean a slow handler or merely a slow handler running directly — the second is the one that costs interrupt latency. And the aggregation key — the expression in brackets after `@us`, which names the bucket a value is counted under, with DTrace keeping one counter per distinct key value — is the `struct callout *`, which for an embedded callout is an address inside a softc: useful for spotting a single offender, but it churns as softcs are allocated and freed, so in practice you narrow to a known device by filtering on an address range, or put a probe of your own at the top of the suspect handler.
 
-1. The softclock thread has already dequeued `sc->c` from the wheel and is
-   about to call `sc->timeout_cb(sc->arg)`, or is already inside it.
-2. The detach path, holding the device lock, calls `callout_stop(&sc->c)`.
-   The callout is no longer in the wheel (it is `CALLOUT_ACTIVE`), so
-   `callout_stop()` finds nothing to remove and returns.
-3. Detach concludes the timer is stopped, frees `sc`, and returns.
-4. The softclock thread, still executing `sc->timeout_cb()`, dereferences the
-   freed `sc`. Use-after-free; memory corruption; a panic later, in an
-   unrelated place.
+### Connection to OS theory
 
-`callout_drain()` closes the window. It sets a flag and, if the callback is
-currently running (`CALLOUT_ACTIVE`), waits until it returns before returning
-itself. After `callout_drain()` returns, the callback is guaranteed not to be
-executing, so it is safe to free the softc. The FreeBSD Device Drivers book
-states this directly: "The callout_drain function is identical to callout_stop
-except that if the callout function is currently executing, it waits for the
-callout function to finish before returning."
+Bach, in *The Design of the UNIX Operating System*, describes the timeout facility as a linked list of timeout structures scanned on each clock tick, with the scan starting from a saved "last scanned" pointer — the same watermark trick `cc_lastscan` implements, just without hashing. McKusick, Bostic and Jorg (*The Design and Implementation of the 4.4BSD Operating System*) describe the same structure for BSD and note that the software-interrupt mechanism exists so that interrupt handlers can do the minimum and defer the rest.
 
-There is a deadlock trap on the other side. `callout_drain()` waits for the
-callback to finish, but if the callback needs a lock that the draining thread
-is already holding exclusively, the two wait on each other forever. The book's
-warning: "If the callout function that you're trying to stop requires a lock
-and you're exclusively holding that lock while calling callout_drain, deadlock
-will result." The discipline is: a driver's detach path should call
-`callout_drain()` *before* it takes the lock the callback wants, or the
-callback must not require the lock the drain holds.
+The taskqueue is FreeBSD's answer to the problem that Linux splits into softirqs (fixed set, run in interrupt context, cannot sleep) and workqueues (dynamically allocated, run in process context, can sleep). FreeBSD collapses both into one API: a taskqueue created without `taskqueue_start_threads()` is a software-interrupt queue and behaves like a softirq, while one with threads behaves like a workqueue. The `tq_enqueue` function pointer is what makes the two indistinguishable to the caller.
 
-### Why a taskqueue lets you sleep
-
-An interrupt filter runs in a context where sleeping is illegal and where
-taking an `sx` lock (which can block) is not allowed. A network driver's filter
-that receives a burst of packets cannot, in that context, allocate memory with
-`M_WAITOK` (a [malloc(9)](../../share/man/man9/malloc.9) flag that allows the caller to sleep until memory is
-available, as opposed to M_NOWAIT which returns NULL immediately), take the
-driver's `sx` lock, or call anything that might block.
-Instead it does the minimum — pull the descriptor, record that work is
-pending — and calls `taskqueue_enqueue(queue, &sc->task)`, then returns so
-interrupts can be re-enabled promptly.
-
-The `taskqueue_enqueue_fn` passed to `taskqueue_create()` (the `tq_enqueue`
-field) is what actually wakes the executor: for the threaded queues it wakes
-the kernel thread in `tq_threads`; for `taskqueue_swi` it schedules the
-software interrupt. The executor later calls the task's `ta_func` with
-`ta_context` and the `ta_pending` count. Because the executor is a normal
-kernel thread, `ta_func` may sleep, take `sx` locks, and allocate with
-`M_WAITOK`. That is the entire point of the deferral: the *filter* stays fast
-and non-sleepable, and the *work* runs where sleeping and heavy locks are
-legal.
-
-The cancel/drain machinery mirrors the callout one. `taskqueue_cancel()` uses
-the per-task `struct taskqueue_busy` (`tb_seq`, `tb_canceling`) to detect
-whether a task is mid-execution; `taskqueue_drain()` waits until a specific
-task is no longer running, and `taskqueue_drain_all()` waits for the whole
-queue to quiesce. `taskqueue_poll_is_busy()` lets a thread check without
-blocking. `taskqueue_enqueue_timeout()` / `taskqueue_enqueue_timeout_sbt()`
-schedule a task after a delay by embedding it in a `struct timeout_task`
-(callout + task), which is exactly the bridge between the two mechanisms.
-
-### EVENTHANDLER: publish/subscribe
-
-A subsystem that must react to a lifecycle event does not find the event's
-owner and call it; it registers a handler on a named list. `eventhandler_init()`
-([SYSINIT](README_kld.md#glossary), `SI_SUB_EVENTHANDLER`) creates the global list and its mutex.
-`eventhandler_register()` (via `eventhandler_register_internal()`) inserts a
-handler at the right priority — the insertion is an O(n) priority scan that
-degenerates to O(1) when all priorities are equal, as the source comment notes.
-The owner of the event calls the `EVENTHANDLER_INVOKE(name, ...)` macro, which
-expands to `_EVENTHANDLER_INVOKE` in `sys/sys/eventhandler.h`.
-
-Two details matter. First, the list lock is dropped around each `eh_func` call,
-so a handler may take any other lock without deadlocking against the list
-mutex. Second, the `el_runcount` / `el_deadcount` pair defers freeing: a
-handler deregistered during an invocation is marked dead and pruned by
-`eventhandler_prune_list()` only after the invocation completes, so the
-`TAILQ_FOREACH` never touches freed memory. For high-frequency events the
-`EVENTHANDLER_LIST_DEFINE` / `EVENTHANDLER_DIRECT_INVOKE` macros let the caller
-skip the locked name lookup entirely.
-
-### What advances a callout and charges CPU time
-
-The heartbeat is produced by the event-timer hardware, abstracted by
-`kern_clocksource.c`. At boot, `et_find()` selects a `struct eventtimer` (the
-`timer` static, chosen by the `kern.eventtimer.timer` tunable), and the kernel
-runs in either periodic mode (the timer fires every `timerperiod`, set by
-`setuptimer()`) or one-shot mode (each interrupt re-arms the hardware for the
-next nearest event via `getnextevent()` / `getnextcpuevent()`). Each interrupt
-calls `handleevents()`, which calls `hardclock()`.
-
-`hardclock()` (in `kern_clock.c`) does the fast per-tick work: it advances the
-per-CPU callout wheel (so `callout_process()` has something to drain), updates
-the DPCPU `hardclocktime` (declared in `kern_clock.c` as
-`DPCPU_DECLARE(sbintime_t, hardclocktime)`), and, when a thread is running,
-charges that thread's CPU time. The `sched:tick` SDT [probe](README_driver.md#glossary)
-(`SDT_PROBE_DEFINE2(sched, , , tick, "struct thread *", "struct proc *")`)
-marks each tick for DTrace.
-
-`statclock()` runs at a slower cadence (historically `10 * hz`) and does the
-slower accounting that must not run every tick: updating `cp_time` (the
-per-CPU-state counters exposed by the `kern.cp_time` sysctl), the load average,
-and per-process statistics. The split between `hardclock()` and `statclock()`
-is the same fast/slow division as the callout's direct/deferred split and the
-taskqueue's interrupt/thread split: do the cheap, every-tick work in the
-interrupt, and batch the expensive work at a lower frequency.
-
-The timecounter, implemented in `kern_tc.c` (`struct timehands`), is what turns a raw hardware
-counter read into a wall-clock or uptime value. `hardclock()` and the
-`getmicrouptime()` / `getnanouptime()` path read the counter, apply
-`th_adjustment` / `th_scale` /
-`th_offset`, and update the cached `th_bintime` / `th_nanotime` so that the
-common case of reading the time is a lock-free read of `struct timehands`.
-This is the substrate that makes `c_time` (a `sbintime_t`) meaningful: a
-callout's expiration is a value in the same timebase the tick advances.
-
-## Flow / Diagram
-
-The lifecycle of a single callout, and where the stop/drain race lives. The
-dangerous window is between `Pending` and `Running`: once the softclock has
-dequeued the callout, `callout_stop()` can no longer find it in the wheel, so
-only `callout_drain()` can guarantee the callback is finished before the
-softc is freed.
-
-```mermaid
-stateDiagram-v2
-    [*] --> Idle
-    Idle --> Pending: callout_reset() / callout_schedule_on()
-    Pending --> Pending: callout_reset() reschedules
-    Pending --> Idle: callout_stop() removes from wheel
-    Pending --> Running: hardclock/softclock: callout_process() takes c_lock
-    Running --> Idle: callback returns
-    Running --> Pending: callback re-arms itself
-    Running --> Idle: callout_drain() waits, callback finished
-    Idle --> [*]
-```
-
-## Advanced Notes
-
-**Debugging callouts with DTrace.** The `callout_execute` provider (defined in
-`kern_timeout.c`) fires `callout__start` and `callout__end` around every
-callback, each with the `struct callout *`. A DTrace script can join these to
-attribute callback latency and to catch a callback that runs after its owner
-has detached: probe `callout_execute:::callout__start` and record the argument,
-then check whether the owning softc is still valid. The `sched:tick` probe
-(`kern_clock.c`) lets you correlate a slow tick with a long-running callout.
-The profiling sysctls in `kern_timeout.c` — `debug.to_avg_depth`,
-`debug.to_avg_gcalls`, `debug.to_avg_lockcalls`, `debug.to_avg_mpcalls`, and
-`debug.to_avg_depth_dir` (built when `CALLOUT_PROFILING` is set) — expose the
-average number of wheel items examined and callouts executed per softclock
-pass, which is the first number to look at when the softclock thread is burning
-CPU.
-
-**The softclock thread and CPU migration.** Because the wheel is per-CPU, a
-callout is pinned to the CPU it was scheduled on (`c_cpu`). When the thread that
-owns a callout migrates, `callout_cpu_switch()` must rebuild the per-CPU state;
-the `CALLOUT_DFRMIGRATION` flag marks callouts that are in the middle of that
-migration. If a driver arms a callout on CPU A and then the relevant thread
-moves to CPU B, the deferred path is what keeps the callback from being lost —
-the direct path, by contrast, is tied to the CPU whose timer fired, which is
-one reason `CALLOUT_DIRECT` is the exception rather than the rule.
-
-**Choosing among the three.** The decision is about context and timing:
-
-- **Callout** when the work is *time-based* ("run once in N ticks") and short
-  enough to run in interrupt or softclock context. Cost: a per-CPU wheel insert
-  and a lock around the callback. The callback runs on the CPU the callout was
-  scheduled on, in interrupt (direct) or softclock-thread (deferred) context.
-- **Taskqueue** when the work is *event-based* ("run this when you get a
-  chance") and needs to sleep or take an `sx` lock. Cost: a queue insert plus a
-  thread wake (or software interrupt). The work runs in a kernel thread
-  (threaded queues) or the software-interrupt path (`taskqueue_swi`).
-- **Direct ithread work** when the work is short, must run promptly, and needs
-  no sleeping — the interrupt filter itself does it. Cost: time with
-  interrupts masked; the filter must stay short or it starves other
-  interrupts.
-
-A common pattern is to combine them: the filter does the minimum and enqueues a
-task (taskqueue), and the task — now in a thread — arms a callout if it needs
-to re-check later, or uses a `struct timeout_task` to defer the re-check
-entirely.
-
-**Pitfalls.** (1) Stopping a callout with `callout_stop()` in a detach path is
-the use-after-free described above; use `callout_drain()`. (2) Calling
-`callout_drain()` while holding the exclusive lock the callback needs deadlocks.
-(3) Enqueuing a task from a context that cannot sleep but on a queue whose
-enqueue path sleeps will fault. (4) Registering an EVENTHANDLER before
-`SI_SUB_EVENTHANDLER` has run trips the `eventhandler registered too early`
-KASSERT in `eventhandler_register_internal()`. (5) Assuming a callout callback
-runs in a sleepable context when it was armed `CALLOUT_DIRECT` — it runs in the
-hardclock interrupt and must not block.
-
-**Connection to OS theory.** Tanenbaum and Bos describe the general problem: a
-kernel cannot let an interrupt handler do unbounded work, because interrupts
-are disabled for the handler's duration and the handler cannot block. The
-standard resolution is to defer: record that work is pending in the interrupt
-handler and do the work in a context that can be preempted and can block.
-FreeBSD's taskqueue is exactly that deferral, and its split into
-`taskqueue_swi` (interrupt context, fast) and the threaded queues (thread
-context, may sleep) is the same split Linux makes between softirq and
-workqueue. The callout wheel is the same idea applied to *time*: instead of a
-sorted list of pending timers that is O(n) to update and scan, a per-CPU wheel
-indexed by time makes both O(1) amortized, at the cost of the migration and
-stop/drain bookkeeping that the wheel's per-CPU ownership introduces. The
-timecounter and the `hardclock()`/`statclock()` split are the substrate that
-makes all of it measurable: the tick is what advances the wheel, and the
-fast/slow split keeps the per-tick path cheap while still doing the slower
-accounting that `cp_time` and the load average require.
+The EVENTHANDLER mechanism is the kernel-internal analogue of the *observer pattern* — the design in which one object keeps a list of interested listeners and notifies them all of a change, without naming any of them — and it exists for the same reason: a subsystem that would otherwise need to know about every other subsystem cannot be extended without editing it. The shutdown sequence documented in [`kern_reboot(9)`](../../share/man/man9/kern_reboot.9) is the clearest example: `shutdown_post_sync` is invoked "immediately after the filesystem sync has finished" so disk drivers can flush their caches, and `shutdown_final` is invoked "as the very last step of kern_reboot" so that drivers and subsystems such as [acpi(4)](../../share/man/man4/acpi.4) can perform the actual reboot, power-off, or halt. The shutdown code names no drivers; each driver registers a handler and the shutdown path just invokes the event.
 
 ## See Also
 - [Interrupt Handling — Threads, Filters, and Dispatch](README_intr.md)
 - [Locking Primitives — Mutexes, sx, rmlocks, and Atomics](README_locking.md)
 - [Device Driver Framework — newbus and devclass](README_driver.md)
+- [LinuxKPI — Linux Kernel API Compatibility for Drivers](../compat/linuxkpi/README.md)
 
+- **Interrupt Handling** — the interrupt filters and ithreads that this chapter's work is deferred *out of*. Read that first; the reason a taskqueue exists at all is the restriction list it imposes.
+- **Locking** — sleepqueues, `msleep()`, and the timed-wait machinery. `callout_drain()` waits using the same primitives covered there, and the "hold your own lock across `callout_stop()`" rule only makes sense once you understand why the callout subsystem cannot take the driver's lock for you.
+- **Scheduling** — how the softclock thread, at `PRI_ITHD` class and `PI_SOFTCLOCK` priority, is chosen to run, and what it means for a per-CPU kernel thread to be pinned by `cpuset_setithread()`.
+- **Boot and sysinit** — the `SYSINIT` ordering that guarantees `callout_callwheel_init()` at `SI_SUB_CPU` runs before `start_softclock()` at `SI_SUB_SOFTINTR`, and why the ordering matters.
+- Man pages: [`callout(9)`](../../share/man/man9/callout.9), [`taskqueue(9)`](../../share/man/man9/taskqueue.9), [`EVENTHANDLER(9)`](../../share/man/man9/EVENTHANDLER.9), [`hardclock(9)`](../../share/man/man9/hardclock.9), [`hz(9)`](../../share/man/man9/hz.9), `eventtimer(9)`, `timecounter(9)`, [`kern_reboot(9)`](../../share/man/man9/kern_reboot.9), [`kproc(9)`](../../share/man/man9/kproc.9), [`swi(9)`](../../share/man/man9/swi.9), `sysinit(9)`
 
+Source directories worth reading next:
 
-- [`sys/kern/kern_timeout.c`](kern_timeout.c) — the callout wheel, `callout_process()`,
-  `softclock_thread()`, and the stop/drain logic.
-- [`sys/kern/subr_taskqueue.c`](subr_taskqueue.c) — taskqueue enqueue/cancel/drain and the global
-  queues.
-- [`sys/kern/subr_eventhandler.c`](subr_eventhandler.c) — EVENTHANDLER registration and invocation.
-- [`sys/kern/kern_clock.c`](kern_clock.c) — `hardclock()`, `statclock()`, and CPU-time
-  accounting.
-- [`sys/kern/kern_tc.c`](kern_tc.c) — the timecounter and `struct timehands`.
-- [`sys/kern/kern_clocksource.c`](kern_clocksource.c) — the event-timer hardware abstraction and
-  periodic vs one-shot mode.
-- Related chapters: Interrupt Handling (interrupt filters vs ithreads — this
-  chapter covers work deferred *out of* those contexts), Locking (sleepqueue /
-  `msleep` — the timeout that `statclock()` and the timecounter ultimately
-  time out).
-- Man pages: [`callout(9)`](../../share/man/man9/callout.9), [`eventtimers(9)`](../../share/man/man9/eventtimers.9), [`mutex(9)`](../../share/man/man9/mutex.9), [`sx(9)`](../../share/man/man9/sx.9), `msleep(9)`.
+- [`sys/kern/kern_timeout.c`](kern_timeout.c) — the whole callout implementation, including `callout_cpu_init()`, `callout_cc_add()`, `callout_cpu_switch()`, and the migration machinery behind `CALLOUT_DFRMIGRATION`.
+- [`sys/kern/subr_taskqueue.c`](subr_taskqueue.c) — `taskqueue_run()`, `taskqueue_drain()`, and the `TQ_SLEEP()` / `TQ_SLEEP_BUSY()` wait macros.
+- [`sys/kern/subr_eventhandler.c`](subr_eventhandler.c) — `eventhandler_register_internal()`, `eventhandler_prune_list()`, and `eventhandler_deregister_nowait()`.
+- [`sys/kern/kern_clocksource.c`](kern_clocksource.c) — `handleevents()`, `getnextevent()`, and the `pcpu_state` structure that tracks per-CPU timer state.
+- [`sys/kern/kern_tc.c`](kern_tc.c) — `tc_windup()`, which is the function that actually refreshes `struct timehands` on each tick.
+- [`sys/sys/callout.h`](../sys/callout.h), [`sys/sys/_callout.h`](../sys/_callout.h), [`sys/sys/taskqueue.h`](../sys/taskqueue.h), [`sys/sys/_task.h`](../sys/_task.h), [`sys/sys/_eventhandler.h`](../sys/_eventhandler.h), [`sys/sys/eventhandler.h`](../sys/eventhandler.h), [`sys/sys/timeet.h`](../sys/timeet.h) — the interfaces drivers actually include.
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-08-29 02:16 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-08 18:43 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b13007-8f50b1db9`). AI-generated content — verify against source before relying on it._

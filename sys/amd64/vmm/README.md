@@ -11,21 +11,100 @@
 
 ## Quick Summary
 
-The FreeBSD bhyve hypervisor is a type-2 hypervisor that runs as a kernel module (`vmm.ko`) plus a userspace daemon ([`bhyve(8)`](../../../usr.sbin/bhyve/bhyve.8)). The kernel module owns the hardware virtualization machinery: it programs the CPU's VT-x or SVM (AMD's Secure Virtual Machine extension) extensions, maintains per-vCPU execution [state](../../netpfil/pf/README.md#glossary), manages the guest's physical address space through extended page tables (EPT on Intel, NPT on AMD), and dispatches every VM-exit event. The userspace daemon owns the device model — PCI bus emulation, virtio devices, UEFI firmware, and CPUID (the x86 instruction that returns CPU identification/capabilities) tables — and is driven by the kernel through an ioctl interface on the `/dev/vmm` device.
+bhyve is FreeBSD's virtual machine monitor, and it is a *type-2* [hypervisor](../../dev/pci/README.md#glossary): it runs as an ordinary
+user process on top of a normal FreeBSD kernel rather than replacing the kernel the way a type-1
+monitor does. That choice shapes everything about the code. The user process, [`bhyve(8)`](../../../usr.sbin/bhyve/bhyve.8), lives in
+`usr.sbin/bhyve/` and implements the *device model*: virtio (paravirtualised device interfaces) devices, emulated PCI, emulated controllers, UEFI firmware loading. The kernel half — the [subject](../../kern/README_cred.md#glossary) of this chapter — is smaller and
+far more privileged. It owns the parts of the machine only ring -1 can own — that is, VMX root
+mode or hypervisor mode, the [privilege](../../kern/README_cred.md#glossary) level above ring 0 that VT-x adds to x86 and where the
+hypervisor runs — so turning on Intel VT-x
+or AMD SVM, giving each virtual CPU (vCPU) a hardware-saved register context, entering guest mode,
+and handling the trap that occurs when the guest does something the hypervisor must intercept.
 
-When a guest vCPU executes, it runs directly on the host hardware. Certain events — a memory access to an MMIO region, a port I/O instruction, an `hlt`, an MSR read/write, or a pending interrupt — cause the CPU to exit guest mode and transfer control to the kernel. The kernel's `vm_exitinfo()` dispatcher examines the exit reason and decides how to handle it. Stateful operations that the kernel can resolve on its own (APIC register writes, MTRR (Memory Type Range Register) accesses, CPUID) are handled inline. Operations that require the userspace device model (MMIO to a virtio queue, port I/O to a serial console) are packaged into a `struct vm_exit` and returned to userspace through the `VM_RUN` ioctl, which then updates the emulated device and re-enters the kernel to resume the guest.
+The kernel half is split into two layers, and the split is the most important idea in the
+directory. `sys/amd64/vmm/vmm.c` (2171 lines) is machine-independent: it knows what a vCPU is, what
+a [VM-exit](#glossary) is, and what a guest physical address is. The machine-independent half — `vmm.c`, `vmm_instruction_emul.c`, `vmm_dev_machdep.c` and the `io/` device directory — implements the local APIC, the ioapic (the interrupt controller that routes device interrupts to vCPUs), the PIT (the 8254 programmable interval timer), the HPET (the high-precision event timer), the RTC (the real-time clock), the x86 instruction decoder, and the ioctl table userspace drives. None of those files contains a single VT-x or SVM instruction. The VT-x specifics live in `sys/amd64/vmm/intel/`
+(`vmx.c` alone is 4363 lines) and the SVM specifics in `sys/amd64/vmm/amd/`. Each of those
+directories exports one table of function pointers, and `vmm.c` picks between them at run time. The
+reason for the split is that the two vendors' hardware differs in nearly every detail — Intel has
+VMCS and EPT, AMD has VMCB and NPT — while the questions "which vCPU is this", "what should the
+guest see for its APIC", and "how do I copy this exit back to userspace" are identical.
 
-The kernel also provides the infrastructure for live migration and snapshots. EPT and NPT page-table entries carry hardware-maintained Accessed and Dirty bits. The kernel exposes these through the `VM_SNAPSHOT_REQ` ioctl, allowing the userspace management tool to identify which guest memory pages have been modified since the last snapshot and transfer only those pages during migration. This design keeps the high-frequency path (guest execution, VM-exit handling) in the kernel and the low-frequency path (device emulation, management) in userspace.
+The run loop is the heart of the design. Userspace calls `ioctl(vcpufd, VM_RUN, ...)`; the kernel
+enters guest mode; the guest runs at full speed until it executes something configured to trap; the
+CPU drops back into the kernel; the kernel decides whether it can satisfy the request itself or
+must tell userspace to do it. APIC register writes are handled inline, in the kernel, because the
+kernel already emulates the APIC and doing it inline avoids a round trip through userspace for
+something that may happen thousands of times a second. A read or write to a virtio device's [MMIO](#glossary) (memory-mapped I/O) window is *not* handled inline: the kernel packages the address, size, and value into a
+`struct vm_exit` and returns from the ioctl, and userspace performs the actual device emulation.
+Between those two cases sits the whole performance story of bhyve.
 
+Finally, the kernel owns guest memory. The guest's "physical" addresses are not machine addresses;
+they are offsets into a set of `vm_object`-backed segments belonging to the bhyve process. The
+kernel translates guest physical to host virtual with the ordinary `pmap` (FreeBSD's per-address-space page-table structure) machinery from the host VM
+system, and layers a second translation — Intel's EPT or AMD's NPT — on top so the CPU's hardware
+does the guest-physical-to-host-physical walk without software help. The same tables carry
+dirty-page tracking, which is what live migration and snapshots are built on.
+
+## Glossary
+
+**VM-exit** — the hardware event in which the CPU leaves guest (non-root) mode and transfers
+control to the hypervisor in host mode; AMD calls the equivalent event a `#VMEXIT`.
+
+**VMCS / VMCB** — the hardware-defined memory region holding a vCPU's guest state, the controls
+that say which events trap, and the exit information; Intel calls it a Virtual Machine Control
+Structure (`struct vmcs`), AMD a Virtual Machine Control Block (`struct vmcb`).
+
+**EPT / NPT** — Extended (Intel) or Nested (AMD) Page Tables: a second level of address
+translation, from guest physical to host physical, performed by hardware so the guest's own page
+tables can run unmodified. Their per-entry dirty flags are also how a live migration learns which
+guest pages have been written since a checkpoint, so only those pages need re-copying.
+
+**vm_object** — the FreeBSD kernel's backing store for a range of pages, independent of any address
+space; bhyve's guest memory segments are `vm_object`s, which is why guest RAM is pageable and
+shareable like any other kernel memory.
+
+**MMIO** — memory-mapped I/O: a device's registers appear as a range of physical addresses, so
+accessing them looks like a load or store and traps only because the hypervisor left the page
+unmapped.
+
+**Posted interrupt** — an Intel VT-x feature in which another CPU writes an interrupt directly into
+a vCPU's in-memory descriptor while the vCPU is still running in guest mode, avoiding a VM-exit.
+
+**ASID** — Address Space Identifier: a hardware tag on TLB (translation lookaside buffer, the CPU's cache of recent address translations) entries identifying which guest's page tables they belong to, so a VM-entry need not flush the whole TLB.
+
+**vmm_ops** — the table of function pointers exported by `sys/amd64/vmm/intel/vmx.c` and `sys/amd64/vmm/amd/svm.c`; the
+machine-independent code calls through it instead of calling vendor code directly.
 
 ## Architecture
 
-The VMM (Virtual Machine Monitor) kernel module resides in `sys/amd64/vmm/` and follows a strict separation between machine-independent dispatch and architecture-specific implementation.
+The kernel half of bhyve is built as the module `vmm.ko`, with the vendor code either built in or
+present alongside it. The file inventory is small enough to hold in your head:
 
-**Machine-independent layer.** The core file `sys/amd64/vmm/vmm.c` implements the ioctl interface, vCPU lifecycle management, and the central VM-exit dispatcher. It uses the `DEFINE_VMMOPS_IFUNC` macro (defined at the top of `vmm.c`) to create indirect function pointers that route each operation to either the Intel or AMD implementation based on the host CPU vendor:
+```
+sys/amd64/vmm/
+  vmm.c                     vCPU/VM lifecycle, run loop, MMIO registry,
+                            kernel-emulated devices, snapshots (2171 lines)
+  vmm_dev_machdep.c          the amd64 ioctl table and handlers (VM_RUN, VM_GLA2GPA, ...)
+  vmm_instruction_emul.c     x86 instruction decoder and emulator
+  vmm_lapic.c                local APIC emulation, shared by both vendors
+  vmm_cpuid.c                CPUID leaf configuration
+  vmm_mem_machdep.c          guest memory <-> vmspace, GPA mapping
+  vmm_snapshot.c             snapshot request handling
+  io/                        vlapic.c, vioapic.c, vatpic.c, vatpit.c, vhpet.c,
+                             vrtc.c, vpmtmr.c, ppt.c, iommu.c
+  intel/                     vmx.c, vmcs.c, ept.c, vmx_msr.c, vtd.c
+  amd/                       svm.c, svm_softc.h, plus the AMD-Vi IOMMU code
+```
+
+Three interfaces hold it together.
+
+**1. The vendor vtable.** `sys/amd64/vmm/vmm.c` generates an indirect function per vendor operation
+that resolves the implementation at call time (lines 112-134):
 
 ```c
-/* From sys/amd64/vmm/vmm.c */
+static void	vmmops_panic(void);
+
 #define	DEFINE_VMMOPS_IFUNC(ret_type, opname, args)			\
     DEFINE_IFUNC(, ret_type, vmmops_##opname, args)			\
     {									\
@@ -36,25 +115,92 @@ The VMM (Virtual Machine Monitor) kernel module resides in `sys/amd64/vmm/` and 
     	else								\
     		return ((ret_type (*)args)vmmops_panic);		\
     }
-
-DEFINE_VMMOPS_IFUNC(int, modinit, (int ipinum))
-DEFINE_VMMOPS_IFUNC(int, modcleanup, (void))
-DEFINE_VMMOPS_IFUNC(void, modsuspend, (void))
-DEFINE_VMMOPS_IFUNC(void, modresume, (void))
 ```
 
-The `vmm_ops` structure (defined in `sys/amd64/include/vmm.h`) is the vtable that both `vmx.c` and `svm.c` fill in at module load time. The machine-independent code in `vmm.c` calls `vmmops_run(vcpu)`, which dispatches to `vmx_run()` or `svm_run()`.
-
-The machine-dependent ioctl table in `sys/amd64/vmm/vmm_dev_machdep.c` maps each ioctl command to its locking requirements:
+and `vmmops_panic()` is exactly what it looks like:
 
 ```c
-/* From sys/amd64/vmm/vmm_dev_machdep.c */
-const struct vmmdev_ioctl vmmdev_machdep_ioctls[] = {
+	panic("vmm_ops func called when !vmm_is_intel() && !vmm_is_svm()");
+```
+
+The macro is instantiated once per operation — `DEFINE_VMMOPS_IFUNC(int, modinit, (int ipinum))`,
+`DEFINE_VMMOPS_IFUNC(void, modsuspend, (void))`, and so on — so the dispatch cost is a single
+indirect call, not a branch on vendor at every use site.
+
+The Intel side fills in `vmm_ops_intel` at the end of `sys/amd64/vmm/intel/vmx.c`:
+
+```c
+const struct vmm_ops vmm_ops_intel = {
+	.modinit	= vmx_modinit,
+	.modcleanup	= vmx_modcleanup,
+	.modsuspend	= vmx_modsuspend,
+	.modresume	= vmx_modresume,
+	.init		= vmx_init,
+	.run		= vmx_run,
+	.cleanup	= vmx_cleanup,
+	.vcpu_init	= vmx_vcpu_init,
+	.vcpu_cleanup	= vmx_vcpu_cleanup,
+	.getreg		= vmx_getreg,
+	.setreg		= vmx_setreg,
+	.getdesc	= vmx_getdesc,
+	.setdesc	= vmx_setdesc,
+	.getcap		= vmx_getcap,
+	.setcap		= vmx_setcap,
+	.vmspace_alloc	= vmx_vmspace_alloc,
+	.vmspace_free	= vmx_vmspace_free,
+	.vlapic_init	= vmx_vlapic_init,
+	.vlapic_cleanup	= vmx_vlapic_cleanup,
+#ifdef BHYVE_SNAPSHOT
+	.vcpu_snapshot	= vmx_vcpu_snapshot,
+	.restore_tsc	= vmx_restore_tsc,
+#endif
+};
+```
+
+That table carries the per-VM and per-vCPU lifecycle hooks — module init and suspend/resume, VM and vCPU setup and teardown, register and capability get/set, [vmspace](../../kern/README_syscall.md#glossary) alloc/free, and the vendor APIC init/cleanup. What is *not* in it is the work those hooks hand back to shared code: the APIC emulation itself, the instruction decoder, the MMIO registry (`struct vm_mmio_device` / `vm_map_mmio()`), and the guest-memory [segment](../../kern/README_busdma.md#glossary) bookkeeping are all vendor-neutral and live in `vmm.c`, `vmm_instruction_emul.c` and `io/`. The AMD table has the same shape, with `svm_*` implementations
+(`sys/amd64/vmm/amd/svm.c`):
+
+```c
+const struct vmm_ops vmm_ops_amd = {
+	.modinit	= svm_modinit,
+	.modcleanup	= svm_modcleanup,
+	.modresume	= svm_modresume,
+	.modsuspend	= svm_modsuspend,
+	.init		= svm_init,
+	.run		= svm_run,
+	.cleanup	= svm_cleanup,
+	.vcpu_init	= svm_vcpu_init,
+	.vcpu_cleanup	= svm_vcpu_cleanup,
+	.getreg		= svm_getreg,
+	.setreg		= svm_setreg,
+	.getdesc	= svm_getdesc,
+	.setdesc	= svm_setdesc,
+	.getcap		= svm_getcap,
+	.setcap		= svm_setcap,
+	.vmspace_alloc	= svm_vmspace_alloc,
+	.vmspace_free	= svm_vmspace_free,
+	.vlapic_init	= svm_vlapic_init,
+	.vlapic_cleanup	= svm_vlapic_cleanup,
+#ifdef BHYVE_SNAPSHOT
+	.vcpu_snapshot	= svm_vcpu_snapshot,
+	.restore_tsc	= svm_restore_tsc,
+#endif
+};
+```
+
+The two implementations differ inside those hooks: `svm_vcpu_snapshot()` does not use a register
+table like `vmxctx_snapshot_regs[]`; it walks the VMCB field by field with
+`vmcb_snapshot_any()` and then snapshots the `swctx` fields SVM keeps in software. AMD fills in no vendor APIC ops: `svm_vlapic_init()` allocates a plain `struct vlapic`, points it at the VM, and calls `vlapic_init()`, leaving the vendor `ops` members unset — so on AMD the APIC works entirely through the shared code. The
+in-tree `sys/amd64/vmm/README.md` describes `svm.c` as "the main SVM implementation: VMCB setup,
+`svm_run()` loop, VM-exit handling, NPT fault handling, and intercept management."
+
+**2. The device interface.** `sys/dev/vmm/vmm_dev.c` implements `/dev/vmm`, one character device
+per VM plus one per vCPU. `sys/dev/vmm/vmm_dev.h` holds the ioctls common to all architectures;
+`sys/amd64/vmm/vmm_dev_machdep.c` adds the x86 ones in a table:
+
+```c
 	VMMDEV_IOCTL(VM_RUN, VMMDEV_IOCTL_LOCK_ONE_VCPU),
-	VMMDEV_IOCTL(VM_GET_SEGMENT_DESCRIPTOR, VMMDEV_IOCTL_LOCK_ONE_VCPU),
-	VMMDEV_IOCTL(VM_SET_SEGMENT_DESCRIPTOR, VMMDEV_IOCTL_LOCK_ONE_VCPU),
-	VMMDEV_IOCTL(VM_INJECT_EXCEPTION, VMMDEV_IOCTL_LOCK_ONE_VCPU),
-	VMMDEV_IOCTL(VM_SET_X2APIC_STATE, VMMDEV_IOCTL_LOCK_ONE_VCPU),
+	...
 	VMMDEV_IOCTL(VM_GLA2GPA, VMMDEV_IOCTL_LOCK_ONE_VCPU),
 	VMMDEV_IOCTL(VM_GLA2GPA_NOFAULT, VMMDEV_IOCTL_LOCK_ONE_VCPU),
 	VMMDEV_IOCTL(VM_SET_INTINFO, VMMDEV_IOCTL_LOCK_ONE_VCPU),
@@ -62,37 +208,72 @@ const struct vmmdev_ioctl vmmdev_machdep_ioctls[] = {
 	VMMDEV_IOCTL(VM_RESTART_INSTRUCTION, VMMDEV_IOCTL_LOCK_ONE_VCPU),
 	VMMDEV_IOCTL(VM_GET_KERNEMU_DEV, VMMDEV_IOCTL_LOCK_ONE_VCPU),
 	VMMDEV_IOCTL(VM_SET_KERNEMU_DEV, VMMDEV_IOCTL_LOCK_ONE_VCPU),
-	VMMDEV_IOCTL(VM_BIND_PPTDEV,
-	    VMMDEV_IOCTL_XLOCK_MEMSEGS | VMMDEV_IOCTL_LOCK_ALL_VCPUS |
-	    VMMDEV_IOCTL_PPT),
-	/* ... */
-};
 ```
 
-**Intel VT-x layer.** The `sys/amd64/vmm/intel/` directory contains:
-- `vmx.c` — the main VT-x implementation: VMCS setup, `vmx_run()` loop, VM-exit handling, EPT fault handling, APIC virtualization, and posted-interrupt support.
-- `vmcs.c` / `vmcs.h` — VMCS field read/write wrappers built on top of the `vmread()`/`vmwrite()` inline assembly in `vmx_cpufunc.h`.
-- `vmx_cpufunc.h` — inline assembly for `vmxon()`, `vmclear()`, `vmptrld()`, `vmwrite()`, `vmread()`, `invept()`, and `invvpid()`.
-- `ept.c` / `ept.h` — EPT capability detection and initialization.
-- `vmx_msr.c` / `vmx_msr.h` — MSR bitmap management for selective MSR interception.
-- `vtd.c` — Intel VT-d IOMMU support for PCI passthrough.
+The second argument is not decoration. `VMMDEV_IOCTL_LOCK_ONE_VCPU` tells the device layer to take
+the per-vCPU lock before calling the handler, so the handler can assume the vCPU is quiescent with
+respect to other ioctls. `VMMDEV_IOCTL_LOCK_ALL_VCPUS` is used for operations that must see every
+vCPU stopped (`VM_SNAPSHOT_REQ`, `VM_RESTORE_TIME`, the pass-through bind ioctls). Some ioctls take
+no lock at all — `VMMDEV_IOCTL(VM_LAPIC_MSI, 0)`, `VMMDEV_IOCTL(VM_IOAPIC_ASSERT_IRQ, 0)`,
+`VMMDEV_IOCTL(VM_RTC_READ, 0)` — because they touch shared device state that is protected
+internally.
 
-**AMD SVM layer.** The `sys/amd64/vmm/amd/` directory contains:
-- `svm.c` — the main SVM implementation: VMCB setup, `svm_run()` loop, VM-exit handling, NPT fault handling, and intercept management.
-- `vmcb.c` / `vmcb.h` — VMCB field definitions and read/write accessors. The VMCB (Virtual Machine Control Block) is a 4 KB aligned page that the hardware uses to save and restore guest state on every VMRUN (the AMD instruction that enters/exits guest mode) and VMEXIT.
-- `svm_softc.h` — the `struct svm_vcpu` and `struct svm_softc` definitions.
-- `npt.c` / `npt.h` — NPT capability detection and vmspace allocation.
-- `svm_msr.c` / `svm_msr.h` — MSR intercept handling.
-- `amdvi_hw.c`, `ivrs_drv.c`, `amdviiommu.c` — AMD-Vi IOMMU support.
+**3. The memory interface.** `sys/dev/vmm/vmm_mem.c` holds the arch-independent segment/map bookkeeping; `sys/amd64/vmm/vmm_mem_machdep.c`
+is the amd64 half that binds those segments into a vmspace (the kernel structure holding a process address space) and produces the GPA-to-host
+mapping the rest of the chapter uses. Together they own guest memory as a set of segments
+plus a set of maps that place those segments at guest physical addresses (see Key Data
+Structures below).
 
-**Instruction emulation.** The file `sys/amd64/vmm/vmm_instruction_emul.c` contains a self-contained x86 instruction decoder. It is compiled into both the kernel and the userspace [`bhyve(8)`](../../../usr.sbin/bhyve/bhyve.8) binary (the `#ifdef _KERNEL` guard at the top of the file selects the appropriate includes). The decoder walks the guest instruction byte-by-byte, handling prefixes, opcode, ModRM, SIB, displacement, and immediate fields. It produces a `struct vie` that describes the decoded instruction, which is then passed to `vmm_emulate_instruction()` to compute the effect on guest registers and memory.
-
-**LAPIC (Local APIC — the per-core interrupt controller in x86 systems) emulation.** The file `sys/amd64/vmm/vmm_lapic.c` provides the machine-independent LAPIC entry points: `lapic_set_intr()` for injecting a vector into a vCPU's local APIC, `lapic_intr_msi()` for decoding MSI address/data pairs, and `lapic_rdmsr()`/`lapic_wrmsr()` for x2APIC MSR accesses. The per-vCPU APIC state lives in `struct vlapic` (defined in `sys/amd64/vmm/io/vlapic_priv.h`), which contains a 4 KB `apic_page` that mirrors the hardware APIC register layout.
-
-**MMIO and memory.** The file `sys/amd64/vmm/vmm_mem_machdep.c` implements `vmm_mmio_alloc()` and `vmm_mmio_free()`, which map host physical addresses into the guest's EPT/NPT address space as uncachable pages.
+`sys/dev/vmm/vmm_mem.c` is where the two levels are wired together. `vm_mmap_memseg()` is the
+function that places a segment into the guest's address space: it finds a free slot in
+`mem_maps[]`, inserts the segment's `vm_object` into the vmspace at the requested GPA, and then
+records the bookkeeping that makes the mapping findable again later:
 
 ```c
-/* From sys/amd64/vmm/vmm_mem_machdep.c */
+	vmmap = &mem->mem_vmspace->vm_map;
+	vm_map_lock(vmmap);
+	error = vm_map_insert(vmmap, seg->object, first, gpa, gpa + len,
+	    prot, prot, 0);
+	vm_map_unlock(vmmap);
+	if (error != KERN_SUCCESS)
+		return (vm_mmap_to_errno(error));
+	vm_object_reference(seg->object);
+
+	if (flags & VM_MEMMAP_F_WIRED) {
+		error = vm_map_wire(vmmap, gpa, gpa + len,
+		    VM_MAP_WIRE_USER | VM_MAP_WIRE_NOHOLES);
+		if (error != KERN_SUCCESS) {
+			vm_map_remove(vmmap, gpa, gpa + len);
+			return (error == KERN_RESOURCE_SHORTAGE ? ENOMEM :
+			    EFAULT);
+		}
+	}
+
+	map->gpa = gpa;
+	map->len = len;
+	map->segoff = first;
+	map->segid = segid;
+	map->prot = prot;
+	map->flags = flags;
+```
+
+Note the argument order of `vm_map_insert()`: the object's offset within the segment is `first`
+while the address it lands at in the vmspace is `gpa`. Those two numbers are unrelated, and that
+is the whole point of the indirection — a segment can be mapped at any GPA, and two GPAs can
+even come from different offsets of the same object. `VM_MEMMAP_F_WIRED` is what device memory
+uses, because a guest MMIO window must not be pageable. The `mem_maps[]` entry written at the
+end is exactly what `vm_mem_allocated()` later scans, and the GPA it records is the input to the
+GPA translation the rest of the chapter relies on: `vm_gla2gpa()` resolves a guest linear
+address to a guest physical one by walking the guest's page tables, and the resulting GPA is
+then looked up against these maps (and against the kernel MMIO registry) to decide whether the
+[access](../../fs/nfs/README.md#glossary) is RAM, kernel-emulated device memory, or something userspace must handle.
+
+The amd64 half, `sys/amd64/vmm/vmm_mem_machdep.c`, is small and does one job: it maps host
+physical memory into that same vmspace. `vmm_mmio_alloc()` builds an `OBJT_SG` object over a
+scatter list of physical addresses and inserts it at a GPA, forcing the memory type to
+uncacheable along the way:
+
+```c
 int
 vmm_mmio_alloc(struct vmspace *vmspace, vm_paddr_t gpa, size_t len,
     vm_paddr_t hpa)
@@ -130,29 +311,17 @@ vmm_mmio_alloc(struct vmspace *vmspace, vm_paddr_t gpa, size_t len,
 	error = vm_map_insert(&vmspace->vm_map, obj, 0, gpa, gpa + len,
 	    VM_PROT_RW, VM_PROT_RW, 0);
 	vm_map_unlock(&vmspace->vm_map);
-	...
-}
-
-void
-vmm_mmio_free(struct vmspace *vmspace, vm_paddr_t gpa, size_t len)
-{
-	vm_map_remove(&vmspace->vm_map, gpa, gpa + len);
-}
 ```
-
-The file `sys/amd64/vmm/vmm_snapshot.c` implements the snapshot buffer protocol: `vm_snapshot_buf()` copies data between kernel and userspace using `copyout()`/`copyin()`, and `vm_get_snapshot_size()` reports how many bytes have been consumed.
-
-**PCI passthrough.** The `sys/amd64/vmm/io/ppt.c` file implements the PCI passthrough (PPT) device model, binding a physical PCI function to a VM and setting up IOMMU mappings so the device can DMA (Direct Memory Access) directly into guest memory.
-
 
 ## Key Data Structures
 
-### `struct vcpu`
+### `struct vcpu` and `struct vm` — the machine-independent view
 
-The per-vCPU state is defined in `sys/dev/vmm/vmm_vm.h`. The machine-dependent fields are injected via the `VMM_VCPU_MD_FIELDS` macro from `sys/amd64/include/vmm.h`:
+Everything the kernel knows about a guest hangs off these two, defined in `sys/dev/vmm/vmm_vm.h`.
+They are deliberately thin: vendor state is bolted on through the `VMM_*_MD_FIELDS` macros so the
+generic code never needs a vendor `#include`.
 
 ```c
-/* From sys/dev/vmm/vmm_vm.h */
 struct vcpu {
 	struct mtx 	mtx;		/* (o) protects 'state' and 'hostcpu' */
 	enum vcpu_state	state;		/* (o) vcpu state */
@@ -167,36 +336,211 @@ struct vcpu {
 };
 ```
 
-The `cookie` field points to either `struct vmx_vcpu` (Intel) or `struct svm_vcpu` (AMD). The `VMM_VCPU_MD_FIELDS` macro expands to:
+`cookie` is the [hook](../../netgraph/README.md#glossary) that lets `vmx.c` stash a `struct vmx_vcpu *` and `svm.c` stash a
+`struct svm_vcpu *` in the same slot. `hostcpu` records which host CPU the vCPU last ran on, which
+matters because VT-x state is loaded per-CPU: you cannot `VMPTRLD()` a VMCS on one CPU and expect
+it to work on another.
 
 ```c
-/* From sys/amd64/include/vmm.h */
-#define	VMM_VCPU_MD_FIELDS						\
-	struct vlapic	*vlapic;	/* (i) APIC device model */	\
-	enum x2apic_state x2apic_state;	/* (i) APIC mode */		\
-	uint64_t	exitintinfo;	/* (i) events pending at VM exit */ \
-	int		nmi_pending;	/* (i) NMI pending */		\
-	int		extint_pending;	/* (i) INTR pending */		\
-	int		exception_pending; /* (i) exception pending */	\
-	int		exc_vector;	/* (x) exception collateral */	\
-	int		exc_errcode_valid;				\
-	uint32_t	exc_errcode;					\
-	struct savefpu	*guestfpu;	/* (a,i) guest fpu state */	\
-	uint64_t	guest_xcr0;	/* (i) guest %xcr0 register */	\
-	struct vm_exit	exitinfo;	/* (x) exit reason and collateral */ \
-	cpuset_t	exitinfo_cpuset; /* (x) storage for vmexit handlers */ \
-	uint64_t	nextrip;	/* (x) next instruction to execut
+struct vm {
+	void		*cookie;		/* (i) cpu-specific data */
+	struct vcpu	**vcpu;			/* (o) guest vcpus */
+	struct vm_mem	mem;			/* (i) [m+v] guest memory */
+
+	char		name[VM_MAX_NAMELEN + 1]; /* (o) virtual machine name */
+	struct sx	vcpus_init_lock;	/* (o) */
+	struct rmslock	vm_reinit_lock;		/* (o) */
+
+	bool		dying;			/* (o) is dying */
+	int		suspend;		/* (i) stop VM execution */
+
+	volatile cpuset_t active_cpus;		/* (i) active vcpus */
+	volatile cpuset_t debug_cpus;		/* (i) vcpus stopped for debug */
+	volatile cpuset_t suspended_cpus; 	/* (i) suspended vcpus */
+	volatile cpuset_t halted_cpus;		/* (x) cpus in a hard halt */
+
+	cpuset_t	rendezvous_req_cpus;	/* (x) [r] rendezvous requested */
+	cpuset_t	rendezvous_done_cpus;	/* (x) [r] rendezvous finished */
+	void		*rendezvous_arg;	/* (x) [r] rendezvous func/arg */
+	vm_rendezvous_func_t rendezvous_func;
+	struct mtx	rendezvous_mtx;		/* (o) rendezvous lock */
+
+	uint16_t	sockets;		/* (o) num of sockets */
+	uint16_t	cores;			/* (o) num of cores/socket */
+	uint16_t	threads;		/* (o) num of threads/core */
+	uint16_t	maxcpus;		/* (o) max pluggable cpus */
+
+	VMM_VM_MD_FIELDS;
+};
 ```
 
-The `exitinfo` field is the union that `vm_exitinfo()` fills in after a VM-exit and that the `VM_RUN` ioctl returns to userspace. The `nextrip` field records the guest RIP (the instruction-pointer register) of the next instruction to execute, which is needed when the kernel restarts the trapping instruction after userspace has handled the MMIO access.
+The rendezvous fields exist because SMP guest startup is a synchronisation problem, not a
+computation: `vm_smp_rendezvous()` must stop every vCPU at the same guest instruction before
+releasing them, and the `req`/`done` cpusets are how the kernel tracks who has arrived. The
+`sockets`/`cores`/`threads` triple is what `vm_cpuid_config()` uses to synthesise the topology the
+guest's CPUID leaves will report.
 
+### `struct vm_exit` — the exit report
 
-### `struct vmx_vcpu`
-
-The Intel per-vCPU state is defined in `sys/amd64/vmm/intel/vmx.h`:
+This is the structure copied back to userspace, and it is the clearest statement of the whole
+design: one `exitcode`, one `rip`, and a union whose members correspond to the `enum vm_exitcode`
+values. From `sys/amd64/include/vmm.h:579`:
 
 ```c
-/* From sys/amd64/vmm/intel/vmx.h */
+struct vm_exit {
+	enum vm_exitcode	exitcode;
+	int			inst_length;	/* 0 means unknown */
+	uint64_t		rip;
+	union {
+		struct vm_inout	inout;
+		struct vm_inout_str inout_str;
+		struct {
+			uint64_t	gpa;
+			int		fault_type;
+		} paging;
+		struct {
+			uint64_t	gpa;
+			uint64_t	gla;
+			uint64_t	cs_base;
+			int		cs_d;		/* CS.D */
+			struct vm_guest_paging paging;
+			struct vie	vie;
+		} inst_emul;
+		/*
+		 * VMX specific payload. Used when there is no "better"
+		 * exitcode to represent the VM-exit.
+		 */
+		struct {
+			int		status;		/* vmx inst status */
+			/*
+			 * 'exit_reason' and 'exit_qualification' are valid
+			 * only if 'status' is zero.
+			 */
+			uint32_t	exit_reason;
+			uint64_t	exit_qualification;
+			/*
+			 * 'inst_error' and 'inst_type' are valid
+			 * only if 'status' is non-zero.
+			 */
+			int		inst_type;
+			int		inst_error;
+		} vmx;
+		/*
+		 * SVM specific payload.
+		 */
+		struct {
+			uint64_t	exitcode;
+			uint64_t	exitinfo1;
+			uint64_t	exitinfo2;
+		} svm;
+		struct {
+			int		inst_length;
+		} bpt;
+		struct {
+			int		trace_trap;
+			int		pushf_intercept;
+			int		tf_shadow_val;
+			struct		vm_guest_paging paging;
+		} dbg;
+		struct {
+			uint32_t	code;		/* ecx value */
+			uint64_t	wval;
+		} msr;
+		struct {
+			int		vcpu;
+			uint64_t	rip;
+		} spinup_ap;
+		struct {
+			uint64_t	rflags;
+			uint64_t	intr_status;
+		} hlt;
+		struct {
+			int		vector;
+		} ioapic_eoi;
+		struct {
+			enum vm_suspend_how how;
+		} suspended;
+		struct {
+			/*
+			 * The destination vCPU mask is saved in vcpu->cpuset
+			 * and is copied out to userspace separately to avoid
+			 * ABI concerns.
+			 */
+			uint32_t mode;
+			uint8_t vector;
+		} ipi;
+		struct vm_task_switch task_switch;
+	} u;
+};
+```
+
+The `vmx` and `svm` members are the escape hatch. When a VM-exit has no machine-independent meaning,
+the vendor code stuffs the raw hardware reason in and lets userspace deal with it; the comment says
+so explicitly. The `ipi` member's comment explains why the destination mask is *not* in the
+structure at all — a `cpuset_t` is 1024 bytes on a default kernel and its size is not part of the
+stable ABI, so it travels by a separate copyout.
+
+The full set of exit codes (`sys/amd64/include/vmm.h`):
+
+```c
+enum vm_exitcode {
+	VM_EXITCODE_INOUT,
+	VM_EXITCODE_VMX,
+	VM_EXITCODE_BOGUS,
+	VM_EXITCODE_RDMSR,
+	VM_EXITCODE_WRMSR,
+	VM_EXITCODE_HLT,
+	VM_EXITCODE_MTRAP,
+	VM_EXITCODE_PAUSE,
+	VM_EXITCODE_PAGING,
+	VM_EXITCODE_INST_EMUL,
+	VM_EXITCODE_SPINUP_AP,
+	VM_EXITCODE_DEPRECATED1,	/* used to be SPINDOWN_CPU */
+	VM_EXITCODE_RENDEZVOUS,
+	VM_EXITCODE_IOAPIC_EOI,
+	VM_EXITCODE_SUSPENDED,
+	VM_EXITCODE_INOUT_STR,
+	VM_EXITCODE_TASK_SWITCH,
+	VM_EXITCODE_MONITOR,
+	VM_EXITCODE_MWAIT,
+	VM_EXITCODE_SVM,
+	VM_EXITCODE_REQIDLE,
+	VM_EXITCODE_DEBUG,
+	VM_EXITCODE_VMINSN,
+	VM_EXITCODE_BPT,
+	VM_EXITCODE_IPI,
+	VM_EXITCODE_DB,
+	VM_EXITCODE_MAX
+};
+```
+
+`VM_EXITCODE_DEPRECATED1` with its comment is a lesson in ABI discipline: the value is part of a
+userspace-visible ioctl structure, so it cannot be removed, only renamed and left in place.
+
+### Vendor state: `struct vmx` / `struct vmx_vcpu` vs `struct svm_softc` / `struct svm_vcpu`
+
+The Intel per-VM state is small (`sys/amd64/vmm/intel/vmx.h:142`):
+
+```c
+struct vmx {
+	struct vm	*vm;
+	char		*msr_bitmap;
+	uint64_t	eptp;
+	long		eptgen[MAXCPU];		/* cached pmap->pm_eptgen */
+	pmap_t		pmap;
+};
+```
+
+`eptp` is the physical address of the root of the EPT — the value the CPU uses to begin the second
+translation on VM-entry. `eptgen` is a *per-CPU* cache of `pmap->pm_eptgen`, the generation counter
+the host VM system bumps when a [pmap](../../vm/README.md#glossary) changes; comparing it against the cached value is how `vmx.c`
+decides whether the EPT needs rebuilding rather than walking the whole table on every entry. The
+array, not a scalar, is the point: the EPT belongs to a pmap, and the pmap can be touched from any
+CPU.
+
+Per-vCPU (`sys/amd64/vmm/intel/vmx.h:127`):
+
+```c
 struct vmx_vcpu {
 	struct vmx	*vmx;
 	struct vcpu	*vcpu;
@@ -212,95 +556,29 @@ struct vmx_vcpu {
 };
 ```
 
-The `vmcs` pointer references the per-vCPU Virtual Machine Control Structure, a 4 KB page that the hardware reads and writes on every VM-entry and VM-exit. The `apic_page` is a 4 KB page that mirrors the hardware APIC register layout, used when APIC virtualization is enabled. The `pir_desc` is a 64-byte Posted Interrupt Descriptor that allows the IOMMU and other vCPUs to post interrupts directly into this vCPU's APIC page without causing a VM-exit:
+`apic_page` is the 4 KiB page the guest sees as its local APIC — literally just
+`uint32_t reg[PAGE_SIZE / 4]` (`vmx.h:102`). `pir_desc` is the posted-interrupt descriptor:
 
 ```c
-/* From sys/amd64/vmm/intel/vmx.h */
-struct apic_page {
-	uint32_t reg[PAGE_SIZE / 4];
-};
-CTASSERT(sizeof(struct apic_page) == PAGE_SIZE);
-
-/* Posted Interrupt Descriptor (described in section 29.6 of the Intel SDM) */
 struct pir_desc {
 	uint64_t	pir[4];
 	uint64_t	pending;
 	uint64_t	unused[3];
 } __aligned(64);
-CTASSERT(sizeof(struct pir_desc) == 64);
 ```
 
-The `vmxctx` structure holds the general-purpose registers that are not saved by the VMCS:
+The `__aligned(64)` is not cosmetic — the hardware writes this descriptor as a 64-byte cache line,
+so a false-sharing neighbour would corrupt it. `struct vmxstate` carries `nextrip`, `lastcpu`, and
+`vpid`. The `ctx` field is a `struct vmxctx` holding both guest registers (`guest_rdi` through
+`guest_r15`, `guest_cr2`, `guest_dr0`-`guest_dr6`) and the host registers that must be saved across
+guest entry, plus a pmap pointer with this comment: "The pmap needs to be deactivated in
+vmx_enter_guest() so keep a copy of the 'pmap' in each vmxctx." That is a direct consequence of EPT:
+the guest's page tables are walked by hardware through a pmap that is not the current one, so the
+code entering the guest must know which pmap to restore afterwards.
+
+The AMD side is the mirror image (`sys/amd64/vmm/amd/svm_softc.h`):
 
 ```c
-/* From sys/amd64/vmm/intel/vmx.h */
-struct vmxctx {
-	register_t	guest_rdi;		/* Guest state */
-	register_t	guest_rsi;
-	register_t	guest_rdx;
-	register_t	guest_rcx;
-	register_t	guest_r8;
-	register_t	guest_r9;
-	register_t	guest_rax;
-	register_t	guest_rbx;
-	register_t	guest_rbp;
-	register_t	guest_r10;
-	register_t	guest_r11;
-	register_t	guest_r12;
-	register_t	guest_r13;
-	register_t	guest_r14;
-	register_t	guest_r15;
-	register_t	guest_cr2;
-	register_t	guest_dr0;
-	register_t	guest_dr1;
-	register_t	guest_dr2;
-	register_t	guest_dr3;
-	register_t	guest_dr6;
-
-	register_t	host_r15;		/* Host state */
-	register_t	host_r14;
-	register_t	host_r13;
-	register_t	host_r12;
-	register_t	host_rbp;
-	register_t	host_rsp;
-	register_t	host_rbx;
-	register_t	host_dr0;
-	register_t	host_dr1;
-	register_t	host_dr2;
-	register_t	host_dr3;
-	register_t	host_dr6;
-	register_t	host_dr7;
-	uint64_t	host_debugctl;
-	int		host_tf;
-
-	int		inst_fail_status;
-
-	/*
-	 * The pmap needs to be deactivated in vmx_enter_guest()
-	 * so keep a copy of the 'pmap' in each vmxctx.
-	 */
-	struct pmap	*pmap;
-};
-```
-
-The `vmxstate` structure tracks the vCPU's position across host CPUs:
-
-```c
-/* From sys/amd64/vmm/intel/vmx.h */
-struct vmxstate {
-	uint64_t nextrip;	/* next instruction to be executed by guest */
-	int	lastcpu;	/* host cpu that this 'vcpu' last ran on */
-	uint16_t vpid;
-};
-```
-
-
-### `struct svm_vcpu`
-
-The AMD per-vCPU state is defined in `sys/amd64/vmm/amd/svm_softc.h`:
-
-```c
-/* From sys/amd64/vmm/amd/svm_softc.h */
 struct svm_vcpu {
 	struct svm_softc *sc;
 	struct vcpu	*vcpu;
@@ -317,573 +595,580 @@ struct svm_vcpu {
 	struct dbg	dbg;
 	int		caps;	 /* optional vm capabilities */
 };
+
+struct svm_softc {
+	vm_paddr_t 	nptp;			    /* nested page table */
+	uint8_t		*iopm_bitmap;    /* shared by all vcpus */
+	uint8_t		*msr_bitmap;    /* shared by all vcpus */
+	struct vm	*vm;
+};
 ```
 
-The `dirty` field is a bitmask of VMCB state-cache bits (defined in `vmcb.h` as `VMCB_CACHE_I`, `VMCB_CACHE_IOPM`, `VMCB_CACHE_ASID`, etc.) that must be cleared before the next `VMRUN`. When the kernel modifies a cached VMCB field (for example, after a TLB flush or an ASID change), it sets the corresponding bit via `svm_set_dirty()`. The `asid` structure tracks the Address Space Identifier used for NPT TLB tagging:
+`swctx` is the software copy of guest state that SVM does not keep in the VMCB, and `dirty` marks
+which of those cached fields are stale — an explicit staleness bitmap, because SVM's register set
+spans both hardware and software storage. The `asid` is why AMD does not need to flush the TLB on
+every VM-entry:
 
 ```c
-/* From sys/amd64/vmm/amd/svm_softc.h */
 struct asid {
 	uint64_t	gen;	/* range is [1, ~0UL] */
 	uint32_t	num;	/* range is [1, nasid - 1] */
 };
 ```
 
-### `struct vmcb`
+Note that `iopm_bitmap` and `msr_bitmap` are shared across all vCPUs of a VM while the VMCB is
+per-vCPU: the set of I/O ports and MSRs (Model-Specific Registers, the CPU's
+vendor-defined configuration registers, accessed with `rdmsr`/`wrmsr`) a guest may touch is a
+property of the VM, not of a thread.
 
-The AMD VMCB is a 4 KB page that the hardware uses to save and restore guest state. It is divided into three regions: `ctrl` (intercept bits and control fields), `state` (guest registers saved/restored by VMRUN/VMEXIT), and `pad`:
+### `struct vie` — the decoded instruction
 
-```c
-/* From sys/amd64/vmm/amd/vmcb.h — intercept bit definitions */
-#define	VMCB_INTCPT_INTR		BIT(0)
-#define	VMCB_INTCPT_NMI			BIT(1)
-#define	VMCB_INTCPT_SMI			BIT(2)
-#define	VMCB_INTCPT_INIT		BIT(3)
-#define	VMCB_INTCPT_VINTR		BIT(4)
-#define	VMCB_INTCPT_CR0_WRITE		BIT(5)
-#define	VMCB_INTCPT_IDTR_READ		BIT(6)
-#define	VMCB_INTCPT_GDTR_READ		BIT(7)
-#define	VMCB_INTCPT_LDTR_READ		BIT(8)
-#define	VMCB_INTCPT_TR_READ		BIT(9)
-#define	VMCB_INTCPT_IDTR_WRITE		BIT(10)
-#define	VMCB_INTCPT_GDTR_WRITE		BIT(11)
-#define	VMCB_INTCPT_LDTR_WRITE		BIT(12)
-#define	VMCB_INTCPT_TR_WRITE		BIT(13)
-#define	VMCB_INTCPT_RDTSC		BIT(14)
-#define	VMCB_INTCPT_RDPMC		BIT(15)
-#define	VMCB_INTCPT_PUSHF		BIT(16)
-#define	VMCB_INTCPT_POPF		BIT(17)
-#define	VMCB_INTCPT_CPUID		BIT(18)
-#define	VMCB_INTCPT_RSM			BIT(19)
-#define	VMCB_INTCPT_IRET		BIT(20)
-#define	VMCB_INTCPT_INTn		BIT(21)
-#define	VMCB_INTCPT_INVD		BIT(22)
-#define	VMCB_INTCPT_PAUSE		BIT(23)
-#define	VMCB_INTCPT_HLT			BIT(24)
-#define	VMCB_INTCPT_INVLPG		BIT(25)
-#define	VMCB_INTCPT_INVLPGA		BIT(26)
-#define	VMCB_INTCPT_IO			BIT(27)
-#define	VMCB_INTCPT_MSR			BIT(28)
-#define	VMCB_INTCPT_TASK_SWITCH		BIT(29)
-#define	VMCB_INTCPT_FERR_FREEZE		BIT(30)
-#define	VMCB_INTCPT_SHUTDOWN		BIT(31)
-```
-
-
-### `struct vmcs`
-
-The Intel VMCS is also a 4 KB page, but its layout is opaque to software — fields are accessed by encoding through `vmread()`/`vmwrite()`:
+`sys/amd64/include/vmm.h:451` defines the instruction-emulation state. The `_Static_assert`s at the
+end pin the layout as ABI, because the structure is copied to userspace inside `struct vm_exit`:
 
 ```c
-/* From sys/amd64/vmm/intel/vmcs.h */
-struct vmcs {
-	uint32_t	identifier;
-	uint32_t	abort_code;
-	char		_impl_specific[PAGE_SIZE - sizeof(uint32_t) * 2];
-};
-CTASSERT(sizeof(struct vmcs) == PAGE_SIZE);
-```
-
-Field access is done through macros that call `vmcs_read()`/`vmcs_write()`:
-
-```c
-/* From sys/amd64/vmm/intel/vmcs.h */
-#define	vmexit_instruction_length()	vmcs_read(VMCS_EXIT_INSTRUCTION_LENGTH)
-#define	vmcs_guest_rip()		vmcs_read(VMCS_GUEST_RIP)
-#define	vmcs_instruction_error()	vmcs_read(VMCS_INSTRUCTION_ERROR)
-#define	vmcs_exit_reason()		(vmcs_read(VMCS_EXIT_REASON) & 0xffff)
-#define	vmcs_exit_qualification()	vmcs_read(VMCS_EXIT_QUALIFICATION)
-#define	vmcs_guest_cr3()		vmcs_read(VMCS_GUEST_CR3)
-#define	vmcs_gpa()			vmcs_read(VMCS_GUEST_PHYSICAL_ADDRESS)
-#define	vmcs_gla()			vmcs_read(VMCS_GUEST_LINEAR_ADDRESS)
-#define	vmcs_idt_vectoring_info()	vmcs_read(VMCS_IDT_VECTORING_INFO)
-#define	vmcs_idt_vectoring_err()	vmcs_read(VMCS_IDT_VECTORING_ERROR)
-```
-
-### `struct vm_run` and `struct vm_exit`
-
-The `VM_RUN` ioctl is the primary interface between userspace and the kernel. Userspace fills in `struct vm_run` with the vCPU id and a pointer to a `struct vm_exit` buffer, then calls `ioctl(fd, VM_RUN, &run)`. The kernel runs the vCPU until a VM-exit occurs, fills in the `vm_exit` structure with the exit reason and collateral, and returns:
-
-```c
-/* From sys/amd64/include/vmm_dev.h */
-struct vm_run {
-	int		cpuid;
-	cpuset_t	*cpuset;	/* CPU set storage */
-	size_t		cpusetsize;
-	struct vm_exit	*vm_exit;
-};
-```
-
-The `struct vm_exit` (defined in `sys/amd64/include/vmm.h`) is a tagged union that carries the exit reason and the data needed by userspace to handle it. The fields include `exitcode` (the `VM_EXIT_*` reason), `rip` (the guest RIP at the time of the exit), and a union with members for `inout` (port I/O), `inout_str` (string port I/O), `gpa` (guest physical address for MMIO), and `fault_type` (page fault information).
-
-### `struct vie`
-
-The instruction decoder produces a `struct vie` that describes the decoded guest instruction. It is defined in `sys/amd64/include/vmm.h` and contains the decoded opcode, register operands, memory addressing mode, and the number of bytes consumed:
-
-```c
-/* From sys/amd64/include/vmm.h — partial field list from resolve_c_definition */
 struct vie {
-	/* fields include: num_processed, rex_r:1, rex_x:1, rex_b:1, rex_present:1 */
+	uint8_t		inst[VIE_INST_SIZE];	/* instruction bytes */
+	uint8_t		num_valid;		/* size of the instruction */
+
+/* The following fields are all zeroed upon restart. */
+#define	vie_startzero	num_processed
+	uint8_t		num_processed;
+
+	uint8_t		addrsize:4, opsize:4;	/* address and operand sizes */
+	uint8_t		rex_w:1,		/* REX prefix */
+			rex_r:1,
+			rex_x:1,
+			rex_b:1,
+			rex_present:1,
+			repz_present:1,		/* REP/REPE/REPZ prefix */
+			repnz_present:1,	/* REPNE/REPNZ prefix */
+			opsize_override:1,	/* Operand size override */
+			addrsize_override:1,	/* Address size override */
+			segment_override:1;	/* Segment override */
+
+	uint8_t		mod:2,			/* ModRM byte */
+			reg:4,
+			rm:4;
+
+	uint8_t		ss:2,			/* SIB byte */
+			vex_present:1,		/* VEX prefixed */
+			vex_l:1,		/* L bit */
+			index:4,		/* SIB byte */
+			base:4;			/* SIB byte */
+
+	uint8_t		disp_bytes;
+	uint8_t		imm_bytes;
+
+	uint8_t		scale;
+	...
+	int		base_register;		/* VM_REG_GUEST_xyz */
+	int		index_register;		/* VM_REG_GUEST_xyz */
+	int		segment_register;	/* VM_REG_GUEST_xyz */
+
+	int64_t		displacement;		/* optional addr displacement */
+	int64_t		immediate;		/* optional immediate operand */
+
+	uint8_t		decoded;	/* set to 1 if successfully decoded */
+
+	uint8_t		_sparebyte;
+
+	struct vie_op	op;			/* opcode description */
+};
+_Static_assert(sizeof(struct vie) == 64, "ABI");
+_Static_assert(__offsetof(struct vie, disp_bytes) == 22, "ABI");
+_Static_assert(__offsetof(struct vie, scale) == 24, "ABI");
+_Static_assert(__offsetof(struct vie, base_register) == 28, "ABI");
+```
+
+`VIE_INST_SIZE` is 15, which is the x86 maximum instruction length (15 bytes) — the decoder must be
+able to hold the whole instruction because it may not know where it ends until it has decoded the
+prefixes. The `#define vie_startzero` marker is used by the restart machinery: everything from that
+point on is derived state, zeroed when the instruction is re-executed from the start. The
+`_sparebytes` and `_sparebyte` fields are reserved so the structure can grow without breaking the
+ABI asserts above.
+
+### `struct vm_mmio_device` — the kernel's MMIO registry
+
+`sys/amd64/vmm/vmm.c:896`:
+
+```c
+struct vm_mmio_device {
+	uint64_t		base;
+	uint64_t		size;
+	mem_region_read_t	read;
+	mem_region_write_t	write;
 };
 ```
 
-The decoder's opcode tables are static arrays in `vmm_instruction_emul.c`:
+This is why some MMIO is handled in-kernel: a device registers a callback here via `vm_map_mmio()`,
+and if a faulting address falls inside a registered region the kernel calls the callback instead of
+returning to userspace.
+
+### Guest memory: `struct vm_mem`, `vm_mem_seg`, `vm_mem_map`
+
+`sys/dev/vmm/vmm_mem.h:44`:
 
 ```c
-/* From sys/amd64/vmm/vmm_instruction_emul.c */
-static const struct vie_op one_byte_opcodes[256] = {
-	[0x03] = {
-		.op_byte = 0x03,
-		.op_type = VIE_OP_TYPE_ADD,
-	},
-	[0x0F] = {
-		.op_byte = 0x0F,
-		.op_type = VIE_OP_TYPE_TWO_BYTE
-	},
-	[0x0B] = {
-		.op_byte = 0x0B,
-		.op_type = VIE_OP_TYPE_OR,
-	},
-	[0x2B] = {
-		.op_byte = 0x2B,
-		.op_type = VIE_OP_TYPE_SUB,
-	},
-	[0x39] = {
-		.op_byte = 0x39,
-		.op_type = VIE_OP_TYPE_CMP,
-	},
-	[0x3B] = {
-		.op_byte = 0x3B,
-		.op_type = VIE_OP_TYPE_CMP,
-	},
-	[0x6E] = {
-		.op_byte = 0x6E,
-		.op_type = VIE_OP_TYPE_OUTS,
-		.op_flags = VIE_OP_F_NO_MODRM | VIE_OP_F_NO_GLA_VERIFICATION,
-	},
-	[0x6F] = {
-		.op_byte = 0x6F,
-		.op_type = VIE_OP_TYPE_OUTS,
-		.op_flags = VIE_OP_F_NO_MODRM | VIE_OP_F_NO_GLA_VERIFICATION,
-	},
-	[0x88] = {
-		.op_byte = 0x88,
-		.op_type = VIE_OP_TYPE_MOV,
-	},
-	[0x89] = {
-		.op_byte = 0x89,
-		.op_type = VIE_OP_TYPE_MOV,
-	},
-	[0x8A] = {
-		.op_byte = 0x8A,
-		.op_type = VIE_OP_TYPE_MOV,
-	},
-	/* ... */
+struct vm_mem_seg {
+	size_t	len;
+	bool	sysmem;
+	struct vm_object *object;
+};
+
+struct vm_mem_map {
+	vm_paddr_t	gpa;
+	size_t		len;
+	vm_ooffset_t	segoff;
+	int		segid;
+	int		prot;
+	int		flags;
+};
+
+struct vm_mem {
+	struct vm_mem_map	mem_maps[VM_MAX_MEMMAPS];
+	struct vm_mem_seg	mem_segs[VM_MAX_MEMSEGS];
+	struct sx		mem_segs_lock;
+	struct vmspace		*mem_vmspace;
 };
 ```
 
-### `struct vlapic`
-
-The per-vCPU virtual LAPIC is defined in `sys/amd64/vmm/io/vlapic_priv.h`. It contains a pointer to the 4 KB `apic_page` that mirrors the hardware APIC register layout, a pointer to the `vlapic_ops` vtable (which differs between Intel and AMD for interrupt delivery), and timer state:
-
-```c
-/* From sys/amd64/vmm/io/vlapic_priv.h — register offset definitions */
-#define APIC_OFFSET_ID		0x20	/* Local APIC ID		*/
-#define APIC_OFFSET_VER		0x30	/* Local APIC Version		*/
-#define APIC_OFFSET_TPR		0x80	/* Task Priority Register	*/
-#define APIC_OFFSET_APR		0x90	/* Arbitration Priority		*/
-#define APIC_OFFSET_PPR		0xA0	/* Processor Priority Register	*/
-#define APIC_OFFSET_EOI		0xB0	/* EOI Register			*/
-#define APIC_OFFSET_LDR		0xD0	/* Logical Destination		*/
-#define APIC_OFFSET_DFR		0xE0	/* Destination Format Register	*/
-#define APIC_OFFSET_SVR		0xF0	/* Spurious Vector Register	*/
-#define APIC_OFFSET_ISR0	0x100	/* In Service Register		*/
-#define APIC_OFFSET_TMR0	0x180	/* Trigger Mode Register	*/
-#define APIC_OFFSET_IRR0	0x200	/* Interrupt Request Register	*/
-#define APIC_OFFSET_ESR		0x280	/* Error Status Register	*/
-#define APIC_OFFSET_ICR_LOW	0x300	/* Interrupt Command Register	*/
-#define APIC_OFFSET_ICR_HI	0x310
-#define APIC_OFFSET_TIMER_LVT	0x320	/* Local Vector Table (Timer)	*/
-#define APIC_OFFSET_TIMER_ICR	0x380	/* Timer's Initial Count	*/
-#define APIC_OFFSET_TIMER_CCR	0x390	/* Timer's Current Count	*/
-#define APIC_OFFSET_TIMER_DCR	0x3E0	/* Timer's Divide Configuration	*/
-```
-
+The two-level split exists because guest physical layout and host backing storage do not have to
+match. A `mem_seg` is a `vm_object` of a given length — the actual pages, which the host VM system
+can page out or share. A `mem_map` says "guest physical address `gpa`, `len` bytes, backed by
+`segoff` bytes into segment `segid`, with these protections." Without the indirection, the guest's
+belief that its RAM starts at physical address zero would force the host to allocate contiguous
+physical memory; with it, guest RAM is an arbitrary set of `vm_object`s placed at arbitrary GPA (guest physical address)
+ranges.
 
 ## Deep Dive
 
-### The vCPU Run Loop
+### From `ioctl()` to the run loop
 
-The entry point for running a vCPU is the `VM_RUN` ioctl. Userspace calls `ioctl(fd, VM_RUN, &run)` where `run.cpuid` identifies the vCPU and `run.vm_exit` points to a `struct vm_exit` buffer. The kernel's `vmmdev_machdep_ioctl()` handler (in `vmm_dev_machdep.c`) validates the vCPU, acquires the vCPU lock (`VMMDEV_IOCTL_LOCK_ONE_VCPU`), and calls `vmmops_run(vcpu)`.
-
-On Intel, `vmmops_run()` dispatches to `vmx_run()` in `sys/amd64/vmm/intel/vmx.c`. The function performs the following steps:
-
-1. **Reload the VMCS.** If the vCPU has migrated to a different host CPU since its last run (`vmxstate.lastcpu != curcpu`), the VMCS must be reloaded via `VMPTRLD()`. The `vmxstate.lastcpu` field tracks this.
-
-2. **Synchronize state.** The kernel writes any pending guest register changes into the VMCS via `vmcs_write()`. For example, if userspace called `VM_SET_REGISTER` to modify `RIP`, the new value is written to `VMCS_GUEST_RIP`.
-
-3. **Handle pending events.** If `vcpu->exception_pending` is set, the kernel encodes the exception into the VMCS's `VMCS_IDT_VECTORING_INFO` field so that the hardware injects it on VM-entry. Similarly, `vcpu->extint_pending` and `vcpu->nmi_pending` are handled.
-
-4. **Enter guest mode.** The kernel executes `VMLAUNCH` (first entry) or `VMPTRLD` + `VMRESUME` (subsequent entries). The actual instruction is in `vmx_cpufunc.h`:
+The entry point is in `sys/amd64/vmm/vmm_dev_machdep.c`, inside `vmmdev_machdep_ioctl()`:
 
 ```c
-/* From sys/amd64/vmm/intel/vmx_cpufunc.h */
-static __inline int
-vmwrite(uint64_t reg, uint64_t val)
-{
-	int error;
+	case VM_RUN: {
+		struct vm_exit *vme;
+		struct vm_run *vmrun;
 
-	__asm __volatile("vmwrite %[val], %[reg];"
-			 VMX_SET_ERROR_CODE
-			 : [error] "=r" (error)
-			 : [val] "r" (val), [reg] "r" (reg)
-			 : "memory");
+		vmrun = (struct vm_run *)data;
+		vme = vm_exitinfo(vcpu);
 
-	return (error);
-}
+		error = vm_run(vcpu);
+		if (error != 0)
+			break;
+
+		error = copyout(vme, vmrun->vm_exit, sizeof(*vme));
+		if (error != 0)
+			break;
+		if (vme->exitcode == VM_EXITCODE_IPI) {
+			error = copyout(vm_exitinfo_cpuset(vcpu),
+			    vmrun->cpuset,
+			    min(vmrun->cpusetsize, sizeof(cpuset_t)));
 ```
 
-5. **VM-exit.** When the CPU exits guest mode, it stores the exit reason, exit qualification, guest RIP, and other collateral into the VMCS. The kernel reads these via `vmcs_exit_reason()`, `vmcs_exit_qualification()`, `vmcs_guest_rip()`, etc.
-
-6. **Dispatch.** The exit reason is passed to `vm_exitinfo()` in `vmm.c`, which fills in `vcpu->exitinfo` (the `struct vm_exit`). The dispatcher handles the exit inline if possible (APIC write, MTRR, CPUID) or returns to userspace (MMIO, port I/O).
-
-On AMD, `svm_run()` in `sys/amd64/vmm/amd/svm.c` follows the same pattern but uses `VMRUN` instead of `VMLAUNCH`/`VMRESUME`, and reads the exit code from the VMCB's `ctrl.exitcode` field.
-
-### VM-Exit Dispatch
-
-The `vm_exitinfo()` function in `vmm.c` is the central dispatcher. It examines the exit reason and routes to the appropriate handler:
-
-- **`VM_EXIT_HLT`** — handled by `vm_handle_hlt()`. The vCPU is put into the `VCPU_SLEEPING` state and the [thread](../../kern/README_process.md#glossary) is descheduled. The vCPU will be woken by an interrupt or an IPI (inter-Processor Interrupt).
-
-- **`VM_EXIT_MMIO`** — handled by `vm_handle_inst_emul()`. The kernel decodes the trapping instruction using `vmm_fetch_instruction()` (which calls `vie_init()` and `vie_advance()` in `vmm_instruction_emul.c`), computes the guest physical address via `vm_gla2gpa()`, and packages the result into `vcpu->exitinfo`. The exit is returned to userspace, which performs the MMIO read/write on the emulated device.
-
-- **`VM_EXIT_IO`** — handled by `vm_handle_inout()` in `sys/amd64/vmm/vmm_ioport.c`. The kernel decodes the `in`/`out` instruction and returns the port number and data to userspace.
-
-- **`VM_EXIT_MSR`** — handled inline. The kernel reads or writes the MSR from the `guest_msrs[]` array (Intel) or from the VMCB's MSR save area (AMD). x2APIC MSRs are routed to `lapic_rdmsr()`/`lapic_wrmsr()`.
-
-- **`VM_EXIT_EPT_VIOLATION` / `VM_EXIT_NPF`** — handled by `vm_handle_paging()`. The kernel walks the EPT/NPT page tables to resolve the fault. If the fault is a guest page fault (a trap when a referenced page is not present — the guest's own page table has a missing entry), it is reinjected into the guest via `vm_inject_pf()`. If it is a hypervisor-induced fault (the EPT/NPT mapping is missing), the kernel updates the mapping.
-
-- **`VM_EXIT_CPUID`** — handled inline by `x86_emulate_cpuid()` in `sys/amd64/vmm/x86.c`. The kernel reads the guest's `EAX`/`ECX` registers, computes the CPUID result, and writes it back to `EAX`/`EBX`/`ECX`/`EDX`.
-
-- **`VM_EXIT_EXTERNAL_INTERRUPT`** — handled by `vm_exit_intinfo()`. The kernel checks whether the interrupt can be delivered to the guest (RFLAGS.IF is set, no interrupt shadow) and either injects it or defers it.
-
-- **`VM_EXIT_APIC_WRITE`** — handled inline. The kernel writes the data into the `vlapic->apic_page` and calls the appropriate write handler (e.g., `vlapic_id_write_handler()`).
-
-- **`VM_EXIT_AST_PENDING`** — handled by `vm_exit_astpending()`. The kernel checks for pending ASTs (asynchronous system traps) such as process exit or [preemption](../../kern/README_process.md#glossary) (a higher-priority context forcing the CPU away from the current one).
-
-
-### Instruction Emulation for MMIO
-
-When a guest executes a memory access that hits an MMIO region, the EPT/NPT translation triggers an EPT violation (Intel) or nested page fault (AMD) because the MMIO page is mapped as uncacheable (UC) — the UC memory type causes the hardware to generate the fault, not an absent mapping. The kernel's `vm_handle_paging()` handler calls `vm_gla2gpa()` to translate the guest linear address to a guest physical address. If the GPA falls within a registered MMIO region, the exit is classified as `VM_EXIT_MMIO`.
-
-The kernel then decodes the trapping instruction. `vmm_fetch_instruction()` in `vmm_instruction_emul.c` fetches the instruction bytes from guest memory and decodes them using the `vie_init()`/`vie_advance()` functions. Because the guest's physical pages are mapped into the kernel's address space through the guest's `vmspace`, the fetch reads the instruction bytes directly from that mapping — there is no separate wrapper; the kernel dereferences the guest's instruction stream at the exit RIP directly. The decoder handles:
-- Prefixes (operand-size, address-size, REX, segment override)
-- Opcode (one-byte, two-byte `0F`, three-byte `0F 38`/`0F 3A`)
-- ModRM byte (register/memory operand)
-- SIB byte (indexed addressing)
-- Displacement (8-bit or 32-bit)
-- Immediate operand (8-bit, 16-bit, or 32-bit)
-
-The decoded `struct vie` is passed to `vmm_emulate_instruction()`, which computes the effect of the instruction on guest registers and memory. For a store to an MMIO region, the kernel extracts the data value and the destination address, packages them into `vcpu->exitinfo`, and returns to userspace. Userspace performs the write on the emulated device, then calls `VM_RUN` again to resume the guest. The kernel advances the guest RIP by the instruction length (stored in `vmexit_instruction_length()` on Intel, or in the VMCB's instruction-length field on AMD) so that the trapping instruction is not re-executed.
-
-For a load from an MMIO region, the kernel decodes the instruction to determine the destination register. Userspace performs the read, writes the result into the `struct vm_exit` buffer, and calls `VM_RUN` again. The kernel writes the value into the guest register via `vm_set_register()` before resuming.
-
-
-### EPT and NPT
-
-The guest's physical address space is mapped through EPT (Intel) or NPT (AMD). These are second-level page tables that the hardware walks in addition to the guest's own page tables. The EPT/NPT root pointer is stored in a special register: `VMCS_EPT_POINTER` for Intel (written via `vmwrite()`) and `VMCB_NPT` for AMD (written via `vmcb_write()`).
-
-The EPT initialization in `sys/amd64/vmm/intel/ept.c` checks the CPU's EPT capabilities via `MSR_VMX_EPT_VPID_CAP`:
+Two things are worth noticing. First, `vm_exitinfo(vcpu)` is called *before* `vm_run(vcpu)` and
+returns a pointer to storage the vendor code will fill in — the exit report is written in place
+rather than returned, which avoids a copy on the hot [path](../../cam/README.md#glossary). Second, the [IPI](../../kern/README_process.md#glossary) case needs a second
+copyout, for the ABI reason quoted in `struct vm_exit` above. The `VM_RUN_13` case immediately
+below is the FreeBSD 13 compatibility shim, translating the current structure into the older
+`struct vm_exit_13` (`vmm_dev_machdep.c:96`) whose payload is an opaque array:
 
 ```c
-/* From sys/amd64/vmm/intel/ept.c */
-int
-ept_init(int ipinum)
-{
-	int use_hw_ad_bits, use_superpages, use_exec_only;
-	uint64_t cap;
+struct vm_exit_13 {
+	uint32_t	exitcode;
+	int32_t		inst_length;
+	uint64_t	rip;
+	uint64_t	u[120 / sizeof(uint64_t)];
+};
+```
 
-	cap = rdmsr(MSR_VMX_EPT_VPID_CAP);
+and whose [IPI](../../vm/README.md#glossary) handling has to rebuild a 256-bit mask field by field (`BIT_ZERO(256, &ipi->dmask)`,
+then `BIT_SET(256, cpu, &ipi->dmask)` per set CPU) — a good illustration of what happens when an
+ABI is frozen with a fixed-width mask.
+
+`vm_run()` in `sys/amd64/vmm/vmm.c` does the machine-independent bookkeeping — vCPU state
+transitions, the `VM_EXITCODE_REQIDLE` and `VM_EXITCODE_SUSPENDED` paths, rendezvous handling — and
+then calls through `vmmops_run(vcpu)`, which the `DEFINE_VMMOPS_IFUNC` macro resolves to `vmx_run()`
+or `svm_run()`.
+
+### Inside the vendor run function
+
+`vmx_run()` and `svm_run()` are where the hardware is driven, and both follow the same shape:
+
+1. If the vCPU is not currently loaded on this CPU, load it — `VMPTRLD()` on Intel. The VT-x
+   instruction wrappers (`VMPTRLD()`, `VMCLEAR()`, `vmxon`, `vmxoff`) and the VMCS field accessors
+   `vmcs_read()`/`vmcs_write()` are defined in `sys/amd64/vmm/intel/vmx_cpufunc.h`.
+2. Install the EPT root from `vmx->eptp`, rebuilding or updating the table if the cached `eptgen`
+   differs from the pmap's current generation.
+3. Consider pending virtual interrupts. With posted interrupts enabled, `vmx_inject_pir()` drains
+   the descriptor: it reads each 64-bit word of `pir_desc->pir[]` with `atomic_readandclear_long()`,
+   ORs them into the software IRR (the APIC's Interrupt Request Register, holding vectors that
+   have arrived but not yet been delivered), and then raises the guest's interrupt-status field so the CPU can
+   evaluate them on entry:
+
+```c
+	if (pirval != 0) {
+		rvi = pirbase + flsl(pirval) - 1;
+		intr_status_old = vmcs_read(VMCS_GUEST_INTR_STATUS);
+		intr_status_new = (intr_status_old & 0xFF00) | rvi;
+		if (intr_status_new > intr_status_old) {
+			vmcs_write(VMCS_GUEST_INTR_STATUS, intr_status_new);
+```
+
+   The comment above this block walks through a real race: CPU-Y can set a PIR (Posted-Interrupt Request) bit and the pending
+   bit between the moment CPU-X clears the pending bit and reads the PIR, leaving software with
+   "pending bit set, PIR 0". That is why the code tolerates `pirval == 0` and why the write to
+   `VMCS_GUEST_INTR_STATUS` is guarded by a `>` comparison — the field only ever moves toward the
+   highest priority pending vector.
+4. Enter the guest (`vmx_enter_guest()` on Intel, `svm_dr_enter_guest()` / `VMRUN` on AMD).
+5. On the exit, read the exit reason and qualification from the VMCS with `vmcs_read()` and
+   dispatch. Accesses to the APIC address range are completed in the kernel by
+   `vmx_handle_apic_write()` and friends; anything with no machine-independent exit code becomes
+   `VM_EXITCODE_VMX` with the raw reason in the `vmx` payload of `struct vm_exit` (`u.vmx.exit_reason` and `u.vmx.exit_qualification`, `sys/amd64/include/vmm.h:579`).
+
+`exit_reason_to_str()` and `intrtype_to_str()` in `vmx.c` exist to make this dispatch legible in
+`printf` output and traces.
+
+### APIC writes: handled inline
+
+The local APIC is emulated once, in `sys/amd64/vmm/vmm_lapic.c` and `sys/amd64/vmm/io/vlapic.c`, and
+both vendors share it. `sys/amd64/vmm/io/vlapic_priv.h:146`:
+
+```c
+struct vlapic {
+	struct vm		*vm;
+	struct vcpu		*vcpu;
+	int			vcpuid;
+	struct LAPIC		*apic_page;
+	struct vlapic_ops	ops;
+
+	uint32_t		esr_pending;
+
+	struct callout	callout;	/* vlapic timer */
+	struct bintime	timer_fire_bt;	/* callout expiry time */
+	struct bintime	timer_freq_bt;	/* timer frequency */
+	struct bintime	timer_period_bt; /* timer period */
+	struct mtx	timer_mtx;
 
 	/*
-	 * Verify that:
-	 * - page walk length is 4 steps
-	 * - extended page tables can be laid out in write-back memory
-	 * - invvpid instruction with all possible types is supported
-	 * - invept instruction with all possible types is supported
+	 * The 'isrvec_stk' is a stack of vectors injected by the local apic.
+	 * A vector is popped from the stack when the processor does an EOI.
+	 * The vector on the top of the stack is used to compute the
+	 * Processor Priority in conjunction with the TPR.
 	 */
-	if (!EPT_PWL4(cap) ||
-	    !EPT_MEMORY_TYPE_WB(cap) ||
-	    !INVVPID_SUPPORTED(cap) ||
-	    !INVVPID_ALL_TYPES_SUPPORTED(cap) ||
-	    !INVEPT_SUPPORTED(cap) ||
-	    !INVEPT_ALL_TYPES_SUPPORTED(cap))
+	uint8_t		isrvec_stk[ISRVEC_STK_SIZE];
+	int		isrvec_stk_top;
+
+	uint64_t	msr_apicbase;
+
+	/*
+	 * Copies of some registers in the virtual APIC page. We do this for
+	 * a couple of different reasons:
+	 * - to be able to detect what changed (e.g. svr_last)
+	 * - to maintain a coherent snapshot of the register (e.g. lvt_last)
+	 */
+	uint32_t	svr_last;
+	uint32_t	lvt_last[VLAPIC_MAXLVT_INDEX + 1];
+
+	bool		ipi_exit;
+};
+```
+
+The `isrvec_stk` stack exists because interrupt priority on x86 is not a single number: the
+processor computes a priority from the highest in-service vector together with the TPR (Task
+Priority Register, the APIC register holding the current interrupt-priority threshold), and a stack
+gives you "highest in-service" and "just completed" with O(1) push and pop — exactly the two
+operations an [EOI](../../kern/README_intr.md#glossary) (End-Of-Interrupt, the write a guest handler performs to say it is done) performs.
+Vectors waiting to be delivered sit in the IRR (Interrupt Request Register) of the APIC page, so the
+stack only has to track what is already in service. The `svr_last`/`lvt_last` copies are there, per the comment, to detect
+what changed and to keep a coherent snapshot of a register the guest may be updating in pieces.
+
+The vendor hooks live in the `ops` member, of type `struct vlapic_ops`. `vmx_vlapic_init()` in `sys/amd64/vmm/intel/vmx.c` fills
+them in according to which VT-x features the host actually has:
+
+```c
+	if (tpr_shadowing) {
+		vlapic->ops.enable_x2apic_mode = vmx_enable_x2apic_mode_ts;
+	}
+
+	if (virtual_interrupt_delivery) {
+		vlapic->ops.set_intr_ready = vmx_set_intr_ready;
+		vlapic->ops.pending_intr = vmx_pending_intr;
+		vlapic->ops.intr_accepted = vmx_intr_accepted;
+		vlapic->ops.set_tmr = vmx_set_tmr;
+		vlapic->ops.reset_tmr = vmx_reset_tmr;
+		vlapic->ops.enable_x2apic_mode = vmx_enable_x2apic_mode_vid;
+	}
+
+	if (posted_interrupts)
+		vlapic->ops.post_intr = vmx_post_intr;
+```
+
+The allocation just above it is the layering trick in miniature — the generic `struct vlapic` is
+embedded as the first member of a vendor-specific extension, so a `struct vlapic *` can be handed to
+shared code while the vendor code casts back to get its extra fields:
+
+```c
+struct vlapic_vtx {
+	struct vlapic	vlapic;
+	struct pir_desc	*pir_desc;
+	struct vmx_vcpu	*vcpu;
+	u_int	pending_prio;
+};
+```
+
+This is the clearest illustration of the split in the whole directory: APIC emulation is shared
+code, and the vendor module supplies only the pieces that need hardware help. Without virtual
+interrupt delivery the same APIC still works, just with more VM-exits.
+
+Because the APIC lives in the kernel, a guest write to an APIC register completes without leaving
+the kernel — `lapic_mmio_write()`, `lapic_wrmsr()`, `lapic_set_intr()`, `lapic_intr_level()` and
+`lapic_intr_msi()` in `sys/amd64/vmm/vmm_lapic.c` do the work. `vcpu_notify_lapic()` is the
+counterpart on the other side: when the kernel wants to deliver an interrupt to a vCPU that is not
+currently running — an ioapic assertion, a posted [MSI](../../dev/pci/README.md#glossary) from `ppt.c` — it calls into the LAPIC and
+wakes the vCPU.
+
+### MMIO: decode, then decide
+
+A guest access to a virtio register is an ordinary load or store to a guest physical address that
+the EPT/NPT leaves unmapped. The CPU takes an EPT violation (Intel) or an NPF — a nested page
+fault (the trap the CPU takes when a memory reference cannot be translated with the
+current page tables), AMD's equivalent of an EPT violation (AMD calls the second-level
+tables NPT, nested page tables) — and the kernel
+has to answer two questions: *what instruction was this*, and *what address did it touch*?
+
+The address comes from `vm_gla2gpa()` in `sys/amd64/vmm/vmm_instruction_emul.c`, which walks the
+guest's own page tables using the paging state captured in `struct vm_guest_paging`
+(`sys/amd64/include/vmm.h:430`):
+
+```c
+struct vm_guest_paging {
+	uint64_t	cr3;
+	int		cpl;
+	enum vm_cpu_mode cpu_mode;
+	enum vm_paging_mode paging_mode;
+};
+```
+
+`cr3` alone is not enough: the walk depends on the paging mode (32-bit PAE, 4-level, 5-level) and
+on the privilege level, since a user-mode walk has different limits. That is why all four fields
+travel with every `VM_EXITCODE_INST_EMUL` and `VM_EXITCODE_INOUT_STR` exit.
+
+The instruction itself is decoded by `vie_init()` and the `decode_*` family — `decode_prefixes()`,
+`decode_opcode()`, `decode_two_byte_opcode()`, `decode_modrm()`, `decode_sib()`,
+`decode_displacement()`, `decode_immediate()`, `decode_segment()` — which fill in the `struct vie`.
+The result is an exit carrying `gpa`, `gla`, `cs_base`, `cs_d`, the paging state, and the decoded
+`vie`.
+
+Then `vm_handle_inst_emul()` in `vmm.c` makes the decision. It checks the faulting GPA against the
+kernel's MMIO registry — the list of `struct vm_mmio_device` registered by `vm_map_mmio()`, looked
+up by `vm_mmio_lookup()`. If a match is found, the kernel calls the registered `read`/`write`
+callback, advances the guest RIP past the instruction, and re-enters the guest without returning to
+userspace. If no match is found, the exit goes back to userspace, which performs the real device
+emulation and then calls `VM_RESTART_INSTRUCTION` (`vm_restart_instruction()`) to resume.
+
+The kernel also emulates a set of instructions outright, because they are cheap and frequent:
+`emulate_inout_port()` and `emulate_inout_str()` for I/O port access, `emulate_movs()` and
+`emulate_stos()` for string operations, `emulate_rdmsr()` and `emulate_wrmsr()`,
+`vcpu_emulate_cpuid()` for CPUID, and `vm_handle_hlt()`, `vm_handle_paging()`, `vm_handle_db()`.
+Each is a case where returning to userspace would cost more than doing the work in the kernel.
+
+### Guest memory and EPT/NPT
+
+EPT and NPT are the hardware half of the memory story. Without them the hypervisor would have to
+maintain shadow page tables — a parallel set of guest page tables whose entries point at real
+frames, rewritten whenever the guest writes a page-table page. That works, but every guest
+page-table write becomes a trap and the guest's CR3 writes must be intercepted. EPT lets the guest
+run its real page tables unmodified: the CPU walks the guest's tables to obtain a guest physical
+address, then walks the EPT — rooted at `vmx->eptp`, or `svm_softc->nptp` on AMD — to obtain a host
+physical address. The cost moves from "trap on every page-table modification" to "an extra memory
+walk, mitigated by TLB entries tagged with the VPID — Virtual Processor Identifier, the VT-x
+counterpart of AMD's [ASID](#glossary) — or ASID". The implementation lives in
+`sys/amd64/vmm/intel/ept.c` (`ept_init()`, `ept_pinit()`, `ept_dump()`, `ept_fault_type()`,
+`ept_invalidate_mappings()`, `ept_vmspace_alloc()`, `ept_vmspace_free()`, `ept_emulation_fault()`)
+and in the NPT code under `sys/amd64/vmm/amd/` (`svm_npt_init()`, `svm_npt_alloc()`,
+`svm_npt_free()`, `npt_pinit()`, `svm_npf_emul_fault()`, `npf_fault_type()`).
+
+Dirty tracking rides on the same tables: both EPT and NPT carry per-entry dirty flags that hardware
+sets on write, and reading those flags is how a migration learns which pages to re-copy. On the AMD
+side the equivalent bookkeeping is explicit in `struct svm_vcpu`'s `dirty` field and in
+`svm_set_dirty()`.
+
+### Snapshots
+
+`sys/amd64/vmm/vmm_snapshot.c` and the `VM_SNAPSHOT_REQ` ioctl implement suspend/resume. The buffer is a bump allocator over a userspace-supplied region (`sys/amd64/include/vmm_snapshot.h:58`) — a bump allocator is just a cursor that only ever moves forward, so serialising a state blob needs no free-list or per-[item](../../netgraph/README.md#glossary) bookkeeping:
+
+```c
+struct vm_snapshot_buffer {
+	/*
+	 * R/O for device-specific functions;
+	 * written by generic snapshot functions.
+	 */
+	uint8_t *const buf_start;
+	const size_t buf_size;
+
+	/*
+	 * R/W for device-specific functions used to keep track of buffer
+	 * current position and remaining size.
+	 */
+	uint8_t *buf;
+	size_t buf_rem;
+```
+
+and the request carries a device name so both the kernel and userspace devices can tell whether a
+given blob is for them:
+
+```c
+struct vm_snapshot_meta {
+	void *dev_data;
+	const char *dev_name;      /* identify userspace devices */
+	enum snapshot_req dev_req; /* identify kernel structs */
+
+	struct vm_snapshot_buffer buffer;
+
+	enum vm_snapshot_op op;
+};
+```
+
+The split between `dev_name` and `dev_req` is what lets one ioctl carry a single opaque byte stream
+that both halves of the system consume: the kernel walks the stream identifying each chunk by
+`dev_req`, and userspace devices identify theirs by name.
+
+`vmx_vcpu_snapshot()` near the end of `sys/amd64/vmm/intel/vmx.c` is the vendor half. It walks a
+fixed table of registers so that save and restore see the same order:
+
+```c
+static const int vmxctx_snapshot_regs[] = {
+	VM_REG_GUEST_RDI, VM_REG_GUEST_RSI, VM_REG_GUEST_RDX, VM_REG_GUEST_RCX,
+	VM_REG_GUEST_R8, VM_REG_GUEST_R9, VM_REG_GUEST_RAX, VM_REG_GUEST_RBX,
+	VM_REG_GUEST_RBP, VM_REG_GUEST_R10, VM_REG_GUEST_R11, VM_REG_GUEST_R12,
+	VM_REG_GUEST_R13, VM_REG_GUEST_R14, VM_REG_GUEST_R15, VM_REG_GUEST_CR2,
+	VM_REG_GUEST_DR0, VM_REG_GUEST_DR1, VM_REG_GUEST_DR2, VM_REG_GUEST_DR3,
+	VM_REG_GUEST_DR6,
+};
+```
+
+with the comment "Go through vmxctx_setreg() on restore, so that the registers are stored the same
+way as by VM_SET_REGISTER." That is a deliberate choice: rather than dumping raw VMCS fields, the
+snapshot goes through the same accessor userspace uses, so the two paths cannot drift apart. The
+TSC is handled separately by `vmx_restore_tsc()`, which refuses to run if the vCPU is live on
+another CPU:
+
+```c
+	running = vcpu_is_running(vcpu->vcpu, &hostcpu);
+	if (running && hostcpu != curcpu) {
+		printf("%s: %s%d is running", __func__, vm_name(vmx->vm),
+		    vcpu->vcpuid);
 		return (EINVAL);
-
-	ept_pmap_flags = ipinum & PMAP_NESTED_IPIMASK;
-
-	use_superpages = 1;
-	TUNABLE_INT_FETCH("hw.vmm.ept.use_superpages", &use_superpages);
-	if (use_superpages && EPT_PDE_SUPERPAGE(cap))
-		ept_pmap_flags |= PMAP_PDE_SUPERPAGE;	/* 2MB superpage */
-
-	use_hw_ad_bits = 1;
-	TUNABLE_INT_FETCH("hw.vmm.ept.use_hw_ad_bits", &use_hw_ad_bits);
-	if (use_hw_ad_bits && AD_BITS_SUPPORTED(cap))
-		ept_enable_ad_bits = 1;
-	else
-		ept_pmap_flags |= PMAP_EMULATE_AD_BITS;
-
-	use_exec_only = 1;
-	TUNABLE_INT_FETCH("hw.vmm.ept.use_exec_only", &use_exec_only);
-	if (use_exec_only && EPT_SUPPORTS_EXEC_ONLY(cap))
-		ept_pmap_flags |= PMAP_SUPPORTS_EXEC_ONLY;
-```
-
-The key capability bits are:
-- `EPT_PWL4` — 4-level page walk (required)
-- `EPT_MEMORY_TYPE_WB` — EPT can be in write-back (a cache/memory policy that defers writes to backing store — the physical RAM or disk that ultimately holds the data) memory (required)
-- `AD_BITS_SUPPORTED` — hardware-maintained Accessed/Dirty bits (optional, used for dirty-page tracking)
-- `EPT_PDE_SUPERPAGE` — 2 MB superpages (optional, reduces TLB pressure)
-- `EPT_PDPTE_SUPERPAGE` — 1 GB superpages (optional)
-
-The NPT initialization in `sys/amd64/vmm/amd/npt.c` is simpler:
-
-```c
-/* From sys/amd64/vmm/amd/npt.c */
-int
-svm_npt_init(int ipinum)
-{
-	int enable_superpage = 1;
-
-	npt_flags = ipinum & NPT_IPIMASK;
-	TUNABLE_INT_FETCH("hw.vmm.npt.enable_superpage", &enable_superpage);
-	if (enable_superpage)
-		npt_flags |= PMAP_PDE_SUPERPAGE;
-
-	return (0);
-}
-```
-
-The EPT/NPT page tables are managed by the host pmap (FreeBSD's page-map layer that builds virtual→physical mappings) subsystem. Each VM gets its own `pmap_t` (stored in `struct vmx.pmap` or allocated via `svm_npt_alloc()`). The pmap maps the guest's physical pages (backed by `vm_object`s — the VM abstraction backing a set of pages, e.g. a file or anonymous memory (memory with no backing file, as from mmap MAP_ANONYMOUS or malloc)) into the EPT/NPT address space. When the guest modifies a page, the hardware sets the Dirty bit in the EPT/NPT PTE (if `AD_BITS_SUPPORTED` is set). The kernel reads these bits during snapshot operations to identify modified pages.
-
-
-### LAPIC Emulation
-
-The virtual LAPIC is implemented in `sys/amd64/vmm/io/vlapic.c`. Each vCPU has its own `struct vlapic` with a 4 KB `apic_page` that mirrors the hardware APIC register layout. When the guest writes to an APIC register (via MMIO in legacy mode or via MSR in x2APIC mode), the kernel intercepts the write and updates the `apic_page`.
-
-The `lapic_intr_msi()` function in `sys/amd64/vmm/vmm_lapic.c` decodes MSI messages:
-
-```c
-/* From sys/amd64/vmm/vmm_lapic.c */
-int
-lapic_intr_msi(struct vm *vm, uint64_t addr, uint64_t msg)
-{
-	int delmode, vec;
-	uint32_t dest;
-	bool phys;
-
-	VM_CTR2(vm, "lapic MSI addr: %#lx msg: %#lx", addr, msg);
-
-	if ((addr & MSI_X86_ADDR_MASK) != MSI_X86_ADDR_BASE) {
-		VM_CTR1(vm, "lapic MSI invalid addr %#lx", addr);
-		return (-1);
 	}
 
-	/*
-	 * Extract the x86-specific fields from the MSI addr/msg
-	 * params according to the Intel Arch spec, Vol3 Ch 10.
-	 */
-	dest = (addr >> 12) & 0xff;
-	/*
-	 * Extended Destination ID support uses bits 5-11 of the address:
-	 * http://david.woodhou.se/ExtDestId.pdf
-	 */
-	dest |= ((addr >> 5) & 0x7f) << 8;
-	phys = ((addr & (MSI_X86_ADDR_RH | MSI_X86_ADDR_LOG)) !=
-	    (MSI_X86_ADDR_RH | MSI_X86_ADDR_LOG));
-	delmode = msg & APIC_DELMODE_MASK;
-	vec = msg & 0xff;
+	if (!running)
+		VMPTRLD(vmcs);
 
-	VM_CTR3(vm, "lapic MSI %s dest %#x, vec %d",
-	    phys ? "physical" : "logical", dest, vec);
+	error = vmx_set_tsc_offset(vcpu, offset);
 
-	vlapic_deliver_intr(vm, LAPIC_TRIG_EDGE, dest, phys, delmode, vec);
-	return (0);
-}
+	if (!running)
+		VMCLEAR(vmcs);
 ```
 
-The `vlapic_deliver_intr()` function resolves the destination APIC ID to a vCPU and calls `vlapic_set_intr_ready()` to set the vector in the IRR (Interrupt Request Register). If the target vCPU is running on a different host CPU, the interrupt is delivered via a posted interrupt (Intel) or an IPI.
-
-### Dirty-Page Tracking and Snapshots
-
-The snapshot system is implemented in `sys/amd64/vmm/vmm_snapshot.c`. The `vm_snapshot_buf()` function copies data between kernel and userspace:
-
-```c
-/* From sys/amd64/vmm/vmm_snapshot.c */
-int
-vm_snapshot_buf(void *data, size_t data_size, struct vm_snapshot_meta *meta)
-{
-	struct vm_snapshot_buffer *buffer;
-	int op, error;
-
-	buffer = &meta->buffer;
-	op = meta->op;
-
-	if (buffer->buf_rem < data_size) {
-		printf("%s: buffer too small\r\n", __func__);
-		return (E2BIG);
-	}
-
-	if (op == VM_SNAPSHOT_SAVE)
-		error = copyout(data, buffer->buf, data_size);
-	else if (op == VM_SNAPSHOT_RESTORE)
-		error = copyin(buffer->buf, data, buffer->buf, data_size);
-	else
-		error = EINVAL;
-
-	if (error)
-		return (error);
-
-	buffer->buf += data_size;
-	buffer->buf_rem -= data_size;
-
-	return (0);
-}
-```
-
-The snapshot protocol works as follows:
-1. Userspace calls `VM_SNAPSHOT_REQ` with `op = VM_SNAPSHOT_SAVE` and a buffer.
-2. The kernel freezes all vCPUs (via `vm_smp_rendezvous()`), saves the vCPU state (registers, APIC state, VMCS/VMCB contents), and saves the device state.
-3. For memory, the kernel walks the EPT/NPT page tables and reads the Dirty bits. Pages with the Dirty bit set are copied into the userspace buffer via `vm_snapshot_buf()`.
-4. The kernel unfreezes the vCPUs and returns.
-
-The `vm_get_snapshot_size()` function reports how many bytes have been consumed from the buffer:
-
-```c
-/* From sys/amd64/vmm/vmm_snapshot.c */
-size_t
-vm_get_snapshot_size(struct vm_snapshot_meta *meta)
-{
-	size_t length;
-	struct vm_snapshot_buffer *buffer;
-
-	buffer = &meta->buffer;
-
-	if (buffer->buf_size < buffer->buf_rem) {
-		printf("%s: Invalid buffer: size = %zu, rem = %zu\r\n",
-		       buffer->buf_size, buffer->buf_rem);
-		length = 0;
-	} else {
-		length = buffer->buf_size - buffer->buf_rem;
-	}
-
-	return (length);
-}
-```
+The `VMPTRLD()`/`VMCLEAR()` pair brackets the operation only when the VMCS is not already loaded —
+`VMCLEAR()` invalidates the VMCS, so doing it on a live vCPU would be wrong, and the code says so
+by branching on `running`.
 
 ## Flow / Diagram
 
 ```mermaid
 sequenceDiagram
-    participant U as bhyve(8) Userspace
-    participant K as vmm.ko Kernel
-    participant H as Hardware (VT-x / SVM)
-    participant G as Guest vCPU
+    participant U as bhyve(8) userspace
+    participant D as /dev/vmm (vmm_dev.c)
+    participant M as vmm.c (machine-independent)
+    participant L as vmm_lapic.c / io/vlapic.c
+    participant V as sys/amd64/vmm/intel/vmx.c or sys/amd64/vmm/amd/svm.c
+    participant H as CPU (VT-x / SVM)
 
-    Note over U,G: Initial Setup
-    U->>K: VMMCTL_VM_CREATE (ioctl)
-    K->>K: vm_create(), allocate struct vm
-    U->>K: VM_MEM_ADD (mmap guest memory)
-    U->>K: VM_RUN (first entry)
-    K->>H: VMLAUNCH / VMRUN
-    H->>G: Enter guest mode
+    U->>D: ioctl(vcpufd, VM_RUN, &vmrun)
+    D->>D: VMMDEV_IOCTL_LOCK_ONE_VCPU
+    D->>M: vme = vm_exitinfo(vcpu); vm_run(vcpu)
+    M->>M: vcpu state checks, reqidle / suspend
+    M->>V: vmmops_run(vcpu) via DEFINE_VMMOPS_IFUNC
+    V->>H: VMPTRLD(vmcs), install EPT root
+    V->>V: vmx_inject_pir() drains pir_desc[]
+    V->>H: enter guest (VMRESUME / VMRUN)
+    H-->>H: guest executes at full speed
 
-    Note over U,G: Normal Execution
-    G->>G: Execute guest instructions
-    G->>H: MMIO write to 0xFEED0000 (virtio)
-    H->>K: VM-exit: EPT_VIOLATION / NPF
-    K->>K: vm_exitinfo(): decode instruction
-    K->>K: vm_gla2gpa(): translate GLA to GPA
-    K->>K: vmm_fetch_instruction(): decode MOV
-    K-->>U: VM_RUN returns: VM_EXIT_MMIO
-    U->>U: Write to virtio device model
-    U->>K: VM_RUN (resume)
-    K->>K: Advance RIP by instruction length
-    K->>H: VMRESUME
-    H->>G: Resume guest execution
-
-    Note over U,G: LAPIC Interrupt
-    G->>H: in 0x20 (port I/O)
-    H->>K: VM-exit: IO
-    K->>K: vm_handle_inout(): decode port
-    K-->>U: VM_RUN returns: VM_EXIT_IO
-    U->>U: Update emulated PIC state
-    U->>K: VM_SET_INTINFO (irq)
-    K->>K: vlapic_set_intr_ready()
-    U->>K: VM_RUN (resume)
-    K->>H: VMRESUME (with pending int)
-    H->>G: Inject interrupt
-
-    Note over U,G: Snapshot
-    U->>K: VM_SNAPSHOT_REQ (SAVE)
-    K->>K: vm_smp_rendezvous(): freeze all vCPUs
-    K->>K: Save vCPU state (VMCS/VMCB, APIC)
-    K->>K: Walk EPT/NPT: read Dirty bits
-    K-->>U: vm_snapshot_buf(): copy dirty pages
-    K->>K: Unfreeze vCPUs
-    K-->>U: Return snapshot size
+    alt APIC register write (handled inline)
+        H->>V: VM-exit on APIC address range
+        V->>L: vmx_handle_apic_write() / lapic_mmio_write()
+        L->>L: update apic_page, maybe lapic_set_intr()
+        V->>H: advance RIP, re-enter guest
+    else MMIO to a virtio device (handed to userspace)
+        H->>V: VM-exit, EPT violation on unmapped GPA
+        V->>M: vm_gla2gpa() + vie_init() / decode_*()
+        M->>M: vm_mmio_lookup(gpa) finds no kernel device
+        M-->>D: struct vm_exit, VM_EXITCODE_INST_EMUL
+        D-->>U: copyout(vme, vmrun->vm_exit)
+        U->>U: emulate the virtio register access
+        U->>D: ioctl(VM_RESTART_INSTRUCTION)
+        D->>M: vm_restart_instruction()
+        M->>V: vmmops_run(vcpu)
+        V->>H: re-enter guest
+    end
 ```
 
 ## Advanced Notes
 
-### Debugging with KTR
+**Where the time goes.** Every VM-exit is a round trip through hardware state save/restore plus a
+kernel dispatch. The kernel's job is to make as many exits as possible cheap and as few as possible
+necessary. Three mechanisms do that, all visible above: EPT/NPT removes page-table-write exits;
+posted interrupts and virtual interrupt delivery remove interrupt-injection exits (see the
+`tpr_shadowing`, `virtual_interrupt_delivery`, and `posted_interrupts` branches in
+`vmx_vlapic_init()`); and the in-kernel instruction emulator removes exits for instructions
+userspace would have to service anyway. When a guest is slow, the first question is which of these
+is not working, and `exit_reason_to_str()` will tell you in plain English which exits dominate.
 
-The VMM module uses the kernel trace ([KTR](../../kern/README_kdb.md#glossary)) facility for debugging. The macros `VM_CTR0()` through `VM_CTR4()` and `VCPU_CTR0()` through `VCPU_CTR4()` (defined in `sys/dev/vmm/vmm_ktr.h`) emit trace messages tagged with the VM name and vCPU id:
+**The `eptgen` cache is a correctness device, not just an optimisation.** `struct vmx` keeps
+`long eptgen[MAXCPU]` — a per-CPU array — because the EPT belongs to a pmap and the pmap can change
+from any CPU. Reading a stale generation means the EPT is not updated after the host unmapped or
+remapped a page, and the guest then reads the wrong memory or faults. The same field appears
+per-vCPU as `struct svm_vcpu.eptgen`, commented "pmap->pm_eptgen when the vcpu last ran".
 
-```c
-/* From sys/dev/vmm/vmm_ktr.h */
-#define	VCPU_CTR0(vm, vcpuid, format)					\
-CTR2(KTR_VMM, "vm %s[%d]: " format, vm_name((vm)), (vcpuid))
+**Locking.** The per-vCPU `struct mtx` in `struct vcpu` protects `state` and `hostcpu`, and the
+ioctl table's `VMMDEV_IOCTL_LOCK_ONE_VCPU` flag makes the device layer take it for you. The
+ioctls registered with `0` (`VM_LAPIC_MSI`, `VM_IOAPIC_ASSERT_IRQ`, `VM_RTC_READ`, ...) are the ones
+reachable from a different vCPU's context or from a [callout](../../netinet/README_transport.md#glossary); `struct vlapic` has its own `timer_mtx`
+for the callout path, and `struct vm` has `mem_segs_lock` (an `sx`) for the memory tables. Getting
+this wrong tends to show up as a [`witness(4)`](../../../share/man/man4/witness.4) violation rather than as silent corruption, which is
+the better failure mode.
 
-#define	VM_CTR0(vm, format)						\
-CTR1(KTR_VMM, "vm %s: " format, vm_name((vm)))
-```
+**Tracing.** The `ktr` facility used by this code is declared in `sys/dev/vmm/vmm_ktr.h`; the LAPIC
+path uses the `VLAPIC_CTR_IRR` and `VLAPIC_CTR2` macros, visible in `vmx_inject_pir()`. For
+per-vCPU counters rather than traces, the `VM_STATS` ioctl calls `vmm_stat_copy()` into a
+`struct vm_stats` (`sys/amd64/include/vmm_dev.h:171`), whose `uint64_t statbuf[MAX_VM_STATS]` is
+filled from the `void *stats` cookie in `struct vcpu` — the cookie is why the generic device layer
+can report vendor statistics without knowing the vendor. If you want DTrace rather than `ktr`, the
+stable observation points are the ioctl boundary in `vmm_dev.c` and the `vmm_ops` boundary, since
+both are ordinary function calls with a `struct vcpu *` in hand.
 
-`KTR_VMM` is a C preprocessor trace-class constant (falling back to `KTR_GEN` if the build does not define a dedicated class), not a kernel-config option. To enable KTR tracing for the VMM, build the kernel with `options KTR`, then use `kdump` to examine the trace buffer. The trace messages include VM-exit reasons, MMIO addresses, LAPIC register writes, and MSI delivery events.
+**Pitfalls when reading this code.** (1) `struct vm_exit`'s union is sized by its largest member and
+copied wholesale with `copyout(vme, vmrun->vm_exit, sizeof(*vme))` — adding a member changes the
+ABI, which is exactly why `VM_EXITCODE_DEPRECATED1` and the `COMPAT_FREEBSD13` shims exist.
+(2) The `vmx` and `svm` payloads in that union are vendor-specific; a userspace device model that
+reads them is no longer portable between Intel and AMD. (3) The vendor run functions execute with
+the vCPU's hardware state loaded; anything that would sleep or take a contended lock there is a
+bug. (4) The instruction emulator handles a subset of x86 — `VIE_INST_SIZE` (15) bytes, a fixed
+opcode table — and an instruction it cannot decode becomes a `VM_EXITCODE_BOGUS` or an
+instruction-error exit rather than a silent wrong answer, which is the right failure mode but can
+look like guest corruption if you misread the exit code.
 
-### Performance Considerations
-
-The VM-exit path is the critical performance bottleneck. Each VM-exit incurs a context switch (swapping one execution context for another) between guest and host state, which costs hundreds to thousands of cycles. The design minimizes VM-exits by:
-- **APIC virtualization** (Intel): When `APICv` is enabled, the hardware handles APIC register reads/writes and interrupt delivery without a VM-exit. The `apic_page` and `pir_desc` structures support this.
-- **Posted interrupts** (Intel): The `pir_desc` allows the IOMMU and other vCPUs to post interrupts directly into the target vCPU's APIC page, avoiding a VM-exit for interrupt delivery.
-- **MSR bitmaps** (Intel): The `msr_bitmap_initialize()` and `msr_bitmap_change_access()` functions in `vmx_msr.c` control which MSRs cause a VM-exit. Frequently accessed MSRs (e.g., `TSC`, `APIC_BASE`) can be passed through.
-- **VMCB state caching** (AMD): The `dirty` bitmask in `struct svm_vcpu` tracks which VMCB fields have been modified. On `VMRUN`, the hardware only writes back the dirty fields, reducing the state-save/restore overhead.
-
-### EPT/NPT TLB Invalidation
-
-When the guest modifies its page tables (e.g., `invlpg`), the guest's TLB entries must be invalidated. On Intel, the `invvpid()` instruction (defined in `vmx_cpufunc.h`) invalidates guest TLB entries without a VM-exit. The `invept()` instruction invalidates EPT TLB entries. Both are used by the pmap subsystem when the guest's CR3 changes or when the EPT mapping is modified.
-
-On AMD, the VMCB's TLB control field (`VMCB_TLB_FLUSH_ALL`, `VMCB_TLB_FLUSH_GUEST`, etc.) controls TLB invalidation on `VMRUN`. The `flush_by_asid()` function in `svm.c` invalidates all TLB entries for a given ASID when the ASID is recycled.
-
-### Race Conditions and Locking
-
-The vCPU lock (`vcpu->mtx`) is a spinlock that protects the vCPU's state and host CPU assignment. It is held during the `VM_RUN` ioctl to prevent concurrent access to the same vCPU. The VM-level locks (`vm->vcpus_init_lock`, `vm->mem_segs_lock`) protect the vCPU array and memory segment list.
-
-The `vm_smp_rendezvous()` function is used to synchronize all vCPUs for operations that require a consistent global state (e.g., snapshot, reset). It sends an IPI to all target vCPUs, which stall at the next VM-exit and execute the rendezvous callback. The callback must not sleep.
-
-### Common Pitfalls
-
-- **MMIO alignment**: The `vmm_mmio_alloc()` function requires page-aligned GPAs and HPAs. Misaligned mappings will return `EINVAL`.
-- **EPT A/D bits**: If the hardware does not support A/D bits (`AD_BITS_SUPPORTED` is false), the kernel emulates them in software, which adds overhead to every EPT page table walk. The `hw.vmm.ept.use_hw_ad_bits` tunable controls this.
-- **ASID exhaustion**: On AMD, the number of ASIDs is limited (typically 8-16). When all ASIDs are in use, the kernel must flush the entire TLB before recycling an ASID. The `flush_by_asid()` function handles this.
-- **Instruction decoder coverage**: The `vmm_instruction_emul.c` decoder does not support all x86 instructions. If a guest executes an unsupported instruction that triggers an MMIO VM-exit, the kernel will fail to decode it and return an error to userspace. The decoder covers the common memory access instructions (`MOV`, `ADD`, `SUB`, `AND`, `OR`, `CMP`, `TEST`, `PUSH`, `POP`, `STOS`, `MOVS`, `IN`, `OUT`, `INS`, `OUTS`, `BEXTR`, `BITTEST`, `MOVSX`, `MOVZX`).
-
-### Connection to OS Theory
-
-Tanenbaum and Bos (*Modern Operating Systems*, 5th ed., Section 7.6 "Memory Virtualization") describe the fundamental problem that EPT/NPT solves: without hardware-assisted second-level translation, the hypervisor must intercept every guest page table access and maintain shadow page tables, which is expensive because page faults in the guest cause VM-exits. EPT/NPT offloads the second-level translation to the [MMU](../../README.md#glossary) hardware, so the guest's page table walks are performed directly by the CPU. The hypervisor only intervenes when the EPT/NPT walk itself fails (an EPT violation or nested page fault), which is a much rarer event.
-
-The dirty-bit tracking mechanism described in the snapshot section is analogous to the dirty-bit mechanism used by the host OS for page replacement and write-back. In both cases, the hardware sets a bit in the page table entry when the CPU writes to the page, and the software periodically scans the page table to identify modified pages. The difference is that in the VMM case, the dirty bits are in the second-level (EPT/NPT) page tables, not the guest's own page tables, so the guest is unaware of the tracking.
+**Textbook connection.** Standard OS texts describe virtualisation as needing trap-and-emulate for
+privileged instructions. bhyve is that idea taken literally: the CPU supplies the trap (the
+VM-exit), the kernel supplies the classification (`enum vm_exitcode`), and the split between inline
+and userspace handling is a policy decision encoded in `vm_handle_inst_emul()` and the
+`struct vm_mmio_device` registry. The EPT/NPT layer is the same trap-and-emulate idea applied to
+memory rather than instructions, and the reason hardware ended up doing it is the same reason shadow
+page tables were abandoned: the software version traps on events that are common and uninteresting.
 
 ## See Also
 - [Virtual Memory Subsystem — vm_page, UMA, and Pagers](../../vm/README.md)
@@ -891,27 +1176,18 @@ The dirty-bit tracking mechanism described in the snapshot section is analogous 
 - [Device Driver Framework — newbus and devclass](../../kern/README_driver.md)
 - [VNET — Virtual Network Stacks](../../net/README_vnet.md)
 
-
-
-- [`sys/amd64/vmm/vmm.c`](vmm.c) — machine-independent VM-exit dispatch and ioctl interface
-- [`sys/amd64/vmm/intel/vmx.c`](intel/vmx.c) — Intel VT-x implementation
-- [`sys/amd64/vmm/amd/svm.c`](amd/svm.c) — AMD SVM implementation
-- [`sys/amd64/vmm/vmm_instruction_emul.c`](vmm_instruction_emul.c) — x86 instruction decoder
-- [`sys/amd64/vmm/io/vlapic.c`](io/vlapic.c) — virtual LAPIC
-- [`sys/amd64/vmm/vmm_mem_machdep.c`](vmm_mem_machdep.c) — MMIO memory mapping
-- [`sys/amd64/vmm/vmm_snapshot.c`](vmm_snapshot.c) — snapshot buffer protocol
-- [`sys/amd64/vmm/intel/ept.c`](intel/ept.c) — EPT initialization
-- [`sys/amd64/vmm/amd/npt.c`](amd/npt.c) — NPT initialization
-- [`sys/dev/vmm/vmm_dev.h`](../../dev/vmm/vmm_dev.h) — ioctl interface definitions
-- [`sys/dev/vmm/vmm_vm.h`](../../dev/vmm/vmm_vm.h) — `struct vcpu` and `struct vm`
-- [`sys/amd64/include/vmm.h`](../include/vmm.h) — `struct vm_exit`, `struct vm_guest_paging`, `struct vie`
-- [`sys/amd64/include/vmm_dev.h`](../include/vmm_dev.h) — `struct vm_run`, `struct vm_memseg`
-- [`sys/amd64/include/vmm_instruction_emul.h`](../include/vmm_instruction_emul.h) — `vmm_emulate_instruction()` API
-- [`bhyve(8)`](../../../usr.sbin/bhyve/bhyve.8) — userspace bhyve daemon
-- [`vmm(4)`](../../../share/man/man4/vmm.4) — VMM kernel module
-- Virtual Memory Subsystem — [`sys/vm/`](../../vm) (pmap, vm_page, UMA — the kernel's user-Managed Allocator)
-- Device Driver Framework — [`sys/kern/`](../../kern) (newbus — FreeBSD's device-driver bus framework, devclass — the newbus device-class container)
+- [`sys/amd64/vmm/io/`](io) — the kernel-emulated devices: `vlapic.c` (local APIC), `vioapic.c`,
+  `vatpic.c`, `vatpit.c`, `vhpet.c`, `vrtc.c`, `vpmtmr.c`, and `ppt.c` (pass-through and MSI).
+- [`sys/amd64/vmm/intel/`](intel) — `vmx.c`, `vmcs.c`, `ept.c`, `vmx_msr.c`, and `vtd.c` for Intel VT-d.
+- [`sys/amd64/vmm/amd/`](amd) — `svm.c`, `svm_softc.h`, the NPT code, and the AMD-Vi IOMMU files
+  (`amdviiommu.c`, `amdvi.c`, `ivhd.c`, `ivrs.c`).
+- [`sys/dev/vmm/`](../../dev/vmm) — the architecture-independent `/dev/vmm` device layer, guest memory, and
+  statistics.
+- [`usr.sbin/bhyve/`](../../../usr.sbin/bhyve) — the userspace device model that this chapter's ioctl interface serves.
+- The host VM system: [`sys/vm/vm_object.c`](../../vm/vm_object.c), [`sys/amd64/amd64/pmap.c`](../amd64/pmap.c) — the machinery that
+  `vm_gla2gpa()` and the EPT/NPT builders sit on top of.
+- Man pages: [`bhyve(8)`](../../../usr.sbin/bhyve/bhyve.8), [`vmm(4)`](../../../share/man/man4/vmm.4), [`witness(4)`](../../../share/man/man4/witness.4).
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-08-29 13:09 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-07 19:18 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b1-8f50b1d`). AI-generated content — verify against source before relying on it._

@@ -9,49 +9,384 @@
 ---
 
 
+
 ## Quick Summary
 
-NFS is the kernel's answer to one question: how does the VFS/vnode (the kernel's per-open-file descriptor that abstracts a file or directory regardless of its underlying storage) machinery reach a file that is not on a local disk? A local filesystem answers a `VOP_READ` (a Virtual Object Procedure — the standardized interface the VFS layer calls into any filesystem driver to perform an operation like read, write, or lookup) by turning a block number into a disk transfer. An NFS mount has no disk to talk to, so the driver instead turns the same vnode operation into a remote procedure call (RPC) that travels over a socket to a server. The server runs that operation against its own local filesystem and ships the result back. The client never sees a disk block; it sees an opaque *[file handle](#glossary)* that names a file on the server plus a byte offset. That substitution — a network request standing in for a local inode — is the whole trick, and it is what lets a FreeBSD machine mount an export from another machine and treat it as an ordinary directory tree.
+NFS is the answer to a question every filesystem eventually asks: what do you do when the file the process wants to read is not attached to this machine? A local filesystem ends at a disk driver. NFS ends at a network connection. Everything above that line — the [vnode](../../kern/README_syscall.md#glossary) operations, the buffer cache, the [page daemon](../../vm/README.md#glossary), the name lookup machinery — stays exactly as it is. Everything below it changes. FreeBSD implements both ends of this: a client that turns vnode operations into remote procedure calls, and a server that turns incoming remote procedure calls back into vnode operations. The two halves share a great deal of code, because they are, from the point of view of the kernel, mirror images of each other.
 
-FreeBSD splits this into two halves that share a common substrate. The client, in `sys/fs/nfsclient/`, turns vnode operations into [SunRPC](#glossary) calls: `nfs_clvfsops.c` mounts an export, `nfs_clvnops.c` holds the vnode operations (`nfs_read`, `nfs_write`, `nfs_lookup`, `nfs_getattr`), `nfs_clbio.c` implements the VM pager callbacks, and `nfs_clrpcops.c` builds and sends the wire requests (`ncl_readrpc`, `ncl_writerpc`, `ncl_readdirrpc`). The server, in `sys/fs/nfsserver/`, does the reverse: `nfs_nfsdkrpc.c` is the SunRPC entry point, `nfs_nfsdserv.c` holds the per-operation service routines, and `nfs_nfsdsocket.c` performs the socket/RPC dispatch. The shared code — the XDR encode/decode helpers in `sys/fs/nfs/nfs_commonsubs.c`, the [mbuf](../../sys/README_mbuf.md#glossary)-chain walking macros in `nfsm_subs.h`, the attribute conversion in `nfsport.h`, and the SunRPC transport in `sys/rpc/` — is spoken identically by both sides.
+The client lives in `sys/fs/nfsclient/`. When you mount an NFS export, the kernel calls into `nfs_clvfsops.c`, which negotiates with the server for the [file handle](#glossary) of the exported root directory and points the new mount at the `struct vfsops` table defined in `nfs_clvfsops.c`. After that, the mount looks like any other filesystem to the rest of the kernel. A `read()` on a file in that mount arrives at `nfs_read()` in `nfs_clvnops.c`, which hands off to the page retrieval code, which eventually calls `ncl_readrpc()` in `nfs_clrpcops.c`. That function encodes a request into a chain of `mbuf`s — the kernel's fixed-size network buffers, linked into a list so a message never has to be contiguous in memory — using the [XDR](#glossary) (External Data Representation) rules, a machine-independent, fixed-width byte encoding for C types, wraps it in a [SunRPC](#glossary) header, and calls down into `sys/rpc/`, which puts the bytes on a TCP or UDP socket. The reply comes back, is decoded, and the data lands in the page cache.
 
-The core data path is deliberately *stateless*. In NFSv2 and NFSv3 every request is self-contained: it carries the full file handle, the offset, and the count, so the server keeps no "open file" between calls. That makes the server crash-resistant — if it dies and restarts, nothing is lost because there is no open-file [state](../../netpfil/pf/README.md#glossary) to lose. The price is that the client must keep its own caches coherent, which is the subject of the attribute-caching and close-to-open consistency discussion below.
+The server lives in `sys/fs/nfsserver/`. It registers an NFS program with the kernel's SunRPC service dispatcher. When a request arrives, `nfsrvd_dorpc()` in `nfs_nfsdsocket.c` decodes the procedure number and jumps through a table of function pointers to the per-operation routines in `nfs_nfsdserv.c` — `nfsrvd_getattr()`, `nfsrvd_read()`, `nfsrvd_lookup()`, and so on. Each of those decodes its arguments out of the request [mbuf](#glossary) chain, translates the file handle in the request into a local vnode, calls the ordinary vnode operation, and encodes the result back into the reply chain. The server does not have a private filesystem interface; it is a translation layer that lets a remote machine drive the same vnode operations a local process would.
 
-NFSv4 changes the model. It bundles many operations into a single *compound* RPC and introduces server-side state — open file handles, locks, and *delegations* (the server temporarily handing a client the right to act on a file as if it owned it). FreeBSD's shared code accommodates both: the v2/v3 path dispatches one operation per RPC through `nfs_proc()`, while the v4 path runs a loop over a list of operations inside `nfsrvd_compound()`. Understanding that split is the key to reading both halves of this chapter.
+Between the two sits a shared substrate in `sys/fs/nfs/`: the XDR helpers and mbuf-walking macros, the SunRPC client and server plumbing, the file handle definitions, and the protocol constants. The single most important shared structure is `struct nfsrv_descript`, defined in `sys/fs/nfs/nfs.h`, which holds the cursor state for walking an mbuf chain while encoding or decoding. The client and server both use it, which is why the same structure carries fields that are only meaningful on one side. The largest architectural split inside this code is between NFSv3 and NFSv4. NFSv3 is stateless: every operation carries a file handle and everything the server needs to service it, so a lost request can be retransmitted without the server knowing anything happened. NFSv4 is stateful: operations are grouped into *compound* RPCs, the server tracks open files, locks, and client identity, and it can hand out *delegations* — permission for the client to cache and modify a file locally without asking again. FreeBSD supports both, and much of the code in `nfs_clrpcops.c` and `nfs_nfsdserv.c` is version-dispatched. The chapter traces both paths and points out where they diverge.
 
 ## Glossary
 
-**File handle** — an opaque byte string that names a file on the server; it is the NFS stand-in for a local inode number, and every request carries it in full.
+**SunRPC** — FreeBSD's implementation of the ONC Remote Procedure Call protocol: a transport-independent way to encode a program number, version number, procedure number, and arguments into a request and get a reply, implemented in `sys/rpc/`.
 
-**XDR (External Data Representation)** — a byte-order-independent serialization scheme; the `NFSM_BUILD`/`NFSM_DISSECT` macros in `nfsm_subs.h` walk the mbuf chain to encode arguments and decode replies.
+**XDR** — External Data Representation, a standard for encoding C data types into a byte stream that is independent of machine word size and byte order; in FreeBSD's NFS code the encoding and decoding is done by hand with macros rather than by generated XDR stubs.
 
-**SunRPC** — the remote procedure call transport (programs, versions, procedure numbers) that rides on a socket; FreeBSD's implementation lives in `sys/rpc/` and is referenced as `rpc(9)`.
+**mbuf** — the kernel's unit of network storage: a fixed-size buffer with a pointer to the next one, so a packet or RPC message is a linked chain rather than one contiguous block.
 
-**Compound operation** — an NFSv4 request that carries a list of sub-operations executed as one atomic unit, so several logical steps cost a single round trip; the v2/v3 equivalent is a single self-describing request in which the server keeps no per-open-file state, which is what makes a server crash lose nothing.
+**file handle** — an opaque byte string the server hands out to identify a file or directory; the client stores it in `struct nfsfh` and passes it back with every operation instead of a path name.
 
-**Delegation** — an NFSv4 grant in which the server lets a client cache a file's data and attributes locally and act on them without asking, until another client needs the file and the server recalls it.
+**compound RPC** — an NFSv4 request that bundles several operations (for example PUTFH, OPEN, READ) into one network round trip so the server can process them as a unit against one piece of state. Most of those operations also carry a *stateid*: an NFSv4 token that identifies a particular open file, lock, or delegation on the server, and which the server uses to tell one client's open from another's.
 
-**WCC (weak consistency cache)** — the before/after attribute pairs NFSv3 attaches to a mutating operation so the client can tell whether the file changed under it.
+**delegation** — an NFSv4 mechanism by which the server grants a client the right to read or write a file from its local cache without contacting the server again, revoking the grant when another client needs access.
 
-**Replay / idempotence cache** — the server-side table (`nfsrvcache`) that remembers recent request results so a retransmitted duplicate over UDP returns the same answer instead of doing the work twice.
+**attribute cache** — the per-vnode copy of size, modification time, and permission bits that the NFS client keeps in `struct nfsnode` so that repeated `stat()` calls do not each cost a round trip. It is safe only under **close-to-open consistency**, the rule that a client may use stale cached data and attributes while it holds a file open, but must flush writes and re-fetch attributes when the file is closed and re-opened.
 
-**Silly rename** — the client-side workaround for NFS's inability to remove an open file: the file is renamed to a hidden name and deleted later, in `nfs_inactive()`.
+**ACCESS** — the NFSv3 procedure behind [`access(2)`](../../../lib/libsys/access.2), which asks the server which of read, write, and execute a given uid may perform. NFSv4 has no ACCESS procedure — the equivalent is the ACCESS operation inside a compound; the client caches the answers in `n_accesscache`.
+
+**MNT** — the NFSv3 procedure that asks the server for the file handle of an exported directory; the client calls it first, at mount time, to get the handle of the exported root.
 
 ## Architecture
 
-The three source trees form a clean layering, each one a translation layer between the one above and the one below.
+### The two halves and what they share
 
-`sys/fs/nfs/` is the version-independent substrate shared by client and server. `nfs_commonsubs.c` implements the XDR helpers and the mbuf/uio copy routines; `nfs_commonkrpc.c` implements the client's connection and request plumbing (`newnfs_connect()`, `newnfs_request()`, `nfs_getauth()`); `nfsport.h` and `nfsproto.h` define the wire types (`nfsvattr`, `nfsv3_time`, `nfsv4_time`, `nfs_fattr`); and `nfsm_subs.h` defines the `NFSM_BUILD`/`NFSM_DISSECT` macros that walk the mbuf chains. `nfsrvcache.h` holds the server's replay-cache types (`nfsrvcache`, `nfsrchash_bucket`).
+The NFS code is split across four directories, and the split is not arbitrary:
 
-`sys/fs/nfsclient/` is the client. `nfs_clvfsops.c` handles the mount and VFS-level operations (`nfs_mount()`, `nfs_mountroot()`, `nfs_statfs()`); `nfs_clvnops.c` holds the vnode operations (`nfs_read`, `nfs_write`, `nfs_lookup`, `nfs_getattr`); `nfs_clbio.c` implements the VM pager callbacks (`ncl_getpages`, `ncl_putpages`) that the virtual-memory layer calls to fetch or write pages; `nfs_clrpcops.c` turns those operations into RPCs (`ncl_readrpc`, `ncl_writerpc`, `ncl_readdirrpc`); `nfs_clnode.c` manages the `nfsnode` hash and the silly-rename cleanup; and `nfs_clstate.c` implements the NFSv4 client state (opens, locks, delegations).
+| Directory | Role |
+|---|---|
+| `sys/fs/nfs/` | Shared: XDR helpers, RPC plumbing, protocol constants, file handle and state definitions |
+| `sys/fs/nfsclient/` | Client: vnode operations, mount, [attribute cache](#glossary), page retrieval |
+| `sys/fs/nfsserver/` | Server: RPC dispatch, per-operation service routines, state management |
+| `sys/rpc/` | SunRPC transport: client handles, server handles, authentication, TCP/UDP transports |
 
-`sys/fs/nfsserver/` is the server. `nfs_nfsdkrpc.c` is the SunRPC entry point (`nfssvc_program()`, `nfs_proc()`); `nfs_nfsdserv.c` holds the per-operation service routines (`nfsrvd_read`, `nfsrvd_write`, `nfsrvd_getattr`, `nfsrvd_lookup`); `nfs_nfsdsocket.c` holds the socket/RPC dispatch including the v4 compound handler (`nfsrvd_dorpc`, `nfsrvd_compound`); `nfs_nfsdport.c` performs the actual local VFS operations (`nfsvno_read`, `nfsvno_write`, `nfsd_fhtovp`); `nfs_nfsdstate.c` holds the NFSv4 server state; and `nfs_nfsdcache.c` manages the replay/idempotence cache.
+`sys/fs/nfs/nfsport.h` is the header that ties the shared layer together. It includes `<rpc/rpc.h>`, `<sys/vnode.h>`, `<sys/mbuf.h>`, and `<sys/mount.h>` in one place, and defines the type shims (`NFSSOCKADDR_T`, `NFSPROC_T`, `NFSSVCARGS`) that let the same source compile for the client and the server without duplicating declarations. If you want to understand why a function in `nfs_commonsubs.c` can be called from both `nfsclient` and `nfsserver`, this is the file to read first.
 
-The flow is symmetric. A client vnode operation descends through `nfs_clvnops.c` → `nfs_clbio.c` → `nfs_clrpcops.c` → `nfs_commonkrpc.c` → `sys/rpc/` → a socket. On the server, the same bytes ascend through `sys/rpc/` → `nfs_nfsdkrpc.c` → `nfs_nfsdsocket.c` → `nfs_nfsdserv.c` → `nfs_nfsdport.c` → a local vnode operation. The vnode/VOP contract that both ends honor is covered in the VFS chapter; the socket that carries the RPCs is covered in the socket chapter. Here the concern is only the middle: how a VOP becomes an RPC, and how an RPC becomes a VOP.
+### Client side: mount, then dispatch
+
+Mounting begins in `nfs_mount()` in `sys/fs/nfsclient/nfs_clvfsops.c`. The function parses mount options, creates a `struct nfsmount` (defined in `sys/fs/nfsclient/nfsmount.h`), sets up a `struct nfssockreq` for the transport, and issues an [MNT](#glossary) RPC — MNT being the NFSv3 procedure that asks the server for the file handle of an exported directory — to obtain the file handle of the exported root directory. That handle is stored in `nm_fh[]` with its length in `nm_fhsize`. From then on, the client never needs a [path](../../cam/README.md#glossary) name for the server — it has an opaque handle for the root and derives child handles from LOOKUP replies.
+
+`nfs_clvfsops.c` also defines the client's `struct vfsops` table (declared in `sys/sys/mount.h`), which is how the rest of the kernel finds the filesystem-specific entry points:
+
+```c
+struct vfsops {
+	vfs_mount_t		*vfs_mount;
+	vfs_cmount_t		*vfs_cmount;
+	vfs_unmount_t		*vfs_unmount;
+	vfs_root_t		*vfs_root;
+	vfs_root_t		*vfs_cachedroot;
+	vfs_quotactl_t		*vfs_quotactl;
+	vfs_statfs_t		*vfs_statfs;
+	vfs_sync_t		*vfs_sync;
+	vfs_vget_t		*vfs_vget;
+	vfs_fhtovp_t		*vfs_fhtovp;
+	vfs_checkexp_t		*vfs_checkexp;
+	vfs_init_t		*vfs_init;
+	vfs_uninit_t		*vfs_uninit;
+	vfs_extattrctl_t	*vfs_extattrctl;
+	vfs_sysctl_t		*vfs_sysctl;
+	vfs_susp_clean_t	*vfs_susp_clean;
+	vfs_notify_lowervp_t	*vfs_reclaim_lowervp;
+	vfs_notify_lowervp_t	*vfs_unlink_lowervp;
+	vfs_purge_t		*vfs_purge;
+	vfs_report_lockf_t	*vfs_report_lockf;
+	vfs_mount_t		*vfs_spare[6];	/* spares for ABI compat */
+};
+```
+
+Note `vfs_fhtovp` — this is the [hook](../../netgraph/README.md#glossary) that turns a file handle back into a vnode, and it is how the server side of a client machine (and NFSv4 referrals) re-enters the VFS from a handle.
+
+Per-file state lives in `struct nfsnode`, the vnode's private data. The vnode layer itself is described in the VFS chapter; here the point is that the NFS client hangs a substantial amount of caching state off the vnode so that it can avoid round trips.
+
+The vnode operations themselves are in `nfs_clvnops.c`: `nfs_getattr()`, `nfs_read()`, `nfs_readdir()`, `nfs_lookup()`, `nfs_open()`, `nfs_close()`, `nfs_setattr()`, `nfs_strategy()`. Almost none of them contain RPC code. They contain the policy — check the attribute cache, decide whether a read can be satisfied locally, decide whether a write can be buffered — and then call into `nfs_clrpcops.c` for the actual wire work.
+
+`nfs_clrpcops.c` is where a vnode operation becomes an RPC. Its own header comment states the division of labour:
+
+```c
+/*
+ * Rpc op calls, generally called from the vnode op calls or through the
+ * buffer cache, for NFS v2, 3 and 4.
+ * These do not normally make any changes to vnode arguments or use
+ * structures that might change between the VFS variants. The returned
+ * arguments are all at the end, after the NFSPROC_T *p one.
+ */
+```
+
+That comment is the design contract: `nfs_clrpcops.c` functions take vnode arguments, build an RPC, send it, decode the reply, and return the results through trailing pointer arguments. They do not normally make any changes to the vnode arguments they are handed, which keeps the locking story comparatively simple. The one place the layer does write into vnode state is the attribute cache: `nfscl_loadattrcache()` updates `n_vattr`, `n_attrstamp`, and `na_suppattr` inside `struct nfsnode`, and it takes the [node](../../netgraph/README.md#glossary)'s own `n_mtx` for that update rather than leaning on whatever lock the caller happens to hold.
+
+### The shared request path
+
+Every RPC the client sends goes through the same three functions:
+
+1. `NFSCL_REQSTART()` — a macro (defined in `sys/fs/nfs/nfscl.h`) that fills in a `struct nfsrv_descript` and starts building the request mbuf chain.
+2. `nfscl_reqstart()` in `sys/fs/nfs/nfs_commonsubs.c` — encodes the SunRPC header fields and the NFS-specific preamble (version, procedure, and for NFSv4 the compound-op tag).
+3. `nfscl_request()` in `sys/fs/nfsclient/nfs_clport.c`, which calls `newnfs_request()` in `sys/fs/nfs/nfs_commonkrpc.c` — the function that actually talks to `sys/rpc/`.
+
+`newnfs_request()` is the boundary between NFS and SunRPC. It picks a timeout, links the request onto the outstanding-request list, and calls through the client handle's `cl_call` vector (`CLNT_CALL_MBUF` is the macro in `sys/rpc/clnt.h` that reaches it). Everything below that call is `sys/rpc/` and then the socket layer, neither of which knows it is carrying NFS.
+
+### Server side: dispatch, then translate
+
+Incoming requests enter through `sys/fs/nfsserver/nfs_nfsdkrpc.c`, which holds the server's RPC plumbing. Registration happens first. `nfsrv_svc_reg()` is what tells the SunRPC dispatcher that this machine speaks NFS, and it registers the program for the versions the server has been configured to serve:
+
+```c
+/*
+ * Register xprt with the correct versions of NFS.
+ */
+void
+nfsrv_svc_reg(SVCXPRT *xprt)
+{
+
+	if (VNET(nfs_minvers) == NFS_VER2)
+		svc_reg(xprt, NFS_PROG, NFS_VER2, nfssvc_program, NULL);
+	if (VNET(nfs_minvers) <= NFS_VER3 && VNET(nfs_maxvers) >= NFS_VER3)
+		...
+```
+
+The remaining lines repeat that test for versions 3 and 4. Note that the call is `svc_reg(xprt, ...)` — registration attaches a program to one `SVCXPRT`, the SunRPC transport handle, not to the NFS server as a whole. That is why `nfsrvd_addsock()` exists as a per-socket wrapper: the server listens on several sockets (TCP and UDP, and separately per address family), and each one has to be registered with `nfsrv_svc_reg()` before it will accept NFS traffic. A socket that was never passed through `nfsrvd_addsock()` does not answer NFS at all.
+
+Once a socket is registered, every request that arrives on it is handed to `nfssvc_program()`, the callback named in the `svc_reg()` calls above. Its first job is to turn the wire's version and procedure numbers into the descriptor's own numbering, and to reject what it cannot serve:
+
+```c
+	if (rqst->rq_vers == NFS_VER2) {
+		if (rqst->rq_proc > NFSV2PROC_STATFS ||
+		    newnfs_nfsv3_procid[rqst->rq_proc] == NFSPROC_NOOP) {
+			svcerr_noproc(rqst);
+			svc_freereq(rqst);
+			goto out;
+		}
+		nd.nd_procnum = newnfs_nfsv3_procid[rqst->rq_proc];
+		nd.nd_flag = ND_NFSV2;
+	} else if (rqst->rq_vers == NFS_VER3) {
+		if (rqst->rq_proc >= NFS_V3NPROCS) {
+			svcerr_noproc(rqst);
+			svc_freereq(rqst);
+			goto out;
+		}
+		nd.nd_procnum = rqst->rq_proc;
+		nd.nd_flag = ND_NFSV3;
+	} else {
+		if (rqst->rq_proc != NFSPROC_NULL &&
+		    rqst->rq_proc != NFSV4PROC_COMPOUND) {
+			svcerr_noproc(rqst);
+			svc_freereq(rqst);
+			goto out;
+		}
+		nd.nd_procnum = rqst->rq_proc;
+		nd.nd_flag = ND_NFSV4;
+	}
+```
+
+NFSv2 procedure numbers are translated through `newnfs_nfsv3_procid[]` into the generic numbering, so that everything downstream can use one set of procedure numbers; the `NFSPROC_NOOP` entries are the v2 procedures that have no equivalent. The NFSv4 branch is where the compound shape is visible: the only procedures a v4 request may carry are NULL and COMPOUND.
+
+The next thing the function does is populate the descriptor from the incoming request, which is the moment `struct nfsrv_descript` starts doing work:
+
+```c
+	nd.nd_mrep = rqst->rq_args;
+	rqst->rq_args = NULL;
+	newnfs_realign(&nd.nd_mrep, M_WAITOK);
+	nd.nd_md = nd.nd_mrep;
+	nd.nd_dpos = mtod(nd.nd_md, caddr_t);
+	nd.nd_nam = svc_getrpccaller(rqst);
+	nd.nd_nam2 = rqst->rq_addr;
+	nd.nd_mreq = NULL;
+	nd.nd_cred = NULL;
+```
+
+The request's mbuf chain lands in `nd_mrep` — the server's "received" side, per the table in Key Data Structures — and the dissect cursor `nd_md`/`nd_dpos` is pointed at its head. `nd_mreq` is left NULL because there is no reply yet; building one is what the rest of the path does. `nd_nam2` is deliberately `rqst->rq_addr` rather than `svc_getrpccaller()`, and the comment in the source explains why: NFS_SRVMAXDATA uses a NULL `nd_nam2` to detect TCP mounts.
+
+After that the function does the admission control that has to happen before any work is done — the privileged-port check, `svc_getcred()` to decode the credentials into `nd.nd_cred`, the RPCSEC_GSS principal parsing (RPCSEC_GSS is the Kerberos/GSS-API authentication flavour for SunRPC, as opposed to `AUTH_SYS`, under which the client states its own uid in the RPC credentials), and the NFSv4 root-export check — and then hands off:
+
+```c
+		cacherep = nfs_proc(&nd, rqst->rq_xid, xprt, &rp);
+```
+
+`nfs_proc()` is the replay-cache and dispatch layer; it is described in Trace 4. Finally the reply, if one was built, goes back out through `svc_sendreply_mbuf()`, again passing the mbuf chain rather than a flat buffer.
+
+The last function in this file is `nfssvc_loss()`, the connection-loss callback:
+
+```c
+static void
+nfssvc_loss(SVCXPRT *xprt)
+{
+	uint32_t ack;
+
+	ack = 0;
+	SVC_ACK(xprt, &ack);
+	CURVNET_SET(TD_TO_VNET(curthread));
+	nfsrc_trimcache(xprt->xp_sockref, ack, 1);
+	CURVNET_RESTORE();
+}
+```
+
+It exists because the replay cache is keyed to a socket reference. When a TCP connection dies, the replies the server stored for requests on that connection can never be delivered — the client's retry will arrive on a new connection with a new socket reference — so `nfsrc_trimcache()` drops that socket's entries and reclaims the memory. Without it the cache would accumulate dead entries until it aged them out on its own.
+
+The per-request dispatch itself is in a different file: `nfsrvd_dorpc()` in `sys/fs/nfsserver/nfs_nfsdsocket.c`, which decodes the procedure number and calls the matching service routine. For NFSv4 it goes through `nfsrvd_compound()` first, because NFSv4 requests are compounds.
+
+The service routines are in `sys/fs/nfsserver/nfs_nfsdserv.c`. The file's own purpose comment describes the three-phase structure of each routine:
+
+```
+nfs version 2, 3 and 4 server calls to vnode ops - these routines generally
+have 3 phases 1 - break down and validate rpc request in mbuf list
+2 - do the vnode ops for the request, usually by calling a nfsvno_*()
+function in nfs_nfsdport.c, such as nfsvno_accchk(), nfsvno_read() or
+nfsvno_open() 3 - build the reply
+```
+
+Phase 1 decodes arguments from the request mbuf chain. Phase 2 calls into `nfs_nfsdport.c`, which is described as: *"Functions that perform the vfs operations required by the routines in nfsd_serv.c. It is hoped that this change will make the server more portable."* Phase 3 encodes results back into the reply chain.
+
+One concrete function in that layer is `nfsvno_accchk()`. Its existence, and that of its peers in `nfs_nfsdport.c`, is what keeps the wire-format code in `nfs_nfsdserv.c` from touching a vnode directly. `nfsrvd_access()` in `nfs_nfsdserv.c` is a good example, and it is the server side of the [ACCESS](#glossary) procedure — the NFSv3 procedure behind [`access(2)`](../../../lib/libsys/access.2), which asks the server which of read, write, and execute a given uid may perform: it decodes the access bitmask, then calls `nfsvno_accchk()` once per access bit, then encodes the result.
+
+```c
+	if (nfsmode & NFSACCESS_READ) {
+		supported |= NFSACCESS_READ;
+		if (nfsvno_accchk(vp, VREAD, nd->nd_cred, exp, p,
+		    NFSACCCHK_NOOVERRIDE, NFSACCCHK_VPISLOCKED, &supported))
+			nfsmode &= ~NFSACCESS_READ;
+	}
+```
+
+The `supported` bitmask is an input and an output: the caller passes in the bits it can service, and `nfsvno_accchk()` clears the ones it cannot. That is how the server answers an ACCESS request without lying: it reports the intersection of what was asked for and what the local permission check allows.
+
+### NFSv3 versus NFSv4 in the code
+
+The version split is visible in three places.
+
+**Request shape.** NFSv3 sends one operation per RPC: a file handle plus that operation's arguments. NFSv4 sends a compound: a sequence of operations, each of which may depend on state established by an earlier operation in the same compound. `newnfs_request()` in `nfs_commonkrpc.c` has to strip the NFSv4 reply tag and op-count before it can find the per-operation status:
+
+```c
+		if ((nd->nd_flag & ND_NFSV4) != 0 && nd->nd_repstat !=
+		    NFSERR_MINORVERMISMATCH) {
+			NFSM_DISSECT(tl, u_int32_t *, NFSX_UNSIGNED);
+			i = fxdr_unsigned(int, *tl);
+			error = nfsm_advance(nd, NFSM_RNDUP(i), -1);
+			if (error)
+				goto nfsmout;
+			NFSM_DISSECT(tl, u_int32_t *, 3 * NFSX_UNSIGNED);
+			opcnt = fxdr_unsigned(int, *tl++);
+			i = fxdr_unsigned(int, *tl++);
+			j = fxdr_unsigned(int, *tl);
+```
+
+**State.** NFSv3 has no client identity to track; the server's replay cache (`struct nfsrvcache`, defined in `sys/fs/nfs/nfsrvcache.h`) is the only memory it keeps, and it exists to make retransmission harmless rather than to track anything. NFSv4 introduces `struct nfsclient` (`sys/fs/nfs/nfsrvstate.h`), which holds clientid, open-owner lists, [delegation](#glossary) lists, and session lists. The server side of that is in `nfs_nfsdstate.c`.
+
+**Delegations.** NFSv4 lets the server grant a client the right to cache. The client side is `nfscl_deleg()`, `nfscl_recalldeleg()`, and `nfscl_startdelegrecall()` in `nfs_clrpcops.c`; the server side is in `nfs_nfsdstate.c`. Delegations have no NFSv3 equivalent, and the client code has to handle the asynchronous case where the server recalls a delegation while the client is still using the file.
+
+The shared code accommodates both by carrying a `nd_flag` field in `struct nfsrv_descript` with bits like `ND_NFSV4` and `ND_NFSV41`, and branching on them. The version-specific wire formats live side by side in the same function, which is why both `nfs_clrpcops.c` and `nfs_nfsdserv.c` are large files rather than two smaller ones.
 
 ## Key Data Structures
 
-The per-mount state, `struct nfsmount`, is allocated once per NFS mount and holds the connection parameters and the attribute-cache lifetimes. Quoted from `sys/fs/nfsclient/nfsmount.h`:
+### `struct nfsrv_descript` — the cursor that walks the wire
+
+`struct nfsrv_descript` in `sys/fs/nfs/nfs.h`. This is the single structure both client and server use to represent an in-flight RPC. The problem it solves: an RPC is not a flat buffer, it is a chain of `mbuf`s that may or may not be contiguous, and XDR fields must be read one 4-byte word at a time with padding skipped between them. Rather than copy the whole message into one buffer, FreeBSD keeps a *cursor* — a current mbuf plus an offset into it — and advances it field by field. The same structure serves the client (building a request, then dissecting the reply) and the server (dissecting the request, then building the reply), which is why it has fields that are meaningless on one side.
+
+```c
+struct nfsrv_descript {
+	struct mbuf		*nd_mrep;	/* Request mbuf list */
+	struct mbuf		*nd_md;		/* Current dissect mbuf */
+	struct mbuf		*nd_mreq;	/* Reply mbuf list */
+	struct mbuf		*nd_mb;		/* Current build mbuf */
+	NFSSOCKADDR_T		nd_nam;		/* and socket addr */
+	NFSSOCKADDR_T		nd_nam2;	/* return socket addr */
+	caddr_t			nd_dpos;	/* Current dissect pos */
+	caddr_t			nd_bpos;	/* Current build pos */
+	u_int64_t		nd_flag;	/* nd_flag */
+	u_int16_t		nd_procnum;	/* RPC # */
+	u_int32_t		nd_repstat;	/* Reply status */
+	int			*nd_errp;	/* Pointer to ret status */
+	u_int32_t		nd_retxid;	/* Reply xid */
+	struct nfsrvcache	*nd_rp;		/* Assoc. cache entry */
+	fhandle_t		nd_fh;		/* File handle */
+	struct ucred		*nd_cred;	/* Credentials */
+	uid_t			nd_saveduid;	/* Saved uid */
+	u_int64_t		nd_sockref;	/* Rcv socket ref# */
+	u_int64_t		nd_compref;	/* Compound RPC ref# */
+	time_t			nd_tcpconntime;	/* Time TCP connection est. */
+	nfsquad_t		nd_clientid;	/* Implied clientid */
+	int			nd_gssnamelen;	/* principal name length */
+	char			*nd_gssname;	/* principal name */
+	uint32_t		*nd_slotseq;	/* ptr to seq# in req */
+	uint8_t			nd_sessionid[NFSX_V4SESSIONID];	/* Session id */
+	uint32_t		nd_slotid;	/* Slotid for this RPC */
+	SVCXPRT			*nd_xprt;	/* Server RPC handle */
+	uint32_t		*nd_sequence;	/* Sequence Op. ptr */
+	nfsv4stateid_t		nd_curstateid;	/* Current StateID */
+	nfsv4stateid_t		nd_savedcurstateid; /* Saved Current StateID */
+	uint32_t		nd_maxreq;	/* Max. request (session). */
+	uint32_t		nd_maxresp;	/* Max. reply (session). */
+	int			nd_bextpg;	/* Current ext_pgs page */
+	int			nd_bextpgsiz;	/* Bytes left in page */
+	int			nd_maxextsiz;	/* Max ext_pgs mbuf size */
+	nfsopbit_t		nd_allowops;	/* Allowed ops ND_MACHCRED */
+};
+```
+
+The four mbuf pointers are the heart of it. Each side uses the same two names for the two directions, but the roles are swapped, because which direction is "in" depends on whether you sent the request or received it (\*):
+
+| Side | `nd_mreq` | `nd_mrep` |
+|---|---|---|
+| Client | the request being built | the reply received |
+| Server | the reply being built | the request received |
+
+`nd_md`/`nd_dpos` are the cursor into whichever list is being dissected, and `nd_mb`/`nd_bpos` the cursor into whichever list is being built — so on the client the dissect cursor walks `nd_mrep` and the build cursor walks `nd_mreq`, and on the server it is the other way round. `nd_flag` carries `ND_NFSV4`, `ND_NFSV41`, and friends — this is where the version branching happens. `nd_slotid` and `nd_slotseq` are the NFSv4.1 exactly-once machinery; `nd_xprt` is the server's SunRPC handle; `nd_allowops` is the SP4_MACH_CRED restriction list — SP4_MACH_CRED is the NFSv4.1 option under which a client proves its identity once with a machine credential instead of attaching per-RPC AUTH bytes — the authentication flavour and its payload that each individual RPC carries in `cb_cred` — so the server must know which operations that shortcut may be used for. The three external-data fields (`nd_bextpg`, `nd_bextpgsiz`, `nd_maxextsiz`) belong to NFSv4 *external data*, in which a write's payload is not encoded into the request's mbuf chain at all but handed over as a separate stream of pages the server fetches by reference: `nd_bextpg` is the page currently being filled, `nd_bextpgsiz` how many bytes remain in it, and `nd_maxextsiz` the largest such page the session negotiated. A read, or any write small enough to fit inline, never touches them.
+
+\* The in-tree comments on `nd_mrep` and `nd_mreq` (`nd_mrep` is annotated "Request mbuf list" and `nd_mreq` "Reply mbuf list") are written from the server's perspective, where `nd_mrep` really is the request as received; on the client the two roles swap, so read the table above alongside the comments.
+
+### `struct nfsnode` — per-file client state
+
+`struct nfsnode` in `sys/fs/nfsclient/nfsnode.h`. This is the vnode's private data on an NFS client mount. Its purpose is to hold everything the client needs in order to *avoid* an RPC: the file handle so it does not have to look the file up by path, the attribute cache so it does not have to `stat()` again, and the cached size and modification revision so it can decide whether buffered data is still valid.
+
+```c
+struct nfsnode {
+	struct mtx 		n_mtx;		/* Protects all of these members */
+	struct lock		n_excl;		/* Exclusive helper for shared
+						   vnode lock */
+	u_quad_t		n_size;		/* Current size of file */
+	u_quad_t		n_brev;		/* Modify rev when cached */
+	u_quad_t		n_lrev;		/* Modify rev for lease */
+	struct nfsvattr		n_vattr;	/* Vnode attribute cache */
+	time_t			n_attrstamp;	/* Attr. cache timestamp */
+	struct nfs_accesscache	n_accesscache[NFS_ACCESSCACHESIZE];
+	struct timespec		n_mtime;	/* Prev modify time. */
+	struct nfsfh		*n_fhp;		/* NFS File Handle */
+	struct vnode		*n_vnode;	/* associated vnode */
+	struct vnode		*n_dvp;		/* parent vnode */
+	struct lockf		*n_lockf;	/* Locking record of file */
+	int			n_error;	/* Save write error value */
+	union {
+		struct timespec	nf_atim;	/* Special file times */
+		nfsuint64	nd_cookieverf;	/* Cookie verifier (dir only) */
+		u_char		nd4_cookieverf[NFSX_VERF];
+	} n_un1;
+	union {
+		struct timespec	nf_mtim;
+		off_t		nd_direof;	/* Dir. EOF offset cache */
+	} n_un2;
+	union {
+		struct sillyrename *nf_silly;	/* Ptr to silly rename struct */
+		LIST_HEAD(, nfsdmap) nd_cook;	/* cookies */
+	} n_un3;
+	short			n_fhsize;	/* size in bytes, of fh */
+	u_int32_t		n_flag;		/* Flag for locking.. */
+	int			n_directio_opens;
+	u_int64_t		 n_change;	/* old Change attribute */
+	struct nfsv4node	*n_v4;		/* extra V4 stuff */
+	struct ucred		*n_writecred;	/* Cred. for putpages */
+	struct nfsclopen	*n_openstateid;	/* Cached open stateid */
+	struct timespec		n_localmodtime;	/* Last local modify */
+};
+```
+
+Three things are worth noticing. First, the whole thing is protected by one mutex, `n_mtx` — the comment says so plainly. Second, the three unions exist because different field sets are needed for different vnode types: a regular file needs `nf_atim`, a directory needs `nd_cookieverf` and `nd_direof`, and the silly-rename pointer is only ever needed on a file. Third, `n_brev` ("modify rev when cached") is the mechanism behind close-to-open consistency: it records the modification revision that the currently cached data corresponds to, so the client can tell whether its buffered pages are still trustworthy.
+
+`struct nfsvattr` is the attribute cache entry proper (`struct nfsvattr` in `sys/fs/nfs/nfsport.h`):
+
+```c
+struct nfsvattr {
+	struct vattr	na_vattr;
+	nfsattrbit_t	na_suppattr;
+	u_int64_t	na_mntonfileno;
+	u_int64_t	na_filesid[2];
+};
+```
+
+`na_vattr` is the standard vnode attribute block the VFS layer uses; `na_suppattr` is a bitmask of which attributes the server actually supports, so the client does not treat "0" as a real value for an unsupported field.
+
+### `struct nfsmount` — per-mount client state
+
+`struct nfsmount` in `sys/fs/nfsclient/nfsmount.h`. Everything negotiated at mount time lives here — the root file handle, the transfer sizes, and the cache lifetimes:
 
 ```c
 struct	nfsmount {
@@ -82,80 +417,289 @@ struct	nfsmount {
 	int	nm_tprintf_delay;	/* interval for messages */
 	int	nm_nametimeo;		/* timeout for +ve entries (sec) */
 	int	nm_negnametimeo;	/* timeout for -ve entries (sec) */
+
 	/* Newnfs additions */
 	TAILQ_HEAD(, nfsclds) nm_sess;	/* Session(s) for NFSv4.1. */
 	struct	nfsclclient *nm_clp;
-	...
+	char	*nm_tlscertname;	/* TLS certificate file name */
+	uid_t	nm_uid;			/* Uid for SetClientID etc. */
+	u_int64_t nm_clval;		/* identifies which clientid */
+	u_int64_t nm_fsid[2];		/* NFSv4 fsid */
+	int	nm_minorvers;		/* Minor version # for NFSv4 */
+	u_int	nm_aconnect;		/* additional TCP connections */
+	u_int	nm_nextaconn;		/* Next nm_aconn[] to use */
+					/* unclipped, wraps to 0 */
+	struct __rpc_client *nm_aconn[NFS_MAXNCONN - 1]; /* Additional nconn */
+					/* Locked via nm_sockreq.nr_mtx */
+	uint32_t nm_cloneblksize;	/* Block cloning alignment */
+	u_int16_t nm_krbnamelen;	/* Krb5 host principal, if any */
+	u_int16_t nm_dirpathlen;	/* and mount dirpath, for V4 */
+	u_int16_t nm_srvkrbnamelen;	/* and the server's target name */
+	u_char	nm_name[1];	/* malloc'd array of names */
 };
 ```
 
-The `nm_acdir*`/`nm_acreg*` fields are the attribute-cache lifetimes: how long a cached copy of a directory's or a regular file's attributes may be trusted before a `GETATTR` RPC is forced. The `nm_bufq` tail queue is the client's async-write buffer queue, drained by the `nfsiod` daemons. The `nm_sess`/`nm_clp` fields are the NFSv4 session and client state, absent in a pure v3 mount.
+`nm_fh`/`nm_fhsize` is the root file handle obtained during mount — the [anchor](../../netpfil/pf/README.md#glossary) for every subsequent handle the client derives. The four `nm_ac*` fields are the attribute-cache lifetimes, split between directories and regular files because directory listings go stale at a different rate than file metadata. `nm_aconnect` and `nm_aconn[]` are the extra TCP connections used to keep small RPCs from queueing behind large ones.
 
-The per-file state, `struct nfsnode`, is the NFS equivalent of a local inode — the comment in the header says the similarity is "purely coincidental." It exists because the client must remember something about each file it has touched (its size, its cached attributes, whether a [silly rename](#glossary) is pending) without re-querying the server on every access. Quoted from `sys/fs/nfsclient/nfsnode.h`:
+### `struct nfsfh` and `struct nfsreq`
+
+The file handle itself is deliberately minimal (`struct nfsfh` in `sys/fs/nfs/nfs.h`) — the server defines its contents, so the client only tracks the length:
 
 ```c
-struct nfsnode {
-	struct mtx 		n_mtx;		/* Protects all of these members */
-	struct lock		n_excl;		/* Exclusive helper for shared
-						   vnode lock */
-	u_quad_t		n_size;		/* Current size of file */
-	u_quad_t		n_brev;		/* Modify rev when cached */
-	u_quad_t		n_lrev;		/* Modify rev for lease */
-	struct nfsvattr		n_vattr;	/* Vnode attribute cache */
-	time_t			n_attrstamp;	/* Attr. cache timestamp */
-	struct nfs_accesscache	n_accesscache[NFS_ACCESSCACHESIZE];
-	...
+struct nfsfh {
+	u_int16_t	nfh_len;	/* Length of file handle */
+	u_int8_t	nfh_fh[1];	/* and the file handle */
 };
 ```
 
-`n_vattr` is the cached copy of the file's attributes and `n_attrstamp` is the timestamp that bounds how stale that copy may be — together they are the attribute cache. `n_brev` is the "byte revision": a counter that bumps whenever cached data is considered dirty, so the client knows when it must flush before trusting a remote read.
-
-Three smaller structures in the same header solve specific NFS oddities. The silly rename, needed because NFS cannot remove a file that is still open (the server has no open state to check):
+`struct nfsreq` (`struct nfsreq` in `sys/fs/nfs/nfsport.h`) is the bookkeeping entry for one outstanding request; note what it does *not* carry — no transaction id and no procedure number, only the mount it belongs to and a lock:
 
 ```c
-struct sillyrename {
-	struct	task s_task;
-	struct	ucred *s_cred;
-	struct	vnode *s_dvp;
-	long	s_namlen;
-	char	s_name[32];
+struct nfsreq {
+	TAILQ_ENTRY(nfsreq) r_chain;
+	u_int32_t	r_flags;	/* flags on request, see below */
+	struct nfsmount *r_nmp;		/* Client mnt ptr */
+	struct mtx	r_mtx;		/* Mutex lock for this structure */
 };
 ```
 
-The directory cookie map, needed because an NFS `READDIR` cookie is an opaque server value, not a logical byte offset, so the client must remember the mapping to resume a directory scan:
+Each outstanding request is linked onto the mount's request list before the RPC is sent and unlinked after it returns, with `r_mtx` protecting the entry itself. Because the entry holds only `r_nmp` and `r_flags`, what it supports is mount-scoped bookkeeping — knowing that a request is in flight against a given mount, and marking it so the mount's error handling can see it — not per-RPC identity. The transaction id and procedure number of the RPC live in the `struct nfsrv_descript` the request is built around, so attributing a stall to a specific operation is a question for the descriptor and the DTrace probes, not for this structure.
+
+### `struct nfsclient` — server-side NFSv4 state
+
+`struct nfsclient` in `sys/fs/nfs/nfsrvstate.h`. NFSv3 needs no equivalent: a stateless server forgets everything between requests. NFSv4 cannot, so the server keeps a `struct nfsclient` per clientid, holding the open-owner lists, delegation lists, and session lists:
 
 ```c
-#define	NFSNUMCOOKIES		31
+struct nfsclient {
+	LIST_ENTRY(nfsclient) lc_hash;		/* Clientid hash list */
+	struct nfsstatehead *lc_stateid;	/* Stateid hash */
+	struct nfsstatehead lc_open;		/* Open owner list */
+	struct nfsstatehead lc_deleg;		/* Delegations */
+	struct nfsstatehead lc_olddeleg;	/* and old delegations */
+	struct nfssessionhead lc_session;	/* List of NFSv4.1 sessions */
+	uint64_t	lc_prevsess;		/* CreateSession cache */
+	time_t		lc_expiry;		/* Expiry time (sec) */
+	time_t		lc_delegtime;		/* Old deleg expiry (sec) */
+	nfsquad_t	lc_clientid;		/* 64 bit clientid */
+	nfsquad_t	lc_confirm;		/* 64 bit confirm value */
+	nfsopbit_t	lc_mustops;		/* Must ops SP4_MACH_CRED */
+	nfsopbit_t	lc_allowops;		/* Allowed ops SP4_MACH_CRED */
+	u_int32_t	lc_program;		/* RPC Program # */
+	u_int32_t	lc_callback;		/* Callback id */
+	u_int32_t	lc_stateindex;		/* Current state index# */
+	u_int32_t	lc_statemaxindex;	/* Max state index# */
+	u_int32_t	lc_cbref;		/* Cnt of callbacks */
+	uid_t		lc_uid;			/* User credential */
+	gid_t		lc_gid;
+	u_int16_t	lc_idlen;		/* Client ID and len */
+	u_int16_t	lc_namelen;		/* plus GSS principal and len */
+	u_char		*lc_name;
+	struct nfssockreq lc_req;		/* Callback info */
+	u_int32_t	lc_flags;		/* LCL_ flag bits */
+	u_char		lc_verf[NFSX_VERF];	 /* client verifier */
+	u_char		lc_id[1];		/* Malloc'd correct size */
+};
+```
 
-struct nfsdmap {
-	LIST_ENTRY(nfsdmap)	ndm_list;
-	u_int			ndm_eocookie;
+`lc_expiry` is the lease timer: if the client does not renew within the lease period, the server discards the client's state, which is why a client that is down too long gets `NFSERR_EXPIRED` and has to re-establish everything. `lc_req` holds the callback address, because in NFSv4 the server must be able to call *back* to the client to recall delegations.
+
+### The SunRPC side
+
+`struct call_body` (in `sys/rpc/rpc_msg.h`) is the on-the-wire RPC header the client builds:
+
+```c
+struct call_body {
+	rpcvers_t cb_rpcvers;	/* must be equal to two */
+	rpcprog_t cb_prog;
+	rpcvers_t cb_vers;
+	rpcproc_t cb_proc;
+	struct opaque_auth cb_cred;
+	struct opaque_auth cb_verf; /* protocol specific - provided by client */
+};
+```
+
+It sits inside `struct rpc_msg`, in the same header alongside the transaction id and direction:
+
+```c
+struct rpc_msg {
+	uint32_t		rm_xid;
+	enum msg_type		rm_direction;
 	union {
-		nfsuint64	ndmu3_cookies[NFSNUMCOOKIES];
-		uint64_t	ndmu4_cookies[NFSNUMCOOKIES];
-	} ndm_un1;
+		struct call_body RM_cmb;
+		struct reply_body RM_rmb;
+	} ru;
+#define	rm_call		ru.RM_cmb
+#define	rm_reply	ru.RM_rmb
 };
 ```
 
-And the per-file access cache, which memoizes the result of an `ACCESS` RPC (does this credential have read/write/execute on this file?) so a `stat`-style check does not become a round trip:
+The client handle is `struct __rpc_client` (`sys/rpc/clnt.h`), and the call entry point it exposes has this signature:
 
 ```c
-struct nfs_accesscache {
-	u_int32_t		mode;	/* ACCESS mode cache */
-	uid_t			uid;	/* credentials having mode */
-	time_t			stamp;	/* mode cache timestamp */
-};
+enum clnt_stat	(*cl_call)(struct __rpc_client *, struct rpc_callextra *,
+	    rpcproc_t, struct mbuf *, struct mbuf **, struct timeval);
 ```
 
-The wire-side attribute type, `struct nfsvattr` (in `sys/fs/nfs/nfsport.h`), wraps a local `vattr` plus NFS-specific fields: `na_vattr`, `na_suppattr` (supplemental attributes such as NFSv4 ACLs), `na_mntonfileno`, and `na_filesid[2]` (the file system identifier). It is the type that `nfsvattr` conversion routines move between the local `vattr` world and the XDR world in both directions.
+That single entry point is how the same NFS code drives a TCP connection, a UDP connection, or a reconnecting wrapper without knowing which. The three implementations are `clnt_vc_call()` in `sys/rpc/clnt_vc.c` (TCP), `clnt_dg_call()` in `sys/rpc/clnt_dg.c` (UDP), and `clnt_reconnect_call()` in `sys/rpc/clnt_rc.c`, a wrapper that re-establishes the connection after a failure. `struct rpc_callextra` carries the per-call options — notably which authentication flavour to use and where its bytes are — and a failure is reported either as the `enum clnt_stat` return value or, for transport-level detail, through a `struct rpc_err` that the handle's error accessor fills in.
+
+`cl_call` takes `struct mbuf *` in and `struct mbuf **` out. That is the whole point: NFS builds and receives its messages as mbuf chains, and the transport just moves them. No copy into a flat buffer, no copy out.
 
 ## Deep Dive
 
-### The client read path: VOP to RPC
+### Trace 1: `read()` on an NFS file becomes an RPC
 
-A `read()` on an NFS-mounted file enters the kernel as a `VOP_READ` on the NFS vnode. The vnode operation is `nfs_read()` in `sys/fs/nfsclient/nfs_clvnops.c`. Because the data is not local, the buffered path does not read a disk block; it asks the virtual-memory pager for the pages it needs. The pager callback is `ncl_getpages()` in `sys/fs/nfsclient/nfs_clbio.c` (with `ncl_putpages()` for the write direction and `nfs_bioread_check_cons()` for the consistency check). The pager in turn calls `ncl_readrpc()` in `sys/fs/nfsclient/nfs_clrpcops.c`, which is where the operation actually becomes a wire request.
+Start at the top. A [`read(2)`](../../../lib/libsys/read.2) on a file descriptor whose vnode belongs to an NFS mount reaches the vnode operation table, which for this mount points at `nfs_read()` in `sys/fs/nfsclient/nfs_clvnops.c`. That function does no encoding at all. Its job is policy: it decides whether the requested range can be served from pages already in the page cache, whether read-ahead is warranted, and whether the operation can be satisfied locally at all.
 
-`ncl_readrpc()` has the same three-phase shape as every NFS RPC operation: dissect/validate the local arguments, build the XDR-encoded request, send it, then decode the reply and copy the data out. The request is built with the `NFSM_BUILD` macro family. The macro is defined in `sys/fs/nfs/nfsm_subs.h` and reduces to a call to `nfsm_build()`, which appends `siz` bytes to the request's mbuf chain, allocating a new mbuf (or, for the large-data case, an external page) when the current one is full:
+The actual fetching goes through `ncl_doio()` and `ncl_bioread()`, both in `sys/fs/nfsclient/nfs_clbio.c` — the file that glues the vnode operations to the buffer/page cache layer. `ncl_bioread()` walks the page cache looking for pages that are present and up to date; the gaps become I/O requests. For each gap it calls `ncl_readrpc()` in `sys/fs/nfsclient/nfs_clrpcops.c`.
+
+`nfs_clrpcops.c` opens with a comment that states its contract precisely:
+
+```c
+/*
+ * Rpc op calls, generally called from the vnode op calls or through the
+ * buffer cache, for NFS v2, 3 and 4.
+ * These do not normally make any changes to vnode arguments or use
+ * structures that might change between the VFS variants. The returned
+ * arguments are all at the end, after the NFSPROC_T *p one.
+ */
+```
+
+Read that as an API design. Every function in this file takes the vnode and offset, builds a request, sends it, decodes the reply, and writes its results into trailing pointer arguments. It does not normally change the vnode arguments it is handed. That is why the locking in this layer is comparatively simple: the caller holds whatever lock it needs, and the callee is not rewriting the arguments it was given. The exception is the attribute cache — `nfscl_loadattrcache()`, described in Trace 2, writes `n_vattr`, `n_attrstamp`, and `na_suppattr` in `struct nfsnode`, and takes the node's own `n_mtx` to do so, so that update is correct regardless of which lock the caller held.
+
+Inside `ncl_readrpc()`, the sequence is:
+
+**1. Start the request.** `NFSCL_REQSTART()` sets up a `struct nfsrv_descript` and begins the request mbuf chain. The descriptor's `nd_mreq` points at the head of the chain, `nd_mb` at the mbuf currently being filled, and `nd_bpos` at the write cursor inside it.
+
+**2. Encode the SunRPC and NFS headers.** `nfscl_reqstart()` in `sys/fs/nfs/nfs_commonsubs.c` fills in the RPC program, version, and procedure number, then the NFS-specific preamble. On the wire this is the `struct call_body` from `sys/rpc/rpc_msg.h`:
+
+```c
+struct call_body {
+	rpcvers_t cb_rpcvers;	/* must be equal to two */
+	rpcprog_t cb_prog;
+	rpcvers_t cb_vers;
+	rpcproc_t cb_proc;
+	struct opaque_auth cb_cred;
+	struct opaque_auth cb_verf; /* protocol specific - provided by client */
+};
+```
+
+`cb_prog` is the NFS program number, `cb_vers` the version (2, 3, or 4), and `cb_proc` the procedure — for a read under NFSv3 that is the READ procedure. `cb_cred` carries the authentication flavour and the uid/gid list, which is how the server will later decide whether the local access check — the `VOP_ACCESS` call behind [`access(2)`](../../../lib/libsys/access.2), described in the Architecture section — should succeed.
+
+Here is the body of `nfscl_reqstart()`, whose own comment states its scope:
+
+```c
+/*
+ * Start building a request. Mostly just put the first file handle in
+ * place.
+ */
+void
+nfscl_reqstart(struct nfsrv_descript *nd, int procnum, struct nfsmount *nmp,
+    u_int8_t *nfhp, int fhlen, u_int32_t **opcntpp, struct nfsclsession *sep,
+    int vers, int minorvers, struct ucred *cred)
+{
+	struct mbuf *mb;
+	u_int32_t *tl;
+	int opcnt;
+	nfsattrbit_t attrbits;
+
+	/*
+	 * First, fill in some of the fields of nd.
+	 */
+	nd->nd_slotseq = NULL;
+	NFSBZERO(nd->nd_sessionid, NFSX_V4SESSIONID);
+	if (vers == NFS_VER4) {
+		nd->nd_flag = ND_NFSV4 | ND_NFSCL;
+		if (minorvers == NFSV41_MINORVERSION)
+			nd->nd_flag |= ND_NFSV41;
+		else if (minorvers == NFSV42_MINORVERSION)
+			nd->nd_flag |= (ND_NFSV41 | ND_NFSV42);
+	} else if (vers == NFS_VER3)
+		nd->nd_flag = ND_NFSV3 | ND_NFSCL;
+	else {
+		if (NFSHASNFSV4(nmp)) {
+			nd->nd_flag = ND_NFSV4 | ND_NFSCL;
+			if (nmp->nm_minorvers == 1)
+				nd->nd_flag |= ND_NFSV41;
+			else if (nmp->nm_minorvers == 2)
+				nd->nd_flag |= (ND_NFSV41 | ND_NFSV42);
+		} else if (NFSHASNFSV3(nmp))
+			nd->nd_flag = ND_NFSV3 | ND_NFSCL;
+		else
+			nd->nd_flag = ND_NFSV2 | ND_NFSCL;
+	}
+	nd->nd_procnum = procnum;
+	nd->nd_repstat = 0;
+	nd->nd_maxextsiz = 0;
+
+	/*
+	 * Get the first mbuf for the request.
+	 */
+	if (nfs_bigrequest[procnum])
+		NFSMCLGET(mb, M_WAITOK);
+	else
+		NFSMGET(mb);
+	mb->m_len = 0;
+	nd->nd_mreq = nd->nd_mb = mb;
+	nd->nd_bpos = mtod(mb, char *);
+
+	/* For NFSPROC_NULL, there are no arguments. */
+	if (procnum == NFSPROC_NULL)
+		goto out;
+
+	/*
+	 * And fill the first file handle into the request.
+	 */
+	if (nd->nd_flag & ND_NFSV4) {
+		opcnt = nfsv4_opmap[procnum].opcnt +
+		    nfsv4_opflag[nfsv4_opmap[procnum].op].needscfh;
+		if ((nd->nd_flag & ND_NFSV41) != 0) {
+			opcnt += nfsv4_opflag[nfsv4_opmap[procnum].op].needsseq;
+			...
+		}
+		/*
+		 * What should the tag really be?
+		 */
+		(void) nfsm_strtom(nd, nfsv4_opmap[procnum].tag,
+			nfsv4_opmap[procnum].taglen);
+		NFSM_BUILD(tl, u_int32_t *, 2 * NFSX_UNSIGNED);
+		if ((nd->nd_flag & ND_NFSV42) != 0)
+			*tl++ = txdr_unsigned(NFSV42_MINORVERSION);
+		else if ((nd->nd_flag & ND_NFSV41) != 0)
+			*tl++ = txdr_unsigned(NFSV41_MINORVERSION);
+		else
+			*tl++ = txdr_unsigned(NFSV4_MINORVERSION);
+		if (opcntpp != NULL)
+			*opcntpp = tl;
+		*tl = txdr_unsigned(opcnt);
+		...
+		if (nfsv4_opflag[nfsv4_opmap[procnum].op].needscfh > 0) {
+			NFSM_BUILD(tl, u_int32_t *, NFSX_UNSIGNED);
+			*tl = txdr_unsigned(NFSV4OP_PUTFH);
+			(void)nfsm_fhtom(nmp, nd, nfhp, fhlen, 0);
+			...
+		}
+	} else {
+		(void)nfsm_fhtom(NULL, nd, nfhp, fhlen, 0);
+	}
+out:
+	if (procnum < NFSV42_NPROCS)
+		NFSINCRGLOBAL(nfsstatsv1.rpccnt[procnum]);
+}
+```
+
+Several things in that body are worth pulling out, because they answer questions the prose alone leaves open.
+
+The version decision is made here, once, and it is not just a copy of the `vers` argument. For NFSv2 and v3 the `vers` argument is authoritative; but for the legacy path (`else` branch) the function consults the mount — `NFSHASNFSV4(nmp)`, then `NFSHASNFSV3(nmp)` — and picks the highest version the server negotiated at mount time. That is how one mount can speak v2, v3, or v4 depending on what the MNT reply allowed, without the caller having to know.
+
+The `nd_flag` bits set here are the same bits every later branch tests. `ND_NFSV41` and `ND_NFSV42` are additive, which is why the v4.2 case sets both: the code treats v4.2 as v4.1 plus a minor-version difference, so a test for `ND_NFSV41` also catches v4.2.
+
+The mbuf allocation is conditional on `nfs_bigrequest[procnum]`, a table in the same file. Operations that send large requests get a cluster (`NFSMCLGET`, which grabs a multi-[mbuf cluster](../../sys/README_mbuf.md#glossary)) rather than a single mbuf, because a single mbuf can only hold `MLEN` bytes of data.
+
+The NFSv4 branch is where the compound-op tag and the operation count are written. `nfsv4_opmap[procnum]` is a table mapping each internal procedure number to its NFSv4 operation code, its tag string, and the number of operations it expands to; the tag is written first, then the minor version, then `opcnt`. Note that `opcntpp` — the `u_int32_t **` argument — is handed back a pointer to the op-count word in the mbuf chain, so the caller can go back and patch the count after appending operations it decided to add (a PUTFH or GETATTR that the operation needs but the caller did not ask for). That is why `opcnt` is computed from `nfsv4_opflag[...].opcnt` plus `.needscfh` plus `.needsseq` rather than being a constant per procedure.
+
+Finally, the `nfsstatsv1.rpccnt[procnum]` increment at the end is where the per-procedure RPC counters that `nfsstat(8)` reports get bumped. It happens on the build side, before the request goes out, which is why those counters count attempts rather than completions.
+
+**3. Encode the arguments with XDR.** The file handle goes out first, then the offset and the byte count. Each 4-byte word is written through `NFSM_BUILD()`, and the `nfsm_advance()` family of macros moves the cursor forward when a field must be skipped. `NFSM_BUILD()` is a thin wrapper around `nfsm_build()`, in `sys/fs/nfs/nfsm_subs.h`, and that function is the whole reason the request never has to be contiguous:
 
 ```c
 static __inline void *
@@ -173,6 +717,17 @@ nfsm_build(struct nfsrv_descript *nd, int siz)
 		nd->nd_bpos = mtod(mb2, char *);
 		nd->nd_mb->m_next = mb2;
 		nd->nd_mb = mb2;
+	} else if ((nd->nd_flag & ND_EXTPG) != 0) {
+		if (siz > nd->nd_bextpgsiz) {
+			mb2 = mb_alloc_ext_plus_pages(PAGE_SIZE, M_WAITOK);
+			nd->nd_bpos = PHYS_TO_DMAP(mb2->m_epg_pa[0]);
+			nd->nd_bextpg = 0;
+			nd->nd_bextpgsiz = PAGE_SIZE - siz;
+			nd->nd_mb->m_next = mb2;
+			nd->nd_mb = mb2;
+		} else
+			nd->nd_bextpgsiz -= siz;
+		nd->nd_mb->m_epg_last_len += siz;
 	}
 	retp = (void *)(nd->nd_bpos);
 	nd->nd_mb->m_len += siz;
@@ -183,136 +738,399 @@ nfsm_build(struct nfsrv_descript *nd, int siz)
 #define	NFSM_BUILD(a, c, s)	((a) = (c)nfsm_build(nd, (s)))
 ```
 
-The `nd` argument is a `struct nfsrv_descript` — the cursor that tracks where in the mbuf chain the build (or dissect) is. Its fields `nd_mb`/`nd_bpos` are the build position, `nd_md`/`nd_dpos` are the dissect position, and `nd_flag` carries bits like `ND_EXTPG` that switch the builder into the external-page mode used when a single field (such as a large read's data) does not fit in an mbuf. The reply is walked back with the mirror macro `nfsm_dissect()`:
+Read it as three cases. If the requested size does not fit in the trailing space of the current mbuf, a new mbuf is allocated and chained on with `m_next`, and `nd_mb`/`nd_bpos` are moved to it — so a field that would straddle the end of an mbuf causes a link, not a copy. The second case is the `ND_EXTPG` path, which is the NFSv4 external-data machinery described in Key Data Structures: it allocates a page-backed mbuf instead. The last three lines are the actual advance — extend `m_len`, move `nd_bpos` — and the pointer they return is where the caller writes its XDR word.
+
+That is why a large read or write request never needs a single large contiguous allocation. The header comment in the same file warns about the design: *"These macros do strange and peculiar things to mbuf chains for the assistance of the nfs code. To attempt to use them for any other purpose will be dangerous. (they make weird assumptions)"* — the assumption being that `nd` is in scope and that the descriptor's build cursor is valid.
+
+**4. Submit.** `nfscl_request()` in `sys/fs/nfsclient/nfs_clport.c` calls `newnfs_request()` in `sys/fs/nfs/nfs_commonkrpc.c`. This is the boundary where NFS stops and SunRPC begins. `newnfs_request()` records the request on the mount's outstanding-request list, picks a timeout, and calls down through the client handle's call entry point, whose prototype is:
+
+```c
+enum clnt_stat	(*cl_call)(struct __rpc_client *, struct rpc_callextra *,
+	    rpcproc_t, struct mbuf *, struct mbuf **, struct timeval);
+```
+
+Note the signature: `struct mbuf *` in, `struct mbuf **` out. The transport never sees a flat buffer and never copies the payload. `clnt_vc_call()` is the TCP implementation, `clnt_dg_call()` the UDP one, and `clnt_reconnect_call()` a wrapper that re-establishes the connection after a failure. NFS picks one at mount time and does not care which it got.
+
+Below that is `sys/rpc/` and then the socket layer — treated as a separate chapter here.
+
+**5. Receive and decode.** The reply comes back as an mbuf chain. The client switches the descriptor from build mode to dissect mode: `nd_mrep` becomes the reply head, `nd_md`/`nd_dpos` become the cursor — the mirror of the server's arrangement, per the table in Key Data Structures. `NFSM_DISSECT()` pulls the next 4 bytes and `fxdr_unsigned()` converts from network byte order:
 
 ```c
 static __inline void *
 nfsm_dissect(struct nfsrv_descript *nd, int siz)
 {
-	int tt1;
+	int tt1; 
 	void *retp;
 
-	tt1 = mtod(nd->nd_md, caddr_t) + nd->nd_md->m_len - nd->nd_dpos;
-	if (tt1 >= siz) {
-		retp = (void *)nd->nd_dpos;
-		nd->nd_dpos += siz;
-	} else {
-		retp = nfsm_dissct(nd, siz, M_WAITOK);
+	tt1 = mtod(nd->nd_md, caddr_t) + nd->nd_md->m_len - nd->nd_dpos; 
+	if (tt1 >= siz) { 
+		retp = (void *)nd->nd_dpos; 
+		nd->nd_dpos += siz; 
+	} else { 
+		retp = nfsm_dissct(nd, siz, M_WAITOK); 
 	}
 	return (retp);
 }
+
+#define	NFSM_DISSECT(a, c, s) 						\
+	do {								\
+		(a) = (c)nfsm_dissect(nd, (s));	 			\
+		if ((a) == NULL) { 					\
+			error = EBADRPC; 				\
+			goto nfsmout; 					\
+		}							\
+	} while (0)
 ```
 
-Once the mbuf chain holds the full RPC (XID, program/version/procedure, credentials, then the file handle, offset, and count), `ncl_readrpc()` hands it to `newnfs_request()` in `sys/fs/nfs/nfs_commonkrpc.c`. That function is the client's single send point: it applies the mount's timeout policy, calls the SunRPC client (`clnt_vc_call()` for the TCP connection, `clnt_dg_call()` for UDP, both in `sys/rpc/`), and handles retransmission. The SunRPC layer, in turn, writes the bytes to the socket. The reply travels the same path in reverse: `newnfs_request()` returns, `ncl_readrpc()` decodes the data with `NFSM_DISSECT`, copies it into the pages, and the pager marks them valid so the original `read()` can complete.
+`tt1` is the number of bytes left in the current mbuf. If the field fits, the macro just hands back `nd_dpos` and moves it — no copy, no allocation. If it does not fit, `nfsm_dissct()` walks to the next mbuf and reassembles a field that spans the boundary. The `NFSM_DISSECT()` wrapper adds the error handling that every call site needs: a NULL return means the reply was too short, so it sets `EBADRPC` and jumps to the function's `nfsmout` [label](../../kern/README_cred.md#glossary). That is why every parsing routine in `nfs_clrpcops.c` and `nfs_nfsdserv.c` has an `nfsmout:` exit and an `error` variable — the macro assumes both exist.
 
-### The server dispatch: RPC to VOP
+The data is not copied *within the kernel's NFS layer*. The reply's data mbufs are attached directly to the pages being filled, so that part of a read is a chain of pointer assignments rather than a chain of copies. The copyout into the user's buffer still happens afterwards, in the VFS layer — which is what the "data copied to user buffer" step in the first diagram shows. The no-copy claim covers the kernel-internal path only.
 
-On the server, the SunRPC machinery invokes the service vector `nfssvc_program()` in `sys/fs/nfsserver/nfs_nfsdkrpc.c`. That vector's per-procedure entry is `nfs_proc()`, which for the v2/v3 path dispatches one operation per RPC. `nfs_proc()` hands the request to `nfsrvd_dorpc()` in `sys/fs/nfsserver/nfs_nfsdsocket.c`, which sets up the `nfsrv_descript` for dissecting, checks the request against the replay/idempotence cache (so a UDP retransmit returns the cached answer rather than re-doing the work), and calls the matching service routine.
+**6. Handle the NFSv4 reply shape.** NFSv4 replies are not a single status word; they are a compound with a per-operation status array. `newnfs_request()` in `sys/fs/nfs/nfs_commonkrpc.c` has to skip over the tag and count before it can find the status:
 
-The service routines live in `sys/fs/nfsserver/nfs_nfsdserv.c` — `nfsrvd_read()`, `nfsrvd_write()`, `nfsrvd_getattr()`, `nfsrvd_lookup()`, and so on. Each follows the same three phases stated in the file header: (1) break down and validate the RPC request in the mbuf list, (2) do the vnode operations, usually by calling an `nfsvno_XXX()` helper in `sys/fs/nfsserver/nfs_nfsdport.c`, and (3) build the reply. The `nfsvno_XXX()` helpers are the server's translation layer back onto the local VFS: `nfsd_fhtovp()` converts the received file handle into a local vnode, and the `nfsvno_` routines then issue the corresponding `VOP_READ`/`VOP_WRITE`/`VOP_GETATTR` on that local vnode. The result is XDR-encoded back into the reply mbuf chain and sent to the client.
+```c
+		if ((nd->nd_flag & ND_NFSV4) != 0 && nd->nd_repstat !=
+		    NFSERR_MINORVERMISMATCH) {
+			NFSM_DISSECT(tl, u_int32_t *, NFSX_UNSIGNED);
+			i = fxdr_unsigned(int, *tl);
+			error = nfsm_advance(nd, NFSM_RNDUP(i), -1);
+			if (error)
+				goto nfsmout;
+			NFSM_DISSECT(tl, u_int32_t *, 3 * NFSX_UNSIGNED);
+			opcnt = fxdr_unsigned(int, *tl++);
+			i = fxdr_unsigned(int, *tl++);
+			j = fxdr_unsigned(int, *tl);
+```
 
-So the round trip is a clean inversion of the client path: the client's `nfs_clrpcops.c` → `nfs_commonkrpc.c` → `sys/rpc` becomes the server's `sys/rpc` → `nfs_nfsdkrpc.c` → `nfs_nfsdsocket.c` → `nfs_nfsdserv.c` → `nfs_nfsdport.c` → local VOP.
+This is the version split made concrete: one `if` on `ND_NFSV4`, and the parsing path forks. Everything after this point — the `opcnt`, the per-op status, the highest-op-seen value — only exists for NFSv4.
 
-### NFSv3 vs NFSv4: stateless per-op vs stateful compound
+### Trace 2: `nfs_getattr()` and the attribute cache
 
-The v2/v3 path is one operation per RPC. `nfs_proc()` uses two function-pointer tables defined in `sys/fs/nfsserver/nfs_nfsdsocket.c` — `nfsrv3_procs0[]` for operations that take a single vnode (such as `nfsrvd_read`, `nfsrvd_write`, `nfsrvd_getattr`, `nfsrvd_setattr`) and `nfsrv3_procs1[]` for operations that take a directory vnode plus a name (such as `nfsrvd_lookup`) — indexed by the procedure number to select the correct service routine. Because each request carries the full file handle and offset, the server needs no per-open state, and a server crash loses nothing.
+`nfs_getattr()` in `nfs_clvnops.c` is the clearest illustration of why the attribute cache exists. The naive implementation would send a GETATTR RPC for every `stat()`. On a directory listing that is one round trip per entry, and a round trip is hundreds of microseconds on a LAN — the listing would be dominated by latency rather than by data.
 
-NFSv4 bundles operations. `nfsrvd_compound()` in `sys/fs/nfsserver/nfs_nfsdsocket.c` runs a loop over the request's array of sub-operations, executing each and threading the "current file handle" and state id from one sub-op into the next, all inside a single RPC. This is what makes multi-step sequences (for example, look up a directory, then look up a file in it, then open it) cost one round trip and behave atomically.
+So `nfs_getattr()` first checks `n_vattr` and `n_attrstamp` in `struct nfsnode`. If the cached attributes are younger than the mount's attribute-cache lifetime, it copies `na_vattr` out and returns without touching the network. On a miss, the attribute-cache load path in `sys/fs/nfsclient/nfs_clrpcops.c` — `nfscl_loadattrcache()` — sends the RPC, decodes the reply into `n_vattr`, stamps `n_attrstamp`, and records which attributes the server actually supports in `na_suppattr`.
 
-The state that v4 introduces is held in two places. On the client, `sys/fs/nfsclient/nfs_clstate.c` manages the open state, lock owners, and delegations — `nfscl_open()`, `nfscl_getopen()`, `nfscl_deleg()`, `nfscl_finddeleg()`, `nfscl_getstateid()`. On the server, `sys/fs/nfsserver/nfs_nfsdstate.c` mirrors it — `nfsrv_getclient()`, `nfsrv_setclient()`, `nfsrv_destroyclient()`, `nfsrv_adminrevoke()`. A [delegation](#glossary) is the server telling a client "you may cache this file's data and attributes and act on them locally; I will recall it if someone else needs it." The client-side delegation machinery (`nfscl_deleg()`, `nfscl_recalldeleg()`, `nfscl_totalrecall()`) is what lets an NFSv4 client skip `GETATTR` and even `READ` RPCs for a file it holds a delegation on — a direct contrast with the v3 model, where every attribute check is a round trip unless the local attribute cache is still within its `nm_acreg*` lifetime.
+The lifetimes come from the mount:
 
-The shared substrate is what lets both models coexist: the same `nfsm_build`/`nfsm_dissect` macros encode and decode both the single v3 operation and the v4 compound's nested operation array, and the same `nfsvattr` conversion moves attributes across the wire in either case.
+```c
+	int	nm_acdirmin;		/* Directory attr cache min lifetime */
+	int	nm_acdirmax;		/* Directory attr cache max lifetime */
+	int	nm_acregmin;		/* Reg file attr cache min lifetime */
+	int	nm_acregmax;		/* Reg file attr cache max lifetime */
+```
 
-### Attribute caching and close-to-open consistency
+Separate minimums and maximums for directories and regular files, because the two go stale at different rates and because the server may advertise a range the client has to stay inside.
 
-The v3 client's coherence model rests on two mechanisms working together: attribute caching and close-to-open consistency.
+There is a second cache with the same shape: `n_accesscache`, an array of `struct nfs_accesscache` indexed by uid and access mode. The problem it solves is that [`access(2)`](../../../lib/libsys/access.2) and the permission check inside `open()` both want to know whether a given user can do a given thing, and asking the server each time is wasteful. The cache stores the answer and a timestamp; `nfs_access()` in `nfs_clvnops.c` consults it before making an ACCESS RPC.
 
-Attribute caching is the first line of defense. When the client receives a `GETATTR` reply (or the attributes embedded in a `READ` or `SETATTR` reply), it stores them in `n_vattr` and stamps `n_attrstamp` with the current time. Subsequent `stat()` calls or permission checks that fall within the `nm_acregmin`/`nm_acregmax` lifetime (or `nm_acdirmin`/`nm_acdirmax` for directories) are answered from the cache without an RPC. The minimum lifetime guarantees a lower bound on cache freshness even if the server reports a shorter value; the maximum caps how long the client will trust stale attributes. If the cache has expired, the next attribute access forces a fresh `GETATTR` round trip.
+### Trace 3: close-to-open consistency, and why it is enough
 
-Close-to-open consistency is the second mechanism, and it is what makes the attribute cache safe in the presence of concurrent writers. When a process closes an NFS file (the last `close()` drops the vnode reference and the client's write path drains the async-write queue `nm_bufq`), the client flushes all dirty data to the server and then invalidates its own attribute cache for that file: `n_attrstamp` is zeroed so the next attribute access will not trust the stale copy. When the file is next opened — or when any process issues a `GETATTR` on a file whose attribute cache has expired — the client sends a `GETATTR` RPC to revalidate the attributes against the server. If the server's attributes differ from what the client last saw (for example, the file size changed because another client wrote to it), the client updates `n_vattr` and, if the size shrank, truncates its local page cache so the reader does not see phantom data beyond the new end-of-file. This is the "close-to-open" guarantee: a file that was closed and then reopened is guaranteed to reflect all writes that were committed before the close, even if the attribute cache would otherwise have been within its lifetime. The `n_brev` byte-revision counter works in concert with this: it is bumped whenever dirty data is written, so the client knows it must flush before it can trust a remote read or attribute update.
+NFS has a coherence problem that local filesystems do not: another machine can modify the file. The full solution — cache coherence across the network — would require a message on every access, which destroys performance.
 
-The interaction is straightforward: within the `nm_acreg*` window after a `GETATTR`, the client skips round trips for attribute checks; at close, it flushes and invalidates; at the next open or expired-cache access, it revalidates with a fresh `GETATTR`. No distributed lock is needed on every access — the cost is a single round trip at the open/close boundaries, not on every `read()` or `stat()`.
+FreeBSD's client instead implements *close-to-open* consistency, and the mechanism is visible in `struct nfsnode`:
+
+```c
+	u_quad_t		n_brev;		/* Modify rev when cached */
+	u_quad_t		n_lrev;		/* Modify rev for lease */
+```
+
+`n_brev` records the modification revision that the currently cached pages correspond to. While the client holds the file open, it is free to serve reads from cache and buffer writes locally — it is asserting that no one else will look at this file in that window. The assertion is checked at the two boundaries:
+
+- **On open**, the client fetches fresh attributes. If the server's modification time differs from what the client last saw, the cached data is invalid and must be discarded. `nfs_open()` in `nfs_clvnops.c` and the `nfscl_nget()`/`nfscl_open()` helpers in `nfs_clrpcops.c` do this.
+- **On close**, the client flushes. `nfs_close()` in `nfs_clvnops.c` calls into `nfscl_tryclose()` and `ncl_flush()`/`ncl_putpages()` to push dirty data to the server before releasing the open state.
+
+The consistency guarantee is therefore: *a client that closes a file before another client opens it will have its writes visible.* That is weaker than POSIX coherence but it is what NFS has always provided, and it costs nothing in the common case because the common case is one writer.
+
+Writes are buffered and flushed lazily. `nfs_write()` in `nfs_clvnops.c` copies into the page cache and marks pages dirty; the actual WRITE RPCs are issued from `nfs_clrpcops.c` via `ncl_putpages()` when pages are reclaimed, when the cache is full, or on an explicit sync. `nfs_fsync()` forces the flush. The mount's `nm_wcommitsize` bounds how much data goes into a single COMMIT under NFSv3.
+
+There is one more piece: **silly rename**. NFS servers generally refuse to delete a file that is open, and the client may want to unlink a file that a local process still has open. The workaround, implemented by `nfs_sillyrename()` and `nfs_freesillyrename()` in `nfs_clvnops.c` with state in `struct sillyrename` pointed at by the `nf_silly` member of `struct nfsnode`, is to rename the file to a hidden name and remember the original. When the last local close happens, the rename is undone and the file deleted. The union in `struct nfsnode` that holds it exists because only regular files ever need it:
+
+```c
+	union {
+		struct sillyrename *nf_silly;	/* Ptr to silly rename struct */
+		LIST_HEAD(, nfsdmap) nd_cook;	/* cookies */
+	} n_un3;
+```
+
+The same union slot is reused for directory cookies, which is why the two share storage.
+
+### Trace 4: the server receives a request
+
+The arrival path through `nfssvc_program()` is covered in the Architecture section; what happens after it calls `nfs_proc()` is the [subject](../../kern/README_cred.md#glossary) of this trace. `nfs_proc()` is a small function with two responsibilities: consult the replay cache, and then invoke the dispatcher.
+
+```c
+	if (cacherep == RC_DOIT) {
+		nd->nd_xprt = xprt;
+		nfsrvd_dorpc(nd, isdgram, tagstr, taglen, minorvers);
+```
+
+Before reaching that, it decides whether to get there at all. `nfsrvd_getcache()` looks the transaction id up in the replay cache and returns one of three outcomes, which the source names explicitly: `RC_DOIT` (perform the RPC), `RC_REPLY` (return a reply already created), or `RC_DROPIT` (throw the request away). NFSv4.1 skips the lookup entirely — the comment reads *"NFSv4.1 caches replies in the session slots"* — because the session slot machinery already guarantees at-most-once execution. It also picks up the NFSv4 minor version and the compound's tag string here, via `nfsd_getminorvers()`, and passes both down to `nfsrvd_dorpc()`; that is how a single [COMPOUND RPC](#glossary) carrying a mix of v4.0 and v4.2 operations is handled correctly.
+
+Per-request dispatch is therefore `nfsrvd_dorpc()`, in `sys/fs/nfsserver/nfs_nfsdsocket.c`. It decodes the procedure number into `nd->nd_procnum` and calls the matching service routine. For NFSv4 it goes through `nfsrvd_compound()` first, because an NFSv4 request is a list of operations rather than one operation.
+
+The service routines are in `sys/fs/nfsserver/nfs_nfsdserv.c`, whose own purpose comment describes the structure of every routine in the file:
+
+```
+nfs version 2, 3 and 4 server calls to vnode ops - these routines generally
+have 3 phases 1 - break down and validate rpc request in mbuf list
+2 - do the vnode ops for the request, usually by calling a nfsvno_*()
+function in nfs_nfsdport.c, such as nfsvno_accchk(), nfsvno_read() or
+nfsvno_open() 3 - build the reply
+```
+
+Phase 1 dissects the request using the same `NFSM_DISSECT()` and `fxdr_unsigned()` macros the client uses to build — the descriptor is the same structure, only the cursor direction differs. Phase 2 does the work. Phase 3 builds the reply by appending to `nd_mreq`.
+
+The layer between the wire code and the vnode operations exists for a stated reason. `nfs_nfsdport.c` describes itself as:
+
+```
+Functions that perform the vfs operations required by the routines in
+nfsd_serv.c. It is hoped that this change will make the server more portable.
+```
+
+In other words: the wire format and the VFS are deliberately kept apart so that neither has to know about the other. `nfsrvd_access()` shows the pattern:
+
+```c
+	if (nfsmode & NFSACCESS_READ) {
+		supported |= NFSACCESS_READ;
+		if (nfsvno_accchk(vp, VREAD, nd->nd_cred, exp, p,
+		    NFSACCCHK_NOOVERRIDE, NFSACCCHK_VPISLOCKED, &supported))
+			nfsmode &= ~NFSACCESS_READ;
+	}
+```
+
+Three details matter here. First, `nd->nd_cred` — the credentials decoded from the request's `cb_cred` — are what the permission check runs against, not the server's own credentials. Second, `exp` is the export structure for the file handle's export, which is how the server enforces read-only exports and root-access rules. Third, `supported` is both input and output: the caller sets the bits it can service and `nfsvno_accchk()` clears the ones it cannot, so the reply reports the intersection of what was asked for and what is actually permitted rather than a flat yes or no.
+
+`nfsvno_accchk()` then calls the ordinary vnode access operation. This is the punchline of the whole server design: **the server does not have a special filesystem interface.** It converts a file handle to a vnode and calls the same vnode operation a local process would reach. Whatever the local filesystem supports, the NFS server supports — including UFS, ZFS, nullfs (the loopback-mount filesystem, which mounts a local directory tree on top of another path), and other NFS mounts (with the caveats that implies).
+
+### Trace 5: NFSv3 versus NFSv4 in the same code
+
+The differences are not cosmetic, and the code shows all three.
+
+**One operation per RPC versus a compound.** Under NFSv3, a read is a READ RPC carrying a file handle, offset, and count. Under NFSv4, the client bundles operations: PUTFH (set the current file handle), OPEN (get a stateid), READ (using that stateid). The server processes them as a unit against one piece of state, and the client pays one round trip instead of three. `nfsrvd_compound()` in `nfs_nfsdsocket.c` walks the operation list; `nd->nd_compref` in `struct nfsrv_descript` tracks the compound for retransmission detection.
+
+**State on the server.** NFSv3's server keeps only the replay cache — `struct nfsrvcache`, in `sys/fs/nfs/nfsrvcache.h`, managed by `nfs_nfsdcache.c`. That cache exists to make retransmission harmless: if a client retransmits because a reply was lost, the server recognises the transaction id and resends the stored reply rather than performing the operation twice. It is not tracking anything about the client.
+
+NFSv4 cannot work that way, because the server must know which files a client has open and what locks it holds. `struct nfsclient` in `sys/fs/nfs/nfsrvstate.h` is that state, with `lc_open` for open-owner lists, `lc_stateid` for the stateid hash, and `lc_expiry` for the lease. The management code is `nfs_nfsdstate.c` — the largest file in the server directory.
+
+**Delegations.** An NFSv4 delegation is the server telling the client: you may cache and modify this file locally, and I will tell you when I need to take it back. This is the one place where the protocol does something the client could not do for itself, and it is why NFSv4 clients can be dramatically faster for single-writer workloads — the second and subsequent reads of a file with a read delegation cost nothing on the network.
+
+The client side is `nfscl_deleg()`, `nfscl_finddeleg()`, `nfscl_nodeleg()`, `nfscl_delegreturnvp()`, and `nfscl_recalldeleg()` in `nfs_clrpcops.c`. The recall path is the awkward one: the server's callback arrives asynchronously, possibly while a local process still has the file open and dirty. The client must flush, return the delegation, and let the open continue — which is why `nfscl_startdelegrecall()` and `nfscl_totalrecall()` exist as separate functions rather than one.
+
+The server must be able to make that callback, which is why `struct nfsclient` carries `lc_req` (a `struct nfssockreq` with the callback address) and `lc_callback`. `nfscbd_nfsd()` in `sys/fs/nfs/nfs_commonkrpc.c` sets up the callback RPC path.
 
 ## Flow / Diagram
 
+### Client read path
+
 ```mermaid
 sequenceDiagram
-    participant U as Userland read()
-    participant VFS as VFS / vnode layer
-    participant VOP as nfs_read (nfs_clvnops.c)
-    participant PAGER as ncl_getpages (nfs_clbio.c)
-    participant RPC as ncl_readrpc (nfs_clrpcops.c)
-    participant XDR as nfsm_build (nfsm_subs.h)
-    participant KR as newnfs_request (nfs_commonkrpc.c)
-    participant SUNRPC as clnt_vc_call (sys/rpc)
-    participant SOCK as socket
-    participant NFSD as nfsd kernel thread
-    participant DISP as nfs_proc (nfs_nfsdkrpc.c)
-    participant DORPC as nfsrvd_dorpc (nfs_nfsdsocket.c)
-    participant SERV as nfsrvd_read (nfs_nfsdserv.c)
-    participant PORT as nfsvno_read (nfs_nfsdport.c)
-    participant LFS as local filesystem
+    participant P as process (read)
+    participant VN as nfs_clvnops.c
+    participant RPC as nfs_clrpcops.c
+    participant KR as nfs_commonkrpc.c
+    participant SR as sys/rpc (clnt_vc_call)
+    participant SK as socket layer
+    participant SV as remote nfsd
 
-    U->>VFS: read(fd, buf, len)
-    VFS->>VOP: VOP_READ(vnode, uio, ioflag, cred)
-    VOP->>PAGER: pager fetch (page fault)
-    PAGER->>RPC: ncl_readrpc()
-    RPC->>XDR: NFSM_BUILD(fh, offset, count)
-    XDR->>KR: request mbuf chain
-    KR->>SUNRPC: clnt_vc_call()
-    SUNRPC->>SOCK: send RPC
-    SOCK-->>NFSD: receive RPC
-    NFSD->>DISP: nfssvc_program()
-    DISP->>DORPC: nfs_proc() -> nfsrvd_dorpc()
-    DORPC->>SERV: nfsrvd_read()
-    SERV->>PORT: nfsvno_read()
-    PORT->>LFS: VOP_READ on local vnode
-    LFS-->>PORT: data
-    PORT-->>SERV: data
-    SERV-->>DORPC: build reply (XDR)
-    DORPC-->>DISP: reply
-    DISP-->>SOCK: send reply
-    SOCK-->>SUNRPC: receive reply
-    SUNRPC-->>KR: decoded reply
-    KR-->>RPC: data
-    RPC-->>PAGER: pages filled
-    PAGER-->>VOP: pages valid
-    VOP-->>VFS: data
-    VFS-->>U: read() returns
+    P->>VN: VOP_READ on NFS vnode
+    VN->>VN: nfs_read() — check page cache
+    VN->>VN: ncl_bioread() in nfs_clbio.c — find gaps
+    VN->>RPC: ncl_readrpc(vp, offset, ...)
+    RPC->>RPC: init struct nfsrv_descript, start req mbuf chain
+    RPC->>RPC: nfscl_reqstart() — encode rpc_msg / call_body
+    RPC->>RPC: XDR-encode file handle, offset, count
+    RPC->>KR: nfscl_request() -> newnfs_request()
+    KR->>KR: queue struct nfsreq on mount list
+    KR->>SR: cl_call(clnt, ..., mbuf *, mbuf **, timeout)
+    SR->>SK: send request mbuf chain
+    SK->>SV: TCP/UDP bytes
+    SV-->>SK: reply mbuf chain
+    SK-->>SR: receive
+    SR-->>KR: *mrep = reply chain
+    KR->>KR: if ND_NFSV4, skip tag/opcnt to reach status
+    KR-->>RPC: nd_repstat, reply cursor in nd_md/nd_dpos
+    RPC->>RPC: NFSM_DISSECT status, attach data mbufs to pages
+    RPC-->>VN: bytes read
+    VN-->>P: data copied to user buffer
+```
+
+### Server request path
+
+```mermaid
+sequenceDiagram
+    participant CL as remote client
+    participant SK as socket layer
+    participant KR as nfs_nfsdkrpc.c
+    participant SO as nfs_nfsdsocket.c
+    participant SV as nfs_nfsdserv.c
+    participant PT as nfs_nfsdport.c
+    participant VF as local VFS / vnode ops
+
+    CL->>SK: RPC request bytes
+    SK->>KR: SVCXPRT delivers mbuf chain
+    KR->>KR: nfssvc_program() -> nfs_proc()
+    KR->>SO: nfsrvd_dorpc(nd)
+    SO->>SO: dissect nd_procnum from nd_md/nd_dpos
+    alt NFSv4
+        SO->>SO: nfsrvd_compound() — walk op list
+    end
+    SO->>SV: nfsrvd_read(nd) (or getattr/lookup/setattr)
+    SV->>SV: phase 1 — XDR-decode args, resolve nd_fh to vnode
+    SV->>PT: phase 2 — nfs_nfsdport.c helper, e.g. nfsvno_accchk()
+    PT->>VF: VOP_READ / VOP_ACCESS (the access(2) check) with nd->nd_cred
+    VF-->>PT: data, error
+    PT-->>SV: result
+    SV->>SV: phase 3 — encode reply into nd_mreq
+    SV-->>SO: nd_repstat
+    SO-->>KR: reply chain ready
+    KR->>SK: send reply
+    SK-->>CL: reply bytes
+```
+
+### NFSv3 vs NFSv4 request shape
+
+```mermaid
+sequenceDiagram
+    participant C as NFS client
+    participant S as NFS server
+
+    Note over C,S: NFSv3 — stateless, one op per RPC
+    C->>S: READ(fh, offset, count)
+    S-->>C: data
+    C->>S: READ(fh, offset+count, count)
+    S-->>C: data
+
+    Note over C,S: NFSv4 — stateful compound, one round trip
+    C->>S: COMPOUND[ PUTFH(fh), OPEN(stateid), READ(stateid) ]
+    S->>S: process ops against struct nfsclient state
+    S-->>C: COMPOUND REPLY[ per-op statuses ]
+    Note over S,C: server may later CB_RECALL — the callback RPC that recalls a delegation
+    S->>C: callback RPC on lc_req address
+    C->>S: DELEGRETURN(stateid)
 ```
 
 ## Advanced Notes
 
-**Debugging with DTrace.** The client ships a DTrace provider, `dtnfscl`, implemented in `sys/fs/nfsclient/nfs_clkdtrace.c`. As the file header notes, it "tracks the intent to perform RPCs in the NFS client, as well as access to and maintenance of the access and attribute caches." The [probe](../../kern/README_driver.md#glossary) table `dtnfsclient_rpcs[]` is indexed by procedure number and names each probe after the operation it covers — `getattr`, `setattr`, `lookup`, `access`, `readlink`, and so on. A useful first probe is to count and time the operations the client actually intends to issue:
+### Watching the client with DTrace
 
+FreeBSD ships a DTrace [provider](../../geom/README.md#glossary) for the NFS client in `sys/fs/nfsclient/nfs_clkdtrace.c`. Its comment explains what it deliberately does *not* do:
+
+```c
+/*
+ * dtnfscl is a DTrace provider that tracks the intent to perform RPCs
+ * in the NFS client, as well as access to and maintenance of the access and
+ * attribute caches.  This is not quite the same as RPCs, because NFS may
+ * issue multiple RPC transactions in the event that authentication fails,
+ * there's a jukebox error, or none at all if the access or attribute cache
+ * hits.  However, it cleanly represents the logical layer between RPC
+ * transmission and vnode/vfs operations, providing access to state linking
+ * the two.
+ */
 ```
-dtrace -n 'dtnfscl:::getattr { @ = count(); }'
+
+(The "jukebox error" in that comment is the source's own term for the case where the server answers an authentication attempt by naming a different flavour the client should try; the client must then re-issue the RPC, which is why one logical operation can produce several transactions on the wire.)
+
+That caveat matters when you interpret the numbers. A [probe](../../cddl/dev/dtrace/README.md#glossary) firing does not mean a packet went out, and the absence of a probe does not mean the filesystem was idle — an attribute-cache hit produces no probe at all, which is exactly the signal you want when measuring whether a cache is working.
+
+The probe names are indexed by NFSv3 procedure number and reused for NFSv4 operations, via a table declared as:
+
+```c
+/*
+ * This table is indexed by NFSv3 procedure number, but also used for NFSv2
+ * procedure names and NFSv4 operations.
+ */
+static struct dtnfsclient_rpc	dtnfsclient_rpcs[NFSV41_NPROCS + 1] = {
+	{ "null", "null", "null" },
+	{ "getattr", "getattr", "getattr" },
+	{ "setattr", "setattr", "setattr" },
+	{ "lookup", "lookup", "lookup" },
+	{ "access", "access", "noop" },
 ```
 
-Because the provider fires on the *intent* to perform an RPC rather than on the wire event, a high `getattr` count is the signature of an attribute cache that is expiring too fast (a short `nm_acregmin`/`nm_acregmax`), and a high `lookup` count points at a path being re-resolved instead of cached. The DTrace provider is a BSD-style `dtrace_pattr_t`/`dtrace_probe` module (`dtnfsclient_load`, `dtnfsclient_provide`, `dtnfsclient_enable`), not an SDT probe array, so it is enabled by name like any other provider.
+Note the `"noop"` in the access row. The v3 ACCESS procedure maps to a no-op probe name in the v4 column, because NFSv4 has no ACCESS procedure — its equivalent is the ACCESS operation inside a compound, which the client does not reach through this probe index. So an access-cache event fired under that index carries no meaningful version label. Reading the table tells you at a glance which operations differ between versions.
 
-**Performance.** The dominant cost is round-trip latency, and the design attacks it in three places. First, the attribute and access caches (`n_vattr`/`n_attrstamp` and `n_accesscache` in `nfsnode`) turn repeated `stat`/`access` into local checks. Second, the client's async-write queue (`nm_bufq` in `nfsmount`, drained by the `nfsiod` daemons set up in `nfs_clnfsiod.c`) batches writes so a burst of `write()`s does not become a burst of synchronous RPCs. Third, NFSv4's compound and delegation machinery collapses multi-step sequences and skips RPCs entirely for delegated files. The `nfs.h` constants bound the data path: `NFS_RSIZE`/`NFS_WSIZE` default to 8192, `NFS_MAXASYNCDAEMON` to 64, and `NFS_MAXRCVTIMEO` to 60 seconds.
+The cache probes are declared in `sys/fs/nfsclient/nfs_kdtrace.h` as four identifiers per cache — hit, miss, load-done, flush-done — for both the attribute cache and the access cache:
 
-**Idempotence and the replay cache.** The classic NFS design constraint, stated in the textbook literature, is that file operations must be idempotent so a server can survive a crash or a lost reply: the same operation performed twice has the same effect as performed once. Over UDP a retransmitted request can arrive twice, so the server keeps a replay/idempotence cache (`nfsrvcache`/`nfsrchash_bucket` in `nfsrvcache.h`, managed in `nfs_nfsdcache.c`) that maps a request to its prior result and returns that result for a duplicate. This is why a `WRITE` carries a write verifier (`nm_verf` on the client) — the verifier lets the server recognize that a retransmitted write is the same write.
+```c
+extern uint32_t	nfscl_attrcache_flush_done_id;
+extern uint32_t	nfscl_attrcache_get_hit_id;
+extern uint32_t	nfscl_attrcache_get_miss_id;
+extern uint32_t	nfscl_attrcache_load_done_id;
+```
 
-**Common pitfalls.** A "server not responding" stall is usually the timeout/backoff policy in `nfs_commonkrpc.c` doing its job; the console message interval is tunable via the `vfs.nfs.downdelayinterval` sysctl (and the initial delay via `vfs.nfs.downdelayinitial`), both declared in `nfs_clvfsops.c`. A file that will not unlink is the silly-rename path: the client renames it to a hidden name and defers the removal to `nfs_inactive()`/`ncl_releasesillyrename()` in `nfs_clnode.c`, so the delete completes only when the last reference drops. Directory scans that appear to restart are the cookie mapping (`nfsdmap`) at work — an NFS cookie is opaque, so the client must keep the logical-offset-to-cookie table to resume where it left off.
+and are fired through macros that check the probe pointer before calling:
 
-**Connection to OS theory.** NFS is the textbook example of a *stateless* distributed filesystem: as the literature puts it, each request is self-contained (file handle, offset, count), so a server that crashes and recovers loses no open-file state because it keeps none. The trade-off the books draw is exactly the one in the code: statelessness pushes all coherence work onto the client caches (the attribute cache and close-to-open consistency here), while the stateful alternative — NFSv4's opens, locks, and delegations — moves that work onto the server in exchange for fewer round trips. Reading `nfs_proc()` (one op per RPC) next to `nfsrvd_compound()` (a loop over ops) is the shortest path from that theory to the implementation.
+```c
+#define	KDTRACE_NFS_ACCESSCACHE_GET_HIT(vp, uid, mode)	do {		\
+	if (dtrace_nfscl_accesscache_get_hit_probe != NULL)		\
+		(dtrace_nfscl_accesscache_get_hit_probe)(		\
+		    nfscl_accesscache_get_hit_id, (vp), (uid),		\
+		    (mode));						\
+} while (0)
+```
+
+The `!= NULL` test is the standard kernel DTrace idiom: an uncompiled kernel pays one branch, and a running script pays the indirect call. Hit-versus-miss ratios from these probes are the fastest way to answer "is my attribute cache too small, or is my workload just chatty?"
+
+### Performance: what to tune and why
+
+Every knob in `struct nfsmount` is a latency-versus-staleness tradeoff.
+
+`nm_rsize` and `nm_wsize` bound the read and write RPC sizes. Too small and a sequential read costs many round trips; too large and you hit servers that silently truncate, and you increase the tail latency of every small RPC sharing the same TCP connection. `nm_readahead` controls speculative fetching, which is the only thing that hides round-trip latency on a cold sequential read. `nm_readdirsize` is separate because directory cookies have their own size limit.
+
+`nm_aconnect` and `nm_aconn[]` exist to solve a head-of-line blocking problem: on a single TCP connection, a 32 KB read sits in front of a 200-byte GETATTR (the NFSv3 attribute-fetch procedure, the server-side counterpart of `stat()`), and that small RPC's latency becomes the read's latency. Extra connections let small operations bypass large ones. The field is commented as "Locked via nm_sockreq.nr_mtx", which tells you the connection array is protected by the mount's socket mutex rather than by a lock of its own.
+
+`nm_acregmin`/`nm_acregmax` and `nm_acdirmin`/`nm_acdirmax` are the staleness knobs. Raising them makes metadata-heavy workloads (compiles, `ls -lR`, `find`) much faster and makes cross-client visibility worse. There is no correct answer independent of the workload; the point is that the knobs are per-mount, so you can be aggressive on a read-only software tree and conservative on a shared scratch directory.
+
+`nm_bufq`, `nm_bufqlen`, `nm_bufqwant`, and `nm_bufqiods` are the asynchronous I/O queue: buffers waiting to be written, a count, a count of processes that want to add, and the number of nfsiod threads draining it — nfsiod being the kernel NFS I/O threads that empty the asynchronous write queue. This is the mechanism behind `nfs_nfsiodnew_sync()` and `ncl_nfsiodnew_tq()`. Under heavy write load, `nm_bufqwant` growing is the symptom of not enough I/O threads.
+
+### Server-side pitfalls
+
+**The replay cache is not a correctness mechanism for NFSv4.** `struct nfsrvcache` in `sys/fs/nfs/nfsrvcache.h`, managed by `nfs_nfsdcache.c`, recognises a retransmitted request and resends the stored reply. Under NFSv4.0 over TCP this is belt-and-braces; under NFSv4.1 the session slot and sequence number (`nd_slotid`, `nd_slotseq` in `struct nfsrv_descript`) do the job properly, because a slot can only carry one outstanding request. If you see duplicate operations being executed, look at which version and transport you are on before looking at the cache.
+
+**Lease expiry looks like corruption.** `lc_expiry` in `struct nfsclient` is the lease deadline. A client that stops renewing — because it is hung, or because the network partitioned — has its state discarded, and its next request gets `NFSERR_EXPIRED`. From the client's point of view the mount suddenly stops working and has to re-establish every open and lock. The client-side recovery path is `nfscl_recover()` and `nfscl_initiate_recovery()` in `nfs_clrpcops.c`.
+
+**Delegation recall races with local writes.** The server's callback can arrive while a local process holds the file open with dirty pages. The client must flush before it can return the delegation, which means the recall path can block on writeback. `nfscl_startdelegrecall()` and `nfscl_totalrecall()` separate the asynchronous start from the completion, and `nfscl_delegreturnvp()` does the actual return. A workload that writes continuously to a delegated file will fight this constantly — the delegation is granted and immediately recalled, which is worse than never granting one.
+
+**Credentials come off the wire, not from the server.** `nd->nd_cred` in `struct nfsrv_descript` is decoded from the request's `cb_cred` and is what `nfsvno_accchk()` and the subsequent vnode operations run against. This is why an NFS export can be mounted by a client whose users have different uids than the server's: the permission check is done with the *client's* claimed identity. It is also why the authentication flavour matters so much — with `AUTH_SYS` the client states its own uid and the server believes it, which is the security model NFS has always had.
+
+**Export configuration is enforced in the kernel.** `exp` in the `nfsvno_accchk()` call above is the export structure. The userland `mountd` computes exports; the kernel enforces them. A "the permissions look wrong" report is usually an export option (`-ro`, `-maproot`, `-alldirs`) rather than a vnode-level permission problem, and the distinction is visible here: export checks happen before the vnode operation, vnode permission checks happen inside it.
+
+### Theory connection
+
+Textbooks describe distributed file systems in terms of the *cache coherence* problem: how do you keep replicas consistent without communicating on every access? NFS's answer is to weaken the guarantee rather than to solve the problem. Close-to-open consistency says: we will not tell you when another client writes your file, but we will make sure that if it closes before you open, you see its writes. That is a deliberate trade — it costs nothing in the single-writer case, which is the common case, and it pushes the coordination cost onto the application, which must close and reopen to get a consistent view.
+
+The stateless design of NFSv3 is the same trade applied to the server. A stateless server can crash and lose nothing, because every request carries everything needed to service it. The cost is that the client must re-derive everything after a failure, and that the server cannot offer anything that requires memory — no delegations, no leases, no server-initiated callbacks. NFSv4 pays the state cost deliberately, and buys delegations, ACLs, and compound operations with it. Reading `struct nfsclient` next to the absence of any such structure in the NFSv3 path makes that trade concrete in a way no diagram does.
 
 ## See Also
 - [VFS — Virtual File System Layer](../README.md)
 - [UFS — FreeBSD's Native Filesystem](../../ufs/README.md)
 - [The Socket Layer — sockets, sockbuf, and UNIX-domain](../../kern/README_socket.md)
 
+- [VFS — Virtual File System Layer](../../README.md)
 
+### Source directories
 
-- VFS — Virtual File System Layer ([`sys/fs/README.md`](../README.md)): the vnode/VOP contract that both NFS ends honor.
-- UFS — FreeBSD's Native Filesystem ([`sys/ufs/README.md`](../../ufs/README.md)): the local on-disk layout the server's `nfsvno_` routines ultimately call into.
-- The Socket Layer ([`sys/kern/README_socket.md`](../../kern/README_socket.md)): the socket the SunRPC transport rides on.
-- Virtual Memory Subsystem ([`sys/vm/README.md`](../../vm/README.md)): the pager interface (`ncl_getpages`/`ncl_putpages`) the client uses to fetch NFS pages.
-- Source directories: [`sys/fs/nfs/`](.) (shared substrate), [`sys/fs/nfsclient/`](../nfsclient) (client), [`sys/fs/nfsserver/`](../nfsserver) (server), [`sys/rpc/`](../../rpc) (SunRPC transport).
-- Man pages: `nfs(5)`, [`nfsd(8)`](../../../usr.sbin/nfsd/nfsd.8), [`mountd(8)`](../../../usr.sbin/mountd/mountd.8), `mount(9)`, [`vnode(9)`](../../../share/man/man9/vnode.9), `vop(9)`, [`mbuf(9)`](../../../share/man/man9/mbuf.9), [`uio(9)`](../../../share/man/man9/uio.9), `rpc(9)`, [`dtrace(1)`](../../../cddl/contrib/opensolaris/cmd/dtrace/dtrace.1).
+- [`sys/fs/nfsclient/`](../nfsclient) — the client. Start with `nfs_clvfsops.c` (mount and `vfsops`), then `nfs_clvnops.c` (vnode operations and the page cache interaction), then `nfs_clrpcops.c` (the RPC layer), then `nfs_clstate.c` (NFSv4 open/lock state on the client).
+- [`sys/fs/nfsserver/`](../nfsserver) — the server. `nfs_nfsdkrpc.c` (RPC plumbing), `nfs_nfsdsocket.c` (`nfsrvd_dorpc()`, `nfsrvd_compound()`), `nfs_nfsdserv.c` (per-operation service routines), `nfs_nfsdport.c` (the layer that reaches the VFS, e.g. `nfsvno_accchk()`), `nfs_nfsdstate.c` (NFSv4 state), `nfs_nfsdcache.c` (replay cache).
+- [`sys/fs/nfs/`](.) — shared code. `nfsport.h` (the header that ties it together), `nfs.h` (`struct nfsrv_descript`, `struct nfsfh`), `nfs_commonsubs.c` (`nfscl_reqstart()` and the XDR helpers), `nfs_commonkrpc.c` (`newnfs_request()`, `nfscbd_nfsd()`), `nfsrvcache.h`, `nfsrvstate.h`, `nfsclstate.h`, `nfsproto.h` (protocol constants), `nfsm_subs.h` and `xdr_subs.h` (the encoding macros).
+- [`sys/rpc/`](../../rpc) — the SunRPC transport: `rpc_msg.h` (`struct call_body`, `struct rpc_msg`), `clnt.h` (`struct __rpc_client` and the transport call prototypes), `clnt_vc.c` (TCP client), `clnt_dg.c` (UDP client), `clnt_rc.c` (reconnecting wrapper), `svcrpc.c` (server side), `auth_none.c` and `auth_unix.c` (authentication flavours), `rpcb_clnt.c` (portmap client).
+
+### Related chapters
+
+- **VFS and the vnode layer** — the `vnode` structure, `struct vfsops`, and the vnode operation dispatch table. This chapter assumes you know what a VOP is and covers only how NFS implements one over a network.
+- **Buffer cache and page daemon** — page cache management, dirty page tracking, and reclaim. The NFS client's read and write paths are built on top of it, and `nfs_clbio.c` is the glue.
+- **Sockets and the network stack** — the transport that SunRPC rides on. Here the socket is treated as a byte pipe; the mbuf allocation, socket buffer management, and TCP state machine are covered elsewhere.
+- **UFS and local on-disk layout** — what the NFS server ends up calling into when it services a request against a local filesystem.
+
+### Man pages
+
+- [`mount_nfs(8)`](../../../sbin/mount_nfs/mount_nfs.8) — mounting an NFS filesystem from userland, including the options that map onto the fields of `struct nfsmount`.
+- [`mountd(8)`](../../../usr.sbin/mountd/mountd.8) — the userland daemon that computes and serves export configuration to the kernel.
+- [`exports(5)`](../../../usr.sbin/mountd/exports.5) — the syntax of the export list that [`mountd(8)`](../../../usr.sbin/mountd/mountd.8) reads.
+- [`fstab(5)`](../../../share/man/man5/fstab.5) — how NFS mounts are declared for automatic mounting.
+- [`nfsd(8)`](../../../usr.sbin/nfsd/nfsd.8) — the NFS server daemon and its kernel interaction.
+- `nfsstat(8)` — reports the client and server RPC counters that the kernel maintains (`struct nfsstatsv1` and `struct ext_nfsstats` in [`sys/fs/nfs/nfs.h`](nfs.h)).
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-08-31 22:12 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-08 15:13 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b13007-8f50b1db9`). AI-generated content — verify against source before relying on it._

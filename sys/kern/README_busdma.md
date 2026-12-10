@@ -4,103 +4,93 @@
 ---
 **Navigation:**
   **Up:** [Kernel Core — Structure and Entry Point](../README.md) ▸ [Source Tree — Layout and Conventions](../../README_internals.md)
-  **Related:** [Device Driver Framework — newbus and devclass](README_driver.md) | [NIC Drivers — from if_vr to iflib to if_cxgbe](../dev/README_nic_drivers.md) | [mbuf — Network Buffer Allocation and Chaining](../sys/README_mbuf.md)
+  **Related:** [Device Driver Framework — newbus and devclass](README_driver.md) | [NIC Drivers — from if_vr to iflib to if_cxgbe](../dev/README_nic_drivers.md) | [mbuf — Network Buffer Allocation and Chaining](../sys/README_mbuf.md) | [PCI and PCI Express — Enumeration, BARs, MSI, and Bridges](../dev/pci/README.md) | [LinuxKPI — Linux Kernel API Compatibility for Drivers](../compat/linuxkpi/README.md)
   **All chapters:** [Source Tree — Layout and Conventions](../../README_internals.md) | [Boot Process — UEFI Bootloader to Kernel Handoff](../../stand/efi/loader/README.md) | [Kernel Core — Structure and Entry Point](../README.md) | [Build System — buildworld and buildkernel](../../share/mk/README.md) | [System Calls and Image Activation — Entry, sysent, and exec](README_syscall.md) | [Kernel Modules and the Linker — KLD, SYSINIT, and linker sets](README_kld.md) | [Virtual Memory Subsystem — vm_page, UMA, and Pagers](../vm/README.md) | [Process Management — Scheduling and Lifecycle](README_process.md) ...
 ---
 
-
 ## Quick Summary
 
-Direct memory access lets a device read and write kernel memory without the CPU
-shuttling bytes through a register or a copy. The trouble is that the address a
-device puts on the bus is not the same thing the kernel calls a "physical"
-address. A 32-bit DMA engine cannot reach memory above 4 GiB; a device with a
-4 KiB boundary rule cannot be pointed at a buffer that straddles a 4 KiB
-boundary; and on a CPU with a write-back cache (one that defers storing a
-modified line to RAM), a device write can be invisible to the core that last
-touched the line. The `busdma` framework exists to hide all of that from the
-driver: a driver describes what its hardware *can* address with a **[DMA tag](../dev/README_nic_drivers.md#glossary)**,
-asks for a **DMA map** to hold a particular buffer, and then hands the buffer
-to the device. If the buffer happens to be unreachable, the framework
-transparently copies it through a **bounce buffer** in reachable memory, and a
-single `bus_dmamap_sync` call at the right moments keeps the copy and the
-caches correct.
+When a network card, disk controller, or crypto accelerator moves data, it does not ask the CPU to copy bytes into it. It reads and writes main memory directly, over the bus, while the CPU is off doing something else. That is Direct Memory [Access](../fs/nfs/README.md#glossary) (DMA), and it is the reason a gigabit interface can saturate a link without consuming a core. The problem is that a device does not share the CPU's idea of memory. It sees a different address space, described by however many address bits its DMA engine has, with whatever alignment its descriptor format demands — a descriptor being an in-memory record the device reads to learn the address and length of one piece of the transfer — and with no access to the CPU's caches. A buffer the kernel can happily `malloc()` is not automatically something a device can touch.
 
-The design splits cleanly into a machine-independent KPI (kernel programming
-interface) and per-architecture backends. The KPI, in `sys/kern/subr_bus_dma.c`,
-is the set of functions every driver calls — `bus_dma_tag_create`,
-`bus_dmamap_load`, `bus_dmamap_sync` — plus the common helpers that turn an
-[mbuf](../sys/README_mbuf.md#glossary) chain (the kernel's packet-data descriptor list) or a `uio` into a
-scatter/gather list. The backends, one per architecture in
-`sys/<arch>/<arch>/busdma_bounce.c`, make the actual decisions: does this page
-need a bounce, where does the bounce page come from, and what cache maintenance
-does this `sync` perform. In current FreeBSD the two are wired together through
-a function-pointer table (`struct bus_dma_impl`), so the KPI never has to know
-which backend a given tag uses.
+FreeBSD's answer is `bus_dma`, a set of abstractions sitting between the driver and the machine. A **[DMA tag](#glossary)** is a description of what one device or bus can address: the alignment its transfers must start at, the address boundary its transfers may not cross, the range of physical addresses it can reach, the largest *total* transfer it accepts (`maxsize`), the largest a *single [segment](#glossary)* inside that transfer may be (`maxsegsz`), and how many discontinuous pieces it tolerates in one transfer. A **[DMA map](#glossary)** is a per-transfer handle: the driver hands the map a buffer, the framework works out which physical pages back that buffer, checks each piece against the tag's constraints, and hands back a list of `{address, length}` pairs the driver can drop straight into hardware descriptors. The driver never computes a physical address, never splits a buffer around a boundary, and never asks whether this machine has [cache-coherent DMA](#glossary). It just asks the tag.
 
-The payoff is portability and safety. A network driver written once can run on
-an x86 machine where a 32-bit NIC must bounce everything above 4 GiB, and on an
-arm64 machine where the same NIC is direct but the CPU is not cache-coherent,
-without the driver author writing a single `if (__arm64__)`. The driver just
-follows the discipline: create the tag from the bus's tag, load the buffer,
-`sync` before and after each transfer, and unload when done. Everything else —
-the address-width math, the bounce page pool, the deferred-load [thread](README_process.md#glossary), the
-cache flushes — is busdma's job.
+The uncomfortable case is when the buffer does not satisfy the tag. A 32-bit DMA engine on a machine with 64 bits of physical memory cannot reach most of RAM. A device that needs transfers to start on a 4 KB boundary will not be happy with a buffer that happens to start 12 bytes into a page. Rather than refuse the transfer, busdma *bounces* it: it copies the data through an intermediate buffer that does satisfy the constraints, programs the device against that buffer, and copies back afterwards. Both of those copies are performed by `bus_dmamap_sync()`, not by the driver — see Deep Dive section 7. This costs a memcpy per transfer, which is why it is a fallback rather than the normal [path](../cam/README.md#glossary) for a transfer — but it is what lets one driver binary work on a laptop and on a rackmount server.
+
+Finally, busdma owns the ordering problem. Even on x86, where DMA and the CPU caches are kept coherent by hardware, a driver must call `bus_dmamap_sync()` before and after every transfer. On x86 that call is largely about memory *ordering* — making sure the CPU's writes to a descriptor are visible before the device is told to look at it, and that the CPU does not read data the device is still writing. On an architecture without coherent DMA, the same call performs the cache flushes and invalidates that make the copy correct. The driver writes the same four calls everywhere — load the buffer into the map, `bus_dmamap_sync()` with the PRE operation, `bus_dmamap_sync()` with the POST operation, and `bus_dmamap_unload()` — and the [backend](README_kdb.md#glossary) underneath decides what they mean.
+
+## Glossary
+
+**DMA tag** — an opaque handle (`bus_dma_tag_t`) describing the addressing capabilities of one device or bus: alignment, boundary, address range, maximum transfer size, and maximum segment count.
+
+**DMA map** — an opaque handle (`bus_dmamap_t`) representing one in-flight transfer; it holds the segment list produced by a load and, when bouncing is needed, the list of intermediate pages borrowed for that transfer.
+
+**Segment** — one contiguous `{ds_addr, ds_len}` pair in a map's segment list; a device programs one descriptor per segment, so the segment count is the number of descriptors the driver must find free.
+
+**Bounce buffer / bounce page** — a kernel page the busdma layer allocates because the caller's buffer violates a tag constraint; the device DMAs to the bounce page and the framework copies between it and the caller's buffer.
+
+**Bounce zone** — a per-tag pool of bounce pages (`struct bounce_zone`) with its own free/reserved/active counters and sysctl statistics, so a driver never waits on another driver's bounce pages.
+
+**Deferred load / busdma thread** — a load that cannot finish inline is queued to `busdma_thread()` in `sys/kern/subr_busdma_bounce.c`, which completes it and reports the result through the driver's callback instead of through the return value.
+
+**Cache-coherent DMA** — a property of some platforms where the CPU caches and the device observe the same memory contents without software intervention; its absence forces explicit flush and invalidate operations.
+
+**Scatter/gather (S/G)** — a device feature letting one transfer be described by several non-contiguous physical ranges, as opposed to a single contiguous buffer.
 
 ## Architecture
 
-The framework has three layers, and the most important recent change is how the
-bottom two are connected.
+busdma is split into three layers, and the split is the whole design.
 
-**The KPI layer** (`sys/kern/subr_bus_dma.c`) is machine-independent. It defines
-the public functions drivers call and the common load helpers. It does *not*
-know how to map a buffer; it only knows how to describe the request. The central
-abstraction it uses is `struct memdesc` (`sys/sys/memdesc.h`), a tagged union
-that says *what* the caller wants to load: a contiguous virtual address
-(`MEMDESC_VADDR`), a physical address (`MEMDESC_PADDR`), a scatter/gather list
-of either (`MEMDESC_VLIST`/`MEMDESC_PLIST`), a `uio` (`MEMDESC_UIO`), an mbuf
-chain (`MEMDESC_MBUF`), or an array of `vm_page` (`MEMDESC_VMPAGES`). A load
-request is really just a `memdesc` plus a `bus_dmamap_t`.
+**Layer 1 — the machine-independent [KPI](README_ipc.md#glossary) (kernel programming interface — the stable set of entry points drivers may call).** `sys/sys/bus_dma.h` declares the public entry points; `sys/kern/subr_bus_dma.c` (702 lines) implements the helpers that are genuinely machine-independent. The split is not "everything in `kern/` is MI" — the load *traversal* code is MI, while the load *primitive* is not. `_bus_dmamap_load_mbuf_sg()` in `sys/kern/subr_bus_dma.c` walks an [mbuf](../fs/nfs/README.md#glossary) (the kernel's basic unit of network packet memory) chain — an mbuf being the kernel's fixed-size network buffer unit; the chain structure itself is covered in the mbuf chapter listed under See Also — and calls `_bus_dmamap_load_buffer()` for each chunk, but `_bus_dmamap_load_buffer()` itself is supplied by the architecture backend, because only the backend knows how to turn a kernel virtual address into something a device can address on that machine. The same pattern appears for `_bus_dmamap_load_phys()` and for the `load_ma` path used by drivers holding an array of `struct vm_page *`.
 
-**The dispatch layer** is the function-pointer table. `bus_dma_tag_t` and
-`bus_dmamap_t` are opaque pointers (`typedef struct bus_dma_tag *bus_dma_tag_t`
-in `sys/sys/_bus_dma.h`). Every backend embeds a shared prefix,
-`struct bus_dma_tag_common`, whose first field is a pointer to a
-`struct bus_dma_impl` table of function pointers (`map_create`, `load_buffer`,
-`map_sync`, ...). The public KPI functions are thin inline wrappers that deref
-that pointer and call through the table. On x86 and arm64 the wrappers live in
-`sys/x86/include/bus_dma.h` and `sys/arm64/include/bus_dma.h` respectively; the
-table type is in `sys/x86/include/busdma_impl.h` /
-`sys/arm64/include/bus_dma_impl.h`. This is why the KPI in `subr_bus_dma.c` can
-stay stable while the bounce backend, the IOMMU backend, and any future backend
-plug in different behavior — the tag chooses its backend once, at
-`bus_dma_tag_create` time, and every map made from that tag dispatches to it.
+The MI file also owns the two helpers that network and character drivers call directly: `bus_dmamap_load_mbuf_sg()` and `bus_dmamap_load_uio()`. Both are thin wrappers that force `BUS_DMA_NOWAIT`, run the traversal, and then call `_bus_dmamap_complete()` to finalise the map. The callback variant, `bus_dmamap_load_mbuf()`, additionally invokes the driver's callback with the segment count and the total byte count. These wrappers are the whole of the reachable entry points, and they set the rule the rest of this chapter assumes: a load reached through a `_sg` or `uio` wrapper cannot defer, because `BUS_DMA_NOWAIT` is forced; only the callback forms may defer, and they do so when the buffer they are given — a user buffer whose pages may not be resident, for instance — makes it illegal to finish inline.
 
-**The backend layer** is per-architecture. The bounce backend
-(`bus_dma_bounce_impl`, defined in `sys/<arch>/<arch>/busdma_bounce.c`) is the
-default and the one this chapter focuses on. It owns the bounce page pool, the
-per-page bounce decision, and the architecture-specific `sync`. The IOMMU
-backend (`bus_dma_iommu_*`, `sys/dev/iommu/`) is an alternative that programs a
-translation engine so a device can address the full physical space without
-bouncing; `bus_dma_tag_set_domain` is the [hook](../netgraph/README.md#glossary) that moves a tag into that world.
-We keep the IOMMU to a single paragraph here: it exists precisely to remove the
-need to bounce, which is the clearest proof of *why* bouncing happens in the
-first place — a device's addressable window is smaller than the machine's RAM.
+**Layer 2 — the dispatch table.** On every architecture in the tree the tag is not a struct with fields the driver touches directly; it points at a `struct bus_dma_tag_common` whose first member is a `struct bus_dma_impl *` — a table of function pointers. `sys/x86/include/bus_dma.h` shows the whole KPI reduced to indirect calls:
 
-The shared bounce machinery (the page pool, the deferred-load thread, the
-accounting) lives in `sys/kern/subr_busdma_bounce.c`. Its header comment states
-the contract: it "currently assumes it can access internal members of opaque
-types like `bus_dma_tag_t` and `bus_dmamap`" and so is `#include`d into each
-backend rather than compiled standalone. That is the price of the impl-table
-design — the backend and the shared code are one translation unit per arch — but
-it lets the shared code reach into `struct bus_dmamap` without a second layer of
-accessors.
+```c
+static inline void
+bus_dmamap_sync(bus_dma_tag_t dmat, bus_dmamap_t map, bus_dmasync_op_t op)
+{
+	struct bus_dma_tag_common *tc;
+
+	if (map != NULL) {
+		tc = (struct bus_dma_tag_common *)dmat;
+		tc->impl->map_sync(dmat, map, op);
+	}
+}
+```
+
+This is why a driver can be written once. The `bus_dma_tag_t` a driver holds is the same type on x86, arm64, powerpc, riscv, and arm, and the call resolves through `impl` to whichever backend the kernel was built with. Note the NULL check: a NULL map, i.e. no transfer in flight, is legal to unload and to synchronise, and error paths reach it often, so the inline wrapper absorbs the test rather than making every driver repeat it.
+
+**Layer 3 — the backends.** Each architecture provides a `struct bus_dma_impl` and the functions it points at. On x86 and arm64 the bounce implementation is shared: `sys/x86/x86/busdma_bounce.c` (970 lines) contains the x86-specific parts and `#include`s `sys/kern/subr_busdma_bounce.c` (549 lines), which holds the bounce-page pool, the deferred-load machinery, and `_bus_dmamap_addseg()` / `_bus_dmamap_addsegs()` — the code that enforces the tag's boundary and `maxsegsz` constraints while building the segment list. The extern declaration `extern struct bus_dma_impl bus_dma_bounce_impl;` in `sys/x86/include/busdma_impl.h` is the [hook](../netgraph/README.md#glossary) — the single point where the backend is chosen; a machine with an IOMMU (an I/O memory management unit, a hardware block in the platform that sits between the device and memory and translates the device's addresses through to real physical pages) can substitute a different impl, which is how `bus_dma_iommu_load_ident()` and `bounce_bus_dma_id_mapped()` get a chance to short-circuit the copy entirely.
+
+Tag creation funnels through `common_bus_dma_tag_create()`, declared in `sys/x86/include/busdma_impl.h` but *defined separately by each architecture* in its own `busdma_machdep.c` (Layer 3a below). It takes the parent tag, the constraint arguments, the lock callback, and — importantly — a `size_t` and a `void **` so that each architecture can pass the size of its own tag struct and receive a pointer to it. That `size_t` is the whole reason the duplicated bodies can stay similar: the function does not need to know the wrapper's layout, only its size. The clamping rule each copy implements is the same — a child tag may only tighten, never loosen, what its parent allows — but the bodies are duplicated rather than shared, and they are not byte-identical: arm64 clamps one field x86 does not. Treat `common_bus_dma_tag_create()` as a per-architecture function with a shared shape, not as a machine-independent one.
+
+**Layer 3a — the per-architecture glue: the two `busdma_machdep.c` files.** The `impl` table and the load primitive it points at are not in `sys/kern/`; they are in a file with a name that is easy to confuse with the bounce file, `busdma_machdep.c`, and each architecture has its own.
+
+On x86, `sys/x86/x86/busdma_machdep.c` (193 lines) is the tag plumbing. It defines `common_bus_dma_tag_create()` — the allocator that `malloc()`s the caller's `sizeof(struct bus_dma_tag)` bytes, fills the common record (`common->impl = &bus_dma_bounce_impl;`), clamps `lowaddr`/`highaddr`/`boundary` against the parent, and hands the result back through the `void **` — and it defines the public `bus_dma_tag_create()` that dispatches to `tc->impl->tag_create()`, plus `bus_dma_tag_destroy()`, `bus_dma_template_clone()` and `bus_dma_tag_set_domain()`. Note the shape of the dispatch:
+
+```c
+	if (parent == NULL) {
+		error = bus_dma_bounce_impl.tag_create(parent, alignment,
+		    boundary, lowaddr, highaddr, maxsize, nsegments, maxsegsz,
+		    flags, lockfunc, lockfuncarg, dmat);
+	} else {
+		tc = (struct bus_dma_tag_common *)parent;
+		error = tc->impl->tag_create(parent, alignment,
+		    boundary, lowaddr, highaddr, maxsize, nsegments, maxsegsz,
+		    flags, lockfunc, lockfuncarg, dmat);
+	}
+```
+
+A root tag has no parent to inherit an `impl` from, so it calls the backend's `tag_create` directly; a child tag inherits the parent's backend. That is the whole of the x86 tag-creation path, and it is why the storage layout can differ per architecture without any driver noticing.
+
+`sys/arm64/arm64/busdma_machdep.c` (190 lines) is the same shape — the same `common_bus_dma_tag_create()`, the same `bus_dma_tag_create()` dispatch, the same `bus_dma_template_clone()` and `bus_dma_tag_set_domain()` — with one difference that matters: arm64 also clamps `common->alignment = MAX(parent->alignment, common->alignment);`, because on a non-coherent machine a child tag that relaxed its parent's alignment could produce a transfer the hardware cannot describe. That extra line is the evidence that the two bodies are copies rather than one shared function — same shape, not the same code. This is the file that forces the abstraction to be per-architecture: the load primitive and the sync semantics live behind `impl`, and this glue is what binds a freshly allocated tag to one particular backend.
 
 ## Key Data Structures
 
-The shared tag prefix and the dispatch table are identical on x86 and arm64
-(`sys/x86/include/busdma_impl.h`, mirrored in
-`sys/arm64/include/bus_dma_impl.h`):
+### The tag: a dispatch table plus a constraint record
+
+`sys/x86/include/busdma_impl.h:34` defines the record every tag begins with:
 
 ```c
 struct bus_dma_tag_common {
@@ -117,70 +107,20 @@ struct bus_dma_tag_common {
 	void		 *lockfuncarg;
 	int		  domain;
 };
-
-struct bus_dma_impl {
-	int (*tag_create)(bus_dma_tag_t parent,
-	    bus_size_t alignment, bus_addr_t boundary, bus_addr_t lowaddr,
-	    bus_addr_t highaddr, bus_size_t maxsize, int nsegments,
-	    bus_size_t maxsegsz, int flags, bus_dma_lock_t *lockfunc,
-	    void *lockfuncarg, bus_dma_tag_t *dmat);
-	int (*tag_destroy)(bus_dma_tag_t dmat);
-	int (*tag_set_domain)(bus_dma_tag_t);
-	bool (*id_mapped)(bus_dma_tag_t, vm_paddr_t, bus_size_t);
-	int (*map_create)(bus_dma_tag_t dmat, int flags, bus_dmamap_t *mapp);
-	int (*map_destroy)(bus_dma_tag_t dmat, bus_dmamap_t map);
-	int (*mem_alloc)(bus_dma_tag_t dmat, void** vaddr, int flags,
-	    bus_dmamap_t *mapp);
-	void (*mem_free)(bus_dma_tag_t dmat, void *vaddr, bus_dmamap_t map);
-	int (*load_ma)(bus_dma_tag_t dmat, bus_dmamap_t map,
-	    struct vm_page **ma, bus_size_t tlen, int ma_offs, int flags,
-	    bus_dma_segment_t *segs, int *segp);
-	int (*load_phys)(bus_dma_tag_t dmat, bus_dmamap_t map,
-	    vm_paddr_t buf, bus_size_t buflen, int flags,
-	    bus_dma_segment_t *segs, int *segp);
-	int (*load_buffer)(bus_dma_tag_t dmat, bus_dmamap_t map,
-	    void *buf, bus_size_t buflen, struct pmap *pmap, int flags,
-	    bus_dma_segment_t *segs, int *segp);
-	void (*map_waitok)(bus_dma_tag_t dmat, bus_dmamap_t map,
-	    struct memdesc *mem, bus_dmamap_callback_t *callback,
-	    void *callback_arg);
-	bus_dma_segment_t *(*map_complete)(bus_dma_tag_t dmat, bus_dmamap_t map,
-	    bus_dma_segment_t *segs, int nsegs, int error);
-	void (*map_unload)(bus_dma_tag_t dmat, bus_dmamap_t map);
-	void (*map_sync)(bus_dma_tag_t dmat, bus_dmamap_t map,
-	    bus_dmasync_op_t op);
-#ifdef KMSAN
-	void (*load_kmsan)(bus_dmamap_t map, struct memdesc *mem);
-#endif
-};
 ```
 
-The tag's constraint fields are the whole story of "what can this device
-address". `alignment` is the required alignment of every segment's bus address;
-`boundary` is the size of the region a single segment must not straddle (0 means
-no boundary rule); `lowaddr`/`highaddr` is the address window, i.e. the
-address-width limit — a 32-bit device has `highaddr` of `0xffffffff`;
-`maxsize` is the largest single transfer; `nsegments` is the maximum number of
-scatter/gather segments the device's [descriptor ring](../dev/README_nic_drivers.md#glossary) can hold; `maxsegsz` is the
-largest single segment. `common_bus_dma_tag_create` (in the per-arch machdep —
-`sys/x86/x86/busdma_machdep.c` on x86, `sys/arm64/arm64/busdma_machdep.c` on
-arm64) enforces the invariants up front — `boundary` must be at least `maxsegsz`,
-and `maxsegsz` must be non-zero — and normalizes `lowaddr`/`highaddr` to page
-boundaries:
+Seven of these fields are the constraints a driver passes to `bus_dma_tag_create()` and that the framework consults on every load:
 
-```c
-	/* Basic sanity checking */
-	if (boundary != 0 && boundary < maxsegsz)
-		maxsegsz = boundary;
-	if (maxsegsz == 0)
-		return (EINVAL);
-	...
-	common->lowaddr = trunc_page((vm_paddr_t)lowaddr) + (PAGE_SIZE - 1);
-	common->highaddr = trunc_page((vm_paddr_t)highaddr) + (PAGE_SIZE - 1);
-```
+- `alignment` — every segment must start at a multiple of this. A device that can DMA from any byte passes 1; one needing page-aligned starts passes `PAGE_SIZE`.
+- `boundary` — no segment may cross a multiple of this value. A device with a 64 KB scatter/gather limit passes 65536.
+- `lowaddr` / `highaddr` — the two ends of the range of physical addresses the device *cannot* use. Everything from `lowaddr` up to `highaddr` is forbidden; everything below `lowaddr` or above `highaddr` is reachable. The names mislead, so read them as the bottom and the top of the *excluded window*, never as the bounds of the usable range. A device that can reach all of memory passes `lowaddr = highaddr = BUS_SPACE_MAXADDR`, an empty window. A 32-bit engine on a 64-bit machine passes `lowaddr` at the top of the first 4 GB with `highaddr = BUS_SPACE_MAXADDR`, so every page above 4 GB falls inside the window — that is the condition that forces bouncing.
+- `maxsize` — the largest total transfer this tag supports.
+- `nsegments` — how many discontinuous pieces one transfer may have. This is the number of hardware descriptors the driver must be able to fill.
+- `maxsegsz` — the largest a single segment may be.
 
-The backend then extends the shared prefix. On x86
-(`sys/x86/x86/busdma_bounce.c`):
+The remaining fields are not driver-supplied constraints. `flags` carries the allocation hints listed below, `lockfunc`/`lockfuncarg` the lock a deferring driver uses, and `domain` a NUMA preference — NUMA (non-uniform memory access) being a machine whose memory is attached to particular processors and is cheaper to reach from those processors than from others. A tag records which [domain](README_socket.md#glossary)'s memory it would rather have, and the allocator honours that preference when it can; see `DOMAINSET_PREF()` in Deep Dive 6.
+
+That record is the *first member* of a per-architecture wrapper, and that is the point worth being precise about, because the two layouts you will find in the tree look contradictory otherwise. `bus_dma_tag_t` is a pointer to the wrapper, not to the common record. On x86 the wrapper is `struct bus_dma_tag` at `sys/x86/x86/busdma_bounce.c:69`:
 
 ```c
 struct bus_dma_tag {
@@ -192,75 +132,83 @@ struct bus_dma_tag {
 };
 ```
 
-`map_count` tracks how many live maps the tag has (so `bus_dma_tag_destroy`
-can refuse with `EBUSY` while any remain); `bounce_flags` is the backend's
-private bit field (`BUS_DMA_COULD_BOUNCE`, `BUS_DMA_FORCE_MAP`, ...);
-`segments` is the per-tag preallocated scatter/gather array that a load fills
-in; and `bounce_zone` links the tag to its pool of bounce pages. arm64's tag
-(`sys/arm64/arm64/busdma_bounce.c`) adds `alloc_size` and `alloc_alignment` for
-its `bus_dmamem_alloc` path.
+So `dmat->bounce_zone` and `dmat->bounce_flags` are wrapper fields, and `dmat->common.maxsize`, `dmat->common.alignment` and `dmat->common.lowaddr` are the record's fields reached through the first member — exactly the accesses quoted later in this chapter. Because the common record is first, a pointer to the wrapper and a pointer to the record are the same address, which is what makes the `(struct bus_dma_tag_common *)dmat` cast in the inline `bus_dmamap_sync()` wrapper above a legitimate reinterpretation rather than a bug: the backend's sync code needs the record, and the driver only ever holds the wrapper. arm64's wrapper is the same idea with different extras — `alloc_size`, `alloc_alignment`, `map_count`, `bounce_flags`, a `segments` array, and `bounce_zone` — which is why the storage size has to be passed into `common_bus_dma_tag_create()` as a `size_t`.
 
-The map is the per-buffer instance. x86's `struct bus_dmamap`:
+`lockfunc`/`lockfuncarg` are how a driver that defers loads tells busdma how to take its own lock when the busdma thread needs to call back into it. `busdma_lock_mutex()` in `sys/kern/subr_bus_dma.c` is the generic implementation:
 
 ```c
-struct bus_dmamap {
-	STAILQ_HEAD(, bounce_page) bpages;
-	int		       pagesneeded;
-	int		       pagesreserved;
-	bus_dma_tag_t	       dmat;
-	struct memdesc	       mem;
-	bus_dmamap_callback_t *callback;
-	void		      *callback_arg;
-	__sbintime_t	       queued_time;
-	STAILQ_ENTRY(bus_dmamap) links;
-#ifdef KMSAN
-	struct memdesc	       kmsan_mem;
-#endif
-};
+void
+busdma_lock_mutex(void *arg, bus_dma_lock_op_t op)
+{
+	struct mtx *dmtx;
+
+	dmtx = (struct mtx *)arg;
+	switch (op) {
+	case BUS_DMA_LOCK:
+		mtx_lock(dmtx);
+		break;
+	case BUS_DMA_UNLOCK:
+		mtx_unlock(dmtx);
+		break;
+	default:
+		panic("Unknown operation 0x%x for busdma_lock_mutex!", op);
+	}
+}
 ```
 
-`bpages` is the list of bounce pages this map is currently using; `pagesneeded`
-and `pagesreserved` are the high-water mark and the committed reservation of
-bounce pages (so a deferred load can be retried later without re-counting);
-`mem` is the `memdesc` of whatever was last loaded; `callback`/`callback_arg`
-and `queued_time`/`links` are the deferred-load machinery. arm64's map adds the
-cache-coherency [state](../netpfil/pf/README.md#glossary) that the sync path needs:
+`_busdma_dflt_lock()` is the placeholder installed when no lock is needed, and its entire body is a `panic()` — reaching it means a driver deferred a load on a tag that was never told how to defer.
+
+The `impl` pointer selects the backend. The entries that matter for this chapter are `id_mapped` (can this device address this range directly — the question that decides whether a load bounces), `load_buffer` / `load_phys` / `load_ma` (the per-architecture load primitives), `map_waitok` and `map_complete` (the deferred-load pair), `map_unload`, and `map_sync`.
+
+### The segment: what a hardware descriptor wants
+
+`sys/sys/bus_dma.h:134` — this is the entire payload of a load:
 
 ```c
-	u_int			flags;
-#define	DMAMAP_COHERENT		(1 << 0)
-#define	DMAMAP_FROM_DMAMEM	(1 << 1)
-#define	DMAMAP_MBUF		(1 << 2)
-	int			sync_count;
-	...
-	struct sync_list	slist[];
+typedef struct bus_dma_segment {
+	bus_addr_t	ds_addr;	/* DMA address */
+	bus_size_t	ds_len;		/* length of transfer */
+} bus_dma_segment_t;
 ```
 
-The flexible array `slist[]` is the reason the arm64 map is sized per-load: it
-records, one entry per non-coherent segment, the virtual address, physical
-address, starting page, and length that `bus_dmamap_sync` must run cache
-maintenance over. x86, being coherent, needs no such list and keeps the map a
-fixed size.
+The driver's job after a load is to walk this array and fill descriptors. `ds_addr` is a bus address, not a physical address and certainly not a virtual one — on a machine with an IOMMU it is an IOVA, an I/O virtual address being the device-visible address that the IOMMU translates through to a real physical page.
 
-The bounce page and its pool are the heart of the bounce mechanism, shared in
-`sys/kern/subr_busdma_bounce.c`. A `bounce_page` pairs one page of reachable
-memory with the slice of client data that was copied into it:
+### The sync operations
+
+`sys/sys/_bus_dma.h:33`:
 
 ```c
-struct bounce_page {
-	char		*vaddr;		/* kva of bounce buffer */
-	bus_addr_t	busaddr;	/* Physical address */
-	char		*datavaddr;	/* kva of client data */
-#if defined(__amd64__) || defined(__i386__)
-	vm_page_t	datapage[2];	/* physical page(s) of client data */
-#else
-	vm_page_t	datapage;	/* physical page of client data */
-#endif
-	vm_offset_t	dataoffs;	/* page offset of client data */
-	bus_size_t	datacount;	/* client data count */
-	STAILQ_ENTRY(bounce_page) links;
-};
+typedef int bus_dmasync_op_t;
+```
 
+and from `sys/sys/bus_dma.h`:
+
+```c
+#define	BUS_DMASYNC_PREREAD	1
+#define	BUS_DMASYNC_POSTREAD	2
+#define	BUS_DMASYNC_PREWRITE	4
+#define	BUS_DMASYNC_POSTWRITE	8
+```
+
+The values are a bitmask rather than an enum, so a backend can OR them together when one operation covers both directions. `PRE` means "the CPU is done touching this buffer, the device is about to"; `POST` means "the device is done, the CPU is about to touch it again."
+
+### Allocation flags
+
+From `sys/sys/bus_dma.h`:
+
+```c
+#define	BUS_DMA_ALLOCNOW	0x02	/* perform resource allocation now */
+#define	BUS_DMA_COHERENT	0x04	/* hint: map memory in a coherent way */
+#define	BUS_DMA_ZERO		0x08	/* allocate zero'ed memory */
+```
+
+plus `BUS_DMA_KEEP_PG_OFFSET` (0x400) and `BUS_DMA_LOAD_MBUF` (0x800). `BUS_DMA_KEEP_PG_OFFSET` is the one drivers use least and need most: it requires that the page offset of the kernel virtual address be preserved in the first physical segment address, for devices whose hardware expects a header or trailer at a fixed offset within the page. `BUS_DMA_LOAD_MBUF` is set internally — `_bus_dmamap_load_mbuf_sg()` ORs it into the flags it passes down — so the backend can tell that the buffer came from an mbuf.
+
+### The bounce pool
+
+A bounce page is only useful if the driver that needs one can get it without waiting on some other driver, so the pool is per-tag. `struct bounce_zone` at `sys/kern/subr_busdma_bounce.c:65`:
+
+```c
 struct bounce_zone {
 	STAILQ_ENTRY(bounce_zone) links;
 	STAILQ_HEAD(, bounce_page) bounce_page_list;
@@ -280,377 +228,442 @@ struct bounce_zone {
 	bus_addr_t	lowaddr;
 	char		zoneid[8];
 	char		lowaddrid[20];
+	struct sysctl_ctx_list sysctl_tree;
+	struct sysctl_oid *sysctl_tree_top;
 };
 ```
 
-The [zone](../vm/README.md#glossary) exists to make bounce allocation O(1) and bounded. Instead of calling
-`vm_page_alloc` on every transfer — slow, and unbounded under load — each tag
-draws from a per-zone freelist (`bounce_page_list`) capped by the global
-`MAX_BPAGES` (8192 on amd64, 512 on small i386 machines, 4096 on arm64). The
-`total_bounced`/`total_deferred` counters and the per-zone sysctl tree are what
-make a bouncing system debuggable from userspace.
+The counters split bounce pages three ways, and the split is what makes the accounting safe under concurrency: `free_bpages` are available, `reserved_bpages` have been promised to a specific map but not yet handed to the device, and `active_bpages` are in use by an in-flight transfer. A load reserves first (`reserve_bounce_pages()`) and consumes later (`add_bounce_page()`), so two loads cannot both be handed the same page while the first is still being set up. `bounce_map_waitinglist` holds maps that asked for pages the zone could not supply and must wait. `total_bounced` and `total_deferred` feed the [sysctl](README_cred.md#glossary) tree built by `bounce_bus_dma_zone_setup()`, which is how you find out at runtime that a machine is bouncing far more than it should.
 
-Finally, the scatter/gather element a load produces is a `bus_dma_segment_t`:
-a pair of fields, `ds_addr` (the device bus address of the segment) and
-`ds_len` (its length), exercised throughout `sys/kern/subr_memdesc.c`. It is
-the unit a device's descriptor ring consumes — a sequence of `(ds_addr, ds_len)`
-pairs.
+### The per-map bounce bookkeeping
+
+`struct bus_dmamap` is defined per-architecture, so rather than quote a definition, here are the fields as they appear in use in `add_bounce_page()` in `sys/kern/subr_busdma_bounce.c`:
+
+```c
+	bz = dmat->bounce_zone;
+	if (map->pagesneeded == 0)
+		panic("add_bounce_page: map doesn't need any pages");
+	map->pagesneeded--;
+
+	if (map->pagesreserved == 0)
+		panic("add_bounce_page: map doesn't need any pages");
+	map->pagesreserved--;
+```
+
+`pagesneeded` is the count of bounce pages the load decided it requires; `pagesreserved` is how many it has actually pulled from the zone; `bpages` is the STAILQ (FreeBSD's singly-linked tail queue, the kernel's usual choice when only head-insert and tail-append are needed) of `struct bounce_page` entries borrowed for this transfer. `dmat->bounce_zone` is the tag's pool, and `bounce_flags` is a wrapper field rather than a common-record field. On x86 the `BUS_DMA_KMEM_ALLOC` bit of `bounce_flags` records whether `bus_dmamem_alloc()` used the contiguous or non-contiguous kernel allocator — `bounce_bus_dmamem_free()` in `sys/x86/x86/busdma_bounce.c` reads that bit to decide between `free()` and `kmem_free()`.
+
+Each `struct bounce_page` records both sides of the copy: `vaddr` and `busaddr` for the bounce page itself, and `datavaddr`, `datapage`, `dataoffs`, `datacount` for the caller's buffer being copied to or from. On amd64 `datapage` is an array of two `vm_page_t` with a separate `dataoffs`, because an amd64 bounce can straddle a page boundary; the `#if defined(__amd64__)` branches in `add_bounce_page()` make that explicit.
 
 ## Deep Dive
 
-### Creating a tag
+### 1. Loading an mbuf chain into a segment list
 
-`bus_dma_tag_create` is the public entry; it delegates to the backend's
-`tag_create`, which for the bounce backend funnels into
-`common_bus_dma_tag_create`. That function (shown above) is where the tag is
-actually built. Both arches build it the same way in their per-arch machdep —
-`sys/x86/x86/busdma_machdep.c` on x86 and `sys/arm64/arm64/busdma_machdep.c` on
-arm64 — where `common_bus_dma_tag_create` sets `common->impl` to
-`&bus_dma_bounce_impl`, runs the sanity checks, `malloc`s the tag, and merges
-the parent's constraints before the bounce backend extends the prefix. Two
-details matter. First, it inherits constraints from the *parent* tag — the one
-you pass in, normally `bus_get_dma_tag(dev)` — taking the intersection of the
-address windows and the stricter boundary, so a driver's tag can only be
-*narrower* than the bus it sits on:
+The public entry point is in `sys/kern/subr_bus_dma.c`:
 
 ```c
-	/* Take into account any restrictions imposed by our parent tag */
-	if (parent != NULL) {
-		common->impl = parent->impl;
-		common->lowaddr = MIN(parent->lowaddr, common->lowaddr);
-		common->highaddr = MAX(parent->highaddr, common->highaddr);
-		if (common->boundary == 0)
-			common->boundary = parent->boundary;
-		else if (parent->boundary != 0) {
-			common->boundary = MIN(parent->boundary,
-			    common->boundary);
-		}
-		common->domain = parent->domain;
-	}
-```
-
-Second, it picks the backend. In the bounce path `common->impl` is set to
-`&bus_dma_bounce_impl` before the parent merge, and a parent (an IOMMU tag, for
-example) can override it. The `lockfunc`/`lockfuncarg` pair is the driver's
-promise to lock its own state whenever busdma needs to touch it asynchronously;
-if the driver passes `NULL`, busdma installs `_busdma_dflt_lock`, which
-`panic`s — a deliberate tripwire, because a tag whose maps can be deferred *must*
-provide a lock:
-
-```c
-void
-_busdma_dflt_lock(void *arg, bus_dma_lock_op_t op)
-{
-	panic("driver error: _bus_dma_dflt_lock called");
-}
-```
-
-### Loading a buffer
-
-A load is a three-stage pipeline that the KPI and the backend split. The KPI
-normalizes the request into a `memdesc` and, for the list-based helpers, walks
-the list. `_bus_dmamap_load_vlist` (in `sys/kern/subr_bus_dma.c`) is the
-representative: it iterates the caller's virtual-address scatter/gather list and
-folds each range into the backend's `load_buffer` one at a time:
-
-```c
-static int
-_bus_dmamap_load_vlist(bus_dma_tag_t dmat, bus_dmamap_t map,
-    bus_dma_segment_t *list, int sglist_cnt, struct pmap *pmap, int *nsegs,
-    int flags, size_t offset, size_t length)
+int
+bus_dmamap_load_mbuf_sg(bus_dma_tag_t dmat, bus_dmamap_t map, struct mbuf *m0,
+    bus_dma_segment_t *segs, int *nsegs, int flags)
 {
 	int error;
 
-	error = 0;
-	for (; sglist_cnt > 0 && length != 0; sglist_cnt--, list++) {
-		char *addr;
-		size_t ds_len;
+#ifdef KMSAN
+	struct memdesc mem = memdesc_mbuf(m0);
+	_bus_dmamap_load_kmsan(dmat, map, &mem);
+#endif
 
-		KASSERT((offset < list->ds_len),
-		    ("Invalid mid-segment offset"));
-		addr = (char *)(uintptr_t)list->ds_addr + offset;
-		ds_len = list->ds_len - offset;
-		offset = 0;
-		if (ds_len > length)
-			ds_len = length;
-		length -= ds_len;
-		KASSERT((ds_len != 0), ("Segment length is zero"));
-		error = _bus_dmamap_load_buffer(dmat, map, addr, ds_len, pmap,
-		    flags, NULL, nsegs);
-		if (error)
-			break;
-	}
+	flags |= BUS_DMA_NOWAIT;
+	*nsegs = -1;
+	error = _bus_dmamap_load_mbuf_sg(dmat, map, m0, segs, nsegs, flags);
+	++*nsegs;
+	_bus_dmamap_complete(dmat, map, segs, *nsegs, error);
 	return (error);
 }
 ```
 
-The backend's `load_buffer` (the bounce backend's `bounce_bus_dmamap_load_buffer`)
-then does the real work, page by page. For each page of the buffer it asks,
-"can this device address this page directly?" That is the bounce decision, made
-by `addr_needs_bounce` (is the page's physical address above `highaddr`?),
-`alignment_bounce` (does the segment's bus address meet `alignment`?), and
-`cacheline_bounce` (does the segment respect `boundary`?). If the answer is no,
-the backend takes a `bounce_page` from the zone, copies the page's data into it,
-and records a `bounce_page` entry pointing at the client data. If the answer is
-yes, it records the page's own physical address. Either way the result is a
-`bus_dma_segment_t` — `ds_addr` is the *bus* address the device should use (the
-bounce page's address, or the page's physical address), and `ds_len` is how much
-of it. The segments are accumulated into `map->dmat`'s preallocated `segments`
-array and the count is returned to the caller via `*segp`.
+Two of these lines are conditional instrumentation. `KMSAN` is FreeBSD's kernel memory sanitiser, a debug-kernel feature that tracks the initialisation state of every byte of kernel memory; `struct memdesc` is its memory-descriptor record, the summary of which buffer a piece of code is about to touch, which is why the block exists only under `#ifdef KMSAN` and does nothing in a normal kernel.
 
-The load can also *defer*. `bus_dmamap_load` takes a `flags` argument that is
-either `BUS_DMA_WAITOK` (0x00, "safe to sleep") or `BUS_DMA_NOWAIT` (0x01, "not
-safe to sleep"), the two values defined at the top of `sys/sys/bus_dma.h`. A
-load that must bounce but is called `NOWAIT` (the common case, because it is
-usually called from an interrupt) first reserves bounce pages with
-`_bus_dmamap_reserve_pages` (in `sys/kern/subr_busdma_bounce.c`):
+Three things happen here. `BUS_DMA_NOWAIT` is forced, because a driver filling a transmit [descriptor ring](../dev/README_nic_drivers.md#glossary) — the ring being the array of descriptors in memory that the driver fills and the device consumes — cannot sleep. `*nsegs` is initialised to `-1`, which is the sentinel `_bus_dmamap_addseg()` uses to mean "the segment list is empty, this is the first segment." And `_bus_dmamap_complete()` runs unconditionally, even on error — the backend needs the chance to release any bounce pages it reserved.
+
+The traversal itself is short:
 
 ```c
 static int
-_bus_dmamap_reserve_pages(bus_dma_tag_t dmat, bus_dmamap_t map, int flags)
+_bus_dmamap_load_mbuf_sg(bus_dma_tag_t dmat, bus_dmamap_t map,
+    struct mbuf *m0, bus_dma_segment_t *segs, int *nsegs, int flags)
 {
-	struct bounce_zone *bz;
+	struct mbuf *m;
+	int error;
 
-	/* Reserve Necessary Bounce Pages */
-	mtx_lock(&bounce_lock);
-	if (flags & BUS_DMA_NOWAIT) {
-		if (reserve_bounce_pages(dmat, map, 0) != 0) {
-			map->pagesneeded = 0;
-			mtx_unlock(&bounce_lock);
-			return (ENOMEM);
+	error = 0;
+	for (m = m0; m != NULL && error == 0; m = m->m_next) {
+		if (m->m_len > 0) {
+			if ((m->m_flags & M_EXTPG) != 0)
+				error = _bus_dmamap_load_mbuf_epg(dmat,
+				    map, m, segs, nsegs, flags);
+			else
+				error = _bus_dmamap_load_buffer(dmat, map,
+				    m->m_data, m->m_len, kernel_pmap,
+				    flags | BUS_DMA_LOAD_MBUF, segs, nsegs);
 		}
-	} else {
-		...
-```
-
-If no free bounce page is available under `NOWAIT`, the load does not fail the
-transfer. It queues the map on the global `bounce_map_callbacklist` (linked via
-the map's `links` field, stamped with `queued_time`) and returns control to the
-driver. A dedicated kernel thread, `busdma_thread`, is woken whenever a bounce
-page frees up; it walks the waiting list, retries the load, and when one finally
-succeeds it calls the driver's `callback` with the driver's `lockfunc` held so
-the driver can safely program its hardware. This is the "callback model for
-deferred loads": the driver never blocks, and it never has to know that the
-transfer was delayed.
-
-### Synchronizing: making the copy and the cache correct
-
-`bus_dmamap_sync` is the function that turns a loaded map into a *correct*
-transfer. The public wrapper dispatches through the impl table:
-
-```c
-static inline void
-bus_dmamap_sync(bus_dma_tag_t dmat, bus_dmamap_t map, bus_dmasync_op_t op)
-{
-	struct bus_dma_tag_common *tc;
-
-	if (map != NULL) {
-		tc = (struct bus_dma_tag_common *)dmat;
-		tc->impl->map_sync(dmat, map, op);
 	}
+	CTR5(KTR_BUSDMA, "%s: tag %p tag flags 0x%x error %d nsegs %d",
+	    __func__, dmat, flags, error, *nsegs);
+	return (error);
 }
 ```
 
-The `op` is one of four operations, named from the *device's* point of view:
-`BUS_DMA_PREREAD` and `BUS_DMA_POSTREAD` bracket a transfer in which the device
-*reads* the buffer (host to device), and `BUS_DMA_PREWRITE` and `BUS_DMA_POSTWRITE`
-bracket one in which the device *writes* the buffer (device to host). They are enumerated in `bus_dmasync_op_t`
-(`sys/sys/bus_dma.h`); the driver picks the pair that matches the transfer
-direction.
+It walks `m_next` — the mbuf chain itself is covered in the mbuf chapter listed under See Also — and for each cluster with `m_len > 0` hands one chunk to the backend. Note `kernel_pmap`: this is a kernel buffer, so the kernel's own page map is used. Contrast `_bus_dmamap_load_uio()` in the same file, which for `UIO_USERSPACE` pulls the [pmap](../vm/README.md#glossary) out of the thread's process instead. A `uio` is the kernel's description of a user-space buffer — a segment flag saying whether the data is in the caller's or the kernel's address space, plus the base address, length, and the thread it came from — which is why the character-device path uses it and the network path does not:
 
-The bounce backend's `bounce_bus_dmamap_sync` does two different jobs depending
-on architecture, and this is the crux of the chapter.
+```c
+	if (uio->uio_segflg == UIO_USERSPACE) {
+		KASSERT(uio->uio_td != NULL,
+			("bus_dmamap_load_uio: USERSPACE but no proc"));
+		pmap = vmspace_pmap(uio->uio_td->td_proc->p_vmspace);
+```
 
-**On x86 (cache-coherent), sync is what performs the bounce copy.** x86 is
-write-back coherent, so a device write is always visible to the CPU and no cache
-maintenance is needed. But a *bounced* transfer still needs the data moved
-between the client buffer (high memory) and the bounce page (low memory), and
-that copy is driven by the sync calls:
+User buffers are the motivation for the deferral machinery: the pages may not be resident, and pinning them can sleep. Note that this path is not itself reachable from the `uio` wrapper above, which forces `BUS_DMA_NOWAIT`; the loads that actually defer are the callback forms, and they defer precisely when the buffer they are handed makes it illegal to finish inline.
 
-- A host-to-device transfer (device READ): the CPU has filled the client buffer.
-  `BUS_DMA_PREREAD` copies client → bounce so the device, which can only reach
-  the bounce page, reads the right bytes. `BUS_DMA_POSTREAD` is a no-op.
-- A device-to-host transfer (device WRITE): the device writes the bounce page.
-  `BUS_DMA_PREWRITE` is a no-op; `BUS_DMA_POSTWRITE` copies bounce → client so
-  the CPU sees the result.
+`m->m_flags & M_EXTPG` routes external-page mbufs to `_bus_dmamap_load_mbuf_epg()`, because an external mbuf's data is not reachable as a plain kernel virtual address and must be handled as a page list.
 
-This answers the "why must even a cache-coherent x86 driver call
-`bus_dmamap_sync`" question: because the sync is the hook that performs the
-bounce copy. The driver cannot cheaply tell whether a given load was bounced, so
-it calls `sync` unconditionally; when the map is direct (no bounce), the call
-degenerates to a cheap no-op.
+### 2. Where the tag's constraints actually bite
 
-**On arm64 (not cache-coherent), sync also maintains the dcache.** The same four
-calls additionally run cache operations over the map's `slist[]` entries (the
-`struct sync_list` array, one per non-coherent segment). `PREWRITE` invalidates
-the dcache so a stale line does not later overwrite the device's write;
-`POSTWRITE` cleans and invalidates so the CPU reads fresh data from RAM; the
-READ-side ops clean/invalidate symmetrically. The map's `DMAMAP_COHERENT` flag
-lets the backend skip the cache work when a map is known to be coherent (for
-example, memory allocated by `bus_dmamem_alloc` that the backend marked
-coherent). So the *same* driver source, calling the *same* four `sync` operations
-in the *same* order, gets a bounce copy on x86 and a bounce copy plus a cache
-flush on arm64 — the difference is entirely inside `bounce_bus_dmamap_sync`.
+The backend's `_bus_dmamap_load_buffer()` eventually calls `_bus_dmamap_addsegs()`, which is where the tag becomes real:
 
-### The mbuf and uio helpers
+```c
+static bool
+_bus_dmamap_addsegs(bus_dma_tag_t dmat, bus_dmamap_t map, bus_addr_t curaddr,
+    bus_size_t sgsize, bus_dma_segment_t *segs, int *segp)
+{
+	bus_size_t done, todo;
 
-Network and character drivers rarely call `bus_dmamap_load` on a raw buffer;
-they call the typed helpers, all in `sys/kern/subr_bus_dma.c`.
-`bus_dmamap_load_mbuf_sg` is the one a NIC uses. It walks the mbuf chain (the
-mbuf structure itself is covered in the mbuf chapter — here it is just a source
-of data pages), maps each mbuf's data into the map, and returns a
-`bus_dma_segment_t` list — one segment per mbuf data page that the device can
-reach directly, or per bounce page where it cannot. That list is exactly the
-shape a scatter/gather NIC's descriptor ring wants: a sequence of
-`(ds_addr, ds_len)` pairs the hardware walks to assemble or disassemble the
-packet without the CPU touching it. `bus_dmamap_load_mbuf` is the non-scatter
-variant that returns a single bus address (for devices with no S/G engine), and
-`bus_dmamap_load_uio` does the equivalent for a `uio`, which is what character
-and block drivers use to DMA directly to a user buffer. All three build a
-`memdesc` (`memdesc_mbuf` / `memdesc_uio`) and fall through to the same backend
-`load_*` path, so the bounce and sync behavior is identical.
+	while (sgsize > 0) {
+		todo = MIN(sgsize, dmat_maxsegsz(dmat));
+		done = _bus_dmamap_addseg(dmat, map, curaddr, todo, segs,
+		    segp);
+		if (done == 0)
+			return (false);
+		curaddr += done;
+		sgsize -= done;
+	}
+	return (true);
+}
+```
+
+`_bus_dmamap_addseg()` is the interesting one — it is the code that turns "a 100 KB physically contiguous run" into "three segments" when the device has a 64 KB boundary:
+
+```c
+	/*
+	 * Make sure we don't cross any boundaries.
+	 */
+	if (!vm_addr_bound_ok(curaddr, sgsize, dmat_boundary(dmat)))
+		sgsize = roundup2(curaddr, dmat_boundary(dmat)) - curaddr;
+
+	/*
+	 * Insert chunk into a segment, coalescing with
+	 * previous segment if possible.
+	 */
+	seg = *segp;
+	if (seg == -1) {
+		seg = 0;
+		segs[seg].ds_addr = curaddr;
+		segs[seg].ds_len = sgsize;
+	} else {
+		if (curaddr == segs[seg].ds_addr + segs[seg].ds_len &&
+		    (segs[seg].ds_len + sgsize) <= dmat_maxsegsz(dmat) &&
+		    vm_addr_bound_ok(segs[seg].ds_addr,
+		    segs[seg].ds_len + sgsize, dmat_boundary(dmat)))
+			segs[seg].ds_len += sgsize;
+		else {
+			if (++seg >= dmat_nsegments(dmat))
+				return (0);
+			segs[seg].ds_addr = curaddr;
+			segs[seg].ds_len = sgsize;
+		}
+	}
+	*segp = seg;
+	return (sgsize);
+```
+
+Read the coalescing condition carefully. Two physically adjacent chunks are merged into one segment only if all three hold: the new chunk starts exactly where the previous one ended (`curaddr == segs[seg].ds_addr + segs[seg].ds_len`), the merged length still fits `maxsegsz`, and the merged range still does not cross a boundary. That is what keeps the segment count down — a driver with a fixed descriptor ring depends on this, because a load that produces more segments than the ring has entries must fail.
+
+The `if (++seg >= dmat_nsegments(dmat)) return (0);` line is the hard limit. Returning 0 propagates up through `_bus_dmamap_addsegs()` and fails the load. This is why drivers size their segment arrays from the tag's `nsegments` rather than guessing.
+
+The `KASSERT` at the top of `_bus_dmamap_addseg()` is worth reading too: it fires if a segment address exceeds `BUS_SPACE_MAXADDR`, and prints the tag's flags and low/high addresses. Hitting it in a debug kernel nearly always means a driver built a tag whose excluded window does not actually cover the memory it is trying to use, so a segment was built for an address the tag never permitted.
+
+### 3. Deciding whether to bounce
+
+Before any copying, the backend counts what it will need. `_bus_dmamap_pagesneeded()` in `sys/x86/x86/busdma_bounce.c`:
+
+```c
+	count = 0;
+	curaddr = buf;
+	while (buflen != 0) {
+		sgsize = buflen;
+		if (addr_needs_bounce(dmat, curaddr)) {
+			sgsize = MIN(sgsize,
+			    PAGE_SIZE - (curaddr & PAGE_MASK));
+			if (pagesneeded == NULL)
+				return (true);
+			count++;
+		}
+		curaddr += sgsize;
+		buflen -= sgsize;
+	}
+```
+
+`addr_needs_bounce()` is the per-architecture predicate — it is the single place where "this address is outside what the device can reach" is decided. When it returns true, the loop clips the chunk to the remainder of the current page and counts one bounce page, because a bounce buffer can never straddle a page. The `pagesneeded == NULL` early return is a cheap "does this transfer need any bouncing at all?" test used before committing to the reservation.
+
+The architecture-specific flavours of this decision are visible in the function names across the tree: `addr_needs_bounce()`, `alignment_bounce()`, and `cacheline_bounce()` are all defined in the per-arch backends (`sys/x86/x86/busdma_bounce.c` and `sys/arm64/arm64/busdma_bounce.c`), and each answers a different question — is the address out of range, is the alignment wrong, or does this platform require bouncing for cache-line reasons.
+
+### 4. Taking a bounce page
+
+Borrowing a bounce page happens in two steps, and the two steps move the zone's counters in opposite directions. The first is the *reserve* step, `reserve_bounce_pages()` in `sys/kern/subr_busdma_bounce.c`, which puts pages on account to a specific map without handing any of them over:
+
+```c
+static int
+reserve_bounce_pages(bus_dma_tag_t dmat, bus_dmamap_t map, int commit)
+{
+	struct bounce_zone *bz;
+	int pages;
+
+	mtx_assert(&bounce_lock, MA_OWNED);
+	bz = dmat->bounce_zone;
+	pages = MIN(bz->free_bpages, map->pagesneeded - map->pagesreserved);
+	if (commit == 0 && map->pagesneeded > (map->pagesreserved + pages))
+		return (map->pagesneeded - (map->pagesreserved + pages));
+	bz->free_bpages -= pages;
+	bz->reserved_bpages += pages;
+	map->pagesreserved += pages;
+	pages = map->pagesneeded - map->pagesreserved;
+
+	return (pages);
+}
+```
+
+The `commit` argument is the difference between "can you do this at all?" and "do it." With `commit == 0` the function only reports how many pages it would have to take, and returns the shortfall if the zone cannot cover them; that is the [probe](../cddl/dev/dtrace/README.md#glossary) `_bus_dmamap_reserve_pages()` runs under `BUS_DMA_NOWAIT` before deciding between `ENOMEM` and queuing the map on the zone's waiting list. With `commit == 1` the counters actually move: `free_bpages -= pages`, `reserved_bpages += pages`, `map->pagesreserved += pages`. Note that the lock is already held on entry — the `mtx_assert()` is the function's way of saying so.
+
+The second is the *consume* step, `add_bounce_page()`, which takes the page out of the pool for real and binds it to the map's own `bpages` list:
+
+```c
+	mtx_lock(&bounce_lock);
+	bpage = STAILQ_FIRST(&bz->bounce_page_list);
+	if (bpage == NULL)
+		panic("add_bounce_page: free page list is empty");
+
+	STAILQ_REMOVE_HEAD(&bz->bounce_page_list, links);
+	bz->reserved_bpages--;
+	bz->active_bpages++;
+	mtx_unlock(&bounce_lock);
+```
+
+Watch the counters across the two: reserve is `free_bpages--` / `reserved_bpages++`, consume is `reserved_bpages--` / `active_bpages++`. A page is never in two of the three buckets at once, which is what makes the accounting safe when two loads are competing for the same zone.
+
+The `panic()` on an empty list is not sloppiness: the caller reserved pages before getting here, so an empty list means the reservation accounting is already broken. The `BUS_DMA_KEEP_PG_OFFSET` branch just below adjusts both `bpage->vaddr` and `bpage->busaddr` by the page offset, which is how a device expecting its header at a fixed in-page offset still works when the caller's buffer was not aligned.
+
+Note the amd64 assertion in the same function: `KASSERT(map != &nobounce_dmamap, ...)`. `nobounce_dmamap` is a singleton map used for transfers that are known not to need bouncing; passing it to the bounce path means the caller skipped the check.
+
+### 5. Completing a deferred load
+
+When a load cannot finish now, the map goes on a list and the busdma thread picks it up. `busdma_thread()` in `sys/kern/subr_busdma_bounce.c`:
+
+```c
+	thread_lock(curthread);
+	sched_class(curthread, PRI_ITHD);
+	sched_ithread_prio(curthread, PI_SWI(SWI_BUSDMA));
+	thread_unlock(curthread);
+	for (;;) {
+		mtx_lock(&bounce_lock);
+		while (STAILQ_EMPTY(&bounce_map_callbacklist))
+			mtx_sleep(&bounce_map_callbacklist, &bounce_lock, 0,
+			    "-", 0);
+		STAILQ_INIT(&callbacklist);
+		STAILQ_CONCAT(&callbacklist, &bounce_map_callbacklist);
+		mtx_unlock(&bounce_lock);
+```
+
+The thread is placed in the interrupt thread [class](../geom/README.md#glossary) at `PI_SWI(SWI_BUSDMA)` priority, which is the priority the equivalent software interrupt would have had — that is deliberate, because the completion runs the driver's callback and the driver's callback may touch hardware state that interrupt handlers also touch. The `STAILQ_CONCAT` under the lock, then processing outside it, is the standard pattern for keeping the critical section — the region of code that runs while a lock is held — short: the lock is dropped before any driver code runs.
+
+### 6. What `bus_dmamem_alloc()` does with the same constraints
+
+The tag's constraints also drive allocation. `bounce_bus_dmamem_alloc()` in `sys/x86/x86/busdma_bounce.c` picks the cheapest allocator that can satisfy them. `DOMAINSET_PREF(dmat->common.domain)` is the NUMA preference described above — it turns the tag's `domain` field into the argument the allocator wants, so the memory comes from the preferred domain when one is available:
+
+```c
+	if (dmat->common.maxsize <= PAGE_SIZE &&
+	    dmat->common.alignment <= PAGE_SIZE &&
+	    dmat->common.lowaddr >= ptoa((vm_paddr_t)Maxmem) &&
+	    attr == VM_MEMATTR_DEFAULT) {
+		*vaddr = malloc_domainset_aligned(dmat->common.maxsize,
+		    dmat->common.alignment, M_DEVBUF,
+		    DOMAINSET_PREF(dmat->common.domain), mflags);
+```
+
+The `lowaddr >= ptoa((vm_paddr_t)Maxmem)` test is the interesting one. `ptoa()` converts a page count to bytes, and `Maxmem` is the total installed physical memory the kernel knows about, so the test asks whether the excluded window begins at or above the top of RAM. If it does, no page the kernel can hand out lies inside the window, *any* page is reachable, and plain `malloc()` will do — no contiguous allocation is needed. The next branch tries the non-contiguous `kmem_alloc_attr_domainset()` when `nsegments` is large enough to cover the transfer in page-sized pieces; only the last resort is `kmem_alloc_contig_domainset()`, which is expensive because it must find physically contiguous memory. This is the concrete reason a driver that asks for a smaller `nsegments` in its tag can end up slower: it forces the contiguous allocator.
+
+### 7. Where the bounce copy actually happens
+
+Bouncing and synchronisation look like two separate topics, and they are — but on a bounced transfer they are the *same call*. The driver never copies anything. `bus_dmamap_sync()` does, and the direction of the copy is chosen by which of the four operations the driver passes.
+
+When a load bounces, the caller's buffer is not what the device is programmed against; the reserved bounce page(s) are. So the framework has to move the bytes, and it has exactly two opportunities to do so: at the moment the driver is about to hand the descriptor to the device, and at the moment the driver has taken the completed descriptor back. Those two moments are the PRE and POST sync calls. `BUS_DMASYNC_PREWRITE` is where the framework copies the caller's buffer **into** the bounce page(s), before the descriptor is armed; `BUS_DMASYNC_POSTREAD` is where it copies the bounce page(s) back **into** the caller's buffer, after the interrupt. The `bpage->datavaddr` / `bpage->datapage` / `bpage->dataoffs` fields described in Key Data Structures exist to make that copy possible — they are the destination of the PRE copy and the source of the POST copy.
+
+Here is that walk, abridged from `bounce_bus_dmamap_sync()` in `sys/x86/x86/busdma_bounce.c`. The two loops are the same shape and differ only in the argument order of the copy:
+
+```c
+static void
+bounce_bus_dmamap_sync(bus_dma_tag_t dmat, bus_dmamap_t map, bus_dmasync_op_t op)
+{
+	struct bounce_page *bpage;
+	char *datavaddr, *tempvaddr;
+	bus_size_t datacount1, datacount2;
+
+	if (map == NULL)
+		goto out;
+	if ((bpage = STAILQ_FIRST(&map->bpages)) == NULL)
+		goto out;
+
+	if ((op & BUS_DMASYNC_PREWRITE) != 0) {
+		while (bpage != NULL) {
+			datavaddr = bpage->datavaddr;
+			datacount1 = bpage->datacount;
+			tempvaddr = NULL;
+			if (datavaddr == NULL) {
+				tempvaddr =
+				    pmap_quick_enter_page(bpage->datapage[0]);
+				datavaddr = tempvaddr + bpage->dataoffs;
+				datacount1 = min(PAGE_SIZE - bpage->dataoffs,
+				    datacount1);
+			}
+			bcopy(datavaddr, bpage->vaddr, datacount1);
+			if (tempvaddr != NULL)
+				pmap_quick_remove_page(tempvaddr);
+			/* datapage[1] != 0: the caller's buffer straddles
+			 * two pages, so copy the remainder too. */
+			if (bpage->datapage[1] != 0) {
+				tempvaddr =
+				    pmap_quick_enter_page(bpage->datapage[1]);
+				datacount2 = bpage->datacount - datacount1;
+				bcopy(tempvaddr, bpage->vaddr + datacount1,
+				    datacount2);
+				if (tempvaddr != NULL)
+					pmap_quick_remove_page(tempvaddr);
+			}
+			bpage = STAILQ_NEXT(bpage, links);
+		}
+		dmat->bounce_zone->total_bounced++;
+	}
+
+	if ((op & BUS_DMASYNC_POSTREAD) != 0) {
+		while (bpage != NULL) {
+			/* same shape, arguments in the other order */
+			...
+			bcopy(bpage->vaddr, datavaddr, datacount1);
+			...
+			bpage = STAILQ_NEXT(bpage, links);
+		}
+		dmat->bounce_zone->total_bounced++;
+	}
+out:
+	atomic_thread_fence_rel();
+	...
+}
+```
+
+The abridgement drops the `BUS_DMASYNC_PREREAD` and `BUS_DMASYNC_POSTWRITE` branches, which are the same shape again, and elides the `KASSERT`s. `tempvaddr` is set to `NULL` at the top of each loop body rather than only inside the `datavaddr == NULL` branch, which is what makes the later `if (tempvaddr != NULL)` test read as a check rather than as a use of an uninitialised pointer.
+
+Four things are worth reading off this. The loop is driven off `map->bpages`, so a transfer that needed no bouncing has an empty list and falls straight through to `out:` — this is the same function on every transfer, bounced or not. `bcopy(datavaddr, bpage->vaddr, ...)` in the `PREWRITE` branch moves data **from** the caller's buffer **into** the bounce page, and `bcopy(bpage->vaddr, datavaddr, ...)` in the `POSTREAD` branch moves it back out; that argument swap is the whole of the "direction". The `datavaddr == NULL` case is where `bpage->datapage` is used instead of `datavaddr`, because the caller's buffer may not be directly addressable — `pmap_quick_enter_page()` maps it in for the duration of the copy, and `datapage[1]` covers the amd64 case of a buffer that straddles two pages. And `total_bounced++` is incremented once per direction, which is what the bounce zone's own sysctl counter reports. The `atomic_thread_fence_rel()` at `out:` is the ordering half of the call, and it runs whether or not any bytes moved. A *release* fence is the guarantee that every load and store the CPU issued before the fence is observed as having completed before anything issued after it: the fence does not itself move data or wait for the device, it stops the CPU and compiler from pulling the descriptor writes (or the buffer reads) across the fence in either direction. That is the property the whole x86 rationale in Advanced Notes rests on.
+
+That gives one fixed two-line sequence per direction, and the POST line is the same shape in both cases:
+
+```c
+	/* TX: memory -> device */
+	bus_dmamap_sync(dmat, map, BUS_DMASYNC_PREWRITE);
+	/* ... arm the descriptor, kick the device ... */
+	bus_dmamap_sync(dmat, map, BUS_DMASYNC_POSTWRITE);
+
+	/* RX: device -> memory */
+	bus_dmamap_sync(dmat, map, BUS_DMASYNC_PREREAD);
+	/* ... arm the descriptor, kick the device ... */
+	bus_dmamap_sync(dmat, map, BUS_DMASYNC_POSTREAD);
+```
+
+Read the RX pair as the case that makes a *bounced* receive correct. `PREREAD` does no bounce bookkeeping at all: on a non-coherent machine it is the invalidate that discards the caller's stale copy of the buffer, and nothing else. The bounce pages were already allocated and bound at load time by `reserve_bounce_pages()` / `add_bounce_page()`, long before any sync runs, so there is no per-transfer state for `PREREAD` to establish. The copy-back is entirely a `POSTREAD` event: it is where the data the device wrote into the bounce page is copied into the caller's buffer. Without the POST call the bytes land in a page the driver has already let go of, and the caller's buffer keeps its old contents — a silent corruption, not a crash.
+
+The ordering constraint that follows is the one drivers get wrong: **the POST sync must precede `bus_dmamap_unload()`**. Unload releases the bounce pages back to the zone (and, for a deferred load, the reservation accounting), so once it has run there is no `datavaddr` left to copy into. `bus_dmamap_unload()` performs no implicit synchronisation — the man page for [`bus_dma(9)`](../../share/man/man9/bus_dma.9) says so explicitly — so a driver that unloads without a matching POST leaves the copy outstanding, or worse, drops the pages before the copy happens.
 
 ## Flow / Diagram
 
 ```mermaid
 sequenceDiagram
-    participant DRV as Driver
-    participant KPI as MI KPI (subr_bus_dma.c)
-    participant IMPL as bus_dma_impl table
-    participant BOUNCE as bounce backend (busdma_bounce.c)
-    participant ZONE as bounce_zone (subr_busdma_bounce.c)
-    participant THR as busdma_thread
+    participant D as Driver
+    participant K as subr_bus_dma.c (MI KPI)
+    participant B as Backend (busdma_bounce.c)
+    participant Z as bounce_zone
+    participant T as busdma_thread
+    participant H as Hardware
 
-    DRV->>KPI: bus_dma_tag_create(parent, align, boundary, lo, hi, ...)
-    KPI->>IMPL: tag_create
-    IMPL->>BOUNCE: common_bus_dma_tag_create
-    BOUNCE-->>DRV: bus_dma_tag_t (impl = &bus_dma_bounce_impl)
-
-    DRV->>KPI: bus_dmamap_load(map, buf, len, callback, arg, NOWAIT)
-    KPI->>KPI: build struct memdesc
-    KPI->>IMPL: load_buffer / load_mbuf_sg
-    IMPL->>BOUNCE: bounce_bus_dmamap_load_buffer
-    BOUNCE->>BOUNCE: per page: addr_needs_bounce / alignment_bounce
-    alt page reachable
-        BOUNCE-->>BOUNCE: segment = (phys addr, len)
-    else page unreachable
-        BOUNCE->>ZONE: reserve_bounce_pages
-        ZONE-->>BOUNCE: bounce_page (free_bpages > 0)
-        BOUNCE->>BOUNCE: copy page -> bounce_page
-        BOUNCE-->>BOUNCE: segment = (bounce busaddr, len)
+    D->>K: bus_dmamap_load_mbuf_sg(dmat, map, m0, segs, &nsegs, flags)
+    K->>K: flags |= BUS_DMA_NOWAIT; *nsegs = -1
+    loop each mbuf in chain
+        K->>B: _bus_dmamap_load_buffer(m->m_data, m->m_len, kernel_pmap, ...)
+        B->>B: addr_needs_bounce(dmat, curaddr)?
+        alt address reachable and conforming
+            B->>B: _bus_dmamap_addsegs() -> split at boundary/maxsegsz
+        else must bounce
+            B->>Z: reserve_bounce_pages(map)
+            Z-->>B: bounce_page(s)
+            B->>B: add_bounce_page() links page to map->bpages
+        end
     end
-    BOUNCE-->>DRV: bus_dma_segment_t *segs, *segp
-
-    opt no free bounce page under NOWAIT
-        BOUNCE->>THR: queue map on bounce_map_callbacklist
-        DRV-->>DRV: return, keep going
-        THR->>BOUNCE: retry load (page freed)
-        THR->>DRV: callback(arg) with lockfunc held
+    alt load can complete now
+        K->>B: _bus_dmamap_complete(dmat, map, segs, nsegs, error)
+        B-->>K: segment list, nsegs
+        K-->>D: returns segment list, nsegs
+        D->>K: bus_dmamap_sync(dmat, map, BUS_DMASYNC_PREWRITE)
+        K->>B: tc->impl->map_sync()
+        B->>B: bcopy caller buffer <-> bounce page
+        D->>H: program descriptors from segs[], kick device
+        H-->>D: DMA completes, interrupt
+        D->>K: bus_dmamap_sync(dmat, map, BUS_DMASYNC_POSTWRITE)
+        K->>B: tc->impl->map_sync()
+        D->>K: bus_dmamap_unload(dmat, map)
+        K->>B: tc->impl->map_unload() releases bounce pages
+    else load must defer (callback forms only - not reachable from the NOWAIT mbuf or uio wrappers)
+        B->>T: map queued on bounce_map_callbacklist
+        K-->>D: returns BUS_DMA_WAITOK-deferred indication
+        T->>T: wake, STAILQ_CONCAT under bounce_lock
+        T->>B: retry load, then callback
+        B-->>D: driver callback invoked with segs, nsegs, total
     end
-
-    DRV->>KPI: bus_dmamap_sync(map, PREWRITE)
-    KPI->>IMPL: map_sync
-    IMPL->>BOUNCE: bounce_bus_dmamap_sync
-    Note over BOUNCE: x86: no-op / arm64: invalidate dcache
-    DRV->>DRV: device writes bounce page
-    DRV->>KPI: bus_dmamap_sync(map, POSTWRITE)
-    KPI->>IMPL: map_sync
-    IMPL->>BOUNCE: bounce_bus_dmamap_sync
-    Note over BOUNCE: x86: copy bounce->client / arm64: clean+invalidate
-    DRV->>KPI: bus_dmamap_unload(map)
 ```
 
 ## Advanced Notes
 
-**Observing bouncing from userspace.** The bounce backend exports a sysctl
-tree under `hw.busdma` (the `SYSCTL_NODE(_hw, OID_AUTO, busdma, ...)` in each
-`busdma_bounce.c`, plus the per-zone `sysctl_tree`/`sysctl_tree_top` in
-`struct bounce_zone`). `hw.busdma.total_bpages` reports the global pool size
-(the `SYSCTL_INT(_hw_busdma, OID_AUTO, total_bpages, ...)` in
-`sys/kern/subr_busdma_bounce.c`), and each zone exposes `total_bounced` and
-`total_deferred`. A healthy 64-bit system with 64-bit devices shows near-zero
-`total_bounced`; a 32-bit NIC on a machine with more than 4 GiB of RAM will show
-it climbing with traffic. That counter, not a code trace, is usually the first
-thing you look at when a DMA driver is "slow" — the cost is the copy, and the
-copy is what the counter measures.
+**Finding out that you are bouncing.** The [bounce zone](#glossary) exposes `total_bpages`, `free_bpages`, `reserved_bpages`, `active_bpages`, `total_bounced`, `total_deferred`, and `total_deferred_time` through a per-zone sysctl tree built by `bounce_bus_dma_zone_setup()`, with `busdma_sysctl_tree()` and `busdma_sysctl_tree_top()` providing the plumbing. A non-zero `total_deferred` on a network driver means the *callback* form of the load is deferring — `bus_dmamap_load_mbuf()`, the only entry points that may defer at all — and not the `_sg` or `uio` transmit paths, which force `BUS_DMA_NOWAIT` and fail outright instead (Glossary, "Deferred load"). Each deferral moves the completion onto `busdma_thread()`, which on a busy driver shows up as latency spikes rather than throughput loss. `total_bounced` climbing steadily means the tag's excluded window — the range between `lowaddr` and `highaddr` — is covering memory the device could in fact have reached, usually because the tag was built without inheriting from the bus's own tag, so it never learned the machine's real DMA limits and left `lowaddr` too low.
 
-**The deferred-load race is the one to respect.** The whole point of the
-callback model is that the driver's `callback` can run in `busdma_thread`, not
-in the thread that called `bus_dmamap_load`. That is why the tag's `lockfunc`
-exists and why `_busdma_dflt_lock` panics: if a driver passes `NULL` but its
-maps can be deferred, the callback will dereference driver state with no lock
-held. The discipline is: any tag whose maps may be loaded `NOWAIT` (i.e. almost
-any tag used from an interrupt) must pass a real `lockfunc`/`lockfuncarg`, and
-the driver must take that lock around every access to the state the callback
-touches — including the `callback_arg` buffer the driver passed in.
+**Tracing without DTrace probes.** busdma is instrumented with `CTR5(KTR_BUSDMA, ...)` at the interesting points — the mbuf loader, the uio loader, and the alloc/free paths all emit through it. Enabling the `busdma` [ktr class](README_kdb.md#glossary) with [`ktr(4)`](../../share/man/man4/ktr.4) gives you tag pointer, flags, error, and `nsegs` per load, which is usually enough to answer "why did this transfer need four segments?" without rebuilding. For latency, the `fbt` [provider](../geom/README.md#glossary) in [`dtrace(1)`](../../cddl/contrib/opensolaris/cmd/dtrace/dtrace.1) can attach to `bus_dmamap_load_mbuf_sg`, `_bus_dmamap_addseg`, and `bounce_bus_dmamap_sync` by name; `total_deferred_time` in the zone is the framework's own accumulated answer to "how much time have we spent waiting."
 
-**Coherency is a property of the map, not the architecture.** The arm64
-`DMAMAP_COHERENT` flag shows that "this architecture is non-coherent" is not the
-same as "this map needs a flush." Memory returned by `bus_dmamem_alloc` can be
-allocated in a region the backend marks coherent, in which case `sync` skips the
-cache work even on arm64. The inverse holds on x86: the architecture is
-coherent, but a *bounced* map still needs the copy, so `sync` is not a no-op
-there. Treat `bus_dmamap_sync` as "make this map consistent for this
-direction," never as "flush the cache."
+**The sync sequence is not optional and not symmetric.** For a device-to-memory transfer (a receive), the correct order is `BUS_DMASYNC_PREREAD` before the device touches the buffer and `BUS_DMASYNC_POSTREAD` after the interrupt. For memory-to-device (a transmit), it is `BUS_DMASYNC_PREWRITE` before arming the descriptor and `BUS_DMASYNC_POSTWRITE` after completion. Reversing PRE and POST is the classic bug: on a non-coherent arm64 the driver then invalidates a cache line it is about to fill, discarding its own data, or flushes before the CPU has finished writing. `bus_dmamap_unload()` performs no implicit synchronisation at all — the man page for [`bus_dma(9)`](../../share/man/man9/bus_dma.9) says so explicitly — so a driver that unloads without a matching POST leaves the copy outstanding.
 
-**Why `boundary` and `maxsegsz` are coupled.** `common_bus_dma_tag_create`
-clamps `maxsegsz` down to `boundary` when `boundary` is smaller. The reason is
-that a segment longer than the boundary would, by definition, be allowed to
-straddle the boundary the device forbids; the only consistent resolution is to
-shrink the maximum segment so the invariant "no segment crosses a boundary" is
-always satisfiable. If your device has a 4 KiB boundary and you ask for
-`maxsegsz` of 64 KiB, the tag quietly caps the segment at 4 KiB and the load
-will produce more, smaller segments — which is correct, but worth knowing when a
-driver's descriptor count suddenly doubles.
+**Why x86 still needs the call.** On x86 the caches are coherent with DMA, so `bounce_bus_dmamap_sync()` is not doing flushes. What it must still do is establish ordering: the CPU's stores to the descriptor must be globally visible before the device reads the descriptor, and the CPU must not read data buffers before the device has finished writing them. x86's memory model does not order stores against device reads for free, and a store buffer can hold a descriptor write long after the driver "wrote" it. Skipping the call on x86 therefore does not fail deterministically — it fails occasionally, which is worse.
 
-**Textbook connection.** The tag/map/bounce split is the operating-system
-generalization of the IOMMU's job done in software. A textbook IOMMU
-(Tanenbaum and Bos, *Modern Operating Systems*; also the device-driver
-treatment in the FreeBSD Device Drivers chapter) gives the device a translation
-engine so it can use a compact, contiguous "bus address space" that the
-hardware maps onto scattered physical pages — eliminating both the address-width
-limit and the need to copy. busdma's bounce backend is what you get when there is
-no such engine: the kernel itself performs the translation, and when the
-translation is impossible (address out of range) it performs a copy instead. The
-IOMMU backend in `sys/dev/iommu/` is the point where the two meet: it programs
-the real engine and turns `addr_needs_bounce` off, which is why an IOMMU-equipped
-machine stops bouncing. The `sync` operation, meanwhile, is the software shadow
-of the hardware cache-coherency protocol: on a coherent interconnect the
-protocol is in the silicon and `sync` is free; on a non-coherent one the kernel
-must issue the invalidate/clean instructions itself, which is exactly what
-`bounce_bus_dmamap_sync` does over the `slist[]`.
+**Segment count is a resource, not a statistic.** `nsegments` in the tag is the number of descriptors the driver must be able to fill, and `_bus_dmamap_addseg()` returns 0 when that limit is reached, failing the load. A driver that sizes its segment array smaller than the tag's `nsegments` will see spurious `ENOMEM`-style failures under load that correlate with packet size, because larger packets span more pages and therefore need more segments. The reverse mistake — a huge `nsegments` with a small `maxsegsz` — pushes `bounce_bus_dmamem_alloc()` toward the non-contiguous allocator, which is fine, but a *small* `nsegments` pushes it toward `kmem_alloc_contig_domainset()`, which is not.
 
-**Pitfalls.** (1) Loading the same map twice without an intervening
-`bus_dmamap_unload` is a bug — the map holds the previous load's `memdesc` and
-bounce pages. (2) Forgetting `POSTWRITE` after a device-to-host transfer means
-the CPU reads stale data on non-coherent hardware and, on a bounce, never copies
-the bounce page back. (3) Sizing `nsegments` too small makes a load of a large
-mbuf chain fail with `ENOSPC` even though the total `maxsize` is fine — the
-constraint that binds is often the segment count, not the byte count. (4) Using
-`BUS_DMA_NOWAIT` from a context that *can* sleep throws away the ability to
-defer and turns a transient bounce-page shortage into a hard `ENOMEM`; prefer
-`WAITOK` outside interrupts.
+**Deferral and locking are the sharpest edge.** A driver that permits deferred loads must pass a `lockfunc`/`lockfuncarg` pair, because the busdma thread will call the driver's callback from a different context, potentially while the driver's own interrupt handler is running. `_busdma_dflt_lock()` panics precisely to catch the driver that forgot. The related hazard is that the callback runs at `PI_SWI(SWI_BUSDMA)` priority from `busdma_thread()`, so any assumption the driver makes about "I am in my own attach or ioctl path" is wrong.
+
+**Textbook connection.** Tanenbaum and Bos describe the cache-coherency problem in terms of write-back (modified lines are written to memory only when evicted, not on every write) caches — caches whose modified lines sit in cache and reach memory only later — holding stale copies of a line that another agent has modified — the exact situation a non-coherent DMA engine creates, and the reason a flush is needed before the device reads and an invalidate after it writes. busdma's four `BUS_DMASYNC_*` operations are that textbook pair, generalised: `PRE` handles "make my writes visible / discard my stale copy," `POST` handles "discard what I cached / make the device's writes visible to me." The bounce buffer is a separate mechanism solving a separate problem — address reachability — and it is worth keeping the two distinct in your head, because a conforming buffer on a non-coherent machine still needs `sync`, and a non-conforming buffer on a coherent machine still needs bouncing.
 
 ## See Also
 - [Device Driver Framework — newbus and devclass](README_driver.md)
 - [NIC Drivers — from if_vr to iflib to if_cxgbe](../dev/README_nic_drivers.md)
 - [mbuf — Network Buffer Allocation and Chaining](../sys/README_mbuf.md)
+- [PCI and PCI Express — Enumeration, BARs, MSI, and Bridges](../dev/pci/README.md)
+- [LinuxKPI — Linux Kernel API Compatibility for Drivers](../compat/linuxkpi/README.md)
 
-
-
-- [`bus_dma(9)`](../../share/man/man9/bus_dma.9) — the full KPI reference, including every `bus_dmamap_load_*`
-  variant and the sync operation semantics.
-- [`mbuf(9)`](../../share/man/man9/mbuf.9) — the mbuf structure that `bus_dmamap_load_mbuf_sg` consumes; see
-  the mbuf chapter for the chain layout.
-- Source: [`sys/kern/subr_bus_dma.c`](subr_bus_dma.c) (MI KPI and load helpers),
-  `sys/kern/subr_busdma_bounce.c` (shared bounce pool and deferred thread),
-  `sys/x86/x86/busdma_bounce.c` and `sys/arm64/arm64/busdma_bounce.c` (per-arch
-  bounce backends), `sys/x86/x86/busdma_machdep.c` and
-  `sys/arm64/arm64/busdma_machdep.c` (tag creation),
-  `sys/x86/include/busdma_impl.h` / `sys/arm64/include/bus_dma_impl.h` (the
-  impl table), `sys/sys/bus_dma.h` and `sys/sys/_bus_dma.h` (types and flags),
-  `sys/dev/iommu/` (the IOMMU backend that removes the need to bounce).
+- [Device Driver Framework — newbus (FreeBSD's device/driver attachment framework) and devclass (newbus's per-driver record that groups every device driven by one driver module)](README_driver.md) — for newbus, `bus_alloc_resource()`, and how a device gets the resources that busdma then makes memory reachable through.
+- **The VM chapter** — for `vm_page_t`, `PHYS_TO_VM_PAGE()`, and why user pages must be wired before a `UIO_USERSPACE` load.
+- **Source directories**: [`sys/kern/subr_bus_dma.c`](subr_bus_dma.c) and [`sys/kern/subr_busdma_bounce.c`](subr_busdma_bounce.c) (the MI KPI and shared bounce code), [`sys/sys/bus_dma.h`](../sys/bus_dma.h) and [`sys/sys/_bus_dma.h`](../sys/_bus_dma.h) (the public interface), [`sys/x86/include/busdma_impl.h`](../x86/include/busdma_impl.h) and [`sys/x86/x86/busdma_bounce.c`](../x86/x86/busdma_bounce.c), and [`sys/arm64/include/bus_dma_impl.h`](../arm64/include/bus_dma_impl.h) with [`sys/arm64/arm64/busdma_bounce.c`](../arm64/arm64/busdma_bounce.c) for a second backend to compare against. The per-architecture tag glue is in [`sys/x86/x86/busdma_machdep.c`](../x86/x86/busdma_machdep.c) and [`sys/arm64/arm64/busdma_machdep.c`](../arm64/arm64/busdma_machdep.c).
+- **Man pages**: [`bus_dma(9)`](../../share/man/man9/bus_dma.9), [`mbuf(9)`](../../share/man/man9/mbuf.9), [`ktr(4)`](../../share/man/man4/ktr.4), [`dtrace(1)`](../../cddl/contrib/opensolaris/cmd/dtrace/dtrace.1).
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-08-28 22:49 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-08 09:11 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b13007-8f50b1db9`). AI-generated content — verify against source before relying on it._

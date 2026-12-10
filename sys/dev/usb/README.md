@@ -4,122 +4,85 @@
 ---
 **Navigation:**
   **Up:** [NIC Drivers — from if_vr to iflib to if_cxgbe](../README_nic_drivers.md) ▸ [Kernel Core — Structure and Entry Point](../../README.md) ▸ [Source Tree — Layout and Conventions](../../../README_internals.md)
-  **Related:** [Device Driver Framework — newbus and devclass](../../kern/README_driver.md) | [DMA and busdma — Tags, Maps, and Bounce Buffers](../../kern/README_busdma.md) | [Sound — pcm Channels, Feeder Chains, and Mixers](../sound/README.md)
+  **Related:** [Device Driver Framework — newbus and devclass](../../kern/README_driver.md) | [DMA and busdma — Tags, Maps, and Bounce Buffers](../../kern/README_busdma.md) | [Sound — pcm Channels, Feeder Chains, and Mixers](../sound/README.md) | [PCI and PCI Express — Enumeration, BARs, MSI, and Bridges](../pci/README.md)
   **All chapters:** [Source Tree — Layout and Conventions](../../../README_internals.md) | [Boot Process — UEFI Bootloader to Kernel Handoff](../../../stand/efi/loader/README.md) | [Kernel Core — Structure and Entry Point](../../README.md) | [Build System — buildworld and buildkernel](../../../share/mk/README.md) | [System Calls and Image Activation — Entry, sysent, and exec](../../kern/README_syscall.md) | [Kernel Modules and the Linker — KLD, SYSINIT, and linker sets](../../kern/README_kld.md) | [Virtual Memory Subsystem — vm_page, UMA, and Pagers](../../vm/README.md) | [Process Management — Scheduling and Lifecycle](../../kern/README_process.md) ...
 ---
 
 
+
+
 ## Quick Summary
 
-FreeBSD's USB stack turns a physical port into a tree of attachable devices. When a plug lands on a port, the host controller (an EHCI (Enhanced Host Controller Interface), OHCI, UHCI, or xHCI device) raises an interrupt. The hub driver catches that interrupt and asks a per-bus kernel [thread](../../kern/README_process.md#glossary) (created via [`kthread(9)`](../../../share/man/man9/kthread.9)) to reset the port, read the device's descriptors, and assign it a stable address. Only after that [enumeration](#glossary) walk does [newbus](../../kern/README_driver.md#glossary) [probe](../../kern/README_driver.md#glossary) and [attach](../../kern/README_driver.md#glossary) a class driver — a mass-storage driver, a video driver, a network driver. This chapter follows that walk end to end: the host-controller interface, the device/configuration/interface/endpoint model, the transfer engine and its four transfer types, hub and port handling, and the way a device class binds.
+USB is the bus most people touch every day and understand least. Underneath the plug-and-play surface sits a layered system in the FreeBSD source tree: a bus layer that knows how devices are discovered and addressed, a transfer layer that turns "read 4096 bytes from endpoint 3" — an [endpoint](#glossary) being a numbered unidirectional channel inside a device interface, and the unit a transfer actually targets — into work a host controller can execute, a set of host-controller drivers that speak to actual silicon, and a set of [class](../../geom/README.md#glossary) drivers that turn a discovered interface into a disk, a camera, or a keyboard. This chapter follows one device from the moment its port reports a connection to the moment a driver has claimed an interface and started moving data.
 
-The transfer engine is the heart of the stack. A class driver never touches a controller's registers; it describes what it wants to move in a `struct usb_xfer`, and the engine hands that to the host controller through a small function-pointer table, `struct usb_bus_methods`. The engine supports four transfer types — control, bulk, interrupt, and isochronous — each with different scheduling guarantees. Control transfers carry the enumeration dialogue; bulk carries maximum-throughput data; interrupt carries low-latency periodic data; isochronous carries fixed-slot, lossy periodic data. The choice of type decides which per-bus kernel thread runs the completion callback.
+The central design idea in the USB stack is that almost nothing happens in the interrupt handler. A host controller interrupt says "something finished"; it does not say what the driver wants to do next. FreeBSD therefore runs a set of dedicated kernel threads per USB bus — one for bus-wide events like port exploration, one for control requests, and separate ones for isochronous and bulk callbacks, plus a fifth for the legacy Giant case, and host-controller code hands work to those threads through message structures. This is why a USB driver can call functions that sleep — that is, block and let the scheduler run something else, which is only legal outside an interrupt handler — allocate with `M_WAITOK` (the malloc flag meaning "block until memory is available" instead of failing when the pool is empty), and take mutexes inside its transfer callback, something no ordinary interrupt handler in the tree can do.
 
-FreeBSD does not run transfer-completion callbacks inside the interrupt handler. Instead each USB bus owns a small family of kernel threads — an explore process for enumeration, a control-transfer process, and separate callback processes for [Giant](../../kern/README_locking.md#glossary)-locked, bulk, and isochronous completions. The interrupt handler only enqueues a message; the thread does the work that may sleep. That is what lets a driver submit a control transfer with `usbd_transfer()` and then sleep on a condition variable until it completes, without stalling the whole bus.
+The second idea is the four transfer types. Control transfers are mandatory and reliable; every device has endpoint 0. Interrupt transfers guarantee a latency bound. Bulk transfers use whatever bandwidth is left and guarantee nothing about timing. Isochronous transfers guarantee bandwidth but not delivery — a packet that is lost is lost: retrying it would break the timing the application depends on. Each of these needs a different scheduling and buffering strategy, and the difference shows up concretely when you compare the mass-storage driver (bulk, retry everything, hand results to CAM — the Common [Access](../../fs/nfs/README.md#glossary) Method layer, FreeBSD's SCSI and ATA subsystem) with the video driver (isochronous, drop frames, never retry).
 
-Thunderbolt and USB4 — the unified cable and fabric standard that merges Thunderbolt and USB into one protocol — are covered as the fabric that USB4 converges with, not as a separate device class. A Thunderbolt controller exposes a Native Host Interface (NHI) over PCIe; the host walks a tree of routers by reading their config space through NHI command frames, and presents the devices behind those routers as ordinary PCIe bridges. Because that fabric tunnels full PCIe config space and DMA, it creates a security exposure — a rogue device can reach host memory and other devices' config space — that plain USB, with its limited descriptor model, does not.
+Thunderbolt and USB4 sit next to USB but are not part of it. Thunderbolt tunnels PCIe over the same physical connector family, which means a Thunderbolt device is not a peripheral on a bus you control — it is a piece of another host bus that can DMA (direct memory access: the device reads and writes memory itself, without the CPU copying the data) into your physical memory. FreeBSD models this with an NHI (Native Host Interface) driver that owns the ring-based command interface to the controller, a router layer that walks the fabric, and a `tb_pcib` driver that attaches tunneled PCIe root ports through the normal [newbus](../../kern/README_driver.md#glossary) machinery — newbus being the kernel's device and driver framework, the code that matches a discovered device against a driver's table and then calls that driver's attach method. The security consequences of that tunneling are the reason the code is structured the way it is.
 
 ## Glossary
 
-**Enumeration** — the sequence of control transfers (reset, get device descriptor, set address, get configuration) that turns an unknown, unaddressed device on a port into a device with a stable address and a parsed descriptor tree.
-**EHCI TD / QH / QTD** — the host controller's scheduling units in EHCI: a Transfer Descriptor (TD) is a DMA-mapped block describing one or more packets for one endpoint; a Queue Head (QH) is the per-endpoint scheduling node that owns a linked list of Queue TDs (QTDs) carrying its data. xHCI emulates this TD/QH model so that controller drivers stay similar.
-**xHCI TRB / slot & endpoint context** — xHCI's ring-based scheduling model: a Transfer Request Block (TRB) is the 16-byte ring entry the controller dequeues from a transfer, command, or event ring (the xHCI analogue of a TD); slot and endpoint contexts are per-device and per-endpoint state blocks the controller reads from memory instead of programming per transfer, which is how xHCI scales to many devices.
-**TT (Transaction Translator)** — a hub feature that splits high-speed isochronous and interrupt transactions on downstream full- or low-speed ports so they fit the slower port's frame timing.
-**Route (`tb_route_t`)** — a 64-bit path identifier in a Thunderbolt/USB4 topology: a chain of adapter indices, one byte per hop, that names exactly one route through the router tree.
-**NHI (Native Host Interface)** — the PCIe-exposed mailbox and ring interface a host uses to send command frames to a Thunderbolt/USB4 controller; the host's only door into the fabric.
-**PDF (Pipe/Descriptor Function)** — the NHI's per-ring function index that routes a command or response to the right software callback; the host registers a dispatch routine per PDF.
-**VSC/VSEC (Vendor-Specific Capability/Extended Capability)** — a PCIe capability block a Thunderbolt router exposes so the host can discover and program its TB-specific features.
+**enumeration** — the sequence of bus resets, address assignment, and descriptor reads that turns "a device is electrically present on port N" into a fully typed `struct usb_device`.
+
+**pipe** — one endpoint plus one transfer type plus one direction; a driver describes a pipe with a `struct usb_config` and gets back a `struct usb_xfer`.
+
+**endpoint** — a numbered unidirectional channel within one interface of a device, and the unit a transfer targets. Endpoint 0 is always the control endpoint and always present.
+
+**sleep** / **sleepable** — to block and let the scheduler run something else until what you wait for happens; legal only outside an interrupt handler, which every "May sleep?" column here is asking about.
+
+**usb_process** — a kernel thread with its own message queue (`struct usb_process`), used to run driver callbacks outside interrupt context so they may sleep.
+
+**CAM** (Common Access Method) — FreeBSD's shared subsystem for SCSI and ATA devices, which owns command queuing, timeouts, and error recovery.
+
+**NHI** (Native Host Interface) — the register-level, ring-based command interface to a Thunderbolt/USB4 controller that `sys/dev/thunderbolt/nhi.c` implements; "native" means not firmware-mediated.
+
+**composite device** — one physical unit exposing several interfaces at once; because class drivers bind to interfaces, it yields several newbus devices from one `struct usb_device`.
 
 ## Architecture
 
-The stack is layered so that each layer only knows the one below it. At the bottom, a host-controller driver — `sys/dev/usb/controller/xhci.c`, `ehci.c`, `ohci.c`, `uhci.c`, or one of the OTG drivers (`dwc_otg.c`, `musb_otg.c`) — owns the hardware registers and implements the `struct usb_bus_methods` function table. The glue that binds a controller to the rest of the stack lives in `sys/dev/usb/controller/usb_controller.c`: it defines the `usbus` newbus driver with `usb_probe`/`usb_attach` and registers it under each controller with `DRIVER_MODULE(usbus, ohci, usb_driver, 0, 0)` and friends, so that a new `usbus` device appears as a child of each detected controller.
+### The four layers
 
-Above the controller sits the bus and the transfer engine. `sys/dev/usb/usb_bus.h` defines `struct usb_bus`, one per controller, holding the per-bus kernel threads, the `bus_mtx`/`bus_spin_lock`, the interrupt queue `intr_q`, the DMA tags, and a pointer to the controller's `methods`. `sys/dev/usb/usb_transfer.c` implements the engine: it owns `struct usb_xfer`, does the busdma mapping (delegated to `sys/dev/usb/usb_busdma.c`), and calls `methods->xfer_setup` / `methods->xfer_unsetup` to push work to and [reclaim](../../sys/README_mbuf.md#glossary) it from the controller. `sys/dev/usb/usb_request.c` builds the standard control requests on top of that, and `sys/dev/usb/usb_device.c` owns the descriptor tree and the enumeration walk. `sys/dev/usb/usb_hub.c` implements the hub class, including the root hub that every controller presents.
+The USB stack in `sys/dev/usb` is split into layers that map onto separate files, and the boundaries are enforced by which header a file is allowed to include.
 
-The public face of this engine is `sys/dev/usb/usbdi.h`, the header that class drivers include to obtain the USB driver-facing API: the `usbd_*` functions, `struct usb_xfer`, and the transfer-type constants. It sits on top of the `usb_bus_methods` table the engine uses internally to talk to a specific controller, so a class driver programs a transfer through `usbdi.h` without ever naming a controller.
+The **bus layer** lives in `sys/dev/usb/usb_device.c` and `sys/dev/usb/usb_hub.c`. It owns `struct usb_device`, `struct usb_hub`, and `struct usb_port`, and it is responsible for turning a port-connection event into a fully parsed device. Entry points include `usb_alloc_device()`, `usb_probe_and_attach()`, `usbd_set_config_index()`, and `usb_detach_device()`; the hub side has `uhub_explore()`, which walks the ports of a hub and, for each port reporting a connection change, either brings an already-known device back up or allocates a fresh `struct usb_device` for the new one.
 
-The per-bus process model is the load-bearing design decision. `sys/dev/usb/usb_process.c` implements a generic message-dispatching kernel thread, `usb_process()`, and `sys/dev/usb/usb_process.h` defines `struct usb_process`. Each `struct usb_bus` instantiates up to five of them: `explore_proc`, `control_xfer_proc`, and three callback processes (`giant_callback_proc`, `non_giant_bulk_callback_proc`, `non_giant_isoc_callback_proc`). The split exists because the three kinds of completion work have different locking and sleep behaviour, and running them in one thread would let a slow bulk callback starve a time-critical isochronous one.
+The **transfer layer** lives in `sys/dev/usb/usb_transfer.c`. It owns `struct usb_xfer` and the state machine that walks a transfer through open, enter, start, done, close. The [KPI](../../kern/README_ipc.md#glossary) (Kernel Programming Interface) a driver sees is `usbd_transfer_setup()` to allocate and configure transfers from a `struct usb_config` array; starting, stopping, and cancelling them afterwards goes through that transfer state machine and the endpoint's `open`/`enter`/`start` [pipe](#glossary) methods.
 
-The Thunderbolt/USB4 fabric is a parallel stack under `sys/dev/thunderbolt/`. `nhi.c`/`nhi_var.h` implement the NHI command mailbox over PCIe; `router.c`/`router_var.h` walk the router tree and perform config-space reads and writes; `tb_pcib.c`/`tb_pcib.h` present each discovered router and endpoint as a `pcib` (PCIe bridge) so that downstream devices attach through the normal PCIe bus code; and `hcm.c` implements the Host Configuration Manager for USB4. `tb_dev.c` exposes a userspace control device. The USB4 convergence point is that the same NHI/ring machinery carries both the Thunderbolt config-space protocol and the USB4 tunnelled-USB protocol, so the host treats a USB4 link and a Thunderbolt link with one set of command frames.
+The **host-controller layer** lives in `sys/dev/usb/controller/`. Each controller driver fills in a `struct usb_bus_methods` table and a per-endpoint `struct usb_pipe_methods` table, and it never calls a class driver directly. The one this chapter follows is **xHCI** — eXtensible Host Controller Interface, the USB 3.0 controller specification that superseded EHCI and covers every USB speed on a single interface.
 
-## Key Data Structures
+The **class layer** is one directory per device class — `sys/dev/usb/storage/` for `umass`, `sys/dev/usb/video/` for `uvideo`, `sys/dev/usb/net/`, `sys/dev/usb/input/` and so on. Class drivers attach to *interfaces*, not devices, which is why the newbus device passed to them is a `struct usb_attach_arg` carrying both a `struct usb_device *device` and a `struct usb_interface *iface`.
 
-**The device model** (`sys/dev/usb/usb_device.h`) mirrors the USB descriptor hierarchy: a `usb_device` owns a list of configurations, each configuration a list of interfaces, each interface a list of endpoints. The leaf and its parent are:
+### Where the bus lives
 
-```c
-struct usb_host_endpoint {
-	struct usb_endpoint_descriptor desc;
-	TAILQ_HEAD(, urb) bsd_urb_list;
-	struct usb_xfer *bsd_xfer[2];
-	uint8_t *extra;			/* Extra descriptors */
-	usb_frlength_t fbsd_buf_size;
-	uint16_t extralen;
-	uint8_t	bsd_iface_index;
-} __aligned(USB_HOST_ALIGN);
+Every host controller owns exactly one `struct usb_bus`, embedded in the host controller's [softc](../../ufs/README.md#glossary) — the "soft context", the per-instance state struct a driver allocates and hangs off its device (here `struct xhci_softc`, and likewise `struct ehci_softc` and `struct ohci_softc`). Class drivers and the Thunderbolt subsystem are not on that list: `struct uvideo_softc` and `struct umass_softc` carry a `struct usb_device *sc_udev` pointing at a device on somebody else's bus, and `struct nhi_softc` belongs to the Thunderbolt stack, which does not reuse any of this. From `sys/dev/usb/usb_bus.h:47`:
 
-struct usb_host_interface {
-	struct usb_interface_descriptor desc;
-	/* the following array has size "desc.bNumEndpoint" */
-	struct usb_host_endpoint *endpoint;
-	const char *string;		/* iInterface string, if present */
-	uint8_t *extra;			/* Extra descriptors */
-	uint16_t extralen;
-	uint8_t	bsd_iface_index;
-} __aligned(USB_HOST_ALIGN);
-```
-
-The `usb_host_interface.endpoint` pointer array is sized by the interface descriptor's `bNumEndpoint`, so usb_host_interface is a faithful in-kernel copy of the wire interface descriptor with its endpoint children.
-
-**The transfer** is described by `struct usb_xfer` (in `sys/dev/usb/usb_core.h`), whose internal [state](../../netpfil/pf/README.md#glossary) flags live in `struct usb_xfer_flags_int`:
-
-```c
-struct usb_xfer_flags_int {
-	enum usb_hc_mode usb_mode;	/* shadow copy of "udev->usb_mode" */
-	uint16_t control_rem;		/* remainder in bytes */
-
-	uint8_t	open:1;			/* set if USB pipe has been opened */
-	uint8_t	transferring:1;		/* set if an USB transfer is in
-					 * progress */
-	uint8_t	did_dma_delay:1;	/* set if we waited for HW DMA */
-	uint8_t	did_close:1;		/* set if we closed the USB transfer */
-	uint8_t	draining:1;		/* set if we are draining an USB
-					 * transfer */
-	uint8_t	started:1;		/* keeps track of started or stopped */
-	uint8_t	bandwidth_reclaimed:1;
-	uint8_t	control_xfr:1;		/* set if control transfer */
-	uint8_t	control_hdr:1;		/* set if control header should be
-					 * sent */
-	uint8_t	control_act:1;		/* set if control transfer is active */
-	uint8_t	control_stall:1;	/* set if control transfer should be stalled */
-	...
-};
-```
-
-The `control_*` bitfields encode the three-stage state machine of a control transfer (setup, data, status), which the engine advances across multiple controller TDs. A transfer is configured from a `struct usb_config`, as the built-in control-endpoint template shows:
-
-```c
-static const struct usb_config usb_control_ep_cfg[USB_CTRL_XFER_MAX] = {
-	/* This transfer is used for generic control endpoint transfers */
-
-	[0] = {
-		.type = UE_CONTROL,
-		.endpoint = 0x00,	/* Control endpoint */
-		.direction = UE_DIR_ANY,
-		.bufsize = USB_EP0_BUFSIZE,	/* bytes */
-		.flags = {.proxy_buffer = 1,},
-		.callback = &usb_request_callback,
-		.usb_mode = USB_MODE_DUAL,	/* both modes */
-	},
-	...
-};
-```
-
-**The bus and its processes** (`sys/dev/usb/usb_bus.h`) carry the per-bus threads and the controller [hook](../../netgraph/README.md#glossary):
+One thing to know before reading the excerpt: the accessor macros `USB_BUS_TT_PROC`,
+`USB_BUS_CS_PROC`, `USB_BUS_GIANT_PROC`, `USB_BUS_NON_GIANT_ISOC_PROC`,
+`USB_BUS_NON_GIANT_BULK_PROC`, `USB_BUS_EXPLORE_PROC`, and `USB_BUS_CONTROL_XFER_PROC` are
+`#define`s, not struct members — each is a one-line cast to the address of the corresponding
+`struct usb_process` member. They do appear *inside* the braces, because the preprocessor strips
+them before the compiler ever lays the struct out; the source keeps them next to the fields they
+name. The excerpt below reproduces that placement. Two of them are aliases: `USB_BUS_TT_PROC` and
+`USB_BUS_CS_PROC` both expand to `USB_BUS_NON_GIANT_ISOC_PROC`, which is why code that once
+reached for a TT-specific or clear-stall-specific thread still compiles.
 
 ```c
 struct usb_bus {
-	...
+#if USB_HAVE_ROOT_MOUNT_HOLD
+	struct root_hold_token *bus_roothold;
+#endif
+
+/* convenience macros */
+#define	USB_BUS_TT_PROC(bus) USB_BUS_NON_GIANT_ISOC_PROC(bus)
+#define	USB_BUS_CS_PROC(bus) USB_BUS_NON_GIANT_ISOC_PROC(bus)
+
 #if USB_HAVE_PER_BUS_PROCESS
+#define	USB_BUS_GIANT_PROC(bus) (&(bus)->giant_callback_proc)
+#define	USB_BUS_NON_GIANT_ISOC_PROC(bus) (&(bus)->non_giant_isoc_callback_proc)
+#define	USB_BUS_NON_GIANT_BULK_PROC(bus) (&(bus)->non_giant_bulk_callback_proc)
+#define	USB_BUS_EXPLORE_PROC(bus) (&(bus)->explore_proc)
+#define	USB_BUS_CONTROL_XFER_PROC(bus) (&(bus)->control_xfer_proc)
 	/*
 	 * There are three callback processes. One for Giant locked
 	 * callbacks. One for non-Giant locked non-periodic callbacks
@@ -139,7 +102,19 @@ struct usb_bus {
 #endif
 
 	struct usb_bus_msg explore_msg[2];
-	...
+	struct usb_bus_msg detach_msg[2];
+	struct usb_bus_msg attach_msg[2];
+	struct usb_bus_msg suspend_msg[2];
+	struct usb_bus_msg resume_msg[2];
+	struct usb_bus_msg reset_msg[2];
+	struct usb_bus_msg shutdown_msg[2];
+#if USB_HAVE_UGEN
+	struct usb_bus_msg cleanup_msg[2];
+	SLIST_HEAD(,usb_fs_privdata) pd_cleanup_list;
+#endif
+	/*
+	 * This mutex protects the USB hardware:
+	 */
 	struct mtx bus_mtx;
 	struct mtx bus_spin_lock;
 	struct usb_xfer_queue intr_q;
@@ -147,16 +122,459 @@ struct usb_bus {
 
 	device_t parent;
 	device_t bdev;			/* filled by HC driver */
-	...
+
+#if USB_HAVE_BUSDMA
+	struct usb_dma_parent_tag dma_parent_tag[1];
+	struct usb_dma_tag dma_tags[USB_BUS_DMA_TAG_MAX];
+#endif
 	const struct usb_bus_methods *methods;	/* filled by HC driver */
 	struct usb_device **devices;
 
 	struct bpf_if *bpf;	/* USB Packet Filter */
-	...
+
+	usb_power_mask_t hw_power_state;	/* see USB_HW_POWER_XXX */
+	usb_size_t uframe_usage[USB_HS_MICRO_FRAMES_MAX];
+
+	uint16_t isoc_time_last;	/* in milliseconds */
+
+	uint8_t	alloc_failed;		/* Set if memory allocation failed. */
+	uint8_t	driver_added_refcount;	/* Current driver generation count */
+	enum usb_revision usbrev;	/* USB revision. See "USB_REV_XXX". */
+
+	uint8_t	devices_max;		/* maximum number of USB devices */
+	uint8_t	do_probe;		/* set if USB should be re-probed */
+	uint8_t no_explore;		/* don't explore USB ports */
+	uint8_t dma_bits;		/* number of DMA address lines */
+	uint8_t control_ep_quirk;	/* need 64kByte buffer for data stage */
 };
 ```
 
-The `struct usb_process` itself (`sys/dev/usb/usb_process.h`) is a message queue plus a condition variable plus the thread that drains it:
+Three things in that struct explain most of the subsystem's behaviour. First, the five `struct usb_process` members: the stack does not run driver code in interrupt context, it queues messages to threads. Second, the `[2]` arrays of `struct usb_bus_msg`: each event has two message slots so that a producer can queue an event without waiting for the [consumer](../../geom/README.md#glossary) to finish processing the previous one — a two-deep ping-pong that bounds memory while still decoupling the interrupt [path](../../cam/README.md#glossary) from the worker. Third, `uframe_usage[]`, the bandwidth ledger that isochronous and interrupt transfers must fit into. A **microframe** is 125 µs — one eighth of a millisecond — and it is the scheduling granularity of both High-Speed and Super-Speed USB, not just the latter; `USB_HS_MICRO_FRAMES_MAX` is the eight such slots that one millisecond of High-Speed bus is divided into, and the array records which of those slots already have bandwidth committed. (A **TT**, a transactor translator, is a device that sits between a High-Speed bus and full- or low-speed peripherals, splitting and buffering transactions so the fast host is not stalled; `struct usb_hub` carries its own `uframe_usage[]` for that bandwidth.) Two mechanisms are easy to conflate here and are not one. `uframe_usage[]` is a per-microframe usage counter — a `usb_size_t` tally of how much of each microframe is already committed — living on the bus and on each hub, so it answers "how full is this microframe?". The `usb_smask`/`usb_cmask`/`usb_uframe` fields in `struct usb_endpoint` are different fields of different types: per-endpoint bitmasks recording which microframes that endpoint reserved and where its transaction starts and completes. The counter is the ledger; the masks are one endpoint's reservation against it, and the collision test in Step 5 runs on the masks. The queues these messages travel on are the BSD list macros from `sys/queue.h`: a **TAILQ** is a doubly-linked list with a tail pointer, so you can append in constant time and remove an element from the middle given a pointer to it, while an **SLIST** is the singly-linked version — cheaper, but only walkable forwards, which is why `pd_cleanup_list` can use it. That list belongs to **ugen**, the generic USB passthrough driver that exposes an unclaimed USB interface to userspace; when a ugen device is detached, its per-interface private data cannot be freed immediately, so it is parked on `pd_cleanup_list` and drained later from `cleanup_msg`.
+
+The thread names need one term defined. **Giant** (the Big Giant Lock) is the kernel's single global mutex, the one every subsystem used before locking was made fine-grained; a callback that takes Giant cannot run concurrently with any other Giant holder, which is why the comment above sorts the callback threads into "One for Giant locked callbacks" and two that are not. Drivers that have been converted off Giant get the `non_giant_*` threads, and the priority split between them is set in `sys/dev/usb/controller/usb_controller.c`: the isochronous thread is created at `USB_PRI_HIGHEST`, the bulk thread at `USB_PRI_HIGH`, and the Giant, explore, and control-transfer threads at `USB_PRI_MED`.
+
+### The controller-facing contract
+
+A host controller does not implement USB; it implements two small tables. From `sys/dev/usb/usb_controller.h:55`:
+
+```c
+struct usb_bus_methods {
+	/* USB Device and Host mode - Mandatory */
+
+	usb_handle_req_t *roothub_exec;
+
+	void    (*endpoint_init) (struct usb_device *,
+		    struct usb_endpoint_descriptor *, struct usb_endpoint *);
+	void    (*xfer_setup) (struct usb_setup_params *);
+	void    (*xfer_unsetup) (struct usb_xfer *);
+	void    (*get_dma_delay) (struct usb_device *, uint32_t *);
+	void    (*device_suspend) (struct usb_device *);
+	void    (*device_resume) (struct usb_device *);
+	void    (*set_hw_power) (struct usb_bus *);
+	void    (*set_hw_power_sleep) (struct usb_bus *, uint32_t);
+```
+
+and from the same file at line 156:
+
+```c
+struct usb_pipe_methods {
+	/* Mandatory USB Device and Host mode callbacks: */
+
+	void	(*open)(struct usb_xfer *);
+	void	(*close)(struct usb_xfer *);
+
+	void	(*enter)(struct usb_xfer *);
+	void	(*start)(struct usb_xfer *);
+
+	/* Optional */
+
+	void   *info;
+};
+```
+
+`roothub_exec` is the [hook](../../netgraph/README.md#glossary) that makes the root hub look like an ordinary hub. The **root hub** is the hub built into the host controller itself; every USB topology starts there, and FreeBSD represents it as a `struct usb_device` with `depth == 0`. Because its ports have no wire protocol behind them, the bus layer calls the controller's own handler for them rather than sending control transfers: the same code path is used for the controller's ports and for a physical hub's ports, but only the physical one goes out over the wire. `xfer_setup` is where the controller learns the hardware's limits for one transfer — the transfer layer hands it a `struct usb_setup_params` and the controller clamps frame sizes, packet sizes, and packet counts to what the silicon can do. `open`/`close`/`enter`/`start` is the per-endpoint scheduling contract: `open` reserves bandwidth, `enter` builds the hardware descriptor chain, and `start` tells the controller the work is ready — usually by writing a *doorbell* register, the one hardware register a driver pokes to say "a ring now has new work, go look at it", or by kicking the controller's schedule directly.
+
+### The shared attach path every controller inherits
+
+None of the above is written twice. `sys/dev/usb/controller/usb_controller.c` is a driver of its own, named `usbus`, registered as a child of each host controller — `DRIVER_MODULE(usbus, ehci, usb_driver, 0, 0)`, and the same line for `ohci`, `uhci` (Ultra Host Controller Interface, the other USB 1.1 controller spec, alongside OHCI), `xhci`, and the dual-mode controllers. Its `usb_attach()` does almost nothing: it pulls the `struct usb_bus *` out of the parent's *ivars* — the block of per-device private storage newbus allocates alongside each device and hands to drivers through `device_get_ivars()`, which is how a child driver reads what its parent prepared for it — and fails with `ENXIO` if the controller left it NULL, optionally takes a `root_mount_hold()` so that `vfs_mountroot` waits for the bus to be explored, and then calls `usb_attach_sub()`.
+
+That function is where the contract is paid for. It looks up the `usbus` [devclass](../../kern/README_driver.md#glossary) (newbus's category grouping every device of one type, which is what drivers are matched against), initialises every `struct usb_bus_msg` pair on the bus with its callback and bus pointer (`explore_msg` with `usb_bus_explore`, `attach_msg` with `usb_bus_attach`, and likewise detach, suspend, resume, reset, shutdown, and the ugen cleanup list), and then creates the five threads described in Step 1 with `usb_proc_create()`, each bound to `&bus->bus_mtx` and named after the controller:
+
+```c
+	} else if (usb_proc_create(USB_BUS_NON_GIANT_ISOC_PROC(bus),
+	    &bus->bus_mtx, device_get_nameunit(dev), USB_PRI_HIGHEST)) {
+		device_printf(dev, "WARNING: Creation of USB non-Giant ISOC "
+		    "callback process failed.\n");
+	} else if (usb_proc_create(USB_BUS_NON_GIANT_BULK_PROC(bus),
+	    &bus->bus_mtx, device_get_nameunit(dev), USB_PRI_HIGH)) {
+```
+
+Only once the threads exist does it kick off the first explore, and it does so by message rather than by call:
+
+```c
+		USB_BUS_LOCK(bus);
+		usb_proc_msignal(USB_BUS_EXPLORE_PROC(bus),
+		    &bus->attach_msg[0], &bus->attach_msg[1]);
+		USB_BUS_UNLOCK(bus);
+
+		/* Do initial explore */
+		usb_needs_explore(bus, 1);
+```
+
+The memory and lock side is factored out into `usb_bus_mem_alloc_all()`, which initialises `bus_mtx` as `MTX_DEF | MTX_RECURSE` and `bus_spin_lock` as `MTX_SPIN | MTX_RECURSE`. A mutex initialised `MTX_DEF` is a *sleepable* lock: a thread that blocks on it is put to sleep and the scheduler runs something else. `MTX_SPIN` is the opposite — a spinning lock that busy-waits and therefore may not be held across a sleep, which is why `bus_spin_lock` exists separately for the short critical sections that run in interrupt context. The same function initialises the power watchdog [callout](../../netinet/README_transport.md#glossary) — a **callout** is a kernel timer: you hand it a function and a delay, and the kernel runs that function later on a thread, which is the same deferred-work idea as the [taskqueue](../../kern/README_defer.md#glossary) described in Step 8 — and `bus->intr_q.head`, sets up the busdma tags through `usb_dma_tag_setup()`, and sanity-checks `devices_max` against `USB_MAX_DEVICES`. The attach path then allocates the root hub itself — `usb_alloc_device(bus->bdev, bus, NULL, 0, 0, 1, speed, USB_MODE_HOST)` followed by `usb_probe_and_attach(child, USB_IFACE_INDEX_ANY)` — and fails with `USB_ERR_NO_ROOT_HUB` if `bus->devices[USB_ROOT_HUB_ADDR]->hub` is not populated, before calling `device_set_softc(dev, bus)` and starting the power watchdog.
+
+That root-hub allocation is what makes `roothub_exec` live rather than merely declared: `usbd_get_hr_func()` in `sys/dev/usb/usb_request.c` returns `udev->bus->methods->roothub_exec` precisely when `udev->parent_hub == NULL`, which is to say for the one device this shared path creates. A controller driver that fills in `struct usb_bus_methods` but never gets a bus attached through this file has a root hub that nothing walks.
+
+### Thunderbolt as a separate stack
+
+Thunderbolt does not reuse any of the above. `sys/dev/thunderbolt/` is its own subsystem with three tiers. `nhi.c` implements the register interface: it allocates DMA-able rings, posts command frames into them, and services completion interrupts. `router.c` and `tbcfg.c` implement the fabric protocol — reading router and adapter configuration space, discovering paths, and attaching adapters. `tb_pcib.c` takes a discovered PCIe tunnel and creates a PCI bridge device so that the devices behind it attach through ordinary newbus probing.
+
+The reason these are separate is that the object being managed is not a peripheral with an endpoint model. It is a chain of routers, adapters, and domains, and the operations on it are configuration reads and writes rather than data transfers. USB4 converges the two: `struct tb_cfg_router` in `sys/dev/thunderbolt/tbcfg_reg.h:137` carries explicit USB4 fields — `cm_version` with `CFG_CM_USB4`, `usb4_version` with `CFG_USB4_V1_0` — and `struct nhi_softc` carries `NHI_TYPE_USB4` alongside `NHI_TYPE_UNKNOWN`, so one driver handles a Thunderbolt controller and a USB4 controller whose register interface is the same.
+
+## Key Data Structures
+
+### `struct usb_device` — one device on one bus
+
+From `sys/dev/usb/usb_device.h:189`. The comments are the source's own:
+
+```c
+struct usb_device {
+	/* statistics */
+	struct usb_device_statistics stats_err;
+	struct usb_device_statistics stats_ok;
+  	struct usb_device_statistics stats_cancelled;
+
+	/* generic clear stall message */
+	struct usb_udev_msg cs_msg[2];
+	struct sx enum_sx;
+	struct sx sr_sx;
+  	struct sx ctrl_sx;
+	struct mtx device_mtx;
+	struct cv ctrlreq_cv;
+	struct cv ref_cv;
+#if (USB_HAVE_FIXED_IFACE == 0)
+	struct usb_interface *ifaces;
+#else
+	struct usb_interface ifaces[USB_IFACE_MAX];
+#endif
+	struct usb_endpoint ctrl_ep;	/* Control Endpoint 0 */
+#if (USB_HAVE_FIXED_ENDPOINT == 0)
+	struct usb_endpoint *endpoints;
+#else
+	struct usb_endpoint endpoints[USB_MAX_EP_UNITS];
+#endif
+	struct usb_power_save pwr_save;/* power save data */
+	struct usb_bus *bus;		/* our USB BUS */
+	device_t parent_dev;		/* parent device */
+	struct usb_device *parent_hub;
+	struct usb_device *parent_hs_hub;	/* high-speed parent HUB */
+	struct usb_config_descriptor *cdesc;	/* full config descr */
+	struct usb_hub *hub;		/* only if this is a hub */
+	struct usb_xfer *ctrl_xfer[USB_CTRL_XFER_MAX];
+	struct usb_temp_data *usb_template_ptr;
+	struct usb_endpoint *ep_curr;	/* current clear stall endpoint */
+
+	usb_ticks_t plugtime;		/* copy of "ticks" */
+
+	enum usb_dev_state state;
+	enum usb_dev_speed speed;
+	uint16_t refcount;
+#define	USB_DEV_REF_MAX 0xffff
+
+	uint16_t power;			/* mA the device uses */
+	uint16_t langid;		/* language for strings */
+	uint16_t autoQuirk[USB_MAX_AUTO_QUIRK];		/* dynamic quirks */
+
+	uint8_t	address;		/* device addess */
+	uint8_t	device_index;		/* device index in "bus->devices" */
+	uint8_t	controller_slot_id;	/* controller specific value */
+	uint8_t next_config_index;	/* used by USB_RE_ENUM_SET_CONFIG */
+	uint8_t	curr_config_index;	/* current configuration index */
+	uint8_t	curr_config_no;		/* current configuration number */
+	uint8_t	depth;			/* distance from root HUB */
+	uint8_t	port_index;		/* parent HUB port index */
+	uint8_t	port_no;		/* parent HUB port number */
+};
+```
+
+The three `struct sx` locks are the interesting part. An **sx** is a sleep lock: it excludes other holders exactly as a mutex does, and it may be held across a sleep — but so may an `MTX_DEF` mutex, which is why sleepability is not what distinguishes them. What distinguishes an `sx` is three other things. It is recursive by default: a thread that already holds it may take it again without deadlocking itself. It carries **priority inheritance**, which means the lock temporarily boosts the priority of whoever holds it to the priority of the highest-priority thread blocked on it, so a high-priority waiter is not delayed by an arbitrarily long low-priority critical section (a region of code that runs while holding a lock, so no other thread can be inside that same region at once). And it has a shared/exclusive reader mode: a thread takes it for reading, and concurrent readers do not exclude each other, while a writer takes it exclusively.
+
+Their existence answers a question the USB specification never asks: [enumeration](#glossary), suspend/resume, and control transfers are three *different* long-running operations on the same device, and they are not independent of one another. Enumeration is itself built out of control requests — address assignment, descriptor reads, `SET_CONFIGURATION` are all endpoint-0 transactions — so the three domains have to nest rather than exclude each other wholesale, and three `sx` locks rather than three mutexes is what makes that nesting cheap. `enum_sx` is held across the whole enumeration sequence, and that sequence re-enters device-level paths that already hold the [domain](../../kern/README_socket.md#glossary), so recursion is what keeps those re-entries from deadlocking. Each control request the sequence issues takes `ctrl_sx` and releases it, and priority inheritance is what stops a short control request from a high-priority caller being stuck behind a low-priority holder for the milliseconds an enumeration takes. Descriptor reads take `sr_sx` in reader mode, so concurrent reads of the same device do not serialise. Splitting them into `enum_sx`, `sr_sx`, and `ctrl_sx` also gives three separate exclusion domains: `enum_sx` can be held across the whole enumeration sequence while `ctrl_sx` is taken and released for each individual control request that sequence issues. `ctrl_xfer[USB_CTRL_XFER_MAX]` is an array of slots rather than a single transfer, but not because several control requests run concurrently on one device: `USB_CTRL_XFER_MAX` is 2, and the common request path takes `usbd_ctrl_lock()` and then uses slot 0 under it, so the two slots are serialised rather than parallel. The array is headroom — room for a caller that needs a second transfer with its own buffers without disturbing the one the shared path is holding.
+
+`depth`, `port_index`, `port_no`, `parent_hub`, and `parent_hs_hub` together reconstruct the physical topology. `parent_hs_hub` is separate from `parent_hub` because a Super-Speed device hangs off a [composite device](#glossary) that also presents a High-Speed hub, and the two paths have different bandwidth budgets.
+
+### `struct usb_xfer` — one transfer in flight
+
+From `sys/dev/usb/usb_core.h:131`:
+
+```c
+struct usb_xfer {
+	struct usb_callout timeout_handle;
+	TAILQ_ENTRY(usb_xfer) wait_entry;	/* used at various places */
+
+	struct usb_page_cache *buf_fixup;	/* fixup buffer(s) */
+	struct usb_xfer_queue *wait_queue;	/* pointer to queue that we
+						 * are waiting on */
+	struct usb_page *dma_page_ptr;
+	struct usb_endpoint *endpoint;	/* our USB endpoint */
+	struct usb_xfer_root *xroot;	/* used by HC driver */
+	void   *qh_start[2];		/* used by HC driver */
+	void   *td_start[2];		/* used by HC driver */
+	void   *td_transfer_first;		/* used by HC driver */
+	void   *td_transfer_last;		/* used by HC driver */
+	void   *td_transfer_cache;		/* used by HC driver */
+	void   *priv_sc;		/* device driver data pointer 1 */
+	void   *priv_fifo;		/* device driver data pointer 2 */
+	void   *local_buffer;
+	usb_frlength_t *frlengths;
+	struct usb_page_cache *frbuffers;
+	usb_callback_t *callback;
+
+	usb_frlength_t max_hc_frame_size;
+	usb_frlength_t max_data_length;
+	usb_frlength_t sumlen;		/* sum of all lengths in bytes */
+	usb_frlength_t actlen;		/* actual length in bytes */
+	usb_timeout_t timeout;		/* milliseconds */
+
+	usb_frcount_t max_frame_count;	/* initial value of "nframes" after
+					 * setup */
+	usb_frcount_t nframes;		/* number of USB frames to transfer */
+	usb_frcount_t aframes;		/* actual number of USB frames
+					 * transferred */
+	usb_stream_t stream_id;		/* USB3.0 specific field */
+
+	uint16_t max_packet_size;
+	uint16_t max_frame_size;
+	uint16_t qh_pos;
+	uint16_t isoc_time_complete;	/* in ms */
+	usb_timeout_t interval;		/* milliseconds */
+
+	uint8_t	address;		/* physical USB address */
+	uint8_t	endpointno;		/* physical USB endpoint */
+	uint8_t	max_packet_count;
+	uint8_t	usb_state;
+	uint8_t fps_shift;		/* down shift of FPS, 0..3 */
+
+	usb_error_t error;
+
+	struct usb_xfer_flags flags;
+	struct usb_xfer_flags_int flags_int;
+};
+```
+
+Note the split between `flags` and `flags_int`. The former is what the driver asked for; the latter is what the stack decided after consulting the endpoint and the controller. From `sys/dev/usb/usbdi.h:194`, the driver-visible half includes `short_xfer_ok`, `short_frames_ok`, `pipe_bof`, `ext_buffer`, `manual_status`, `no_pipe_ok`, `stall_pipe`, and `pre_scale_frames`. The internal half in `sys/dev/usb/usb_core.h:89` carries the state machine bits — `open`, `transferring`, `did_close`, `draining`, `started`, `control_xfr`, `control_hdr`, `control_act`, `control_stall`, `control_did_data`, `isochronous_xfr`, `can_cancel_immed` — plus filtered copies of the driver's requests. Keeping them separate is what lets the stack re-derive correct behaviour after a controller reset without asking the driver to re-file its request.
+
+The `qh_start[2]` / `td_start[2]` pairs are how the transfer layer stays controller-agnostic: it stores opaque pointers that the host-controller driver interprets. EHCI (Enhanced Host Controller Interface, the USB 2.0 host-controller interface) uses them for queue heads and queue transfer descriptors; xHCI uses them for its own ring segments. The transfer layer never looks inside.
+
+### `struct usb_config` — what a driver asks for
+
+From `sys/dev/usb/usbdi.h:227`:
+
+```c
+struct usb_config {
+	usb_callback_t *callback;	/* USB transfer callback */
+	usb_frlength_t bufsize;	/* total pipe buffer size in bytes */
+	usb_frcount_t frames;		/* maximum number of USB frames */
+	usb_timeout_t interval;	/* interval in milliseconds */
+#define	USB_DEFAULT_INTERVAL	0
+	usb_timeout_t timeout;		/* transfer timeout in milliseconds */
+	struct usb_xfer_flags flags;	/* transfer flags */
+	usb_stream_t stream_id;		/* USB3.0 specific */
+	enum usb_hc_mode usb_mode;	/* host or device mode */
+	uint8_t	type;			/* pipe type */
+	uint8_t	endpoint;		/* pipe number */
+	uint8_t	direction;		/* pipe direction */
+	uint8_t	ep_index;		/* pipe index match to use */
+	uint8_t	if_index;		/* "ifaces" index to use */
+};
+```
+
+A class driver declares a static array of these and passes it to `usbd_transfer_setup()`. `type` selects one of the four transfer types; `endpoint` and `direction` locate the pipe; `ep_index` lets a driver say "the second bulk IN endpoint" rather than hard-coding a number, which matters because the same driver runs against devices that number their endpoints differently. `frames` and `interval` are the isochronous knobs: `frames` is how much buffering time to reserve, `interval` how often to come back.
+
+### `struct usb_endpoint` — bandwidth accounting lives here
+
+From `sys/dev/usb/usbdi.h:139`:
+
+```c
+struct usb_endpoint {
+	/* queue of USB transfers */
+	struct usb_xfer_queue endpoint_q[USB_MAX_EP_STREAMS];
+
+	struct usb_endpoint_descriptor *edesc;
+	struct usb_endpoint_ss_comp_descriptor *ecomp;
+	const struct usb_pipe_methods *methods;	/* set by HC driver */
+
+	uint16_t isoc_next;
+
+	uint8_t	toggle_next:1;		/* next data toggle value */
+	uint8_t	is_stalled:1;		/* set if endpoint is stalled */
+	uint8_t	is_synced:1;		/* set if we a synchronised */
+	uint8_t	unused:5;
+	uint8_t	iface_index;		/* not used by "default endpoint" */
+
+	uint8_t refcount_alloc;		/* allocation refcount */
+	uint8_t refcount_bw;		/* bandwidth refcount */
+#define	USB_EP_REF_MAX 0x3f
+
+	/* High-Speed resource allocation (valid if "refcount_bw" > 0) */
+
+	uint8_t	usb_smask;		/* USB start mask */
+	uint8_t	usb_cmask;		/* USB complete mask */
+	uint8_t	usb_uframe;		/* USB microframe */
+
+	/* USB endpoint mode, see USB_EP_MODE_XXX */
+
+	uint8_t ep_mode;
+};
+```
+
+`refcount_bw` plus `usb_smask`/`usb_cmask`/`usb_uframe` are the High-Speed bandwidth allocator. The reason it is per-endpoint rather than a global list is that the hardware schedule is indexed by microframe: to decide whether a new isochronous pipe fits, the stack only has to OR its start mask into the masks of the microframes it wants and check for collisions. `toggle_next` is the data toggle bit, which exists because USB's token protocol has no sequence numbers — a retried packet is distinguished from a duplicated one purely by flipping a single bit, so the host must track it per endpoint.
+
+### Hubs and ports
+
+From `sys/dev/usb/usb_hub.h:66` and `:34`:
+
+```c
+struct usb_hub {
+	struct usb_device *hubudev;	/* the HUB device */
+	usb_error_t (*explore) (struct usb_device *hub);
+	void   *hubsoftc;
+#if USB_HAVE_TT_SUPPORT
+	struct usb_udev_msg tt_msg[2];
+#endif
+	usb_size_t uframe_usage[USB_HS_MICRO_FRAMES_MAX];
+	uint16_t portpower;		/* mA per USB port */
+	uint8_t	isoc_last_time;
+	uint8_t	nports;
+#if (USB_HAVE_FIXED_PORT == 0)
+	struct usb_port ports[0];
+#else
+	struct usb_port ports[USB_MAX_PORTS];
+#endif
+};
+```
+
+```c
+struct usb_port {
+	uint8_t	restartcnt;
+#define	USB_RESTART_MAX 5
+	uint8_t	device_index;		/* zero means not valid */
+	enum usb_hc_mode usb_mode;	/* host or device mode */
+	uint8_t	ss_speed_unknown;	/* SSP link of unknown speed */
+#if USB_HAVE_TT_SUPPORT
+	struct usb_device_request req_reset_tt __aligned(4);
+#endif
+};
+```
+
+`ports[0]` is a *flexible array member* — a zero-length array declared as the last field of a struct, so that the struct becomes a variable-size allocation: you malloc `sizeof(struct usb_hub) + n * sizeof(struct usb_port)` and the array occupies whatever is left. A hub's port count is only known after the hub descriptor is read, so the array is allocated at the same time as the hub. `restartcnt` bounded by `USB_RESTART_MAX` is the guard against the classic enumeration loop where a device fails, is reset, fails again, and would otherwise be retried forever. `ss_speed_unknown` exists because a Super-Speed link can train at more than one *lane width* — the number of differential pairs the link came up with, which sets its raw rate — and the stack may learn the device before it learns the width.
+
+### Thunderbolt: rings, routers, and domains
+
+From `sys/dev/thunderbolt/nhi_var.h:76`:
+
+```c
+struct nhi_ring_pair {
+	struct nhi_softc	*sc;
+
+	union nhi_ring_desc	*tx_ring;
+	union nhi_ring_desc	*rx_ring;
+
+	uint16_t		tx_pi;
+	uint16_t		tx_ci;
+	uint16_t		rx_pi;
+	uint16_t		rx_ci;
+
+	uint16_t		rx_pici_reg;
+	uint16_t		tx_pici_reg;
+
+	struct nhi_cmd_frame	**rx_cmd_ring;
+	struct nhi_cmd_frame	**tx_cmd_ring;
+
+	struct mtx		mtx;
+	char			name[NHI_RING_NAMELEN];
+	struct nhi_intr_tracker	*tracker;
+	SLIST_ENTRY(nhi_ring_pair)	ring_link;
+
+	TAILQ_HEAD(, nhi_cmd_frame)	tx_head;
+	TAILQ_HEAD(, nhi_cmd_frame)	rx_head;
+
+	uint16_t		tx_ring_depth;
+	uint16_t		tx_ring_mask;
+	uint16_t		rx_ring_depth;
+	uint16_t		rx_ring_mask;
+	uint16_t		rx_buffer_size;
+	u_char			ring_num;
+
+	bus_dma_tag_t		ring_dmat;
+	bus_dmamap_t		ring_map;
+	void			*ring;
+	bus_addr_t		tx_ring_busaddr;
+	bus_addr_t		rx_ring_busaddr;
+};
+```
+
+This is a producer/consumer ring pair with the indices split between software (`tx_pi`, `tx_ci`) and a hardware-visible mirror (`tx_pici_reg`, `rx_pici_reg`). The split exists because the controller reads its producer index from a register or a PBA page, not from this struct: software updates the mirror only when it has something new to hand over, which keeps the number of [MMIO](../../amd64/vmm/README.md#glossary) writes down. MMIO (memory-mapped I/O) is the access of a device's control registers through ordinary memory addresses, and each such access is a trip across the bus that costs far more than a write to a local field; a PBA page (Pending Bit Array) is the same information laid out in memory as a bit per ring slot, which a controller can fetch in one burst instead of reading a register per slot. The `rx_head`/`tx_head` TAILQs hold frames that are in flight in software's view, so the driver can find and cancel a specific outstanding command.
+
+From `sys/dev/thunderbolt/router_var.h:56`:
+
+```c
+struct router_softc {
+	TAILQ_ENTRY(router_softc) link;
+	u_int			debug;
+	tb_route_t		route;
+	device_t		dev;
+	struct nhi_softc	*nsc;
+	bool			suspended;
+
+	struct mtx		mtx;
+	struct nhi_ring_pair	*ring0;
+	TAILQ_HEAD(,router_command) cmd_queue;
+
+	struct router_command	*inflight_cmd;
+
+	uint8_t			depth;
+	uint8_t			max_adap;
+
+	struct router_softc	**adapters;
+
+	uint32_t		uuid[4];
+};
+```
+
+A router is addressed by a `tb_route_t` — a route string that encodes the path from the host to that router — and every configuration command is issued on `ring0`, the ring the NHI driver reserves for the root. `inflight_cmd` being a single pointer, not a queue, reflects the protocol: configuration reads and writes are serialized per router, because the fabric has one path and concurrent commands would interleave their replies.
+
+The wire format for a PCIe tunnel is `struct tb_cfg_xdomain` at `sys/dev/thunderbolt/tbcfg_reg.h:123`. An **xdomain** — cross-domain — tunnel is the PCIe (or DisplayPort) channel between two adapters on the fabric:
+
+```c
+struct tb_cfg_xdomain {
+	tb_route_t			route;
+	uint32_t			data[0];
+	/* uint32_t crc is at the end */
+} __packed;
+```
+
+A flexible array with a trailing **CRC** (cyclic redundancy check — a checksum computed over the payload, appended to it so the receiver can recompute and compare): the payload length is implied by the configuration-space request that produced the response, and the CRC is what makes a misrouted or corrupted reply detectable rather than silently applied.
+
+USB4 shows up in the same structures. `struct tb_cfg_router` at `sys/dev/thunderbolt/tbcfg_reg.h:137` carries `cm_version` with `CFG_CM_USB4` and `usb4_version` with `CFG_USB4_V1_0`, and `struct nhi_softc` at `sys/dev/thunderbolt/nhi_var.h:137` carries `NHI_TYPE_UNKNOWN` and `NHI_TYPE_USB4` in `hwflags`. One driver, two fabrics.
+
+## Deep Dive
+
+### Step 1: A port changes state, and nothing happens in the interrupt
+
+The host controller's interrupt handler must not sleep. In the USB stack it does almost no work: it acknowledges the controller, and for anything that needs real code it queues a message.
+
+The work is dispatched to five `usb_process` threads per bus, all created by `usb_attach_sub()` and all visible as members of `struct usb_bus`:
+
+1. `explore_proc` — port exploration. Walks hub ports, runs enumeration. Priority `USB_PRI_MED`.
+2. `control_xfer_proc` — the control-transfer state machine, the thread that services endpoint 0 requests. Priority `USB_PRI_MED`.
+3. `non_giant_isoc_callback_proc` — isochronous driver callbacks. Priority `USB_PRI_HIGHEST`.
+4. `non_giant_bulk_callback_proc` — bulk and interrupt driver callbacks. Priority `USB_PRI_HIGH`.
+5. `giant_callback_proc` — callbacks from drivers that still take the Giant lock. Priority `USB_PRI_MED`.
+
+The fifth exists only for unconverted drivers. A bus whose drivers have all been converted off Giant never queues to it, which is why the Quick Summary's "plus a fifth for the legacy Giant case" is a conditional in practice even though it reads as unconditional: the thread is always created, but an all-converted bus never uses it.
+
+The mechanism is `struct usb_process` from `sys/dev/usb/usb_process.h`:
 
 ```c
 struct usb_process {
@@ -178,94 +596,449 @@ struct usb_process {
 };
 ```
 
-**The host-controller interface** is the function table in `sys/dev/usb/usb_controller.h`. This is the KPI (kernel programming interface) that isolates the engine from every controller:
+and the message base type from `sys/dev/usb/usbdi.h:523`:
 
 ```c
-struct usb_bus_methods {
-	/* USB Device and Host mode - Mandatory */
+struct usb_proc_msg {
+	TAILQ_ENTRY(usb_proc_msg) pm_qentry;
+	usb_proc_callback_t *pm_callback;
+	usb_size_t pm_num;
+};
+```
 
-	usb_handle_req_t *roothub_exec;
+A message is just a function pointer plus a number, which is why `struct usb_bus_msg` (a `usb_proc_msg` plus a `struct usb_bus *`, at `sys/dev/usb/usb_bus.h:38`) and `struct usb_udev_msg` (a `usb_proc_msg` plus a `struct usb_device *`, at `sys/dev/usb/usb_device.h:57`) can both be queued on the same queue: the payload type is whatever the callback expects. The three sleep flags — `up_msleep`, `up_csleep`, `up_dsleep` — record whether the thread is blocked on the message queue, on the drain condition variable, or on the mutex, so a shutdown path can tell *why* the thread is not running instead of waiting blindly. `up_drain` exists so that a caller can wait until every queued callback has actually finished, which is what makes detach safe.
 
-	void    (*endpoint_init) (struct usb_device *,
-		    struct usb_endpoint_descriptor *, struct usb_endpoint *);
-	void    (*xfer_setup) (struct usb_setup_params *);
-	void    (*xfer_unsetup) (struct usb_xfer *);
-	void    (*get_dma_delay) (struct usb_device *, uint32_t *);
-	void    (*device_suspend) (struct usb_device *);
-	void    (*device_resume) (struct usb_device *);
-	void    (*set_hw_power) (struct usb_bus *);
-	void    (*set_hw_power_sleep) (struct usb_bus *, uint32_t);
+The dispatcher itself is in `sys/dev/usb/usb_process.c`, and reading it makes those flags concrete. The loop takes the head of the message queue, calls the callback while holding `up_mtx`, and only when the queue is empty does it park:
+
+```c
+		pm = TAILQ_FIRST(&up->up_qhead);
+
+		if (pm) {
+			DPRINTF("Message pm=%p, cb=%p (enter)\n",
+			    pm, pm->pm_callback);
+
+			(pm->pm_callback) (pm);
+
+			if (pm == TAILQ_FIRST(&up->up_qhead)) {
+				/* nothing changed */
+				TAILQ_REMOVE(&up->up_qhead, pm, pm_qentry);
+				pm->pm_qentry.tqe_prev = NULL;
+			}
+			DPRINTF("Message pm=%p (leave)\n", pm);
+
+			continue;
+		}
+		/* end of messages - check if anyone is waiting for sync */
+		if (up->up_dsleep) {
+			up->up_dsleep = 0;
+			cv_broadcast(&up->up_drain);
+		}
+		up->up_msleep = 1;
+		cv_wait(&up->up_cv, up->up_mtx);
+	}
+```
+
+One type in that loop needs naming. A **condition variable** (`struct cv`) is a lock plus a queue: a thread calls `cv_wait()` and is put to sleep on it holding nothing, and another thread calls `cv_signal()` or `cv_broadcast()` to wake whoever is waiting. It is how one thread tells another "your event happened" without busy-looping.
+
+Three details matter. The callback is invoked at `(pm->pm_callback) (pm)` *under* `up_mtx`, which is why a driver callback may sleep but must not expect to run concurrently with another callback on the same thread. The `TAILQ_REMOVE` is conditional on `pm` still being the queue head: if the callback queued a new message, that message has already been re-inserted ahead of `pm`, and removing `pm` unconditionally would drop the new work. And the `up_dsleep` check before `cv_wait` is the drain handshake — a caller sets `up_dsleep`, the thread clears it and broadcasts `up_drain` when its queue has run dry, so detach can wait for quiescence instead of guessing.
+This is the answer to "why does USB need its own per-bus process rather than running callbacks in the interrupt handler". Three reasons, all visible in the structs above:
+
+1. **Callbacks must be able to sleep.** A class driver's callback commonly calls `bus_dmamap_sync()`, allocates memory, or takes a mutex. None of that is legal in an interrupt handler. Running the callback on a `usb_process` thread makes the whole class-driver API "ordinary kernel code" by construction.
+2. **Latency classes must not block each other.** `struct usb_bus` has separate `non_giant_isoc_callback_proc` and `non_giant_bulk_callback_proc` threads, with the comment in `sys/dev/usb/usb_bus.h` stating the intent: "This should avoid congestion and reduce response time in most cases." A video driver with a 1 ms callback must not be stuck behind a storage driver's multi-second retry.
+3. **Enumeration is slow and must not stall transfers.** `explore_proc` is its own thread, so a hub that takes 100 ms to enumerate a device does not delay any in-flight isochronous completion.
+
+### Step 2: Enumeration
+
+`uhub_explore()` in `sys/dev/usb/usb_hub.c` is the hub's port walker. It reads port status through the bus's control-transfer path and, for each port reporting a connection change, either activates an existing device or allocates a new one. The device side of the handshake is `usb_alloc_device()` (allocate and initialise a `struct usb_device`), `usb_probe_and_attach()` (read descriptors, build the newbus children), and `usbd_set_config_index()` (select a configuration).
+
+What has to happen, and what may sleep:
+
+| Step | What it does | Runs on | May sleep? |
+|---|---|---|---|
+| port status read | external hub: control transfer to the hub's endpoint 0. Root hub: answered from controller state by `roothub_exec` | `explore_proc`, then `control_xfer_proc` for the completion on an external hub; `explore_proc` alone for the root hub | yes — it is a `usb_xfer` waiting on `ctrlreq_cv` |
+| bus reset | external hub: control transfer to the hub's endpoint 0. Root hub: controller-specific, via `roothub_exec` | `explore_proc`, then `control_xfer_proc` on an external hub; `explore_proc` alone for the root hub | yes |
+| address assignment | control transfer, sets `udev->address` | `explore_proc`, then `control_xfer_proc` | yes |
+| device descriptor read | control transfer, fills `struct usb_device_descriptor` | `explore_proc`, then `control_xfer_proc` | yes |
+| string reads | control transfers, skipped if `flags->no_strings` | `explore_proc`, then `control_xfer_proc` | yes |
+| configuration set | `usbd_set_config_index()` | `explore_proc`, then `control_xfer_proc` | yes |
+| descriptor parsing | pure CPU work over `udev->cdesc` | `explore_proc` | yes (holds `enum_sx`) |
+| newbus attach | `DEVICE_ATTACH` for each interface | `explore_proc` | yes — this is the Device Driver Framework chapter's territory |
+
+Every one of these steps can sleep, and that is only safe because the whole sequence runs on `explore_proc`, not in the interrupt. The middle column is the point of the table: six of the eight rows leave `explore_proc` at all, and they leave it for `control_xfer_proc`, the thread that services the control-transfer state machine. Two of those six rows behave differently when the port being walked belongs to the root hub rather than to a physical hub: there, port status and bus reset are answered from controller state by `roothub_exec` instead of being sent as control transfers, so they do not change threads and never reach the wire. The remaining rows are the same either way, because a device behind a hub is always reached over the wire. The steps that are pure CPU work — descriptor parsing and the newbus attach — never change threads, so a hub enumeration holds `explore_proc` for its whole duration and the only thing that can block it is a control transfer waiting on the wire. The `enum_sx` sleep lock on `struct usb_device` is the exclusion mechanism for that sequence. FreeBSD mutexes are themselves sleepable, so holding one across a multi-millisecond control transfer is not in itself the objection; the reason the stack uses `sx` is that one device needs three exclusion domains over the same object — enumeration (`enum_sx`), suspend/resume (`sr_sx`), and control requests (`ctrl_sx`) — and `sx` supplies all three as recursive, priority-inheriting locks, one of which has a shared reader mode. That matters because enumeration issues control requests of its own: `enum_sx` is held across the sequence while `ctrl_sx` is taken per request inside it, so the two nest without deadlocking — the recursion is what makes the nesting legal — and a suspend/resume does not queue behind either.
+
+`struct usb_port`'s `restartcnt` and `USB_RESTART_MAX` (5) bound the retry loop. This is a real hazard: a device that fails enumeration, gets reset, and fails again will keep reporting a connection change, and without a counter the bus would spin forever holding `enum_sx`.
+
+### The control-request engine
+
+Six of the eight rows above are control transfers, and all of them funnel through one function: `usbd_do_request_flags()` in `sys/dev/usb/usb_request.c`. That file is what makes the table concrete rather than asserted — the "may sleep" answer for a control transfer is not a convention, it is a `cv_wait()` in the source.
+
+The engine does not allocate a transfer per request. It takes a pre-allocated slot from the device:
+
+```c
+	/*
+	 * Serialize access to this function:
+	 */
+	do_unlock = usbd_ctrl_lock(udev);
 	...
+	/*
+	 * Setup a new USB transfer or use the existing one, if any:
+	 */
+	usbd_ctrl_transfer_setup(udev);
+
+	xfer = udev->ctrl_xfer[0];
+	if (xfer == NULL) {
+		/* most likely out of memory */
+		err = USB_ERR_NOMEM;
+		goto done;
+	}
 ```
 
-`xfer_setup` is called with a `struct usb_setup_params` (in `sys/dev/usb/usb_transfer.h`) that bundles the current xfer, its DMA page cache, the endpoint, and the methods pointer, so a controller driver can do everything it needs for one endpoint in one call.
+`usbd_ctrl_lock()` is the `ctrl_sx` domain from Key Data Structures, and `usbd_ctrl_transfer_setup()` is what populates `udev->ctrl_xfer[]`, allocating the transfer if the slot is still empty. So the array is filled on demand, not at attach time, and the `xfer == NULL` test above is a real failure path: if the allocation fails, the request fails with `USB_ERR_NOMEM` rather than blocking. `usbd_ctrl_lock()` serialises entry to this function, so slot 0 is the one this path uses and the second slot in `USB_CTRL_XFER_MAX` is headroom for a caller that needs its own transfer, not a second request racing this one.
 
-**The hub** (`sys/dev/usb/usb_hub.h`) is a device plus an array of ports; the variable-length `ports[0]` array is sized at allocation to `nports`:
+The 8-byte request is copied into frame 0 of the transfer's buffers and the data stage into frame 1:
 
 ```c
-struct usb_port {
-	uint8_t	restartcnt;
-#define	USB_RESTART_MAX 5
-	uint8_t	device_index;		/* zero means not valid */
+	usbd_copy_in(xfer->frbuffers, 0, req, sizeof(*req));
+
+	usbd_xfer_set_frame_len(xfer, 0, sizeof(*req));
+```
+
+then, in a loop that walks the payload in chunks of `usbd_xfer_max_len(xfer)`, `usbd_xfer_set_frame_len(xfer, 1, temp)`, `usbd_xfer_set_frames(xfer, 2)`, and:
+
+```c
+		usbd_transfer_start(xfer);
+
+		while (usbd_transfer_pending(xfer)) {
+			cv_wait(&udev->ctrlreq_cv, xfer->xroot->xfer_mtx);
+		}
+```
+
+This is where the sleep comes from. The caller sleeps on `udev->ctrlreq_cv` against the transfer's own mutex; the completion path, running on the `usb_process` thread that services the control endpoint, signals that condition variable. The caller is therefore ordinary sleepable kernel code, and the timeout is enforced by the caller rather than by the controller — `timeout` is clamped to a 50 ms floor and a 30 s ceiling ("This USB stack does not allow control requests without a timeout"), and `delta_ticks > max_ticks` turns an unfinished loop into `USB_ERR_TIMEOUT`. On any error the engine calls `usbd_transfer_stop(xfer)` so the control endpoint is not left blocked, and on a short read it re-derives the remaining `length` from `usbd_xfer_frame_len(xfer, 1)`.
+
+One shortcut sits in front of all of this. `usbd_get_hr_func()` returns a handler function instead of a transfer for the two cases that are not real wire transactions: device-mode devices, and the root hub, where it returns `udev->bus->methods->roothub_exec`. The root hub's port status and control requests are answered from controller state, so they never reach the ring at all.
+
+`usbd_set_config_index()` in `sys/dev/usb/usb_device.c` is a caller of this engine, not a peer of it. Selecting a configuration is a `SET_CONFIGURATION` control request like any other, so it builds the request and hands it down; what it adds on top is bookkeeping — updating `curr_config_index`, `curr_config_no`, and `next_config_index` on `struct usb_device` so that the stack knows which configuration is live and can re-apply it after a reset. That layering is why the enumeration table can list "configuration set" and "device descriptor read" as the same kind of row.
+
+### Step 3: Descriptors become types
+
+The wire format for a device descriptor is `struct usb_device_descriptor` at `sys/dev/usb/usb.h:289`:
+
+```c
+struct usb_device_descriptor {
+	uByte	bLength;
+	uByte	bDescriptorType;
+	uWord	bcdUSB;
+#define	UD_USB_2_0		0x0200
+#define	UD_USB_3_0		0x0300
+#define	UD_IS_USB2(d) ((d)->bcdUSB[1] == 0x02)
+#define	UD_IS_USB3(d) ((d)->bcdUSB[1] == 0x03)
+	uByte	bDeviceClass;
+	uByte	bDeviceSubClass;
+	uByte	bDeviceProtocol;
+	uByte	bMaxPacketSize;
+	/* The fields below are not part of the initial descriptor. */
+	uWord	idVendor;
+	uWord	idProduct;
+	uWord	bcdDevice;
+	uByte	iManufacturer;
+	uByte	iProduct;
+	uByte	iSerialNumber;
+	uByte	bNumConfigurations;
+} __packed;
+```
+
+One thing in that excerpt that looks like a typo but is not: `bcdUSB` is declared `uWord`, yet the two macros index it as `bcdUSB[1]`. They are the source's own, and they index the field's little-endian byte layout — byte 1 holds the major version — so the excerpt is reproduced as written rather than corrected.
+
+Note the comment: the vendor and product IDs are *not* in the first bytes the device must answer with. That is a protocol detail with a direct consequence for the driver model — the stack must do at least one control transfer just to learn what the device is, before it can decide whether any driver wants it.
+
+The interface descriptor at `sys/dev/usb/usb.h:434` is what class drivers bind to:
+
+```c
+struct usb_interface_descriptor {
+	uByte	bLength;
+	uByte	bDescriptorType;
+	uByte	bInterfaceNumber;
+	uByte	bAlternateSetting;
+	uByte	bNumEndpoints;
+	uByte	bInterfaceClass;
+	uByte	bInterfaceSubClass;
+	uByte	bInterfaceProtocol;
+	uByte	iInterface;
+} __packed;
+```
+
+`bInterfaceClass`/`SubClass`/`Protocol` are the three keys used for matching, and they are copied into `struct usbd_lookup_info` (`sys/dev/usb/usbdi.h:406`) along with `bIfaceIndex`, `bIfaceNum`, `bConfigIndex`, and `bConfigNum`. That struct is embedded as the first member of `struct usb_attach_arg` (`sys/dev/usb/usbdi.h:424`), which is what a class driver's attach method receives:
+
+```c
+struct usb_attach_arg {
+	struct usbd_lookup_info info;
+	device_t temp_dev;		/* for internal use */
+	unsigned long driver_info;	/* for internal use */
+	void *driver_ivar;
+	struct usb_device *device;	/* current device */
+	struct usb_interface *iface;	/* current interface */
 	enum usb_hc_mode usb_mode;	/* host or device mode */
-#if USB_HAVE_TT_SUPPORT
-	struct usb_device_request req_reset_tt __aligned(4);
-#endif
-};
-
-struct usb_hub {
-	struct usb_device *hubudev;	/* the HUB device */
-	usb_error_t (*explore) (struct usb_device *hub);
-	void   *hubsoftc;
-#if USB_HAVE_TT_SUPPORT
-	struct usb_udev_msg tt_msg[2];
-#endif
-	usb_size_t uframe_usage[USB_HS_MICRO_FRAMES_MAX];
-	uint16_t portpower;		/* mA per USB port */
-	uint8_t	isoc_last_time;
-	uint8_t	nports;
-#if (USB_HAVE_FIXED_PORT == 0)
-	struct usb_port ports[0];
-#else
-	struct usb_port ports[USB_MAX_PORTS];
-#endif
+	uint8_t	port;
+	uint8_t dev_state;
+#define UAA_DEV_READY		0
+#define UAA_DEV_DISABLED	1
+#define UAA_DEV_EJECTING	2
 };
 ```
 
-**The Thunderbolt NHI command frame** (`sys/dev/thunderbolt/nhi_var.h`) is the unit of work the host sends down the fabric:
+`dev_state` distinguishes a device that is present and usable from one that is disabled or being ejected, which is how a class driver knows whether it is allowed to touch hardware during attach. How the matching itself is driven is newbus material — see the Device Driver Framework chapter — but the data it matches on is all of the above.
+
+### Step 4: Building a pipe
+
+A class driver that has attached fills in a `struct usb_config` array and calls `usbd_transfer_setup()`. The transfer layer walks the array, finds the matching endpoint in `udev->endpoints[]`, and for each entry allocates a `struct usb_xfer`. It then calls the controller's `xfer_setup` method with a `struct usb_setup_params` from `sys/dev/usb/usb_transfer.h:96`:
 
 ```c
-struct nhi_cmd_frame {
-	TAILQ_ENTRY(nhi_cmd_frame)	cm_link;
-	uint32_t		*data;
-	bus_addr_t		data_busaddr;
-	u_int			req_len;
-	uint16_t		flags;
-#define CMD_MAPPED		(1 << 0)
-#define CMD_POLLED		(1 << 1)
-#define CMD_REQ_COMPLETE	(1 << 2)
-#define CMD_RESP_COMPLETE	(1 << 3)
-#define CMD_RESP_OVERRUN	(1 << 4)
-	uint16_t		retries;
-	uint16_t		pdf;
-	uint16_t		idx;
+struct usb_setup_params {
+	struct usb_dma_tag *dma_tag_p;
+	struct usb_page *dma_page_ptr;
+	struct usb_page_cache *dma_page_cache_ptr;	/* these will be
+							 * auto-freed */
+	struct usb_page_cache *xfer_page_cache_ptr;	/* these will not be
+							 * auto-freed */
+	struct usb_device *udev;
+	struct usb_xfer *curr_xfer;
+	const struct usb_config *curr_setup;
+	const struct usb_pipe_methods *methods;
+	void   *buf;
+	usb_frlength_t *xfer_length_ptr;
 
-	void			*context;
-	u_int			timeout;
+	usb_size_t size[7];
+	usb_frlength_t bufsize;
+	usb_frlength_t bufsize_max;
 
-	uint32_t		*resp_buffer;
-	u_int			resp_len;
+	uint32_t hc_max_frame_size;
+	uint16_t hc_max_packet_size;
+	uint8_t	hc_max_packet_count;
+	enum usb_dev_speed speed;
+	uint8_t	dma_tag_max;
+	usb_error_t err;
 };
 ```
 
-The ring that carries these frames is `struct nhi_ring_pair`, a matched TX/RX [descriptor ring](../README_nic_drivers.md#glossary) plus per-PDF dispatch tables:
+This is the negotiation point. The transfer layer proposes `bufsize` and a frame geometry; the controller overwrites `hc_max_frame_size`, `hc_max_packet_size`, and `hc_max_packet_count` with what the silicon actually supports, and can set `err` to refuse. The `size[7]` array holds the per-frame packet sizes the controller computed. The DMA fields are the hand-off to the busdma chapter — the USB stack keeps a pool of `struct usb_page_cache` (see `sys/dev/usb/usb_busdma.h:84`, with its `tag`, `map`, `page_start`, and `isloaded` fields) so that a transfer can be restarted without re-mapping.
+
+### Step 5: Starting and completing a transfer
+
+A transfer is not started by one verb. It is driven through the state machine in `sys/dev/usb/usb_transfer.c`, which moves the `open`, `transferring`, `started`, `draining`, and `did_close` bits in `flags_int` and, at each transition, calls the endpoint's `struct usb_pipe_methods`: `open` reserves bandwidth (`refcount_bw`, `usb_smask`/`usb_cmask` on the endpoint), `enter` builds the hardware descriptor chain and stores opaque pointers in `xfer->qh_start[]` and `xfer->td_start[]`, and `start` hands the chain to hardware. Stopping and cancelling are the same machine running the other way, which is why a cancel can be refused by the `can_cancel_immed` bit rather than always succeeding.
+
+Completion comes back through the controller's interrupt. The interrupt queues the transfer onto `bus->intr_q` (a `struct usb_xfer_queue` from `sys/dev/usb/usbdi.h:125`):
 
 ```c
-struct nhi_pdf_dispatch {
-	nhi_ring_cb_t		*cb;
-	void			*context;
+struct usb_xfer_queue {
+	TAILQ_HEAD(, usb_xfer) head;
+	struct usb_xfer *curr;		/* current USB transfer processed */
+	void    (*command) (struct usb_xfer_queue *pq);
+	uint8_t	recurse_1:1;
+	uint8_t	recurse_2:1;
+	uint8_t	recurse_3:1;
+	uint8_t	reserved:5;
 };
+```
 
+The `recurse_1/2/3` bits are a re-entrancy guard: processing a queue can complete a transfer whose callback starts another transfer on the same queue, and without a depth limit that recursion would blow the kernel stack. The `command` function pointer is how the same queue type serves both "run the transfers" and "cancel the transfers" without two different structures.
+
+The callback then runs on the appropriate `usb_process` thread, and `xfer->actlen` reports how much data actually moved.
+
+### Step 6: Two class drivers, two opposite policies
+
+`umass` in `sys/dev/usb/storage/umass.c` uses bulk transfers, and its softc shows the policy in the field names. From `sys/dev/usb/storage/umass.c:390`, with the source's own comments:
+
+```c
+struct umass_softc {
+	struct scsi_sense cam_scsi_sense;
+	struct scsi_test_unit_ready cam_scsi_test_unit_ready;
+	struct mtx sc_mtx;
+	struct {
+		uint8_t *data_ptr;
+		union ccb *ccb;
+		umass_callback_t *callback;
+
+		uint32_t data_len;	/* bytes */
+		uint32_t data_rem;	/* bytes */
+		uint32_t data_timeout;	/* ms */
+		uint32_t actlen;	/* bytes */
+
+		uint8_t	cmd_data[UMASS_MAX_CMDLEN];
+		uint8_t	cmd_len;	/* bytes */
+		uint8_t	dir;
+		uint8_t	lun;
+	}	sc_transfer;
+
+	/* Bulk specific variables for transfers in progress */
+	umass_bbb_cbw_t cbw;		/* command block wrapper */
+	umass_bbb_csw_t csw;		/* command status wrapper */
+
+	/* CBI specific variables for transfers in progress */
+	umass_cbi_sbl_t sbl;		/* status block */
+
+	device_t sc_dev;
+	struct usb_device *sc_udev;
+	struct cam_sim *sc_sim;		/* SCSI Interface Module */
+	struct usb_xfer *sc_xfer[UMASS_T_MAX];
+
+	/*
+	 * The command transform function is used to convert the SCSI
+	 * commands into their derivatives, like UFI, ATAPI, and friends.
+	 */
+	umass_transform_t *sc_transform;
+
+	uint32_t sc_unit;
+	uint32_t sc_quirks;		/* they got it almost right */
+	uint32_t sc_proto;		/* wire and cmd protocol */
+
+	uint8_t	sc_name[16];
+	uint8_t	sc_iface_no;		/* interface number */
+	uint8_t	sc_maxlun;		/* maximum LUN number, inclusive */
+	uint8_t	sc_last_xfer_index;
+	uint8_t	sc_status_try;
+	bool sc_sending_sense;
+};
+```
+
+One field name needs a gloss first: a **LUN** (logical unit number) is the sub-address within one SCSI target that distinguishes the separate logical devices it exposes — a disk and the CD-ROM inside a combo drive are different LUNs — so `sc_maxlun` is the highest such number this device answers to, and `sc_transfer.lun` is the one the command in flight is aimed at.
+
+Three acronyms in that comment. A **CCB** (command control block) is CAM's per-command struct — the thing that carries the SCSI command descriptor, the data buffer, and the completion status between the driver and the CAM layer. **ATAPI** is the command set a USB mass-storage device that is really an optical drive speaks, and **UFI** is the older command set for USB flash and zip drives; both are SCSI-command wrappers, which is exactly why `sc_transform` exists — one SCSI stream has to be re-wrapped per device family.
+
+`sc_xfer[UMASS_T_MAX]` is one transfer per protocol stage — the driver does not know in advance whether a command is a pure command, command plus data, or command plus data plus status, so it pre-allocates all of them and starts the ones the protocol needs. `sc_transfer.data_rem` is the retry bookkeeping: a bulk transfer that moves only part of its buffer is restarted from the remainder, because bulk guarantees delivery and only lacks a deadline. `sc_transform` is the hook that turns one SCSI command stream into the different transport wrappers each device family expects.
+
+The hand-off is `sc_sim`, a `struct cam_sim *`. `umass` builds a CCB, translates the SCSI command into the device's transport, runs the USB transfers, and gives the result back to CAM. Everything past that point — queuing, timeouts, path selection, and the `da` device (CAM's disk-class driver, which turns the CCB into a block device under `/dev/da0`) — belongs to the CAM chapter.
+
+`uvideo` in `sys/dev/usb/video/uvideo.c` is the opposite case, and its softc shows the difference in the field names. From `sys/dev/usb/video/uvideo.c:187`:
+
+```c
+struct uvideo_softc {
+	device_t		sc_dev;
+	struct usb_device	*sc_udev;
+	struct mtx		sc_mtx;
+
+	struct video_device	*sc_vd;
+	uint32_t		sc_sequence;
+
+	uint8_t			sc_iface_index;
+	uint8_t			sc_nifaces;
+	int			sc_dying;
+
+	struct usb_xfer		*sc_xfer[UVIDEO_N_XFER];
+	int			sc_streaming;
+
+	int			sc_max_ctrl_size;
+	uint32_t		sc_max_fbuf_size;
+	int			sc_negotiated_flag;
+	int			sc_frame_rate;
+
+	struct uvideo_frame_buffer sc_frame_buffer;
+
+	uint8_t			*sc_tmpbuf;
+	int			sc_tmpbuf_size;
+
+	int			sc_nframes;
+	struct usb_video_probe_commit sc_desc_probe;
+	struct usb_video_header_desc_all sc_desc_vc_header;
+	struct usb_video_input_header_desc_all sc_desc_vs_input_header;
+	...
+
+	void			(*sc_decode_stream_header)(
+				    struct uvideo_softc *, uint8_t *, int);
+};
+```
+
+`sc_xfer[UVIDEO_N_XFER]` is the ring, and the difference from `umass`'s `sc_xfer[UMASS_T_MAX]` is what the array is indexed by. `umass` indexes by protocol stage, because a command's stages are known before the transfer starts. `uvideo` indexes by payload slot, and the setup call says so:
+
+```c
+	if (sc->sc_vs_cur->bulk_endpoint) {
+		error = usbd_transfer_setup(sc->sc_udev, &iface_index,
+		    sc->sc_xfer, uvideo_bulk_config, 1, sc, &sc->sc_mtx);
+	} else {
+		error = usbd_transfer_setup(sc->sc_udev, &iface_index,
+		    sc->sc_xfer, uvideo_isoc_config, UVIDEO_IXFERS, sc,
+		    &sc->sc_mtx);
+	}
+```
+
+The isochronous path passes `UVIDEO_IXFERS` — several transfers at once, which is the ring. The bulk path passes `1`, because a bulk transfer has a deadline and needs only one. The frame count is derived from the negotiated format rather than chosen by the driver:
+
+```c
+	dwMaxVideoFrameSize = UGETDW(sc->sc_desc_probe.dwMaxVideoFrameSize);
+	sc->sc_nframes = (dwMaxVideoFrameSize + sc->sc_vs_cur->psize - 1) /
+	    sc->sc_vs_cur->psize;
+	if (sc->sc_nframes > UVIDEO_NFRAMES_MAX)
+		sc->sc_nframes = UVIDEO_NFRAMES_MAX;
+```
+
+`sc_frame_buffer` is the single `struct uvideo_frame_buffer` that assembles the payload as it arrives, and `uvideo_vs_alloc_frame()` sizes it from the device's own descriptor and resets its state:
+
+```c
+	fb->buf_size = UGETDW(sc->sc_desc_probe.dwMaxVideoFrameSize);
+
+	if (sc->sc_max_fbuf_size < fb->buf_size) {
+		device_printf(sc->sc_dev,
+		    "software video buffer too small!\n");
+		return (USB_ERR_NOMEM);
+	}
+
+	fb->buf = malloc(fb->buf_size, M_USBDEV, M_WAITOK | M_ZERO);
+	...
+	fb->sample = 0;
+	fb->fid = 0;
+	fb->offset = 0;
+	fb->error = 0;
+	fb->mmap_q_full = 0;
+```
+
+Two malloc arguments there are worth naming. `M_WAITOK` means block until memory is available rather than fail; `M_ZERO` means zero the allocation on the way back, which is why the assignments to `fb->sample`, `fb->fid`, and the rest are belt-and-braces rather than the only initialisation. `M_USBDEV` is the malloc type tag — every allocation in the kernel is charged to a named type so that `vmstat -m` can report who is using memory, and USB allocates under it.
+
+`sc_streaming` is the on/off gate for the whole ring, and `sc_tmpbuf`/`sc_tmpbuf_size` is a 64 KiB scratch buffer allocated only on the bulk path: there the incoming stream has to be scanned for header boundaries before the payload can be handed to the video layer, so the bytes being scanned need somewhere to sit, whereas the isochronous path receives payload slots whose boundaries the controller already delimits and decodes its header in place with no scratch copy. `sc_decode_stream_header` is the per-format hook that does that parsing.
+
+The rest of the struct is format negotiation, not transfer management: `sc_desc_probe` (the [Probe](../../cddl/dev/dtrace/README.md#glossary)/Payload Format descriptors), `sc_desc_vc_header`, `sc_desc_vs_input_header`, the `sc_desc_vc_pu[UVIDEO_MAX_PU]` processing-unit array, `sc_desc_vc_ct[UVIDEO_MAX_CT]` camera-terminal array, `sc_fmtgrp[UVIDEO_MAX_FORMAT]` format groups, and `sc_vs_coll[UVIDEO_MAX_VS_NUM]` selector units, with `sc_fmtgrp_cur`, `sc_vs_cur`, `sc_desc_vc_pu_cur`, and `sc_desc_vc_ct_cur` marking the currently selected entry in each. The driver also keeps a table of per-device workarounds, selected once at probe time from the device's vendor and product IDs, so that the transfer path can consult a flag instead of re-testing identity on every frame; `sc_vd` is the `struct video_device` the frames eventually surface through.
+
+Isochronous transfers cannot be retried: a frame that missed its microframe is gone, and re-sending it would consume bandwidth that the next frame also needs. Two different meanings of "frame" are in play here and it is worth keeping them apart: everything above — `sc_nframes`, `sc_frame_buffer`, `fb->error` — is a *video* frame, one encoded picture's worth of payload; this one is a *scheduling* frame, the 1 ms (or 125 µs microframe) slot the controller allocates bus time in. A video frame is assembled across many scheduling frames. The policy is visible in `uvideo_isoc_decode()`, where a frame whose FID (Frame ID) bit does not match the one in progress is abandoned outright:
+
+```c
+	if (fb->sample == 0) {
+		fb->sample = 1;
+		fb->fid = flags & UVIDEO_SH_FLAG_FID;
+		fb->offset = 0;
+		fb->error = 0;
+		fb->mmap_q_full = 0;
+	} else if (fb->fid != (flags & UVIDEO_SH_FLAG_FID)) {
+		DPRINTFN(1, "wrong FID, ignoring last frame\n");
+		fb->sample = 1;
+		fb->fid = flags & UVIDEO_SH_FLAG_FID;
+		fb->offset = 0;
+		fb->error = 0;
+		fb->mmap_q_full = 0;
+	}
+```
+
+"ignoring last frame" is the drop: the partially assembled frame is discarded and the driver resynchronises on the new FID rather than asking for the missing packet. A frame that overruns its buffer is marked bad rather than truncated silently, and at EOF (end of the current video frame, signalled by the last packet of the frame's payload) a frame flagged `fb->error` is pushed to the video layer with `video_buf_error(vb)` so the consumer sees a bad frame instead of a missing one. **UVC** — the USB Video Class, the specification that defines the Probe/Commit, Payload Format, and streaming header descriptors `uvideo` parses — is a class protocol in its own right; this chapter covers only the transfer layer underneath it, just as audio-class handling beyond the transfer layer belongs to the Sound chapter. Note what is absent compared with `umass`: there is no remainder field and no retry counter in `struct uvideo_frame_buffer`, because there is no partial frame to resume from. Audio class handling beyond the transfer layer is the Sound chapter's [subject](../../kern/README_cred.md#glossary).
+
+### Step 7: xHCI — what changed, and what leaked
+
+The xHCI driver in `sys/dev/usb/controller/xhci.c` says so itself in its header comment:
+
+```
+ * A few words about the design implementation: This driver emulates
+ * the concept about TDs which is found in EHCI specification. This
+ * way we achieve that the USB controller drivers look similar to
+ * eachother which makes it easier to understand the code.
+```
+
+That is the design decision that keeps the KPI stable. xHCI's real hardware model is a set of rings of Transfer Request Blocks and an event ring, with slots and endpoint contexts instead of EHCI's queue heads and async/interrupt/split schedules. FreeBSD's xHCI driver builds EHCI-shaped TD structures internally and translates them, so `struct usb_xfer`'s `qh_start[]`/`td_start[]` fields and the `open`/`enter`/`start` contract mean the same thing to xHCI as to EHCI.
+
+What did leak into the driver-facing KPI is small but real. `struct usb_bus` gained `control_ep_quirk` ("need 64kByte buffer for data stage") and `dma_bits`. `struct usb_endpoint` gained `struct usb_endpoint_ss_comp_descriptor *ecomp` — the Super-Speed Endpoint Companion descriptor, which exists only on Super-Speed devices. `struct usb_xfer` gained `usb_stream_t stream_id` marked "USB3.0 specific field", and `struct usb_config` gained the matching `stream_id`. `struct usb_port_status` (`sys/dev/usb/usb.h:741`) gained the Super-Speed link-state bits — `UPS_PORT_LS_U0` through `UPS_PORT_LS_RESUME`, including `UPS_PORT_LS_COMP_MODE` and `UPS_PORT_LS_LOOPBACK` — plus `UPS_PORT_POWER_SS` and the change bit `UPS_C_BH_PORT_RESET` marked "USB 3.0 only". The `usb_smask`/`usb_cmask`/`usb_uframe` microframe masks are *not* part of this list: as the source comment says, they are the High-Speed resource allocator, a USB 2.0-era mechanism that predates Super-Speed. What Super-Speed changed is the size of the problem, not the fields — a Super-Speed endpoint reserves in the same 125 µs microframe units a High-Speed endpoint does, and may need a TT to serve full- and low-speed devices behind it, so the same bitmask ledger is consulted at the same granularity and `struct usb_hub` gained its own `uframe_usage[]` for TT bandwidth.
+
+Inside `struct xhci_softc` (`sys/dev/usb/controller/xhci.h:512`) the new hardware shows up plainly: `sc_cmd`, `sc_cmd_addr`, `sc_cmd_result[2]`, `sc_cmd_cv`, and `sc_cmd_sx` implement the controller's single command register as a serialised operation with a condition variable to wait on completion; `sc_oper_off`, `sc_capa_off`, `sc_runt_off`, and `sc_door_off` are the four register-space regions the spec defines; `sc_noslot` and `sc_noscratch` are the slot and scratchpad-array counts; `sc_event_idx` and `sc_command_idx` track the ring indices. The macro `XHCI_BUS2SC(bus)` recovers the softc from an embedded `struct usb_bus`, which is how the generic bus layer and the specific controller meet.
+
+### Step 8: Thunderbolt — rings and routers instead of endpoints
+
+`sys/dev/thunderbolt/nhi.c` implements the register interface. `nhi_alloc_ring()` sets up a `struct nhi_ring_pair`, `nhi_activate_ring()` hands it to hardware, `nhi_inmail_cmd()` posts a command frame, and `nhi_intr()` services completions. Interrupt dispatch is table-driven: `struct nhi_intr_tracker` at `sys/dev/thunderbolt/nhi_var.h:129` holds
+
+```c
 struct nhi_intr_tracker {
 	struct nhi_softc	*sc;
 	struct nhi_ring_pair	*ring;
@@ -275,185 +1048,152 @@ struct nhi_intr_tracker {
 };
 ```
 
-**The Thunderbolt config-space protocol** (`sys/dev/thunderbolt/tbcfg_reg.h`) is a set of packed request/response frames, each addressed by a `tb_route_t`:
+Sixteen TX and sixteen RX page-request-function dispatch slots per **interrupt vector** — the numbered line the controller raises to get the CPU's attention; a machine has a limited number and several rings may share one — because the controller tells the driver which function a completion belongs to by index rather than by which ring it arrived on. The dispatch table is the "page-request-function" part of the hardware's name for it: the controller raises an interrupt for a page of work and the driver looks up which registered function owns that page.
+
+Above that, `sys/dev/thunderbolt/router.c` and `hcm.c` build the fabric. `hcm_router_discover()` walks the topology, `_tb_router_attach()` creates a `struct router_softc` per router, and `_tb_config_read()`/`_tb_config_write()` issue configuration requests. `struct hcm_softc` from `sys/dev/thunderbolt/hcm_var.h:32` shows the concurrency model:
 
 ```c
-struct tb_cfg_read {
-	tb_route_t			route;
-	uint32_t			addr_attrs;
-#define TB_CFG_ADDR_SHIFT		0
-#define TB_CFG_ADDR_MASK		GENMASK(12,0)
-#define TB_CFG_SIZE_SHIFT		13
-#define TB_CFG_SIZE_MASK		GENMASK(18,13)
-#define TB_CFG_ADAPTER_SHIFT		19
-#define TB_CFG_ADAPTER_MASK		GENMASK(24,19)
-#define TB_CFG_CS_PATH			(0x00 << 25)
-#define TB_CFG_CS_ADAPTER		(0x01 << 25)
-#define TB_CFG_CS_ROUTER		(0x02 << 25)
-#define TB_CFG_CS_COUNTERS		(0x03 << 25)
-	uint32_t			crc;
-};
+struct hcm_softc {
+	u_int			debug;
+	device_t		dev;
+	struct nhi_softc	*nsc;
 
-struct tb_cfg_read_resp {
-	tb_route_t			route;
-	uint32_t			addr_attrs;
-	uint32_t			data[0];	/* Up to 60 dwords */
-} __packed;
-```
-
-The `TB_CFG_CS_*` bits select which config space is being addressed — the path, the adapter, or the router — which is how one frame type reaches three different address spaces.
-
-## Deep Dive
-
-### From interrupt to enumeration
-
-The controller's interrupt handler does the minimum: it records the event and wakes the bus. For a port change, the root-hub path funnels into `uhub_intr_callback()` in `sys/dev/usb/usb_hub.c`, which calls `usb_needs_explore()`. That function does not run enumeration inline; it queues an `explore_msg` onto the bus's `explore_proc` and signals its condition variable. The reason for the indirection is that enumeration issues a string of control transfers, each of which may sleep waiting for the device, and interrupt context may not sleep.
-
-The explore thread runs the actual walk. In `sys/dev/usb/usb_device.c`, the explore entry point allocates a `struct usb_device` with `usb_alloc_device()`, then issues the standard control requests from `sys/dev/usb/usb_request.c`: reset the port, read the device descriptor, assign an address, re-read the device descriptor at the new address, and read the configuration and interface descriptors. Each of those reads is a control transfer submitted through the engine and waited on with a condition variable, so the explore thread is the one that sleeps. Once the descriptor tree is parsed with `usb_config_parse()`, the code calls `usb_probe_and_attach_sub()`, which fills a `struct usb_attach_arg` and hands the new device to newbus. From that point on the Device Driver Framework owns the probe/attach decision; the USB stack has done its job.
-
-The steps that can sleep are exactly the control transfers and the newbus attach. The steps that cannot sleep are the interrupt handler and the controller's `xfer_setup`/`xfer_unsetup` calls, which run with the bus spin lock held. This is why the engine keeps a `bus_mtx` (sleepable, held across the slow work) separate from a `bus_spin_lock` (held only across the hardware register accesses).
-
-### Why a per-bus process
-
-The dispatcher in `sys/dev/usb/usb_process.c` is a tight loop that dequeues a message and runs its callback, and it documents the invariant that makes the whole model safe:
-
-```c
-	while (1) {
-		if (up->up_gone)
-			break;
-
-		/*
-		 * NOTE to reimplementors: dequeueing a command from the
-		 * "used" queue and executing it must be atomic, with regard
-		 * to the "up_mtx" mutex. That means any attempt to queue a
-		 * command by another thread must be blocked until either:
-		 *
-		 * 1) the command sleeps
-		 *
-		 * 2) the command returns
-		 * ...
-```
-
-Because dequeue-and-dispatch is atomic under `up_mtx`, a driver that submits a transfer and then sleeps on the transfer's own condition variable is guaranteed to be woken by exactly this thread, and no other thread can interleave on the same endpoint. That is the contract `usbd_transfer()` relies on: the caller sleeps, the per-bus process completes the transfer in `usb_transfer.c` and signals the CV, and the caller wakes with the result. Running the callback in the interrupt handler would break this, because the interrupt would have to take the same locks and could not sleep to let the DMA drain.
-
-The three-way callback split mirrors the locking reality. A driver that holds Giant when it submits a transfer gets its completion on `giant_callback_proc`; a periodic (isochronous) completion that must not be delayed by unrelated work goes to `non_giant_isoc_callback_proc`; and bulk completions go to `non_giant_bulk_callback_proc`. `struct usb_bus` even defines convenience macros (`USB_BUS_GIANT_PROC`, `USB_BUS_NON_GIANT_ISOC_PROC`, `USB_BUS_NON_GIANT_BULK_PROC`, `USB_BUS_EXPLORE_PROC`) so the engine routes each completion to the right thread.
-
-### The four transfer types
-
-The engine treats the four types differently in three places: the TD layout it builds, the retry policy, and the callback thread. Control transfers are three-stage and always complete or error, so they are the safe channel for enumeration. Bulk transfers get maximum throughput with no timing guarantee and are retried on error, which is why a mass-storage device can absorb a bad packet. Interrupt transfers are periodic with a bounded interval and a guaranteed slot each frame, so a mouse or keyboard gets a predictable wake-up. Isochronous transfers are periodic and fixed-slot but lossy: a missed frame is dropped, not retried, because retrying would push the data past its deadline.
-
-This is why `uvideo` (`sys/dev/usb/video/uvideo.c`) and `umass` (`sys/dev/usb/storage/umass.c`) are built differently. `uvideo` declares both an isoc and a bulk callback at the top of the file:
-
-```c
-static usb_callback_t	uvideo_isoc_callback;
-static usb_callback_t	uvideo_bulk_callback;
-```
-
-The isoc path must start and stop a chain of frame-list TDs in lockstep with the host's frame counter, cannot retry a dropped frame, and must run its completion on the isoc callback process so a bulk transfer on another endpoint cannot delay it. `umass`, by contrast, is a state machine over bulk pipes. Its header comment states the design directly: the driver handles the Bulk-Only (BBB) and Command/Bulk/Interrupt (CBI) wire protocols, and "The reason for doing this is ... it avoids using tsleep from interrupt context (for example after a failed transfer)." umass drives the state machine from its bulk callbacks and hands the resulting SCSI commands to CAM (Common Access Method, FreeBSD's SCSI middleware layer), which owns everything past the hand-off.
-
-### What xHCI changes
-
-`sys/dev/usb/controller/xhci.c` opens with a note that the driver "emulates the concept about TDs which is found in EHCI specification" so that the controller drivers look similar. Under the hood, xHCI is ring-based: it has a command ring, an event ring, and per-endpoint transfer rings of 16-byte TRBs, plus per-device slot contexts and per-endpoint endpoint contexts that the controller reads from memory. The sizing constants in `sys/dev/usb/controller/xhci.h` show the scale the design targets:
-
-```c
-#define	XHCI_MAX_DEVICES	MIN(USB_MAX_DEVICES, 128)
-#define	XHCI_MAX_ENDPOINTS	32	/* hardcoded - do not change */
-#define	XHCI_MAX_SCRATCHPADS	256	/* theoretical max is 1023 */
-#define	XHCI_MAX_EVENTS		232
-#define	XHCI_MAX_COMMANDS	(16 * 1)
-```
-
-The device-context address table is a flat array indexed by device, which is how the controller finds a device's contexts without a search:
-
-```c
-struct xhci_dev_ctx_addr {
-	volatile uint64_t	qwBaaDevCtxAddr[USB_MAX_DEVICES + 1];
-	struct {
-		volatile uint64_t dummy;
-	} __aligned(64) padding;
-	volatile uint64_t	qwSpBufPtr[XHCI_MAX_SCRATCHPADS];
+	struct task		cfg_task;
+	struct taskqueue	*taskqueue;
 };
 ```
 
-Very little of this leaks into the driver-facing KPI. A class driver still sees `struct usb_xfer` and `usbd_transfer()`, and the engine still calls `methods->xfer_setup`. The xHCI driver is the only place that knows about TRBs and contexts; it translates a `usb_xfer` into a chain of TRBs and a slot/endpoint context. The one place the difference does surface is the `struct usb_setup_params` bundle and the `get_dma_delay()` callback, because xHCI's DMA completion timing differs from EHCI's. The rest of the stack is controller-agnostic, which is exactly the property the `usb_bus_methods` table is designed to preserve.
+A **taskqueue** is a kernel facility for deferred work: you fill in a `struct task` with a function pointer and an argument, queue it, and a kernel thread runs it later outside whatever context you were in. Fabric discovery runs on one rather than inline, for the same reason USB enumeration runs on `explore_proc`: walking a topology involves many serialized round trips, each of which can take milliseconds.
 
-### The Thunderbolt router and NHI
+`sys/dev/thunderbolt/tb_pcib.c` is where the PCIe tunnel becomes an ordinary PCI bus. `struct tb_pcib_softc` at `sys/dev/thunderbolt/tb_pcib.h:40` embeds a `struct pcib_softc` and carries `vsec` — the vendor-specific capability that identifies the tunnel — so that the devices behind the tunnel attach through normal newbus probing exactly as they would on a native root port.
 
-The NHI is a PCIe-exposed mailbox. `nhi.c` allocates a ring pair (`nhi_alloc_ring()`, `nhi_configure_ring()`, `nhi_activate_ring()`), and `nhi_inmail_cmd()` / `nhi_outmail_cmd()` send and receive `struct nhi_cmd_frame`s over it. Each frame names a PDF, and the host registers a dispatch routine per PDF with `nhi_register_pdf()`; the `nhi_intr_tracker`'s `txpdf[16]` / `rxpdf[16]` arrays are the lookup that routes an interrupt to the right callback.
-
-`router.c` walks the fabric. `router_lookup_device()` takes a `tb_route_t` and follows it hop by hop, peeling off the low byte of the route as the next adapter index:
-
-```c
-	while (cursor != NULL) {
-		this_rt = TB_ROUTE(cursor);
-		...
-		if (this_rt == search_rt)
-			break;
-
-		/* Prepare to go to the next hop node in the route */
-		hop = remainder_rt & 0xff;
-		remainder_rt >>= 8;
-		...
-```
-
-Config-space reads and writes are built as the `tb_cfg_read` / `tb_cfg_write` frames, sent as NHI command frames, and answered by `tb_cfg_read_resp` / `tb_cfg_write_resp`. `tb_pcib.c` then presents each router and endpoint as a `pcib`, so a device behind a router attaches through the ordinary PCIe bus code rather than any Thunderbolt-specific path. `hcm.c` adds the Host Configuration Manager for USB4, and `tb_dev.c` exposes the fabric to userspace.
-
-The security consequence is the reason the chapter draws the USB/Thunderbolt line. Plain USB exposes a device's limited descriptor model; the worst a USB device can do is misbehave within its endpoints. A Thunderbolt/USB4 device, however, is a full PCIe endpoint with DMA. The `tb_cfg_read` frames let the host read any router's config space, and the fabric lets a device's DMA reach host memory. A rogue device can therefore read host memory and probe other devices' config space — an exposure the USB descriptor model does not create. The `TB_CFG_CS_PATH` / `TB_CFG_CS_ADAPTER` / `TB_CFG_CS_ROUTER` selector bits in `struct tb_cfg_read` are the mechanism by which that wide config-space access is expressed in a single frame type.
+The security consequence follows directly from that last sentence. A tunneled PCIe device is not a USB peripheral: it is a bus master — a device that can initiate its own transactions on the bus and drive the DMA controller, rather than waiting to be addressed by the host — that can DMA to whatever physical addresses the IOMMU lets it reach — an IOMMU (I/O memory management unit) is the hardware that translates device-visible addresses into physical ones and raises a fault on any access outside the range it has been given, and it can be reconfigured at runtime by plugging in another machine. Plain USB has the same DMA capability in principle, but the device set is fixed and the protocol is polled by the host. Thunderbolt hands control of the fabric to whoever plugs in the cable, which is why the fabric carries security levels and why FreeBSD's `tb_pcib` path goes through PCI enumeration (and thus IOMMU policy) rather than binding a driver directly. The `tbdev_dm`, `tbdev_if`, and `tbdev_rt` structs in `sys/dev/thunderbolt/tb_dev.c` are the user-visible projection of that: a device is identified by a 16-byte `uid`, a list of interface names, and the `route` it appeared on, so that policy can decide whether to authorise a *specific* device rather than the whole fabric.
 
 ## Flow / Diagram
 
 ```mermaid
 sequenceDiagram
-  participant HW as Host Controller (xhci/ehci)
-  participant RH as Root Hub (usb_hub.c)
-  participant EP as Explore Process (usb_process.c)
-  participant ENG as Transfer Engine (usb_transfer.c)
-  participant REQ as Control Requests (usb_request.c)
-  participant NB as newbus (device driver framework)
-  participant CLS as Class Driver (umass/uvideo)
+    participant HC as Host controller xHCI or EHCI
+    participant INTR as HC interrupt handler
+    participant EP as explore_proc usb_process
+    participant CTRLX as control_xfer_proc usb_process
+    participant HUB as usb_hub.c
+    participant DEV as usb_device.c
+    participant XFER as usb_transfer.c
+    participant BULK as non_giant_bulk_callback_proc
+    participant ISOC as non_giant_isoc_callback_proc
+    participant CLS as Class driver umass or uvideo
+    participant CAM as CAM via sc_sim
 
-  HW->>RH: port-change interrupt (uhub_intr_callback)
-  RH->>EP: usb_needs_explore() queues explore_msg
-  Note over EP: kernel thread, may sleep
-  EP->>ENG: reset port, allocate usb_device
-  EP->>REQ: GET_DESCRIPTOR (device)
-  REQ->>ENG: control transfer (setup/data/status)
-  ENG->>HW: methods->xfer_setup
-  HW-->>ENG: completion (isoc/bulk/ctrl callback proc)
-  ENG-->>REQ: CV signal, descriptor bytes
-  REQ-->>EP: device descriptor
-  EP->>REQ: SET_ADDRESS
-  EP->>REQ: GET_DESCRIPTOR (config, interface)
-  EP->>NB: usb_probe_and_attach_sub()
-  NB->>CLS: probe() matches class
-  NB->>CLS: attach()
-  CLS->>ENG: usbd_transfer() on data endpoints
+    HC->>INTR: port change / transfer completion
+    INTR->>INTR: acknowledge controller, no sleeping work
+    INTR->>EP: queue usb_bus_msg explore_msg
+    EP->>HUB: uhub_explore(hub)
+    HUB->>CTRLX: queue control request, usbd_do_request_flags
+    CTRLX->>XFER: usbd_ctrl_transfer_setup, xfer is udev ctrl_xfer slot 0
+    XFER->>HC: control transfer on endpoint 0, caller sleeps on udev ctrlreq_cv
+    HC-->>CTRLX: completion, signal udev ctrlreq_cv
+    CTRLX-->>HUB: port status returned to explore_proc
+    HUB->>DEV: usb_alloc_device() for new port
+    DEV->>CTRLX: control request for device descriptor
+    CTRLX->>XFER: usbd_transfer_start, caller sleeps on udev ctrlreq_cv
+    XFER->>HC: control transfer on endpoint 0
+    HC-->>CTRLX: completion, signal udev ctrlreq_cv
+    CTRLX-->>DEV: struct usb_device_descriptor
+    DEV->>DEV: read config/interface/endpoint descriptors
+    DEV->>DEV: hold enum_sx across the whole sequence
+    DEV->>CLS: newbus attach with struct usb_attach_arg
+    CLS->>XFER: usbd_transfer_setup(struct usb_config[])
+    XFER->>HC: bus methods xfer_setup with struct usb_setup_params
+    HC-->>XFER: hc_max_frame_size, hc_max_packet_size
+    CLS->>XFER: start transfer request
+    XFER->>HC: pipe methods open / enter / start
+    HC->>INTR: transfer complete
+    alt bulk, umass
+        INTR->>BULK: queue onto bus->intr_q, wake bulk thread
+        BULK->>CLS: driver callback, may sleep
+        CLS->>CAM: hand off translated command via sc_sim
+        CAM-->>CLS: CCB completion
+    else isochronous, uvideo
+        INTR->>ISOC: queue onto bus->intr_q, wake isoc thread
+        ISOC->>CLS: driver callback, may sleep
+        CLS->>CLS: copy frame, drop missed frames, never retry
+    end
 ```
 
 ## Advanced Notes
 
-**Debugging.** The stack has per-subsystem debug sysctls under `hw.usb.*`: `hw.usb.xhci.debug`, `hw.usb.uvideo.debug`, `hw.usb.ctrl.debug`, `hw.usb.proc.debug`, and `hw.usb.no_cs_fail` (which makes clear-stall failures non-fatal, useful for diagnosing a wedged endpoint). `sys/dev/usb/usb_debug.c` provides `usb_dump_device()`, `usb_dump_endpoint()`, `usb_dump_xfer()`, and `usb_dump_queue()` for dumping a device's state from a debugger or [DDB](../../kern/README_kdb.md#glossary). The `struct bpf_if *bpf` field on `struct usb_bus` is the hook for `usbmon`-style packet capture: attach a BPF socket to the bus to see every TD the engine submits.
+### Reading the stack when it misbehaves
 
-**Performance.** The per-bus process split is a latency decision, not a throughput one. If you see isochronous underruns on a `uvideo` device, first confirm the isoc completions are actually landing on `non_giant_isoc_callback_proc` and not being delayed behind a Giant-locked callback; the `USB_BUS_*_PROC` macros make the routing visible in the code. The `uframe_usage[]` arrays on both `struct usb_bus` and `struct usb_hub` track per-microframe isochronous bandwidth, and `usb_hs_bandwidth_alloc()` / `usb_hs_bandwidth_free()` in `sys/dev/usb/usb_hub.c` enforce the per-frame isochronous budget, which is the limit that rejects an over-subscribed isoc endpoint.
+The single most useful fact for debugging is that USB work happens on named kernel threads, not in interrupts. When a transfer hangs, the question is not "what is the interrupt doing" but "which `usb_process` is blocked and on what". The sleep flags in `struct usb_process` — `up_msleep`, `up_csleep`, `up_dsleep` — tell you whether the thread is waiting for a message, waiting for the drain condition variable, or blocked on its mutex. A thread sitting idle with an empty queue is healthy; one stuck there with a non-empty queue means a callback is not returning.
 
-**Pitfalls.** The atomicity invariant in `usb_process()` is the single most important contract in the stack: a callback must not re-enter the same endpoint from another thread, or the dequeue/dispatch atomicity is broken and a driver can deadlock on its own condition variable. The `recurse_1`/`recurse_2`/`recurse_3` bits in `struct usb_xfer_queue` exist to detect exactly this kind of recursive re-entry. A second pitfall is DMA delay: `get_dma_delay()` and the `did_dma_delay` flag exist because a controller can still be writing a TD's data when the completion interrupt fires; the engine must wait for the DMA to drain before the driver reads the buffer, or it sees stale or torn data. On xHCI this is the `XHCI_MAX_STREAMS` / `xhcistreams` sysctl territory — enabling streams changes the TRB layout and the context, so a driver that assumes a single TD per frame can misbehave if streams are turned on.
+For tracing, DTrace is the tool of choice: it is the kernel's dynamic tracing facility, letting you attach a small script to a named probe — a function entry, a named point in the source — and have the kernel run that script in-kernel and return the results, with no rebuild and no reboot. The natural places to attach one are the boundaries between layers rather than inside them: entry to `usbd_transfer_setup()` in `sys/dev/usb/usb_transfer.c`, and the driver callback invocation point where the `usb_process` thread calls `xfer->callback`. Because callbacks run on a thread with a known name, tracing the `usb_process` thread is more informative than tracing the interrupt handler, which does almost nothing. The stack also carries per-device counters — `struct usb_device_statistics` in `sys/dev/usb/usb_device.h:181` is just `uint32_t uds_requests[4]`, and `struct usb_device` keeps three of them as `stats_err`, `stats_ok`, and `stats_cancelled` — so a driver can report error rates without instrumenting anything.
 
-**Theory connection.** The four transfer types map directly onto the scheduling categories any OS textbook lists: control is a synchronous request/response (a blocking call), bulk is a best-effort high-bandwidth flow (a fair-share queue), interrupt is a bounded-latency periodic task (a real-time deadline), and isochronous is a fixed-slot periodic task that tolerates loss (a real-time task with a discard policy). FreeBSD's choice to run the completion callbacks in per-bus kernel threads rather than in interrupt context is the same decoupling that separates a device driver's interrupt handler from its taskqueue or worker thread elsewhere in the kernel: the interrupt does the work that must not sleep, the worker does the work that may. The Thunderbolt/USB4 fabric is the same idea at a higher layer — a command ring and a response ring with per-PDF dispatch, which is structurally a mailbox driver, and its security model is the standard PCIe DMA-attacker model rather than the USB descriptor model.
+Debug output is compiled per-controller through the `USB_DEBUG_VAR` mechanism; `sys/dev/usb/controller/xhci.c` declares `#define USB_DEBUG_VAR xhcidebug` before including `dev/usb/usb_debug.h`, and the same pattern appears in the other controllers. That is why controller debug output can be enabled independently for xHCI, EHCI, and OHCI (Open Host Controller Interface, the USB 1.1 controller spec that predates EHCI) on a machine that has more than one.
+
+### Where the four transfer types actually differ
+
+The FreeBSD Handbook's USB chapter states the scheduling rule directly: isochronous packets "are not retried in case of failed delivery or NAK of a packet — a negative acknowledgement, the device's way of saying "got it, not now" — as this might violate the timing constraints", bandwidth is calculated when the pipe is created, transfers are scheduled within 1 millisecond frames, and "isochronous and interrupt transfers are allowed to consume up to 90% of the bandwidth within a frame. Packets for control and bulk transfers are scheduled after all isochronous and interrupt packets."
+
+That 90% ceiling is the reason the bandwidth allocator lives in `struct usb_endpoint` as `usb_smask`/`usb_cmask`/`usb_uframe` rather than as a simple byte counter. The reservation is per-microframe, and the check is a bitmask collision test. It also means a bulk transfer can starve indefinitely if the bus is saturated with isochronous pipes — which is exactly the behaviour the specification wants and which surprises people who expect USB storage to have a latency bound.
+
+The practical consequences for the two drivers compared above:
+
+- `umass` (bulk) can retry forever. Its transfer block tracks the remainder after a partial transfer and bounds each attempt with a timeout. Nothing is lost, only delayed.
+- `uvideo` (isochronous) cannot retry at all. Its transfer slots are a buffer ring, and the driver's job is to keep the ring full. A frame that misses its window is a visual artifact, not an error to be corrected. Setting `frames` in `struct usb_config` buys buffering time; `pre_scale_frames` in `struct usb_xfer_flags` lets the driver express that as milliseconds and have the stack convert it.
+
+### Pitfalls
+
+**Attaching to the wrong granularity.** Class drivers bind to interfaces, not devices. A composite device that presents both a mass-storage interface and a CD-ROM interface produces two separate newbus devices, each with its own `struct usb_attach_arg`. Code that assumes one driver per `struct usb_device` will misbehave on composite devices.
+
+**Recursion in the completion path.** The one place in this stack that is genuinely non-sleepable is the host controller's interrupt handler: it acknowledges the controller, moves completed transfers onto `bus->intr_q`, and returns. Nothing in it calls a driver callback or an `open`/`enter`/`start` pipe method — those are reached from the transfer state machine, which runs on thread context, so the sleeping rule is not what constrains that path. What does constrain it is depth. `struct usb_xfer_queue`'s `recurse_1`/`recurse_2`/`recurse_3` bits exist because completing a transfer can start another one on the same queue, and unbounded recursion there is a stack overflow, not a performance problem.
+
+**Forgetting the data toggle.** `toggle_next` in `struct usb_endpoint` must survive across a stalled-then-cleared endpoint. A driver that clears a stall without the stack resetting the toggle will see the device reject every subsequent packet as a duplicate. `stall_pipe` in `struct usb_xfer_flags` is the stack's way of saying "clear the stall before starting this transfer", which keeps the ordering in one place.
+
+**Enumeration storms.** `restartcnt` bounded by `USB_RESTART_MAX` is the counter that stops a bad device from looping. If you are debugging a port that repeatedly resets, look at that counter before looking at the device.
+
+### Thunderbolt's different threat model
+
+Tanenbaum and Bos describe a protection domain as the set of resources a piece of code may access, enforced by hardware. USB fits that model comfortably: the host polices the bus, the device only ever talks to an endpoint the host addressed, and DMA is set up by the host's own busdma layer with the host's own IOMMU mapping.
+
+Thunderbolt breaks the assumption that the peripheral is on your side of the domain boundary. A tunneled PCIe device behind `tb_pcib` is enumerated by the kernel's PCI code and can then DMA as a bus master. The kernel's answer is that the tunnel is a PCI bus like any other, so it inherits PCI's IOMMU policy rather than inventing a new one — but that only helps if the device is authorised at all, which is a policy decision made above the driver layer. The identification data needed for that decision is what `sys/dev/thunderbolt/tb_dev.c` collects: `tbdev_dm` holds the 16-byte `uid`, `tbdev_if` the interface names, `tbdev_rt` the `route` the device appeared on. Authorising by UID rather than by vendor ID is the difference between "allow all devices from one vendor" and "allow this one device".
+
+The same reasoning explains why `struct router_softc` serialises configuration commands through a single `inflight_cmd` pointer. Allowing concurrent config writes to a fabric you do not control would mean two in-flight commands whose replies can be interleaved or forged, and the `struct tb_cfg_xdomain` layout — a route string, a payload, and a trailing CRC — is the protocol's own defence against applying a reply that was not the one requested.
+
+### Textbook connections
+
+Three ideas from operating-systems texts show up here with real names attached.
+
+*Latency versus throughput.* The split between `non_giant_isoc_callback_proc` and `non_giant_bulk_callback_proc` in `struct usb_bus` is a latency-class separation: the isochronous thread serves deadlines, the bulk thread serves throughput, and neither can be starved by the other. A single callback thread would force you to choose.
+
+*Bounded queues as backpressure.* Backpressure is the pressure a slow consumer puts back on a fast producer, and the design question is whether the producer is allowed to block or must instead drop. The `[2]`-deep message arrays in `struct usb_bus` (`explore_msg[2]`, `attach_msg[2]`, and so on) and the ring-depth fields in `struct nhi_ring_pair` (`tx_ring_depth`, `rx_ring_depth`, with matching `tx_ring_mask`) are the same idea in two subsystems: a fixed-capacity queue with an index mask, so that overflow is detectable and memory is bounded at allocation time rather than at load time.
+
+*Deferred procedure calls.* The `usb_process` mechanism is the classic split of work into a *top half* — the part that runs in the interrupt and must be fast and bounded — acknowledge the hardware, record what happened, hand off — and a *bottom half* — the deferred part that runs later on a thread and may block. FreeBSD does not use the software-interrupt machinery here; it uses dedicated threads with message queues, which buys the ability to sleep at the cost of one thread per bus per latency class. The Thunderbolt equivalent is `struct hcm_softc`'s `cfg_task` and `taskqueue`, the same pattern applied to fabric discovery.
 
 ## See Also
 - [Device Driver Framework — newbus and devclass](../../kern/README_driver.md)
 - [DMA and busdma — Tags, Maps, and Bounce Buffers](../../kern/README_busdma.md)
 - [Sound — pcm Channels, Feeder Chains, and Mixers](../sound/README.md)
+- [PCI and PCI Express — Enumeration, BARs, MSI, and Bridges](../pci/README.md)
 
+**Related chapters**
 
+- Device Driver Framework — how `usb_probe_and_attach()`'s newbus children are matched and attached, and what `DEVICE_ATTACH` does with a `struct usb_attach_arg`.
+- DMA and busdma — `struct usb_page_cache`, `struct usb_dma_tag`, and `struct usb_dma_parent_tag` mechanics, including the `isloaded` flag this chapter referenced but did not derive.
+- CAM — everything past `sc_sim` in `umass`: CCB allocation, SIM dispatch, path selection, and the `da` device.
+- Sound — audio-class devices beyond the transfer layer, and the interaction between isochronous USB bandwidth and the audio mixer.
 
-- Device Driver Framework — newbus and devclass: [`sys/kern/`](../../kern) (the probe/attach that USB hands off to).
-- DMA and busdma — Tags, Maps, and Bounce Buffers: [`sys/kern/`](../../kern) (the `busdma` mechanics that [`sys/dev/usb/usb_busdma.c`](usb_busdma.c) builds on).
-- Sound — pcm Channels, Feeder Chains, and Mixers: [`sys/dev/sound/`](../sound) (audio-class USB devices beyond the transfer layer).
-- CAM chapter: [`sys/cam/`](../../cam) (everything after `umass` hands a SCSI command to CAM).
-- Source directories: [`sys/dev/usb/`](.) (core, hub, transfer, request), [`sys/dev/usb/controller/`](controller) (xhci, ehci, ohci, uhci, dwc_otg, musb_otg), [`sys/dev/usb/storage/`](storage), [`sys/dev/usb/video/`](video), [`sys/dev/usb/net/`](net), [`sys/dev/thunderbolt/`](../thunderbolt) (nhi, router, tb_pcib, hcm, tb_dev).
-- Man pages: [`usb(4)`](../../../share/man/man4/usb.4), `usbus(4)`, [`xhci(4)`](../../../share/man/man4/xhci.4), [`ehci(4)`](../../../share/man/man4/ehci.4), [`ohci(4)`](../../../share/man/man4/ohci.4), [`uhci(4)`](../../../share/man/man4/uhci.4), `uhub(4)`, [`umass(4)`](../../../share/man/man4/umass.4), [`uvideo(4)`](../../../share/man/man4/uvideo.4), [`ugen(4)`](../../../share/man/man4/ugen.4), `uhidev(4)`, `usbdevs(4)`, `nhi(4)`, `tbolt(4)`, [`bus_dma(9)`](../../../share/man/man9/bus_dma.9), [`device(9)`](../../../share/man/man9/device.9), [`condvar(9)`](../../../share/man/man9/condvar.9), [`kthread(9)`](../../../share/man/man9/kthread.9), `mtx(9)`, [`taskqueue(9)`](../../../share/man/man9/taskqueue.9).
+**Source directories to read next**
+
+- [`sys/dev/usb/`](.) — `usb_device.c`, `usb_hub.c`, `usb_transfer.c`, `usb_request.c`, `usb_process.c`, `usb_busdma.c`, and the headers `usbdi.h`, `usb_core.h`, `usb_bus.h`, `usb_controller.h`.
+- [`sys/dev/usb/controller/`](controller) — `xhci.c` and `xhci.h` for the Super-Speed controller; `ehci.c` for the queue-head model that xHCI emulates; `ohci.c` for the older schedule-driven design; `usb_controller.c` for the shared bus attach path.
+- [`sys/dev/usb/storage/umass.c`](storage/umass.c) and [`sys/dev/usb/video/uvideo.c`](video/uvideo.c) — the bulk and isochronous case studies compared above.
+- [`sys/dev/thunderbolt/`](../thunderbolt) — `nhi.c` and `nhi_var.h` for the ring interface, `router.c` and `router_var.h` for fabric traversal, `tbcfg_reg.h` for the wire formats, `hcm.c` for discovery, and `tb_pcib.c` for the PCIe tunnel.
+
+**Man pages**
+
+- [`usb(4)`](../../../share/man/man4/usb.4), [`umass(4)`](../../../share/man/man4/umass.4), [`uvideo(4)`](../../../share/man/man4/uvideo.4), [`xhci(4)`](../../../share/man/man4/xhci.4), [`ehci(4)`](../../../share/man/man4/ehci.4), [`ohci(4)`](../../../share/man/man4/ohci.4)
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-09-02 06:42 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-09 00:49 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b1-8f50b1d`). AI-generated content — verify against source before relying on it._

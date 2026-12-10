@@ -4,331 +4,1498 @@
 ---
 **Navigation:**
   **Up:** [Kernel Core — Structure and Entry Point](../README.md) ▸ [Source Tree — Layout and Conventions](../../README_internals.md)
-  **Related:** [Network Stack — Architecture and Packet Flow](../net/README.md) | [Device Driver Framework — newbus and devclass](../kern/README_driver.md) | [Interrupt Handling — Threads, Filters, and Dispatch](../kern/README_intr.md)
+  **Related:** [Network Stack — Architecture and Packet Flow](../net/README.md) | [Device Driver Framework — newbus and devclass](../kern/README_driver.md) | [Interrupt Handling — Threads, Filters, and Dispatch](../kern/README_intr.md) | [PCI and PCI Express — Enumeration, BARs, MSI, and Bridges](pci/README.md)
   **All chapters:** [Source Tree — Layout and Conventions](../../README_internals.md) | [Boot Process — UEFI Bootloader to Kernel Handoff](../../stand/efi/loader/README.md) | [Kernel Core — Structure and Entry Point](../README.md) | [Build System — buildworld and buildkernel](../../share/mk/README.md) | [System Calls and Image Activation — Entry, sysent, and exec](../kern/README_syscall.md) | [Kernel Modules and the Linker — KLD, SYSINIT, and linker sets](../kern/README_kld.md) | [Virtual Memory Subsystem — vm_page, UMA, and Pagers](../vm/README.md) | [Process Management — Scheduling and Lifecycle](../kern/README_process.md) ...
 ---
 
 
+
 ## Quick Summary
 
-A network interface driver is the code that stands between the kernel's `ifnet(4)` layer and the silicon. It owns three things that no generic code can own on its behalf: the DMA descriptor rings the chip reads and writes, the interrupt or poll path that moves mbufs in and out of those rings, and the device-specific register programming that brings the chip up. Everything else — the `ifnet` structure, address families, the `ether_input()` path, the [`bus_dma(9)`](../../share/man/man9/bus_dma.9) allocator — is shared. The interesting question in any operating system is how much of the *ring and interrupt* machinery is written once in a framework versus re-written in every driver.
+A network interface controller (NIC) driver is the piece of the kernel that
+moves packets between memory the operating system owns and memory a piece of
+hardware on the other side of a bus can read without asking the CPU for help.
+Every NIC driver, whatever the chip, has to solve the same handful of problems:
+it must describe to the hardware where the buffers live (DMA, direct memory [access](../fs/nfs/README.md#glossary)), it must maintain
+a producer/[consumer](../geom/README.md#glossary) index pair so the CPU and the chip do not overwrite each
+other's work (descriptor rings), it must react to interrupts without sleeping,
+it must hand received packets up to the protocol stack, and it must register
+itself with the network stack so `ifconfig` can turn the interface up and down.
+FreeBSD's `ifnet` interface defines the contract with the stack; everything
+below that line is driver-specific.
 
-This chapter isolates that single variable by lining up four drivers at four points on the complexity spectrum. `if_vr` (VIA Rhine, a 100 Mbps Ethernet chip from VIA Technologies) is a complete, pre-iflib driver: it does every one of those jobs by hand, so it is the cleanest place to see what a NIC driver must actually do. `if_em` (Intel 1 Gbps) is from the same hardware generation but was rewritten as an *iflib consumer*; comparing it to `if_vr` shows exactly which mechanics iflib took away. `iflib` itself (`sys/net/iflib.c`) is the framework that absorbed those mechanics, and `if_cxgbe` (Chelsio T4/T5/T6) is a driver that is *not* an iflib consumer — not because iflib did not exist when it was written, but because the chip's design does not fit iflib's model.
+This chapter looks at three drivers that sit at different points on the
+complexity spectrum, chosen so that the `iflib` framework is the only variable
+that changes between two of them. `sys/dev/vr/if_vr.c` drives the VIA Rhine
+100 Mbit/s part. It is on the order of two thousand lines and predates `iflib` by many years, so
+it does everything by hand: it allocates DMA tags, builds descriptor rings,
+attaches a MII PHY, writes its own interrupt handler, runs its own watchdog
+timer, and pokes `ifnet` directly. Reading it is the fastest way to learn what
+"a NIC driver" actually consists of, because nothing is hidden.
 
-The contrast is the point. `if_vr` is non-iflib because iflib had not been written yet. `if_cxgbe` is non-iflib because iflib is not enough: the Chelsio chip exposes a TCP offload engine, RDMA (Remote Direct Memory Access), crypto offload, and NVMe-over-fabrics on top of plain NIC mode, and it partitions its queues by role in a way that iflib's one-transmit-queue / one-receive-queue-per-queue-set abstraction cannot express. Reading the four together makes the iflib trade-off concrete: iflib pays a fixed cost in abstraction in order to delete a large amount of duplicated, error-prone ring and interrupt code from the ordinary NIC drivers.
+`sys/dev/e1000/if_em.c` drives Intel 1 Gbit/s parts and is written as an
+`iflib` consumer. The hardware adds three things `if_vr`'s part does not have:
+[MSI](pci/README.md#glossary)-X, the PCIe extension that gives each queue its own interrupt vector instead
+of sharing one line across the whole chip; offload engines for TCP segmentation,
+checksums, and VLAN tag insertion, so the CPU no longer has to build a [segment](../kern/README_busdma.md#glossary)
+per packet; and multiple transmit/receive queues, so several CPUs can push and
+pull traffic at the same time. Those three are also the three reasons the driver
+no longer contains queue management, polling, interrupt dispatch, or
+buffer-pool code — `iflib` (`sys/net/iflib.c`, several thousand lines) owns all of that. What `if_em` supplies is a small table of
+device-specific callbacks, declared by `struct if_txrx` in `sys/net/iflib.h`,
+plus a [softc](../ufs/README.md#glossary) — the driver's private per-device state block, allocated once at
+attach and pointed to by every driver method (`struct e1000_softc` here) — that
+`iflib` reaches into.
+
+The third driver, `sys/dev/cxgbe/t4_main.c` and its neighbours, is not an
+`iflib` driver for a different reason. The Chelsio T4/T5/T6 chip is not
+primarily a NIC: it is a set of offload engines — TCP offload (TOE), RDMA
+(remote direct memory access: the chip writes payload straight into a buffer
+the CPU named in advance, with no per-packet copy), IPsec/TLS crypto, iSCSI and NVMe-oF direct data placement — that share one
+pool of hardware queues and one interrupt fabric. `iflib`'s model of "N tx
+queues and N rx queues belonging to one `ifnet`" cannot express a device whose
+queues are partitioned across kernel roles, or whose queues serve consumers that
+are not the network stack at all.
+([SR-IOV](pci/README.md#glossary), single-root I/O virtualisation, is the PCIe mechanism that lets one
+physical port be shared: the port is exposed as several independent PCIe
+functions, and each guest-facing one — a virtual function, or VF — gets its
+own queues, its own interrupts and its own `ifnet`. `iflib` can host such a VF;
+what it cannot host is the physical function those VFs hang off.)
+
+So `if_vr` is non-`iflib` because `iflib` did not exist when it was written,
+and `if_cxgbe` is non-`iflib` because `iflib` is not enough. Holding those two
+reasons side by side is what makes the `iflib` trade-off concrete.
 
 ## Glossary
 
-**descriptor ring** — a fixed circular array of small, fixed-size records in memory that the NIC's DMA engine walks; the driver and the chip each advance an index (producer/consumer) around it.
+**descriptor ring** — a fixed-size array of records in memory that both the
+CPU and the NIC can read; the CPU writes an entry and advances a producer
+index, the hardware consumes entries and advances a consumer index. The ring
+exists so that neither side ever needs a lock: each side only ever moves its
+own index. FreeBSD has two ring implementations, and the difference is who is
+allowed to write. `ifmp_ring` is *multi-producer*: any number of CPUs may claim
+a slot at the same time, so it needs a reservation protocol. `buf_ring` is
+*single-producer*: only one context may write to it, so no reservation is
+needed and each operation is cheaper. A tx queue in `iflib` holds one of each
+because the rings guard different things — `ift_br` is the ring many CPUs
+enqueue onto, `ift_drbr` is the deferred ring for packets that could not be
+mapped immediately — and the `ift_drbr_*` counters discussed in Advanced Notes
+measure what happens when that second path falls behind.
 
-**DMA tag** — the [`bus_dma(9)`](../../share/man/man9/bus_dma.9) handle that describes a region of memory to the bus DMA allocator; it produces bus addresses the chip can fetch and holds the mapping so the driver can free it later.
+**bus_dma_tag / bus_dmamap** — the FreeBSD bus_dma abstraction. A tag describes
+the *constraints* a device imposes on memory (maximum segment size, address
+mask, whether 64-bit addressing is available); a map describes one specific
+buffer that has been laid out to satisfy those constraints. Tags are created
+once at attach; maps are created and destroyed per packet.
 
-**doorbell** — a single memory-mapped write the driver issues to tell the chip "there is new work in the ring"; good drivers batch many descriptors and ring it once.
+**mbuf / mbuf cluster** — the kernel's packet buffer. Small packets live in a
+single `mbuf`; larger ones chain to external storage called clusters. Because
+clusters can be scattered in physical memory, a driver must build a scatter/gather
+list before handing a packet to hardware.
 
-**TOE** — TCP Offload Engine; hardware that terminates TCP (sequence numbers, retransmits, checksums) so the host never sees the per-packet cost.
+**MII / PHY** — the Media Independent Interface is the two-wire serial
+management link between the MAC (the part the driver programs) and the PHY
+(the transceiver that puts bits on the wire). The PHY is a separate chip with
+its own registers, which is why drivers attach an `mii` device rather than
+reading link state from the MAC alone.
 
-**completion (CPL)** — a record a chip posts to a completion queue to report an asynchronous event (a received packet, a finished send, an error); the driver dispatches on the completion type.
+**iflib** — the framework in `sys/net/iflib.c` that implements queues, rings,
+polling, and interrupt plumbing once, so drivers only implement the parts that
+differ per chip. See [`iflib(9)`](../../share/man/man9/iflib.9).
 
-**queue set** — a group of queues bound to one CPU or one interrupt vector; iflib uses a queue set to map one transmit and one receive queue per CPU.
+**grouptask** — iflib's per-queue taskqueue abstraction. Work that cannot be
+done at interrupt priority (allocating mbufs, running packet filters) is
+deferred to a task that runs on a specific CPU, which keeps the hot path off
+the critical interrupt thread.
+
+**Chelsio queue and offload vocabulary** — SGE is the "Scatter Gather Engine"
+block; an IQ is an ingress queue (hardware hands descriptors down), an FL is a
+freelist (the hardware pulls buffers from it), and an EQ is an egress queue
+(the driver pushes work requests up). TOE, TCP offload engine, means the chip
+terminates TCP itself, so the kernel never sees a segment; DDP, Direct Data
+Placement, is the related idea of letting the chip place received payload
+directly into the buffer where an iSCSI or NVMe command expects it, bypassing
+the network stack entirely.
+
+**netmap** — a FreeBSD framework that lets a driver expose its rings directly
+to user space for packet capture and forwarding experiments, bypassing the
+kernel network stack.
 
 ## Architecture
 
-The four subjects live in four directories. `if_vr` is a single translation unit, `sys/dev/vr/if_vr.c`, with its register map in `sys/dev/vr/if_vrreg.h`. `if_em` is split across `sys/dev/e1000/if_em.c`, `sys/dev/e1000/em_txrx.c`, and the shared `e1000_*` library files under `sys/dev/e1000/`. `iflib` is `sys/net/iflib.c` with its public interface in `sys/net/iflib.h`. `if_cxgbe` is the largest: `sys/dev/cxgbe/t4_main.c` for [attach](../kern/README_driver.md#glossary)/detach, `sys/dev/cxgbe/adapter.h` for the data model, `sys/dev/cxgbe/t4_sge.c` for the queue engine, plus `t4_sched.c`, `t4_filter.c`, `t4_clip.c`, `t4_l2t.c`, and `t4_smt.c`, and subdirectories `tom/` ([TOE](#glossary)), `crypto/`, `nvmf/`, and `iw_cxgbe/` (the wireless/Wi-Fi side that reuses the same silicon).
+### Three layers, one contract
 
-**if_vr — everything by hand.** The driver registers a [newbus](../kern/README_driver.md#glossary) (FreeBSD's bus/driver/device framework) driver, claims the PCI memory and interrupt resources in `vr_attach()`, and attaches a `miibus` child so the PHY is driven through `vr_miibus_readreg()`, `vr_miibus_writereg()`, and `vr_miibus_statchg()`. It allocates its two descriptor rings with [`bus_dma(9)`](../../share/man/man9/bus_dma.9) and keeps them in `struct vr_ring_data` (the `vr_rx_ring`/`vr_tx_ring` arrays plus their bus addresses `vr_rx_ring_paddr`/`vr_tx_ring_paddr`), with the per-descriptor DMA [state](../netpfil/pf/README.md#glossary) in `struct vr_chain_data`. Transmit is driven by `vr_start()`/`vr_tx_start()`, receive is drained in the interrupt path by `vr_rxeof()`, `vr_reset()` re-initializes the chip on a link change, and `vr_watchdog()` re-arms the transmit path if the ring appears stuck. The `ifnet` up/down, multicast CAM programming (`vr_cam_mask()`, `vr_cam_data()`, `vr_hash_maddr_cam()`), and the tally counters in `struct vr_statistics` are all written in this one file. There is no framework between the driver and the hardware; every line of ring arithmetic is the driver's own.
+The network stack talks to drivers through `ifnet` (`if_t`), and every driver
+in this chapter ultimately fills one in. Above that, FreeBSD has a device
+layer: each driver is a [newbus](../kern/README_driver.md#glossary) device — newbus being FreeBSD's device-driver
+framework, in which every device is an object with a table of methods — with
+`probe`/`attach`/`detach` methods, and resources (memory, IRQ) are acquired
+through `bus_get_resource`-style calls rather than hardcoded.
 
-**if_em — the same chip generation, rewritten as an iflib consumer.** `if_em` still owns the `e1000_hw` model (in `e1000_hw.h`) and the per-queue state, but the ring and interrupt plumbing is now iflib's. The driver's `struct e1000_softc` (in `if_em.h`) carries an `if_ctx_t ctx` and an `if_shared_ctx_t shared` in addition to the `e1000_hw hw` and the `tx_queues` array. The device-specific work is collapsed into a small vtable, `struct if_txrx`, with two instances in `em_txrx.c`: `em_txrx` and a legacy variant `lem_txrx`. `em_setup_interface()` and `em_setup_msix()` wire the queues and interrupt vectors, and `em_initialize_transmit_rings()`/`em_initialize_receive_unit()` size the rings; the per-packet behavior is in the `em_isc_*` callbacks. What `if_vr` did inline — refill a ring, ring a [doorbell](#glossary), [reclaim](../sys/README_mbuf.md#glossary) completed descriptors, dispatch an interrupt — is now a set of function pointers that iflib calls.
-
-**iflib — the framework that absorbed the common code.** `sys/net/iflib.c` owns the queue lifecycle and the interrupt/poll dispatch. Its central object is `struct iflib_ctx` (one per interface), which holds the driver `softc`, the `device_t`, the `if_t`, the CPU set, and a pointer to the shared context. The shared context, `struct if_shared_ctx`, carries the hardware limits (`isc_tx_maxsize`, `isc_rx_maxsize`, `isc_rx_nsegments`, and the [TSO](../netinet/README_transport.md#glossary) equivalents) plus a pointer back to the driver's `if_txrx` vtable. Transmit and receive queues are `struct iflib_txq` and `struct iflib_rxq`, each backed by a free list `struct iflib_fl` that tracks `ifl_credits`, `ifl_cidx`, `ifl_pidx`, and the [mbuf](../sys/README_mbuf.md#glossary)/[cluster](../sys/README_mbuf.md#glossary) enqueue and dequeue counts. The `IFLIB_INTR_RX` path is the receive interrupt handler; it schedules the receive work onto a taskqueue (`_task_fn_rx`) rather than doing it all in interrupt context, and the transmit reclaim path is `_task_fn_tx`/`_iflib_completed_tx_reclaim`. [DMA tag](#glossary) management is centralized in `_iflib_dmamap_cb()`. This is the code that `if_vr` had to write itself and that `if_em` no longer writes.
-
-**if_cxgbe — non-iflib by necessity.** `t4_main.c` registers the `t4nex` bus driver (`driver_t t4_driver`, with `t4_methods`) and a `cxgbe` port driver. The data model in `adapter.h` is built around `struct adapter` and, inside it, `struct sge` — the "scatter-gather engine" — whose `qs[]` array holds `struct sge_qset`. A [queue set](#glossary) is not just one transmit and one receive queue: it is a `sge_txq` array, a `sge_fl` (free list) array, an LRO state, and a shared `sge_rspq` completion queue. On top of the plain NIC queues the driver allocates entirely separate queue *types*: `alloc_iq_fl()` for ingress queues (each tagged with a `qtype` in `struct sge_iq`), `alloc_ofld_rxq()`/`alloc_ofld_txq()` for the TOE/offload paths, `alloc_wrq()` for RDMA work-request queues, `alloc_nm_rxq()`/`alloc_nm_txq()` for netmap, and `alloc_ctrlq()`/`alloc_eq()`/`alloc_fwq()` for the firmware and event queues. The chip reports everything through completions dispatched by `t4_register_cpl_handler()`, `t4_register_an_handler()` (asynchronous notifications), and `t4_register_fw_msg_handler()`. Queue-to-CPU and queue-to-traffic-class mapping is done in `t4_sched.c` (`bind_txq_to_traffic_class()`), and the hardware TCAM (ternary content-addressable memory) filters are managed in `t4_filter.c`. This partitioned, multi-engine design is what iflib's queue model cannot express.
-## Key Data Structures
-
-**if_vr ring state** (`sys/dev/vr/if_vrreg.h`). The driver keeps one chain-data block per interface that owns both the descriptor arrays and their DMA tags. The load-bearing fields, by name:
-
-```
-struct vr_chain_data            /* sys/dev/vr/if_vrreg.h */
-  vr_parent_tag                 /* bus_dma tag for the whole block */
-  vr_tx_tag                     /* bus_dma tag for the tx descriptors */
-  vr_txdesc[VR_TX_RING_CNT]     /* transmit descriptors */
-  vr_rx_tag                     /* bus_dma tag for the rx descriptors */
-  vr_rxdesc[VR_RX_RING_CNT]     /* receive descriptors */
-  vr_tx_ring_tag / vr_tx_ring_map   /* bus addr of the tx ring */
-  vr_rx_ring_tag / vr_rx_ring_map   /* bus addr of the rx ring */
-  vr_rx_sparemap                /* spare rx buffer map */
-```
-
-Each transmit descriptor pairs an mbuf with its DMA map, and each receive descriptor pairs a buffer map with the hardware descriptor:
-
-```
-struct vr_txdesc   {  tx_m, tx_dmamap }        /* mbuf + its bus_dma map */
-struct vr_rxdesc   {  rx_m, rx_dmamap, desc }  /* buffer, map, hw desc  */
-struct vr_ring_data { vr_rx_ring, vr_tx_ring,
-                      vr_rx_ring_paddr, vr_tx_ring_paddr }
-```
-
-The register map in the same header is what the driver programs by hand: `VR_RXADDR`/`VR_TXADDR` hold the ring base addresses, `VR_CURRXDESC0`..`VR_NEXTRXDESC3` and `VR_CURTXDESC0`..`VR_NEXTTXDESC3` are the chip's current/next descriptor pointers, and `VR_ISR`/`VR_IMR` are the interrupt status and mask registers.
-
-**iflib public types** (`sys/net/iflib.h`). These are quoted verbatim from the header. The transmit path hands the driver an `if_pkt_info` describing the packet to encap; the receive path hands it an `if_rxd_info` to fill in:
+`sys/dev/vr/if_vr.c` implements all of this directly. Its softc is
+`struct vr_softc` (`sys/dev/vr/if_vrreg.h:711`):
 
 ```c
-typedef struct if_pkt_info {
-	bus_dma_segment_t	*ipi_segs;	/* physical addresses */
-	uint32_t		ipi_len;	/* packet length */
-	uint16_t		ipi_qsidx;	/* queue set index */
-	qidx_t			ipi_nsegs;	/* number of segments */
-
-	qidx_t			ipi_ndescs;	/* number of descriptors used by encap */
-	uint16_t		ipi_flags;	/* iflib per-packet flags */
-	qidx_t			ipi_pidx;	/* start pidx for encap */
-	qidx_t			ipi_new_pidx;	/* next available pidx post-encap */
-	/* offload handling */
-	uint8_t			ipi_ehdrlen;	/* ether header length */
-	uint8_t			ipi_ip_hlen;	/* ip header length */
-} *if_pkt_info_t;
-
-typedef struct if_rxd_info {
-	/* set by iflib */
-	uint16_t iri_qsidx;		/* qset index */
-	uint16_t iri_vtag;		/* vlan tag - if flag set */
-	uint16_t iri_len;		/* packet length */
-	qidx_t iri_cidx;		/* consumer index of cq */
-	if_t iri_ifp;			/* driver may have >1 iface per softc */
-
-	/* updated by driver */
-	if_rxd_frag_t iri_frags;
-	uint32_t iri_flowid;		/* RSS hash for packet */
-	uint32_t iri_csum_flags;	/* m_pkthdr csum flags */
-	uint32_t iri_csum_data;		/* m_pkthdr csum data */
-	uint8_t iri_flags;		/* mbuf flags for packet */
-	uint8_t	 iri_nfrags;		/* number of fragments in packet */
-	uint8_t	 iri_rsstype;		/* RSS hash type */
-	uint8_t	 iri_pad;		/* any padding in the received data */
-} *if_rxd_info_t;
+struct vr_softc {
+	if_t			vr_ifp;	/* interface info */
+	device_t		vr_dev;
+	struct resource		*vr_res;
+	int			vr_res_id;
+	int			vr_res_type;
+	struct resource		*vr_irq;
+	void			*vr_intrhand;
+	device_t		vr_miibus;
+	uint8_t			vr_revid;	/* Rhine chip revision */
+	int			vr_flags;	/* See VR_F_* below */
+#define	VR_F_RESTART		0x0001		/* Restart unit on next tick */
+#define	VR_F_TXPAUSE		0x0010
+#define	VR_F_SUSPENDED		0x2000
+#define	VR_F_DETACHED		0x4000
+#define	VR_F_LINK		0x8000
+	int			vr_if_flags;
+	struct vr_chain_data	vr_cdata;
+	struct vr_ring_data	vr_rdata;
+	struct vr_statistics	vr_stat;
+	struct callout		vr_stat_callout;
+	struct mtx		vr_mtx;
+	int			vr_quirks;
+	int			vr_watchdog_timer;
+	int			vr_txthresh;
+#ifdef DEVICE_POLLING
+	int			rxcycles;
+#endif
+	struct task		vr_inttask;
+};
 ```
 
-The `if_pkt_info` is the contract on the transmit side: iflib has already turned the mbuf chain into a flat array of `bus_dma_segment_t` physical addresses (`ipi_segs`) and a segment count, and it has computed the offload fields. The driver's `txd_encap` callback only has to write those segments into the hardware descriptors and report how many it used (`ipi_ndescs`). On the receive side, `if_rxd_info` is the opposite direction: iflib fills the queue-set, consumer-index, and length fields, and the driver's `rxd_pkt_get` callback fills the fragment list, the RSS hash, and the checksum flags so iflib can build the `mbuf`.
+Everything a hand-written driver needs is visible here: the `ifnet` pointer,
+the IRQ resource and the interrupt handle, the MII bus device for the PHY, a
+[callout](../netinet/README_transport.md#glossary) for statistics — a callout being FreeBSD's software timer, a callback
+the kernel fires once on a specified thread after a delay — a mutex, a watchdog
+timer, and a task for deferred
+interrupt work. `vr_miibus` is why the driver exports `vr_miibus_readreg`,
+`vr_miibus_writereg`, and `vr_miibus_statchg` — the PHY is a distinct device
+and the driver must shuttle register reads and writes to it.
 
-The driver-facing vtable is `struct if_txrx` in `sys/net/iflib.h`. The exact member names are taken from the `em_txrx` instance in `sys/dev/e1000/em_txrx.c`:
+### Where iflib sits
 
+`iflib` is a layer between the driver and the stack. The driver registers an
+`if_ctx_t` context with `iflib_register()`, supplies a `struct if_txrx`
+callback table, and [iflib](#glossary) creates the queues, the rings, the DMA tags, the
+interrupts, and the `ifnet`. The man page [`iflib(9)`](../../share/man/man9/iflib.9) splits the framework into
+[`iflibdi(9)`](../../share/man/man9/iflibdi.9) (device-independent: the parts that integrate with the stack) and
+[`iflibdd(9)`](../../share/man/man9/iflibdd.9) (device-dependent: the parts the driver configures).
+
+`sys/dev/e1000/if_em.h:556` shows how thin the driver state becomes:
+
+```c
+struct e1000_softc {
+	struct e1000_hw		hw;
+
+	if_softc_ctx_t		shared;
+	if_ctx_t		ctx;
+#define tx_num_queues		shared->isc_ntxqsets
+#define rx_num_queues		shared->isc_nrxqsets
+#define intr_type		shared->isc_intr
+	/* FreeBSD operating-system-specific structures. */
+	struct e1000_osdep	osdep;
+	device_t		dev;
+	struct cdev		*led_dev;
+
+	struct em_tx_queue	*tx_queues;
+	struct em_rx_queue	*rx_queues;
+	struct if_irq		irq;
+	...
 ```
-struct if_txrx                  /* sys/net/iflib.h, instance in em_txrx.c */
-  ift_txd_encap()               /* write if_pkt_info into tx descriptors */
-  ift_txd_flush()               /* ring the doorbell for a tx queue */
-  ift_txd_credits_update()      /* tell iflib how many tx credits remain */
-  ift_rxd_available()           /* ask the driver how many rx bufs are free */
-  ift_rxd_pkt_get()             /* driver fills if_rxd_info for one packet */
-  ift_rxd_refill()              /* driver posts new bufs to the rx ring */
-  ift_rxd_flush()               /* ring the rx doorbell */
-  ift_legacy_intr()             /* optional: driver-owned interrupt handler */
+
+The driver holds `ctx` (an `iflib` context) and `shared` (a context shared
+across virtual functions), and then one array of per-queue records. Compare
+that with `vr_softc`: there is no `vr_intrhand`, no watchdog callout, no
+statistics callout, no `rxcycles` polling counter — those all moved into
+`iflib`.
+
+### cxgbe: a different shape
+
+`sys/dev/cxgbe/adapter.h:915` defines the queue container for Chelsio, and it
+makes the reason for rejecting `iflib` obvious at a glance:
+
+```c
+struct sge {
+	int nctrlq;	/* total # of control queues */
+	int nrxq;	/* total # of Ethernet rx queues */
+	int ntxq;	/* total # of Ethernet tx queues */
+	int nofldrxq;	/* total # of TOE rx queues */
+	int nofldtxq;	/* total # of TOE tx queues */
+	int nnmrxq;	/* total # of netmap rx queues */
+	int nnmtxq;	/* total # of netmap tx queues */
+	int niq;	/* total # of ingress queues */
+	int neq;	/* total # of egress queues */
+
+	struct sge_iq fwq;	/* Firmware event queue */
+	struct sge_wrq *ctrlq;	/* Control queues */
+	struct sge_txq *txq;	/* NIC tx queues */
+	struct sge_rxq *rxq;	/* NIC rx queues */
+	struct sge_ofld_txq *ofld_txq;	/* TOE tx queues */
+	struct sge_ofld_rxq *ofld_rxq;	/* TOE rx queues */
+	struct sge_nm_txq *nm_txq;	/* netmap tx queues */
+	struct sge_nm_rxq *nm_rxq;	/* netmap rx queues */
+
+	uint16_t iq_start;	/* first cntxt_id */
+	uint16_t iq_base;	/* first abs_id */
+	int eq_start;		/* first cntxt_id */
+	int eq_base;		/* first abs_id */
+	int iqmap_sz;
+	int eqmap_sz;
+	struct sge_iq **iqmap;	/* iq->cntxt_id to iq mapping */
+	struct sge_eq **eqmap;	/* eq->cntxt_id to eq mapping */
+
+	int8_t safe_zidx;
+	struct rx_buf_info rx_buf_info[SW_ZONE_SIZES];
+};
 ```
 
-**iflib queue state** (`sys/net/iflib.c`). The per-queue bookkeeping that iflib keeps on behalf of the driver:
+Seven distinct queue *classes* live side by side, and each [class](../geom/README.md#glossary) has its own
+allocator (`alloc_iq_fl()`, `alloc_rxq()`, `alloc_ofld_rxq()`,
+`alloc_nm_rxq()`, `alloc_wrq()`, `alloc_eq()` all appear in
+`sys/dev/cxgbe/t4_sge.c` and friends). `iflib` models two classes — tx and rx —
+per `ifnet`. That mismatch is the whole story.
 
-```
-struct iflib_txq                /* sys/net/iflib.c */
-  ift_in_use                    /* queue is active */
-  ift_cidx                      /* consumer index (driver reclaim) */
-  ift_cidx_processed            /* how far iflib has processed */
-  ift_pidx                      /* producer index (driver encap) */
-  ift_gen                       /* generation counter for the ring */
-  ift_br_offset : 1             /* buf_ring offset bit */
-  ift_defer_mfree : 1           /* defer mbuf free bit */
-  ift_npending                  /* packets pending on the queue */
-  ift_db_pending                /* doorbell is pending */
+## Key Data Structures
 
-struct iflib_fl                 /* the free list backing each queue */
-  ifl_cidx / ifl_pidx           /* free-list consumer / producer index */
-  ifl_credits                   /* buffers currently available */
-  ifl_gen                       /* generation counter */
-  ifl_rxd_size                  /* receive buffer size */
-  ifl_m_enqueued / ifl_m_dequeued   /* mbuf accounting */
-  ifl_cl_enqueued / ifl_cl_dequeued /* cluster accounting */
+### if_vr: rings held together by hand
+
+The Rhine hardware descriptor is four 32-bit words (`sys/dev/vr/if_vrreg.h:445`):
+
+```c
+struct vr_desc {
+	uint32_t		vr_status;
+	uint32_t		vr_ctl;
+	uint32_t		vr_data;
+	uint32_t		vr_nextphys;
+};
 ```
 
-The `qidx_t` index type is a `uint16_t` (see the comment in `iflib.h` limiting descriptors to 65535), and `QIDX_INVALID` is `0xFFFF`. The free list is why iflib can own the buffer pool: it tracks exactly how many mbufs and clusters are in flight (`ifl_m_enqueued` vs `ifl_m_dequeued`) so it knows when to call the driver's `rxd_refill` and when it can safely hand a buffer back.
+`vr_data` holds the first bytes of the frame (or a pointer, depending on mode);
+`vr_nextphys` holds the bus address of the next descriptor or of the next
+buffer segment. The driver keeps a parallel array of software descriptors
+because the hardware descriptor cannot hold a pointer to the [mbuf](../fs/nfs/README.md#glossary) that owns it
+(`sys/dev/vr/if_vrreg.h:655`):
+
+```c
+struct vr_txdesc {
+	struct mbuf	*tx_m;
+	bus_dmamap_t	tx_dmamap;
+};
+```
+
+All the DMA state lives in one structure (`sys/dev/vr/if_vrreg.h:666`):
+
+```c
+struct vr_chain_data {
+	bus_dma_tag_t		vr_parent_tag;
+	bus_dma_tag_t		vr_tx_tag;
+	struct vr_txdesc	vr_txdesc[VR_TX_RING_CNT];
+	bus_dma_tag_t		vr_rx_tag;
+	struct vr_rxdesc	vr_rxdesc[VR_RX_RING_CNT];
+	bus_dma_tag_t		vr_tx_ring_tag;
+	bus_dma_tag_t		vr_rx_ring_tag;
+	bus_dmamap_t		vr_tx_ring_map;
+	bus_dmamap_t		vr_rx_ring_map;
+	bus_dmamap_t		vr_rx_sparemap;
+	int			vr_tx_pkts;
+	int			vr_tx_prod;
+	int			vr_tx_cons;
+	int			vr_tx_cnt;
+	int			vr_rx_cons;
+};
+```
+
+Note the number of tags: a parent tag, a tag per mbuf, a tag per ring, and a
+map for each ring plus a spare. This is exactly the boilerplate `iflib`
+absorbs. `vr_tx_pkts`, `vr_tx_prod`, `vr_tx_cons`, `vr_tx_cnt`, and
+`vr_rx_cons` are the index bookkeeping — the driver maintains them itself and
+is responsible for keeping them consistent with what the chip sees.
+
+The ring base addresses are separate (`sys/dev/vr/if_vrreg.h:684`):
+
+```c
+struct vr_ring_data {
+	struct vr_desc		*vr_rx_ring;
+	struct vr_desc		*vr_tx_ring;
+	bus_addr_t		vr_rx_ring_paddr;
+	bus_addr_t		vr_tx_ring_paddr;
+};
+```
+
+Both a kernel virtual address and a bus address are stored, because the driver
+walks the ring through the former and programs the latter into the chip.
+
+### iflib: ctx, txq, rxq, fl
+
+`iflib` splits its state four ways. A tx queue is `struct iflib_txq`
+(`sys/net/iflib.c:410`), and the fields that matter are the index triple and
+the deferred-ring machinery:
+
+```c
+struct iflib_txq {
+	qidx_t		ift_in_use;
+	qidx_t		ift_cidx;
+	qidx_t		ift_cidx_processed;
+	qidx_t		ift_pidx;
+	...
+	uint16_t	ift_npending;
+	uint16_t	ift_db_pending;
+	...
+	struct mtx	ift_mtx;
+	struct mtx	ift_db_mtx;
+
+	/* constant values */
+	if_ctx_t	ift_ctx;
+	struct ifmp_ring	*ift_br;
+	struct buf_ring	*ift_drbr;
+	struct grouptask	ift_task;
+	qidx_t		ift_size;
+	...
+	bus_dma_tag_t	ift_buf_tag;
+	iflib_dma_info_t	ift_ifdi;
+```
+
+`ift_pidx` is what the CPU has produced, `ift_cidx` is what hardware has
+consumed, and `ift_cidx_processed` is what the driver has already reclaimed —
+three indices, not two, because "hardware is done with it" and "the driver has
+freed the mbuf" are different events. `ift_br` is the multi-producer ring used
+when several CPUs transmit on the same queue at once; `ift_drbr` is the
+single-producer deferred-ring buffer for packets that could not be mapped
+immediately; the Glossary contrasts the two ring types.
+
+An rx queue is `struct iflib_rxq` (`sys/net/iflib.c:552`):
+
+```c
+struct iflib_rxq {
+	if_ctx_t	ifr_ctx;
+	iflib_fl_t	ifr_fl;
+	struct pfil_head	*pfil;
+	/*
+	 * If there is a separate completion queue (IFLIB_HAS_RXCQ), this is
+	 * the completion queue consumer index.  Otherwise it's unused.
+	 */
+	qidx_t		ifr_cq_cidx;
+	uint16_t	ifr_id;
+	uint8_t		ifr_nfl;
+	uint8_t		ifr_ntxqirq;
+	uint8_t		ifr_txqid[IFLIB_MAX_TX_SHARED_INTR];
+	uint8_t		ifr_fl_offset;
+	struct lro_ctrl		ifr_lc;
+	struct grouptask	ifr_task;
+	struct callout		ifr_watchdog;
+	struct iflib_filter_info ifr_filter_info;
+	iflib_dma_info_t	ifr_ifdi;
+
+	/* dynamically allocate if any drivers need a value substantially larger than this */
+	struct if_rxd_frag	ifr_frags[IFLIB_MAX_RX_SEGS] __aligned(CACHE_LINE_SIZE);
+```
+
+The important idea here is that an rx queue owns *freelists*, not descriptors.
+`ifr_fl` points at the first of `ifr_nfl` freelists, and each freelist owns a
+`uma_zone_t` of fixed-size buffers ([UMA](../kern/README_process.md#glossary) is FreeBSD's allocator for fixed-size
+objects: it hands out and reclaims same-sized blocks far faster than the
+general-purpose `malloc`, and never fragments them). The reason for freelists rather than a
+single ring of mbufs is that receive buffers must be posted to the hardware
+*before* a packet arrives, so they have to be pre-allocated from a pool with a
+known bus address; mbufs are the wrong shape for that.
+
+The one field that does not fit that picture is
+`ifr_frags`, an array of `struct if_rxd_frag`. A single received packet can
+occupy more than one hardware descriptor — a jumbo frame, or any frame the
+driver split across buffers — and the stack wants to see it as one mbuf chain.
+`if_rxd_frag` records how that one packet was split: how many descriptors it
+spanned and how much of the last one was used. It has to be indexed per
+descriptor rather than per packet, because the driver's receive callback is
+handed a descriptor index and must be able to find the packet's bookkeeping
+from it.
+
+That pool is `struct iflib_fl` (`sys/net/iflib.c:494`):
+
+```c
+struct iflib_fl {
+	qidx_t		ifl_cidx;
+	qidx_t		ifl_pidx;
+	qidx_t		ifl_credits;
+	uint8_t		ifl_gen;
+	uint8_t		ifl_rxd_size;
+	...
+	/* implicit pad */
+	bitstr_t	*ifl_rx_bitmap;
+	qidx_t		ifl_fragidx;
+	/* constant */
+	qidx_t		ifl_size;
+	uint16_t	ifl_buf_size;
+	uint16_t	ifl_cltype;
+	uma_zone_t	ifl_zone;
+	iflib_rxsd_array_t	ifl_sds;
+	iflib_rxq_t	ifl_rxq;
+	uint8_t		ifl_id;
+	bus_dma_tag_t	ifl_buf_tag;
+	iflib_dma_info_t	ifl_ifdi;
+	uint64_t	ifl_bus_addrs[IFLIB_MAX_RX_REFRESH] __aligned(CACHE_LINE_SIZE);
+	qidx_t		ifl_rxd_idxs[IFLIB_MAX_RX_REFRESH];
+}  __aligned(CACHE_LINE_SIZE);
+```
+
+`ifl_zone` is the UMA zone the buffers come from; `ifl_sds` is the array of
+software descriptors paired one-for-one with hardware descriptors;
+`ifl_bus_addrs` and `ifl_rxd_idxs` are the batch used when refilling the
+hardware ring — `iflib` hands the driver a whole batch of (bus address,
+descriptor index) pairs at once rather than one at a time, because a PCIe
+write per descriptor is far more expensive than one write for a batch.
+
+Three more fields are easy to read past. `ifl_rx_bitmap` is a `bitstr_t` — one
+bit per descriptor in the freelist — because the question "is this descriptor
+currently posted to the hardware?" is asked constantly and answered once per
+descriptor, which is exactly what a bitmap is for: constant-time tests, and
+the whole freelist's state fits in a few cache lines. `ifl_fragidx` is the
+index into the owning rx queue's `ifr_frags` array of the [fragment](../ufs/README.md#glossary) currently
+being filled, so a multi-descriptor packet can be reassembled. `ifl_gen` is a
+generation counter, bumped when the freelist is reinitialised, which lets a
+driver holding a stale descriptor index tell that it refers to a previous
+incarnation of the ring rather than the current one.
+
+The callback table the driver fills in is `struct if_txrx`
+(`sys/net/iflib.h:185`):
+
+```c
+typedef struct if_txrx {
+	int (*ift_txd_encap) (void *, if_pkt_info_t);
+	void (*ift_txd_flush) (void *, uint16_t, qidx_t pidx);
+	int (*ift_txd_credits_update) (void *, uint16_t qsidx, bool clear);
+
+	int (*ift_rxd_available) (void *, uint16_t qsidx, qidx_t pidx, qidx_t budget);
+	int (*ift_rxd_pkt_get) (void *, if_rxd_info_t ri);
+	void (*ift_rxd_refill) (void * , if_rxd_update_t iru);
+	void (*ift_rxd_flush) (void *, uint16_t qsidx, uint8_t flidx, qidx_t pidx);
+	int (*ift_legacy_intr) (void *);
+	qidx_t (*ift_txq_select) (void *, struct mbuf *);
+	qidx_t (*ift_txq_select_v2) (void *, struct mbuf *, if_pkt_info_t);
+} *if_txrx_t;
+```
+
+Ten function pointers, of which `if_em` fills in a subset: `ift_txd_encap`,
+`ift_txd_flush`, `ift_rxd_available`, `ift_rxd_pkt_get`, `ift_rxd_refill`,
+`ift_rxd_flush`, `ift_txq_select_v2`, and `ift_legacy_intr`. The two it leaves
+NULL are `ift_txd_credits_update` and `ift_txq_select`. The first is a credit-
+accounting [hook](../netgraph/README.md#glossary), needed only by drivers that hand the stack back transmit
+credits after the fact; `if_em` does not need one, because it never defers the
+mapping step and so never has to unwind a partially mapped packet. The second is the pre-v2 queue-selection hook, superseded here by
+`ift_txq_select_v2`, which additionally receives the `if_pkt_info_t` that
+`iflib` has already parsed. Everything else in the driver's data
+[path](../cam/README.md#glossary) is `iflib`'s — which is the point of the table: the NULLs are as
+informative as the filled-in entries.
+
+### cxgbe: iq, fl, and the offload variants
+
+Chelsio's ingress queue is `struct sge_iq` (`sys/dev/cxgbe/adapter.h:463`):
+
+```c
+struct sge_iq {
+	uint16_t flags;
+	uint8_t qtype;
+	volatile int state;
+	struct adapter *adapter;
+	struct iq_desc  *desc;	/* KVA of descriptor ring */
+	int8_t   intr_pktc_idx;	/* packet count threshold index */
+	uint8_t  gen;		/* generation bit */
+	uint8_t  intr_params;	/* interrupt holdoff parameters */
+	int8_t   cong_drop;	/* congestion drop settings for the queue */
+	uint16_t qsize;		/* size (# of entries) of the queue */
+	uint16_t sidx;		/* index of the entry with the status page */
+	uint16_t cidx;		/* consumer index */
+	uint16_t cntxt_id;	/* SGE context id for the iq */
+	uint16_t abs_id;	/* absolute SGE id for the iq */
+	int16_t intr_idx;	/* interrupt used by the queue */
+
+	STAILQ_ENTRY(sge_iq) link;
+
+	bus_dma_tag_t desc_tag;
+	bus_dmamap_t desc_map;
+	bus_addr_t ba;		/* bus address of descriptor ring */
+};
+```
+
+`cntxt_id` and `abs_id` are the hardware's own addressing scheme: the chip
+refers to queues by context id, not by array index, and the driver must
+maintain `iqmap`/`eqmap` (seen in `struct sge`) to translate. `qtype` is what
+makes the partitioning possible — the same struct serves NIC, TOE, and [netmap](#glossary)
+queues, distinguished by type.
+
+The freelist, `struct sge_fl` (`sys/dev/cxgbe/adapter.h:584`), carries the
+same idea as `iflib_fl` but with more state, because the hardware pulls from
+it asynchronously:
+
+```c
+struct sge_fl {
+	struct mtx fl_lock;
+	__be64 *desc;		/* KVA of descriptor ring, ptr to addresses */
+	struct fl_sdesc *sdesc;	/* KVA of software descriptor ring */
+	uint16_t zidx;		/* refill zone idx */
+	uint16_t safe_zidx;
+	uint16_t lowat;		/* # of buffers <= this means fl needs help */
+	int flags;
+	uint16_t buf_boundary;
+
+	/* The 16b idx all deal with hw descriptors */
+	uint16_t dbidx;		/* hw pidx after last doorbell */
+	uint16_t sidx;		/* index of status page */
+	volatile uint16_t hw_cidx;
+
+	/* The 32b idx are all buffer idx, not hardware descriptor idx */
+	uint32_t cidx;		/* consumer index */
+	uint32_t pidx;		/* producer index */
+
+	uint32_t dbval;
+	u_int rx_offset;	/* offset in fl buf (when buffer packing) */
+	volatile uint32_t *udb;
+	...
+	/* These 3 are valid when FL_BUF_RESUME is set, stale otherwise. */
+	struct mbuf *m0;
+	struct mbuf **pnext;
+	u_int remaining;
+
+	uint16_t qsize;		/* # of hw descriptors (status page included) */
+	uint16_t cntxt_id;	/* SGE context id for the freelist */
+	TAILQ_ENTRY(sge_fl) link; /* All starving freelists */
+```
+
+`lowat` triggers refill, `hw_cidx` is read from the status page, and the
+`m0`/`pnext`/`remaining` triple lets a refill that ran out of buffers resume
+where it stopped instead of restarting. `TAILQ_ENTRY(sge_fl) link` chains all
+starving freelists so one pass can service them all.
+
+`zidx` and `rx_offset` are both about *buffer packing*, which is the reason
+`struct sge` also carries `rx_buf_info[SW_ZONE_SIZES]`. A Chelsio receive
+buffer is larger than any one packet, so rather than posting one buffer per
+descriptor the driver carves a single buffer into several smaller *zones* —
+the packing granularity — and hands the hardware a descriptor for each zone.
+`rx_offset` is the offset within that packed buffer at which the next zone
+starts, so the refill path knows how much room is left before it must move on
+to a fresh buffer. The driver keeps several zone sizes rather than one because
+traffic is mixed: a freelist of small zones wastes buffer space on large
+frames, while a freelist of large zones wastes memory and hardware descriptors
+on the many small ones, so `rx_buf_info` holds the geometry of each size
+present and the queue picks the zone size that matches its expected traffic.
+`safe_zidx` is separate from `zidx` because the two are written by different
+parties: `zidx` is incremented by the driver as it posts buffers, while
+`safe_zidx` is a value the hardware is known to have consumed past, and the
+driver may not reclaim or reuse memory below it. Keeping them apart is what
+stops a refill from overwriting a buffer the chip is still DMAing into.
+
+And here is the structure that `iflib` has no slot for
+(`sys/dev/cxgbe/adapter.h:736`):
+
+```c
+struct sge_ofld_rxq {
+	struct sge_iq iq;	/* MUST be first */
+	struct sge_fl fl;	/* MUST follow iq */
+	counter_u64_t rx_iscsi_ddp_setup_ok;
+	counter_u64_t rx_iscsi_ddp_setup_error;
+	uint64_t rx_iscsi_ddp_pdus;
+	uint64_t rx_iscsi_ddp_octets;
+	uint64_t rx_iscsi_fl_pdus;
+	uint64_t rx_iscsi_fl_octets;
+	uint64_t rx_iscsi_padding_errors;
+	uint64_t rx_iscsi_header_digest_errors;
+	uint64_t rx_iscsi_data_digest_errors;
+	counter_u64_t rx_nvme_ddp_setup_ok;
+	...
+} __aligned(CACHE_LINE_SIZE);
+```
+
+The type is `counter_u64_t`, a per-CPU-aggregated 64-bit counter that can be
+incremented at interrupt priority without a lock — which is why the hot
+counters in this struct are that type while the plain `uint64_t` fields beside
+them are not.
+
+These counters are not network statistics. They count iSCSI and NVMe protocol
+data units that the chip placed directly into storage buffers. There is no
+`ifnet` in this path at all, which is precisely why `iflib` cannot own it.
+
 ## Deep Dive
 
-### The transmit path in if_vr
+### The non-iflib baseline: what if_vr does itself
 
-In the pre-iflib world the transmit path is one long function the driver owns. `vr_start()` is the `if_transmit` entry point; it is called by `ether_output()` with an `mbuf` chain. It loops over the chain, and for each `mbuf` it takes a free transmit descriptor from the ring, calls `bus_dmamap_load()` against the descriptor's `tx_dmamap` to get a bus address, writes that address and the length into the hardware `vr_txdesc`, and advances the ring's producer index. When it has queued at least one descriptor it rings the doorbell — on the Rhine this is a write to `VR_CR0` (command register 0) — and returns `0` to tell the stack the packet was accepted. If the ring has no free descriptors it returns `EAGAIN` and the packet is retried.
+`sys/dev/vr/if_vr.c` is organised as a sequence of responsibilities that a
+driver author must implement in order. The file defines the MII hooks
+(`vr_miibus_readreg`, `vr_miibus_writereg`, `vr_miibus_statchg`), the multicast
+CAM helpers — CAM is content-addressable memory, hardware that returns the
+entry whose key matches rather than the entry at a given index, which is what
+multicast filtering needs, because the chip hashes an address and looks up the
+bucket in one step (`vr_cam_mask`, `vr_cam_data`, `vr_hash_maddr_cam`), the attach
+path (`vr_attach`), the transmit path (`vr_start`), the receive path
+(`vr_rxeof`), and the interrupt handler (`vr_intr`).
 
-Two things in that flow are exactly what iflib later centralizes. First, the DMA mapping: `vr_start()` calls `bus_dmamap_load()` per segment and must remember the `bus_dmamap` in the descriptor so the interrupt path can `bus_dmamap_unload()` it. Second, the back-pressure: the driver must count free descriptors and decide when to return `EAGAIN`. In `if_vr` both are hand-rolled and both live in the same file as the register writes.
+The transmit path is the clearest illustration of hand-rolled ring
+management. `vr_start` walks `vr_cdata.vr_tx_prod` forward through
+`vr_cdata.vr_txdesc[]`, and for each packet it:
 
-### The transmit path in if_em, through iflib
+1. Maps the mbuf against `vr_cdata.vr_tx_tag` with `bus_dmamap_load_mbuf_sg`
+   (or the fragment variant), producing a scatter/gather list.
+2. Writes the first segment's bus address into `vr_desc.vr_data` and chains
+   subsequent segments by writing each segment's bus address into the previous
+   descriptor's `vr_nextphys`.
+3. Records the mbuf and its dmamap in the parallel software descriptor
+   (`struct vr_txdesc`), because nothing in the hardware descriptor points back
+   at the mbuf.
+4. Sets the ownership bit in `vr_ctl` and advances the producer index, then
+   writes it to the chip's transmit-start register.
 
-`if_em` no longer has a `if_transmit` that walks the ring. Instead the `ifnet` transmit path lands in iflib. iflib turns the `mbuf` chain into an `if_pkt_info` (the `ipi_segs` array of physical addresses, `ipi_nsegs`, and the offload fields) and then calls the driver's `ift_txd_encap` callback. In `em_txrx.c` that callback is `em_isc_txd_encap()`, which writes the segments into the `e1000_tx_desc` descriptors for the queue and returns the number of descriptors it used. iflib then calls `ift_txd_flush()` (`em_isc_txd_flush()`) to ring the doorbell, and `ift_txd_credits_update()` (`em_isc_txd_credits_update()`) to learn how many transmit credits are left so it can apply back-pressure.
+Step 4 is the doorbell — the register write that tells the chip "new work is
+sitting in the ring, go and look", issued through the same `CSR_WRITE_*`
+accessors the rest of the file uses for chip registers. Between step 3 and step
+4 the descriptor is not yet visible to the hardware, which is why the software
+descriptor write must happen first — the interrupt handler can otherwise observe
+a descriptor the hardware owns and try to free an mbuf that has not been
+published yet.
 
-The contrast is precise. The mbuf-to-segments conversion that `vr_start()` did inline is now iflib's; the doorbell is a callback; the credit accounting is a callback. The driver still knows the hardware descriptor layout (`e1000_tx_desc` in `e1000_hw.h`) and the offload bits — that is genuinely device-specific — but it no longer owns the ring indices, the DMA tag lifecycle, or the back-pressure policy.
+The bit that makes that ordering matter is the ownership bit, `VR_TXSTAT_OWN`
+(`0x80000000`, `sys/dev/vr/if_vrreg.h`), and the same bit is what the reclaim
+side tests. `vr_txeof()` walks the ring from `vr_tx_cons` and stops at the first
+descriptor the chip has not finished with:
 
-### The receive path, interrupt to ether_input
+```c
+	for (; cons != prod; VR_INC(cons, VR_TX_RING_CNT)) {
+		cur_tx = &sc->vr_rdata.vr_tx_ring[cons];
+		txctl = le32toh(cur_tx->vr_ctl);
+		txstat = le32toh(cur_tx->vr_status);
+		if ((txstat & VR_TXSTAT_OWN) == VR_TXSTAT_OWN)
+			break;
+```
 
-In `if_vr` the interrupt handler reads `VR_ISR`, and for the received-packet bit it calls `vr_rxeof()`. `vr_rxeof()` walks the receive ring from the chip's current descriptor pointer, and for each completed descriptor it reads the status word to find the packet length and error bits, unmaps the descriptor's `rx_dmamap`, builds an `mbuf` around the received data, and hands it to `ether_input()`. It then advances the ring's consumer pointer and, if there are no more packets, exits. The driver must also refill the ring with fresh buffers so the chip has somewhere to DMA the next packet.
+Everything after that `break` is driver work the hardware will never do for it:
+`bus_dmamap_sync` with `BUS_DMASYNC_POSTWRITE`, `bus_dmamap_unload`, `m_freem`
+on the mbuf recorded in the software descriptor, and the per-error counters.
+Notice that the driver reads the status word with `le32toh` — the chip is
+little-endian regardless of the host — and that the loop is bounded by `prod`,
+so reclaim can never run past the last descriptor the CPU published. That is the
+whole of what `iflib` later does inside `_iflib_completed_tx_reclaim()`, written
+out longhand.
 
-In the iflib world the receive interrupt is the `IFLIB_INTR_RX` path. Rather than drain the whole ring in interrupt context, iflib schedules the work onto a taskqueue; `_task_fn_rx()` is the task that actually pulls packets. For each packet it calls the driver's `ift_rxd_pkt_get()` — `em_isc_rxd_pkt_get()` in `em_txrx.c` — passing an `if_rxd_info`. The driver fills in `iri_frags` (the fragment list), `iri_flowid` (the RSS hash), `iri_csum_flags`, and `iri_nfrags`. iflib then assembles the `mbuf` from the fragments and calls `ether_input()`. When the free list runs low, iflib calls `ift_rxd_refill()` (`em_isc_rxd_refill()`) to have the driver post new buffers, and `ift_rxd_flush()` to ring the receive doorbell. The `_rxq_refill_cb()` helper is the callback [trampoline](../../stand/efi/loader/README.md#glossary) that iflib uses to drive that refill.
+`vr_intr` reads the interrupt status, and if the Rx side signalled, calls
+`vr_rxeof`. `vr_rxeof` walks from `vr_cdata.vr_rx_cons` forward while the
+descriptor's ownership bit says "hardware is done", pulls the mbuf chain out of
+the software descriptor array, updates statistics, and hands the mbuf to the
+stack. It then unmaps and reuses the rx buffer, and finally writes the new
+consumer index to the chip. The whole loop is bounded so the interrupt handler
+cannot run forever — the classic rule from `Operating System Concepts`, 9th
+ed., Chapter 13: do as much as you can at interrupt priority, defer the rest.
+That deferral is what `vr_inttask` (a `struct task`) exists for.
 
-So the receive path has been split into a small number of well-defined operations — *get one packet*, *refill*, *flush* — each owned by the driver, with the loop, the `mbuf` assembly, the buffer pool, and the taskqueue dispatch owned by iflib. That split is the unit of the abstraction.
+The watchdog is worth reading closely, because the two fields that implement it
+are different kinds of thing. `vr_watchdog_timer` is an `int`, not a timer: it is
+a counter of ticks during which the transmit ring has held packets without
+draining. The transmit path bumps it as it queues work, and `vr_txeof()` clears
+it the moment the ring empties:
 
-### Why if_cxgbe cannot use this model
+```c
+	sc->vr_cdata.vr_tx_cons = cons;
+	if (sc->vr_cdata.vr_tx_cnt == 0)
+		sc->vr_watchdog_timer = 0;
+```
 
-`if_cxgbe`'s `struct sge_qset` (in `adapter.h`) shows why. A queue set is not one transmit queue and one receive queue. It contains a `sge_txq` array (`txq[]`, sized `SGE_TXQ_PER_SET`), a `sge_fl` array (`fl[]`, sized `SGE_RXQ_PER_SET`), an LRO state, and a shared `sge_rspq` completion queue. The transmit and receive sides are decoupled: the chip does not post received packets into a per-queue ring the way the Intel or VIA chips do; it posts *completions* into the `sge_rspq`, and the driver dispatches on the completion type. `t4_sge.c` registers the dispatchers with `t4_register_cpl_handler()`, `t4_register_an_handler()`, and `t4_register_fw_msg_handler()`.
+What ticks it is `vr_tick`, the callback of `vr_stat_callout`, which runs once a
+second and re-arms itself:
 
-On top of the NIC queue sets, the driver allocates separate queue objects for each role the chip plays. `struct sge_iq` is an ingress queue with a `qtype` field that selects what kind of traffic it carries; `alloc_iq_fl()` creates the filter/ingress queues. `struct sge_ofld_rxq` and `struct sge_ofld_txq` are the TOE/offload queues — `sge_ofld_rxq` even carries iSCSI DDP counters (`rx_iscsi_ddp_setup_ok`, `rx_iscsi_ddp_pdus`, `rx_iscsi_ddp_octets`). `struct sge_wrq` is the RDMA work-request queue, `struct sge_nm_rxq`/`struct sge_nm_txq` are the netmap queues, and `struct sge_eq` is the event queue. Each of these has its own `cidx`/`pidx`/`gen` and its own doorbell, and the mapping of queues to CPUs and to traffic classes is done in `t4_sched.c` (`bind_txq_to_traffic_class()`).
+```c
+	mii = device_get_softc(sc->vr_miibus);
+	mii_tick(mii);
+	if ((sc->vr_flags & VR_F_LINK) == 0)
+		vr_miibus_statchg(sc->vr_dev);
+	vr_watchdog(sc);
+	callout_reset(&sc->vr_stat_callout, hz, vr_tick, sc);
+```
 
-iflib's model assumes a fixed shape: a set of queue sets, each with one transmit and one receive queue, driven by a small `if_txrx` vtable. The Chelsio chip has a different shape — many queue *types*, a completion-driven receive path, and a hardware scheduler that the driver must program. Forcing the Chelsio design into `if_txrx` would mean either hiding the TOE/RDMA/NVMe roles behind the NIC vtable (losing the hardware's partitioning) or writing a private iflib that is not iflib. The driver therefore manages its own rings, its own completions, and its own DMA tags, the way `if_vr` does — the difference being that `if_vr` does it because there was no alternative, and `if_cxgbe` does it because the alternative is too small.
+So the watchdog and the statistics refresh are not two timers: one callout, one
+once-per-second callback, which does the PHY tick, the link-state check, the
+watchdog test, and the statistics work in the same pass. `vr_watchdog(sc)` then
+compares the counter against a threshold and, if the ring has been stuck with
+packets queued for too long, declares the interface wedged and resets it.
+`iflib` has the same concept — `struct iflib_txq` carries `ift_wdog_armed` and
+`ift_reclaim_thresh`, and `struct iflib_rxq` carries an `ifr_watchdog` callout —
+but the driver no longer writes any of it. This is also why `if_em` has no
+watchdog callout of its own: the timer it would need is `ifr_watchdog`, and
+`iflib` owns that.
+
+### What iflib subtracts from if_em
+
+`sys/dev/e1000/if_em.h` shows the residue. Per-queue state is four structs deep
+but each one is small. `struct em_tx_queue` (`sys/dev/e1000/if_em.h:528`):
+
+```c
+struct em_tx_queue {
+	struct e1000_softc	*sc;
+	u32			msix;
+	u32			eims;	/* This queue's EIMS bit */
+	u32			me;
+	struct tx_ring		txr;
+};
+```
+
+and `struct tx_ring` (`sys/dev/e1000/if_em.h:435`):
+
+```c
+struct tx_ring {
+	struct e1000_softc	*sc;
+	struct e1000_tx_desc	*tx_base;
+	uint64_t		tx_paddr;
+	qidx_t			*tx_rsq;
+	bool			tx_tso;		/* last tx was tso */
+	uint8_t			me;
+	qidx_t			tx_rs_cidx;
+	qidx_t			tx_rs_pidx;
+	qidx_t			tx_cidx_processed;
+	/* Interrupt resources */
+	void			*tag;
+	struct resource		*res;
+
+	/* Soft stats */
+	unsigned long		tx_irq;
+	...
+	/* Saved csum offloading context information */
+	int			csum_flags;
+	int			csum_lhlen;
+	int			csum_iphlen;
+
+	int			csum_thlen;
+	int			csum_mss;
+	int			csum_pktlen;
+
+	uint32_t		csum_txd_upper;
+	uint32_t		csum_txd_lower;	/* last field */
+};
+```
+
+Compare with `vr_chain_data`. Gone: the DMA tags (iflib owns them), the
+software descriptor array (`ift_sds` in `iflib_txq`), the producer/consumer
+indices (`ift_pidx`/`ift_cidx`), the mutex (`ift_mtx`). What remains is
+hardware-specific: the descriptor base pointer and its bus address, the
+per-queue MSI-X vector — MSI-X is the PCIe extension that gives each queue
+its own message-signalled interrupt, so a queue no longer shares a single line
+with the rest of the chip — and its EIMS/ME enable bits (EIMS, extended
+interrupt mask set, and ME, mask enable: the register bits that turn that one
+queue's vector on and off), the completion-queue
+indices `tx_rsq`/`tx_rs_cidx`/`tx_rs_pidx`, and the saved checksum-offload
+context. That last group is the interesting one — the 82541-class parts keep a
+per-queue "offload context" in hardware that only needs rewriting when the
+protocol changes, so the driver caches the last programed values and compares.
+
+### The driver side of the contract: `if_em.c`'s attach path
+
+The header quoted above is the *shape* of an `iflib` driver; the data path lives
+in `em_txrx.c`, which this section reaches later. `sys/dev/e1000/if_em.c` is where that shape gets
+handed to the framework, and it is worth reading because it is the only place
+the contract is visible from both ends.
+
+`if_em.c` runs to several thousand lines, and almost none of it is queue management. What
+it contains is the newbus attach path, the control-path callbacks, and the
+per-chip hardware bring-up calls. The control-path callbacks are recognisable by
+their signature: every one of them takes an `if_ctx_t` and recovers the driver
+state with `iflib_get_softc()`. `em_if_multi_set()` at
+`sys/dev/e1000/if_em.c:3923` is a good example:
+
+```c
+static void
+em_if_multi_set(if_ctx_t ctx)
+{
+	struct e1000_softc *sc = iflib_get_softc(ctx);
+	if_t ifp = iflib_get_ifp(ctx);
+	u8 *mta; /* Multicast array memory */
+	u32 reg_rctl = 0;
+	int mcnt = 0;
+	...
+	mcnt = if_foreach_llmaddr(ifp, em_copy_maddr, mta);
+	...
+	if (mcnt < MAX_NUM_MULTICAST_ADDRESSES &&
+	    !igb_iov_enabled(sc))
+		e1000_update_mc_addr_list(&sc->hw, mta, mcnt);
+
+	reg_rctl = E1000_READ_REG(&sc->hw, E1000_RCTL);
+
+	if (if_getflags(ifp) & IFF_PROMISC)
+		reg_rctl |= (E1000_RCTL_UPE | E1000_RCTL_MPE);
+	else if (mcnt >= MAX_NUM_MULTICAST_ADDRESSES ||
+	    if_getflags(ifp) & IFF_ALLMULTI) {
+		reg_rctl |= E1000_RCTL_MPE;
+		reg_rctl &= ~E1000_RCTL_UPE;
+	} else
+		reg_rctl &= ~(E1000_RCTL_UPE | E1000_RCTL_MPE);
+
+	E1000_WRITE_REG(&sc->hw, E1000_RCTL, reg_rctl);
+```
+
+Read what is *not* here. There is no ring, no descriptor, no mbuf, no bus_dma
+call, and no index arithmetic — only "read the chip's [filter](../kern/README_ipc.md#glossary) register, decide
+which promote/demote bits to set, write it back". The multicast list arrives
+already built by the stack (`if_foreach_llmaddr` walks the `ifnet`'s address
+list), so the driver's entire job is the register write. That is the
+control-plane half of an `iflib` driver, and it is the half that `if_vr` does
+itself: `if_vr` walks the `ifnet`'s address list and writes the CAM registers
+by hand, keeping its own copy of the address list in `vr_softc`'s CAM state
+rather than borrowing one the stack already maintains.
+
+The other half of `if_em.c` is registration. The attach path allocates the
+softc, probes the chip revision, then registers an `if_ctx_t` with
+`iflib_register()` (`sys/net/iflib.c`), passing the driver's `struct if_txrx`
+table together with the device-dependent parameters — ring sizes, the number of
+queue sets, the interrupt mode. From that point on the driver's `sc->ctx` field
+(the `if_ctx_t` in `struct e1000_softc`) is the handle everything else goes
+through, and the driver never calls into the stack directly: it uses
+`iflib_get_ifp()` to find the `ifnet`, `iflib_admin_intr_deferred()` to wake the
+admin [grouptask](#glossary), and `iflib_link_state_change()` to report link state. `em_msix_link()`
+at `sys/dev/e1000/if_em.c:3606` shows the pattern inside an interrupt handler:
+
+```c
+static int
+em_msix_link(void *arg)
+{
+	struct e1000_softc *sc = arg;
+	u32 reg_icr;
+
+	++sc->link_irq;
+	...
+	if (reg_icr & (E1000_ICR_RXSEQ | E1000_ICR_LSC))
+		em_handle_link(sc->ctx);
+	if (reg_icr & E1000_ICR_VMMB)
+		iflib_admin_intr_deferred(sc->ctx);
+	em_handle_fatal_error_intr(sc, reg_icr);
+```
+
+The handler reads the chip's interrupt cause register, decides which events
+fired, and hands each one to the framework — it does not touch `ifnet` itself.
+Compare `vr_intr` in `sys/dev/vr/if_vr.c`, which does the same triage and then
+calls `ether_input()` and the MII state-change hook directly. The triage logic is
+identical in both drivers; only the plumbing above it differs, and that difference
+is exactly what `iflib_register()` bought.
+
+The rx side is symmetric. `struct em_rx_queue` (`sys/dev/e1000/if_em.h:536`):
+
+```c
+struct em_rx_queue {
+	struct e1000_softc	*sc;
+	u32			me;
+	u32			msix;
+	u32			eims;
+	u32			itr_setting;
+	struct rx_ring		rxr;
+	u64			irqs;
+	struct if_irq		que_irq;
+};
+```
+
+and `struct rx_ring` (`sys/dev/e1000/if_em.h:489`) holds `rx_base` (the
+[descriptor ring](#glossary)), `rx_paddr`, the interrupt resources, and the adaptive
+interrupt moderation (AIM) counters — deliberately lengthening the gap between
+interrupts when packets are arriving in bursts, so that one interrupt carries
+the work of many. Note the comment in that struct: the AIM counters are
+published as a pair at the doorbell so the interrupt handler can
+never observe one without the other. That is a driver-level fix for a
+torn-read problem that `iflib` deliberately leaves to the driver.
+
+### The tx path through iflib
+
+The driver's entry point is `ift_txd_encap`. In `if_em` it is `em_isc_txd_encap`
+(`sys/dev/e1000/em_txrx.c`), and the TSO part of it is
+`em_tso_setup()` at `sys/dev/e1000/em_txrx.c:139`:
+
+```c
+static int
+em_tso_setup(struct e1000_softc *sc, if_pkt_info_t pi, uint32_t *txd_upper,
+    uint32_t *txd_lower)
+{
+	if_softc_ctx_t scctx = sc->shared;
+	struct em_tx_queue *que = &sc->tx_queues[pi->ipi_qsidx];
+	struct tx_ring *txr = &que->txr;
+	struct e1000_context_desc *TXD;
+	int cur, hdr_len;
+	uint32_t cmd_type_len;
+
+	hdr_len = pi->ipi_ehdrlen + pi->ipi_ip_hlen + pi->ipi_tcp_hlen;
+	*txd_lower = (E1000_TXD_CMD_DEXT |	/* Extended descr type */
+	    E1000_TXD_DTYP_D |			/* Data descr type */
+	    E1000_TXD_CMD_TSE);			/* Do TSE on this packet */
+
+	cur = pi->ipi_pidx;
+	TXD = (struct e1000_context_desc *)&txr->tx_base[cur];
+	...
+	TXD->tcp_seg_setup.fields.mss = htole16(pi->ipi_tso_segsz);
+	TXD->tcp_seg_setup.fields.hdr_len = hdr_len;
+	...
+	TXD->cmd_and_length = htole32(cmd_type_len |
+	    (pi->ipi_len - hdr_len)); /* Total len */
+	...
+	if (++cur == scctx->isc_ntxd[0]) {
+		cur = 0;
+	}
+	return (cur);
+}
+```
+
+Read the argument and return types carefully — they tell you who owns what.
+The driver receives an `if_pkt_info_t`, a structure `iflib` filled in with the
+packet's parsed headers (`ipi_ehdrlen`, `ipi_ip_hlen`, `ipi_tcp_hlen`,
+`ipi_tso_segsz`, `ipi_qsidx`, `ipi_pidx`). The driver does *not* parse headers
+itself; `iflib` did that once, on the way in. The driver's job is to translate
+that parsed description into the chip's descriptor format and return the next
+descriptor index. It writes into `txr->tx_base[cur]`, which is the hardware
+ring, and it wraps at `scctx->isc_ntxd[0]` — the ring size that `iflib`
+allocated.
+
+The full sequence from `iflib`'s point of view is:
+
+1. The stack calls the `ifnet` start routine, which `iflib` installed.
+2. `iflib` picks a queue — either via the driver's `ift_txq_select_v2` or by
+   hashing on CPU — and claims a slot on the multi-producer ring `ift_br`.
+3. `_task_fn_tx()` runs (as a grouptask, possibly on a different CPU than the
+   one that enqueued). For each claimed slot it calls the driver's
+   `ift_txd_encap`, passing an `if_pkt_info_t`.
+4. The driver writes descriptors and returns the new index; `iflib` updates
+   `ift_pidx`.
+5. `iflib` rings the doorbell (`ift_db_pending` guards against ringing twice),
+   and later reclaims completed descriptors by checking the hardware's done
+   bit and freeing the mbufs — `_iflib_completed_tx_reclaim()` is the helper
+   in `sys/net/iflib.c` that does the bookkeeping.
+
+The driver never touches `ift_pidx`, never takes `ift_mtx`, and never calls
+`bus_dmamap_load` — `iflib` maps the mbuf against `ift_buf_tag` before calling
+`ift_txd_encap`. That is the single largest subtraction: DMA mapping moved out
+of the driver.
+
+"Mapping moved out" does not mean "nothing can go wrong with the mapping", and
+the deferred ring is where the difference shows up. `ift_drbr` is not a path the
+driver chooses; it is `iflib`'s own overflow path, reached in two situations.
+The first is that the multi-producer ring `ift_br` is full — no slot could be
+claimed, which is what `ift_no_desc_avail` counts. The second is that the
+`bus_dmamap_load` against `ift_buf_tag` failed, or the mbuf had to be defragged
+and that failed, which is what `ift_no_tx_dma_setup`, `ift_map_failed`, and
+`ift_mbuf_defrag_failed` count. In both cases `iflib` parks the packet on the
+single-producer deferred ring instead of dropping it, and a grouptask retries it
+later. So `if_em` does exercise this path, but only as a consumer: the conditions
+that trigger it are `iflib`'s, and the driver's only involvement is that
+`ift_txd_encap` is called again when the parked packet is retried. What `if_em`
+does *not* do is defer the mapping itself — that is the sense in which it "never
+defers mapping", and it is why `ift_txd_credits_update` is NULL for it.
+
+### The rx path back up to ether_input
+
+The mirror image:
+
+1. A hardware interrupt fires on the vector recorded in `rxr->res` /
+   `que_irq`. `iflib`'s handler runs, masks the interrupt, and schedules
+   `_task_fn_rx()`.
+2. `_task_fn_rx()` calls the driver's `ift_rxd_available` to ask how many
+   descriptors the hardware has completed (`em_isc_rxd_available` in
+   `sys/dev/e1000/em_txrx.c`), passing a budget.
+3. For each completed descriptor, `iflib` calls `ift_rxd_pkt_get`
+   (`em_isc_rxd_pkt_get`), filling an `if_rxd_info_t` with the mbuf and the
+   checksum/vlan status the hardware reported. The driver's job is only to
+   read its own descriptor format and populate that structure.
+4. `iflib` runs the packet filter — `pfil`, the packet-filter hook point the
+   stack runs on ingress and egress, which is what `pf` and `ipfilter` attach
+   to, and `pfil_head` being the handle naming one such hook point (`ifr_pfil`
+   in `struct iflib_rxq`) — then hands the mbuf to the
+   stack — `ether_input()` for Ethernet.
+5. When the freelist runs low, `iflib` calls `ift_rxd_refill` with an
+   `if_rxd_update_t` describing a batch of (bus address, descriptor index)
+   pairs from `ifl_bus_addrs`/`ifl_rxd_idxs`. The driver writes those bus
+   addresses into the hardware ring. `_rxq_refill_cb()` in `sys/net/iflib.c`
+   is the callback that drives this when a freelist is starved.
+
+The `IFLIB_INTR_RX` interrupt mode is what makes step 1 cheap: `iflib` can be
+told to use a dedicated rx interrupt arrangement rather than the legacy single
+handler, and `iflib_intr_mode_t` (`sys/net/iflib.h:156`) records which:
+
+```c
+typedef enum {
+	IFLIB_INTR_LEGACY,
+	IFLIB_INTR_MSI,
+	IFLIB_INTR_MSIX
+} iflib_intr_mode_t;
+```
+
+`struct e1000_softc` aliases `intr_type` to `shared->isc_intr`, so the mode is
+chosen once and every queue reads it.
+
+### Why cxgbe cannot use iflib
+
+Three properties of the Chelsio hardware break `iflib`'s assumptions.
+
+**Queues are partitioned across kernel roles.** `struct sge` shows NIC queues,
+TOE queues, and netmap queues as separate arrays with separate counts. A TOE
+queue's consumer is not the network stack — it is the chip's own TCP state
+machine, and completions come back as firmware completion messages dispatched
+through `cpl_handler[]` (a table of `NUM_CPL_HANDLERS` entries in the older
+`struct adapter` in `sys/dev/cxgb/cxgb_adapter.h`). `iflib` assumes every
+queue's completions end up at `ether_input`.
+
+**The device is multi-role, and `iflib` has no home for its control plane.**
+`struct adapter` in `sys/dev/cxgbe/adapter.h` carries `pf`, `mbox`,
+`vxlan_port`, `clip_table`, and per-`port_info` state; the driver tree contains
+`chiov_probe()`, `chvf_probe()`, and `struct t4iov_softc`. It is worth being
+precise about what that does *not* prove. `iflib` can host virtual functions,
+because a VF that is NIC-shaped is just another `ifnet` with its own context:
+`if_em`'s `shared` context is shared across virtual functions,
+`em_if_multi_set()` asks `igb_iov_enabled(sc)` before programming the multicast
+filter, and `_task_fn_iov` is one of `iflib`'s own grouptasks. What `iflib`
+cannot host is a physical function whose virtual functions do not each own a
+complete NIC. On a Chelsio the VFs share a firmware message [endpoint](usb/README.md#glossary)
+(`alloc_fwq()`, `ctrl_eq_alloc()`), share hardware filter engines
+(`alloc_clip_db_entry()`, `add_lip()`, `del_tcamfilter()`), and share offload
+queues whose buffers belong to iSCSI and NVMe rather than to a network pool.
+`iflib`'s one-context-per-`ifnet` model has nowhere to put those, because every
+one of them outlives any single `ifnet`.
+
+**Offload state is per-connection, not per-packet.** `struct sge_ofld_txq`
+counts `kern_tls_records` and `tx_toe_tls_records`, while `struct
+sge_ofld_rxq` counts `rx_toe_tls_records`, `rx_iscsi_ddp_pdus` and
+`rx_nvme_ddp_pdus` — per-protocol-engine statistics on both sides of the queue
+pair that only make sense if the driver owns the queue. `alloc_ofld_rxq()` and `alloc_ofld_txq()` build queues whose buffers are
+supplied by the *upper layer* (iSCSI, NVMe), not by a network pool. `iflib`'s
+freelist model assumes `iflib` owns the buffers.
+
+### Where the queue counts are decided: `t4_main.c`'s attach path
+
+The `struct sge` dump above is the *result*; `sys/dev/cxgbe/t4_main.c` is where the
+counts are chosen, and reading it is what turns the cxgbe argument from a claim
+about struct layout into a claim about the attach path.
+
+`t4_attach()` in `t4_main.c` does not allocate one array of queues. It walks the
+adapter's ports (`struct port_info`, `pi`), and for each port walks its virtual
+interfaces (`struct vi_info`, `pi->vi[]`), sizing the seven `struct sge` arrays
+per virtual interface rather than per `ifnet`. The consequence is visible in the
+iteration macros the driver uses afterwards: there is no `for_each_ifnet_queue`,
+only `for_each_ofld_txq(vi, i, ofld_txq)` and `for_each_ofld_rxq(vi, i, ofld_rxq)`
+alongside the NIC and netmap equivalents. Take the reset path in `t4_main.c`,
+which has to zero every class of queue separately:
+
+```c
+#if defined(TCP_OFFLOAD) || defined(RATELIMIT)
+			for_each_ofld_txq(vi, i, ofld_txq) {
+				ofld_txq->wrq.tx_wrs_direct = 0;
+				ofld_txq->wrq.tx_wrs_copied = 0;
+				counter_u64_zero(ofld_txq->tx_iscsi_pdus);
+				counter_u64_zero(ofld_txq->tx_nvme_pdus);
+				counter_u64_zero(ofld_txq->tx_toe_tls_records);
+				...
+			}
+#endif
+#ifdef TCP_OFFLOAD
+			for_each_ofld_rxq(vi, i, ofld_rxq) {
+				ofld_rxq->fl.cl_allocated = 0;
+				ofld_rxq->fl.cl_recycled = 0;
+				counter_u64_zero(
+				    ofld_rxq->rx_iscsi_ddp_setup_ok);
+				ofld_rxq->rx_iscsi_ddp_pdus = 0;
+				ofld_rxq->rx_iscsi_fl_pdus = 0;
+				counter_u64_zero(ofld_rxq->rx_nvme_ddp_pdus);
+				ofld_rxq->rx_aio_ddp_jobs = 0;
+				ofld_rxq->rx_toe_tls_records = 0;
+				counter_u64_zero(ofld_rxq->ddp_buffer_alloc);
+				counter_u64_zero(ofld_rxq->ddp_buffer_reuse);
+				counter_u64_zero(ofld_rxq->ddp_buffer_free);
+			}
+#endif
+
+			if (IS_MAIN_VI(vi)) {
+				wrq = &sc->sge.ctrlq[pi->port_id];
+				wrq->tx_wrs_direct = 0;
+				wrq->tx_wrs_copied = 0;
+			}
+```
+
+Three things in this block are the whole argument. First, the offload queues are
+reached through `vi`, not through an `ifnet`: `IS_MAIN_VI(vi)` is the test for
+"the virtual interface that owns the `ifnet`", and the control queue is indexed
+by `pi->port_id` — a hardware port, not a network interface. Second, the
+`ddp_buffer_alloc` / `ddp_buffer_reuse` / `ddp_buffer_free` counters are buffer
+*ownership* accounting, not packet accounting: those buffers come from the iSCSI
+and NVMe layers, which is the opposite of `iflib`'s assumption that the freelist
+zone owns every receive buffer. Third, the whole thing is guarded by
+`#ifdef TCP_OFFLOAD` — the driver's own build configuration decides whether
+these queues exist at all, and `iflib` has no equivalent knob.
+
+The same file also shows that the control plane is not an afterthought.
+`t4_os_portmod_changed()` in `t4_main.c` handles a transceiver being unplugged
+while interfaces are live, taking the adapter lock through
+`begin_synchronized_op(sc, vi, HOLD_LOCK, ...)` and then rebuilding the ifmedia
+list (`ifmedia` being the interface's list of selectable media, speed, and
+duplex options, the thing `ifconfig media` walks); and `sys/dev/cxgbe/t4_vf.c` carries a `struct intrs_and_queues` per virtual
+function, because a VF's interrupts and its queues are allocated as one unit
+rather than being handed to a framework. Neither of those has a counterpart in
+`struct e1000_softc`, where the equivalent work is a few lines in an admin
+grouptask.
+
+The contrast is worth stating plainly. `if_vr` is a driver that would benefit
+from `iflib` but was written before it existed; porting it today would remove
+a large share of its DMA and queue bookkeeping and change nothing about its
+behaviour. `if_cxgbe` is a driver that could not be expressed in `iflib` even
+if it were rewritten tomorrow.
+
 ## Flow / Diagram
-
-The diagram groups the four subjects into three "worlds" and shows how the iflib core sits between the if_em driver and the hardware. `if_vr` owns its rings directly; `if_em` delegates to `if_txrx` vtable callbacks owned by iflib; `if_cxgbe` owns a partitioned, multi-role queue tree of its own.
 
 ```mermaid
 classDiagram
   class vr_softc {
-    +vr_dev device
-    +vr_res resource
-    +vr_miibus miibus
-    +vr_irq resource
+    +if_t vr_ifp
+    +device_t vr_dev
+    +void vr_intrhand
+    +device_t vr_miibus
+    +vr_chain_data vr_cdata
+    +vr_ring_data vr_rdata
+    +callout vr_stat_callout
+    +task vr_inttask
   }
-  class vr_ring_data {
-    +vr_rx_ring vr_rxdesc
-    +vr_tx_ring vr_txdesc
-    +vr_rx_ring_paddr bus_addr
-    +vr_tx_ring_paddr bus_addr
+  class vr_chain_data {
+    +bus_dma_tag vr_tx_tag
+    +bus_dma_tag vr_rx_tag
+    +vr_txdesc vr_txdesc
+    +vr_rxdesc vr_rxdesc
+    +bus_dmamap vr_tx_ring_map
+    +int vr_tx_prod
+    +int vr_tx_cons
+    +int vr_rx_cons
+  }
+  class mbuf {
+  }
+  class vr_desc {
+    +uint32_t vr_status
+    +uint32_t vr_ctl
+    +uint32_t vr_data
+    +uint32_t vr_nextphys
   }
   class vr_txdesc {
-    +tx_m mbuf
-    +tx_dmamap bus_dmamap
-  }
-  class vr_rxdesc {
-    +rx_m mbuf
-    +rx_dmamap bus_dmamap
-    +desc hw_desc
-  }
-  class e1000_softc {
-    +hw e1000_hw
-    +shared if_shared_ctx
-    +ctx iflib_ctx
-    +tx_queues em_tx_queue
+    +mbuf tx_m
+    +bus_dmamap tx_dmamap
   }
   class if_txrx {
     +ift_txd_encap()
     +ift_txd_flush()
-    +ift_txd_credits_update()
     +ift_rxd_available()
     +ift_rxd_pkt_get()
     +ift_rxd_refill()
-    +ift_rxd_flush()
-    +ift_legacy_intr()
+    +ift_txq_select_v2()
   }
-  class iflib_ctx {
-    +ifc_softc softc
-    +ifc_dev device
-    +ifc_ifp ifnet
-    +ifc_sctx if_shared_ctx
-  }
-  class if_shared_ctx {
-    +isc_driver if_txrx
-    +isc_tx_maxsize uint32
-    +isc_rx_maxsize uint32
-    +isc_rx_nsegments uint32
+  class if_ctx_t {
+    +ifnet ifp
+    +iflib_txq txqs
+    +iflib_rxq rxqs
+    +bus_dma_tag dma_tag
   }
   class iflib_txq {
-    +ift_in_use int
-    +ift_cidx qidx
-    +ift_pidx qidx
-    +ift_gen uint16
-    +ift_npending qidx
-    +ift_db_pending int
+    +qidx_t ift_pidx
+    +qidx_t ift_cidx
+    +qidx_t ift_cidx_processed
+    +ifmp_ring ift_br
+    +buf_ring ift_drbr
+    +grouptask ift_task
+    +bus_dma_tag ift_buf_tag
   }
   class iflib_rxq {
-    +ifr_ctx iflib_ctx
-    +ifr_fl iflib_fl
-    +ifr_cq_cidx qidx
-    +ifr_id uint16
+    +iflib_fl ifr_fl
+    +pfil_head pfil
+    +grouptask ifr_task
+    +callout ifr_watchdog
+    +if_rxd_frag ifr_frags
   }
   class iflib_fl {
-    +ifl_cidx qidx
-    +ifl_pidx qidx
-    +ifl_credits qidx
-    +ifl_gen uint16
-    +ifl_rxd_size uint16
+    +qidx_t ifl_cidx
+    +qidx_t ifl_pidx
+    +uma_zone ifl_zone
+    +bus_dma_tag ifl_buf_tag
+    +uint64_t ifl_bus_addrs
   }
-  class adapter {
-    +dev device
-    +sge sge
+  class e1000_softc {
+    +e1000_hw hw
+    +if_ctx_t ctx
+    +if_softc_ctx shared
+    +em_tx_queue tx_queues
+    +em_rx_queue rx_queues
+    +if_irq irq
+  }
+  class em_tx_queue {
+    +e1000_softc sc
+    +u32 msix
+    +u32 eims
+    +tx_ring txr
+  }
+  class tx_ring {
+    +e1000_tx_desc tx_base
+    +uint64_t tx_paddr
+    +qidx_t tx_rs_cidx
+    +qidx_t tx_cidx_processed
+    +uint32_t csum_txd_upper
+  }
+  class em_rx_queue {
+    +e1000_softc sc
+    +u32 me
+    +u32 msix
+    +u32 eims
+    +u32 itr_setting
+    +rx_ring rxr
+  }
+  class rx_ring {
+    +e1000_softc sc
+    +e1000_rx_desc_extended rx_base
+    +uint64_t rx_paddr
+    +u32 rx_packets
+    +u64 rx_aim_snapshot
   }
   class sge {
-    +qs sge_qset
-    +reg_lock sx
-  }
-  class sge_qset {
-    +txq sge_txq
-    +fl sge_fl
-    +rspq sge_rspq
-    +lro lro_state
-  }
-  class sge_txq {
-    +in_use int
-    +cidx int
-    +pidx int
-    +gen uint16
-    +unacked int
+    +int nrxq
+    +int nofldrxq
+    +int nnmrxq
+    +sge_iq fwq
+    +sge_txq txq
+    +sge_rxq rxq
+    +sge_ofld_rxq ofld_rxq
+    +sge_nm_rxq nm_rxq
   }
   class sge_iq {
-    +flags uint32
-    +qtype int
-    +state int
+    +uint8_t qtype
     +adapter adapter
+    +iq_desc desc
+    +uint16_t cidx
+    +uint16_t cntxt_id
+    +bus_dma_tag desc_tag
+  }
+  class sge_fl {
+    +be64 desc
+    +fl_sdesc sdesc
+    +uint16_t lowat
+    +uint16_t hw_cidx
+    +uint32_t pidx
+    +mbuf m0
+  }
+  class sge_rxq {
+    +sge_iq iq
+    +sge_fl fl
+    +if_t ifp
+    +uint64_t rxcsum
   }
   class sge_ofld_rxq {
-    +rx_iscsi_ddp_pdus uint64
-    +rx_iscsi_ddp_octets uint64
+    +sge_iq iq
+    +sge_fl fl
+    +uint64_t rx_iscsi_ddp_pdus
+    +uint64_t rx_nvme_ddp_pdus
   }
-  vr_softc --> vr_ring_data
-  vr_ring_data --> vr_txdesc
-  vr_ring_data --> vr_rxdesc
-  e1000_softc --> iflib_ctx
-  e1000_softc --> if_shared_ctx
-  if_shared_ctx --> if_txrx
-  iflib_ctx --> if_shared_ctx
-  iflib_txq --> iflib_fl
+  vr_softc --> vr_chain_data
+  vr_chain_data --> vr_txdesc
+  vr_softc --> vr_desc : rings via vr_ring_data
+  vr_txdesc --> mbuf : owns
+  e1000_softc --> if_ctx_t : registered with
+  e1000_softc --> em_tx_queue
+  e1000_softc --> em_rx_queue
+  em_tx_queue --> tx_ring
+  em_rx_queue --> rx_ring
+  if_ctx_t --> iflib_txq
+  if_ctx_t --> iflib_rxq
   iflib_rxq --> iflib_fl
-  adapter --> sge
-  sge --> sge_qset
-  sge_qset --> sge_txq
-  sge_qset --> sge_iq
-  sge_qset --> sge_ofld_rxq
+  if_txrx --> e1000_softc : callback table for
+  iflib_txq --> if_txrx : calls ift_txd_encap
+  iflib_rxq --> if_txrx : calls ift_rxd_pkt_get
+  sge --> sge_iq
+  sge --> sge_rxq
+  sge --> sge_ofld_rxq
+  sge_rxq --> sge_iq : embeds first
+  sge_rxq --> sge_fl : embeds second
+  sge_ofld_rxq --> sge_iq : embeds first
+  sge_ofld_rxq --> sge_fl : embeds second
 ```
 
-Reading the diagram left to right is the chapter's argument in picture form. The left cluster (`vr_softc` → `vr_ring_data` → `vr_txdesc`/`vr_rxdesc`) is a self-contained ring: the [softc](../kern/README_driver.md#glossary) points at its own ring data, which points at its own descriptors, and each descriptor carries its own `bus_dmamap`. There is nothing in the middle. The middle cluster is the iflib seam: `e1000_softc` points at an `iflib_ctx` and an `if_shared_ctx`, and the shared context points back at the driver's `if_txrx` vtable. The `iflib_txq`/`iflib_rxq`/`iflib_fl` trio is the queue machinery iflib owns. The right cluster (`adapter` → `sge` → `sge_qset` → `sge_txq`/`sge_iq`/`sge_ofld_rxq`) is a fan-out: one queue set branches into a transmit queue, a free list, a completion queue, and separate role-specific queues, which is the shape iflib does not model.
+The clustering is the point. The `vr_*` classes and the
+`iflib_*` classes occupy the same conceptual space — descriptor rings, DMA
+tags, producer/consumer indices — but in the `vr_*` cluster the driver owns them
+directly, while in the `iflib_*` cluster the `if_ctx_t` owns them and the driver
+only reaches them through `if_txrx` callbacks. The `sge_*` cluster is
+structurally similar to `iflib_fl`/`iflib_rxq` (an `sge_rxq` embeds an `sge_iq`
+and an `sge_fl`, just as `iflib_rxq` points at an `iflib_fl`), yet they belong
+to a driver that rejected the framework.
+
 ## Advanced Notes
 
-**Performance.** The single most important cost in a NIC driver is the doorbell. `struct iflib_txq` carries an `ift_db_pending` bit precisely so iflib can batch many `txd_encap` calls and ring the doorbell once (`ift_txd_flush`) instead of once per packet. The same idea appears in `if_vr`, where the driver must remember it has queued a descriptor and only write `VR_CR0` when it has something to send. On the receive side, iflib deliberately moves the ring drain out of interrupt context and onto a taskqueue (`_task_fn_rx`), so the interrupt handler returns quickly and the expensive `mbuf` assembly and `ether_input()` happen at [thread](../kern/README_process.md#glossary) priority. The `ift_defer_mfree` bit on `struct iflib_txq` lets iflib defer freeing a completed transmit mbuf, which matters when the reclaim path is running on a different CPU than the one that allocated it. Finally, the `iflib_fl` free list with its per-domain buffer accounting is how iflib keeps receive buffers in the [NUMA domain](../vm/README.md#glossary) of the CPU that will process them, avoiding cross-socket fetches at line rate.
+### Performance counters and tuning
 
-**Debugging.** The first stop for any of these drivers is the per-interface counters: `netstat -I em0` (or `ifconfig em0 statistics`) shows the `if_data` and, for `if_em`, the `e1000_hw_stats` tallies (crcerrs, algnerrc, rxerrc, and the collision counters). For ring state, `if_em` ships `em_dump_rs()` in `em_txrx.c`, which walks `sc->tx_queues` and prints the `tx_rs_cidx`/`tx_rs_pidx` and per-descriptor status — a [DDB](../kern/README_kdb.md#glossary)-friendly way to see whether the ring is stuck. For tracing the hot paths without recompiling, the DTrace `pid` provider works on the function names directly, e.g. `pid$pid::em_isc_rxd_pkt_get:return` or `pid$pid::vr_start:return`, and the stock `net:ifnet` [probe](../kern/README_driver.md#glossary) family around `if_transmit`/`if_input` brackets the whole path regardless of which driver is in use. `if_cxgbe` additionally has a [`ktr(4)`](../../share/man/man4/ktr.4) channel — `adapter.h` defines `KTR_CXGBE` (mapped to `KTR_SPARE3`) — and a `M_CXGBE` malloc tag, both of which are useful for following its completion and queue allocation paths.
+`iflib` is instrumented in ways `if_vr` is not. `struct iflib_txq` carries an
+`ift_cpu_exec_count[256]` array under `IFLIB_DIAGNOSTICS`, and `struct
+iflib_rxq` carries `ifr_cpu_exec_count[256]` — per-CPU counters of how often
+the queue's task ran on each CPU. That is the first thing to look at when a
+multi-queue interface performs badly: if traffic on queue 3 is being processed
+by the task on CPU 40, you are paying cross-CPU cache-line transfers on every
+descriptor.
 
-**Pitfalls.** Three classes of bug recur in this code. First, the 16-bit index: `qidx_t` is a `uint16_t` and `QIDX_INVALID` is `0xFFFF`, so every ring in iflib is capped at 65535 descriptors and every index comparison must use the generation counter (`ift_gen`/`ifl_gen`) rather than a plain `<` — a driver that compares indices without the generation check will misbehave exactly once per wrap. Second, DMA map leaks: in `if_vr` the transmit path calls `bus_dmamap_load()` per segment and the interrupt path must `bus_dmamap_unload()` the same map; if a descriptor is reclaimed without its map being unmapped, the tag's segment count grows until the next `bus_dmamap_load()` fails. iflib centralizes this in `_iflib_dmamap_cb()` so the driver cannot forget it. Third, lock ordering: the transmit path runs with the `ifnet` lock held in some configurations and without it in others, and the receive taskqueue path runs unlocked; a callback that reaches into driver state protected by a different lock can deadlock or trip `witness`. The `em_isc_txd_credits_update()` return value is the driver's contract to iflib about how many more packets it will accept, so a driver that lies there either starves the link or overflows the ring.
+`struct iflib_txq` also carries a set of stall counters that are worth reading
+before you blame the hardware: `ift_no_tx_dma_setup` (a `bus_dmamap_load`
+failed), `ift_no_desc_avail` (the ring was full), `ift_mbuf_defrag_failed` and
+`ift_mbuf_defrag` (jumbo or fragmented packets had to be pulled up into a
+contiguous mbuf), `ift_map_failed`, and the `ift_drbr_*` family
+(`drbr_direct`, `drbr_stall`, `drbr_deferred`, `drbr_drops`, `drbr_blocked`,
+`drbr_remote`) which describe the deferred-ring path. `ift_drbr_remote` in
+particular counts packets that had to be handed to a *different* CPU's ring
+because the local one was full — a direct measure of queue imbalance.
 
-**Connecting to OS theory.** This is the device-independent I/O layer that Tanenbaum and Bos describe in their OS textbook: the goal is to make every device "look more or less the same" so that a new device does not force a rewrite of the kernel's I/O core. `iflib` is exactly that layer for Ethernet — it is the "uniform interfacing for device drivers" made concrete, with the `if_txrx` vtable playing the role of the per-device operations table. The *Operating System Concepts* discussion of STREAMS makes the same point from the other direction: a modular, incremental framework lets many devices share one set of buffer and dispatch routines. `if_vr` shows what the world looked like before that framework, `if_em` shows the framework doing its job, and `if_cxgbe` shows its boundary — the point at which a device is so unlike the common case that the framework's fixed shape becomes a constraint rather than a help.
+For the non-iflib drivers, the equivalent information lives in the softc:
+`vr_softc.vr_stat` and `struct vr_statistics`, updated under `vr_mtx` and
+reported by `vr_stat_callout`. There is no per-CPU breakdown because there is
+only one queue.
+
+`sysctl` names are registered in two separate places, and it is worth not
+conflating them. In `sys/net/iflib.c` the framework registers `add_txq_sysctls()`,
+`add_rxq_sysctls()`, and `add_fl_sysctls()` — one set of names per tx queue, per
+rx queue, and per freelist. In the cxgbe tree the driver registers its own
+`add_iq_sysctls()` and `add_eq_sysctls()` for the Chelsio ingress and egress
+queues defined in the Glossary, plus `add_ofld_rxq_sysctls()` and
+`add_ofld_txq_sysctls()` for the offload queues. The cxgbe half of that list is
+itself evidence for the argument above: those names exist because those queues
+are not `ifnet` queues, so `iflib` has nothing to register for them.
+
+### Interrupt moderation and the AIM counters
+
+Both `struct tx_ring` and `struct rx_ring` in `sys/dev/e1000/if_em.h` carry a
+comment explaining the same trick: the driver maintains free-running packet and
+byte counters, and publishes them as a pair (`tx_aim_snapshot` /
+`rx_aim_snapshot`, both `__aligned(8)`) at the doorbell, so the interrupt
+handler samples a consistent snapshot rather than a torn pair. The reason this
+matters is adaptive interrupt moderation: the driver adjusts `itr_setting`
+(see `struct em_rx_queue`) based on how many packets arrived per interrupt. If
+the counters can be read inconsistently, the moderation algorithm oscillates
+and you get either latency or CPU burn, depending on which way it drifts.
+
+`struct em_int_delay_info` (aliased in `e1000_softc` as `tx_int_delay`,
+`tx_abs_int_delay`, `rx_int_delay`, `rx_abs_int_delay`, `tx_itr`) holds the
+tunable bounds for this. Getting moderation wrong is the most common cause of
+"the NIC driver is slow" reports on a machine that is actually CPU-saturated.
+
+### Race conditions worth knowing about
+
+**Ownership bit vs. software descriptor.** In `if_vr`, the hardware descriptor
+has an ownership bit and the software descriptor array holds the mbuf. The
+interrupt handler must never see a descriptor whose ownership bit says
+"hardware done" but whose software slot has not been filled in yet. The
+ordering rule is: write the software slot, then set the ownership bit /
+advance the producer index. Getting this backwards produces use-after-free of
+mbufs under load, which is why the bug is hard to reproduce.
+
+**Multi-producer tx.** The multi-producer ring `ift_br` lets two CPUs enqueue
+on the same queue concurrently, and the ordering of descriptors in the ring is
+not the ordering of the claim increments. `iflib` handles this with
+`ift_br_offset` and the ring's own reservation protocol; a driver that assumes
+`ift_pidx` increments in strict [FIFO](../kern/README_ipc.md#glossary) order will corrupt the ring.
+
+**Freelist refill resumption.** `struct sge_fl` keeps `m0`, `pnext`, and
+`remaining` valid only when `FL_BUF_RESUME` is set. A refill that is
+interrupted and restarted without those fields being valid will either skip
+buffers or double-post them. Double-posting a buffer means two incoming
+packets land in the same memory.
+
+**Locking discipline.** `bus_setup_intr(9)` documents the general rule: at
+interrupt priority you cannot sleep, cannot block waiting for memory, and must
+account for races with `detach`. `if_vr` handles detach with `VR_F_DETACHED`
+and `VR_F_SUSPENDED` in `vr_softc.vr_flags`; `iflib` handles it with
+`ift_closed` in `struct iflib_txq` and the framework's own teardown path, which
+quiesces the grouptasks before the rings are freed.
+Both are fighting the same problem: an interrupt arriving while the driver is
+tearing down its rings.
+
+### Connection to OS theory
+
+Tanenbaum and Bos, *Modern Operating Systems* (5th ed.), Figure 5-14, makes the
+case for a standard driver interface: without one, every driver is a special
+case and plugging in new hardware is expensive; with one, "driver writers know
+what is expected of them." `iflib` is FreeBSD's answer to that figure, and
+`if_vr` is what the pre-`iflib` world looked like. The cost of the abstraction
+is visible in `if_cxgbe`: when the hardware does not fit the standard shape,
+the driver has to implement the abstraction itself, and `struct sge` is what
+that looks like.
+
+*Operating System Concepts* (9th ed.) Chapter 13 describes interrupt-driven I/O
+as a cycle in which the CPU initiates I/O, the controller generates an
+interrupt, and the handler processes the result. The refinement FreeBSD adds —
+and which both `vr_inttask` and `iflib`'s `grouptask` implement — is to split
+the handler into a top half that acknowledges and defers, and a bottom half
+that does the allocation and stack entry. `iflib` makes that split structural
+rather than discretionary: `_task_fn_tx`, `_task_fn_rx`, `_task_fn_admin`,
+`_task_fn_iov`, and `_task_fn_led` are all grouptasks in `sys/net/iflib.c`,
+each with a defined CPU affinity.
+
+### Pitfalls when reading or porting
+
+- Do not assume the descriptor ring is a power of two. `if_vr` uses
+  `VR_TX_RING_CNT`/`VR_RX_RING_CNT`; `iflib` stores the size as `ift_size` and
+  `ifl_size` and wraps with a mask derived from it, but hardware with
+  non-power-of-two ring requirements exists.
+- Do not assume the driver sees the whole packet. `if_pkt_info_t` gives the
+  driver parsed header lengths, not a pointer to a contiguous header. Code
+  that reaches into the mbuf for `struct ip` will break on packets with
+  hardware-stripped VLAN tags or with LRO (large receive offload — the chip
+coalesces several incoming segments into one big mbuf before the stack ever
+sees them) applied.
+- Do not assume one interrupt per queue. `struct iflib_rxq` has
+  `ifr_ntxqirq` and `ifr_txqid[IFLIB_MAX_TX_SHARED_INTR]`, and `struct
+  em_rx_queue` has `que_irq`, precisely because interrupts are shared and
+  vectors are limited.
+- When porting a driver to `iflib`, the first thing to delete is the DMA code.
+  `iflib` creates the tags (`ift_buf_tag`, `ifl_buf_tag`, `ifr_ifdi`,
+  `ift_ifdi`) and does the mapping. A ported driver that still calls
+  `bus_dmamap_load` will double-map and leak.
 
 ## See Also
 - [Device Driver Framework — newbus and devclass](../kern/README_driver.md)
 - [Network Stack — Architecture and Packet Flow](../net/README.md)
 - [Interrupt Handling — Threads, Filters, and Dispatch](../kern/README_intr.md)
+- [PCI and PCI Express — Enumeration, BARs, MSI, and Bridges](pci/README.md)
 
+**Source directories**
 
+- [`sys/dev/vr/`](vr) — `if_vr.c`, `if_vrreg.h`. The smallest complete non-iflib
+  Ethernet driver in the tree; read `if_vrreg.h` first; it is a short file of register definitions and
+struct declarations, and everything `if_vr` does by hand is declared there.
+- [`sys/dev/e1000/`](e1000) — `if_em.c`, `if_em.h`, `em_txrx.c`, plus the shared
+  `e1000_*` hardware-abstraction files. `em_txrx.c` is the file to read if you
+  want to see exactly what an `iflib` driver's data path looks like.
+- [`sys/net/iflib.c`](../net/iflib.c) and [`sys/net/iflib.h`](../net/iflib.h) — the framework itself. Start with
+  `struct if_txrx` in the header, then `_task_fn_tx` and `_task_fn_rx` in the
+  .c file.
+- [`sys/dev/cxgbe/`](cxgbe) — `t4_main.c`, `t4_sge.c`, `adapter.h`, `t4_tom.c` (TOE),
+  `t4_filter.c` (hardware filters), `t4_iov.c` (SR-IOV).
 
-- [`sys/dev/vr/if_vr.c`](vr/if_vr.c) and [`sys/dev/vr/if_vrreg.h`](vr/if_vrreg.h) — the complete pre-iflib driver used as the baseline.
-- [`sys/dev/e1000/if_em.c`](e1000/if_em.c), [`sys/dev/e1000/em_txrx.c`](e1000/em_txrx.c), and [`sys/dev/e1000/e1000_hw.h`](e1000/e1000_hw.h) — the iflib consumer and its `em_isc_*` callbacks.
-- [`sys/net/iflib.c`](../net/iflib.c) and [`sys/net/iflib.h`](../net/iflib.h) — the framework itself; see the [`iflibdi(9)`](../../share/man/man9/iflibdi.9) man page for the `if_ctx_t` and queue contract.
-- [`sys/dev/cxgbe/t4_main.c`](cxgbe/t4_main.c), [`sys/dev/cxgbe/adapter.h`](cxgbe/adapter.h), and [`sys/dev/cxgbe/t4_sge.c`](cxgbe/t4_sge.c) — the non-iflib, multi-role driver; `t4_sched.c` for the hardware scheduler and `t4_filter.c` for the TCAM filters.
-- [`bus_dma(9)`](../../share/man/man9/bus_dma.9) — the DMA tag and mapping API that all four subjects use.
-- `ifnet(4)` — the interface structure and the `if_transmit`/`if_input` entry points.
-- `ether_input(9)` — the receive-side entry into the protocol stack.
-- [`miibus(4)`](../../share/man/man4/miibus.4) — the MII PHY abstraction used by `if_vr`.
-- [`mbuf(9)`](../../share/man/man9/mbuf.9) — the packet buffer that every path ultimately produces or consumes.
-- [`taskqueue(9)`](../../share/man/man9/taskqueue.9) — the mechanism iflib uses to move the ring drain out of interrupt context.
-- [`ktr(4)`](../../share/man/man4/ktr.4) and `witness` — the tracing and lock-ordering tools referenced in the Advanced Notes.
+**Related drivers for comparison**
+
+- [`sys/dev/igc/`](igc), [`sys/dev/ixl/`](ixl), [`sys/dev/iavf/`](iavf) — other
+  `iflib` consumers. Each defines its own `struct rx_ring`/`struct tx_ring`
+  (the same struct name appears in `sys/dev/igc/if_igc.h`,
+  `sys/dev/ixgbe/ixgbe.h`, `sys/dev/ixl/ixl.h`, and
+  `sys/dev/iavf/iavf_iflib.h`), which shows how consistently the framework
+  shapes its drivers.
+- [`sys/dev/cxgb/`](cxgb) — the older 1 Gbps Chelsio driver, whose `cxgb_adapter.h`
+  contains earlier versions of `struct sge`, `struct sge_fl`, and
+  `struct sge_txq`. Diffing the two shows what a decade of offload features
+  added to the queue structures.
+
+**Man pages**
+
+- [`iflib(9)`](../../share/man/man9/iflib.9), [`iflibdi(9)`](../../share/man/man9/iflibdi.9), [`iflibdd(9)`](../../share/man/man9/iflibdd.9) — the framework, split into
+  device-independent and device-dependent halves.
+- `bus_setup_intr(9)` — interrupt handler registration and the race
+  conditions it warns about.
+- [`mbuf(9)`](../../share/man/man9/mbuf.9) — the packet buffer abstraction every driver in this chapter
+  manipulates.
+- `if_vr(4)`, `if_em(4)`, [`cxgbe(4)`](../../share/man/man4/cxgbe.4) — device man pages.
+
+**Chapters to read next**
+
+- The `bus_dma` chapter, for the tag/map model that `if_vr` uses by hand and
+  `iflib` hides.
+- The `mbuf` and mcluster chapter, for where the buffers in these rings come
+  from and why clusters cannot always be scattered freely.
+- The taskqueue and software-interrupt chapter, for the machinery underneath
+  `grouptask` and `struct task`.
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-09-02 08:25 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-08 17:28 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b13007-8f50b1db9`). AI-generated content — verify against source before relying on it._

@@ -11,36 +11,300 @@
 
 ## Quick Summary
 
-[GEOM](../vm/README_bcache.md#glossary) (Geometry) is FreeBSD's stackable block-device framework. It sits between the VFS [buffer cache](../vm/README_bcache.md#glossary) (which thinks in terms of `struct buf` pages) and the physical device drivers (CAM for SCSI/SATA, ATA, and so on), and it provides a single uniform primitive — the `struct bio` — that every layer above and below it speaks. The central idea is a graph: a physical disk is exposed as a *provider*, a GEOM object that can be read from and written to; other GEOM objects *consume* providers through *consumers* and in turn produce new providers for the layer above. By chaining providers and consumers, you can stack arbitrary transformations — partitioning, disk labels, RAID, encryption, compression — on top of a raw disk without touching the driver.
+[GEOM](#glossary) is the storage framework that FreeBSD inserts between the rest of the kernel and every piece of disk hardware. Instead of a filesystem talking to a driver, or a driver publishing a raw block device, every disk in the system is described by a small graph of objects. Each object either *provides* a chunk of addressable storage (a [provider](#glossary)) or *consumes* one (a [consumer](#glossary)), and each provider is attached to at most one live, non-orphaned consumer (Key Data Structures explains the orphaned exception). The code that creates and manages those objects is a *[class](#glossary)*, and a class is nothing more than a transform: it takes storage in one shape and publishes storage in another.
 
-A GEOM object is called a *geom*, and every geom belongs to a *class*. The class is the unit of modularity: it is a loadable kernel module that defines the transformation (for example `MIRROR` for RAID-1, `ELI` for encryption, `PART` for partitioning, `LABEL` for BSD disk labels). A class implements a small set of callbacks — most importantly `taste` (does this provider look like something I should manage?), `start` (transform and forward a [bio](../vm/README_bcache.md#glossary)), `orphan`/`spoiled` (a provider went away), and the `gctl` control-request handlers that let userland configure it. Because the class is a module, you can load, unload, and reconfigure storage behavior at runtime with `kldload` and `gctl(8)`.
+That single idea is what makes GEOM more than a RAID (Redundant Array of Independent Disks) library. A partitioning scheme, a disklabel parser, a mirroring volume, an encrypted device, a compressed read-only image, a journaling wrapper, a striping set, and the `/dev/da0s1d` character device — a *character device* is a device [node](../netgraph/README.md#glossary) the kernel serves as a stream of bytes through [`read(2)`](../../lib/libsys/read.2)/[`write(2)`](../../lib/libsys/write.2)/[`ioctl(2)`](../../lib/libsys/ioctl.2), as opposed to a *block device*, which is addressed in fixed-size blocks and buffered by the kernel — that [`mount(8)`](../../sbin/mount/mount.8) opens are all GEOM classes living in the same framework, written against the same handful of entry points, and they stack on top of each other without knowing about each other. When you see a device name like `part/da0p2` or `label/da0s1b`, you are reading a chain of transforms, each of which consumes a provider published below it and publishes a provider of its own for the layer above.
 
-Concurrency is the framework's defining constraint. GEOM uses a single global [topology lock](../netgraph/README.md#glossary), an `sx` lock called `topology_lock`, that serializes every change to the provider/consumer graph. All topology mutations — creating a geom, attaching a consumer, detaching, withering a provider — happen under that lock, so the graph is always in a consistent [state](../netpfil/pf/README.md#glossary) when any code walks it. Asynchronous topology work is funneled through a dedicated `g_event` [thread](../kern/README_process.md#glossary) that drains a queue of posted events; this keeps the I/O path free of topology bookkeeping. The I/O path itself is driven by two kernel threads, `g_up_td` and `g_down_td`, that push bios down and up the stack in FIFO order.
+Underneath the graph sits one request type: `struct bio`. A filesystem or the character-device layer hands GEOM a [bio](#glossary) at a consumer; GEOM calls the class's `start` method; the class either completes the bio itself, calls `g_io_deliver()` to send it back up unchanged, or clones it into several bios and delivers them to different providers. Completions travel back up the same way, one `g_io_deliver()` per layer. Three kernel threads move this traffic: `g_down` carries requests downward into the stack and into device drivers, `g_up` carries completions back toward the initiator, and `g_event` runs all the topology changes — attaching providers, detaching consumers, withering geoms — one event at a time.
 
-The bridge to the rest of the kernel is the `VFS` class in `geom_vfs.c`. When a filesystem or a [`read(2)`](../../lib/libsys/read.2)/[`write(2)`](../../lib/libsys/write.2) produces a `struct buf`, the VFS class converts it into a `struct bio` and hands it to the GEOM stack; when the bio comes back, `g_vfs_done` re-arms the buffer and completes the I/O. This is why every GEOM class, no matter how complex, can be written against the same `bio` interface: the conversion between the page-based buffer world and the block-based bio world happens exactly once, at the top of the stack.
+The reason GEOM looks the way it does is that topology changes are rare and tricky, while I/O is common and simple. Almost any function that rewires the graph must hold the [topology lock](#glossary), and the `g_event` thread is the only place where that rewiring happens outside of an I/O [path](../cam/README.md#glossary). A class writer therefore never has to take the topology lock inside `start`, but that is not the end of the discipline `start` owes you: it still has to get the bio bookkeeping right, and it still has to handle the orphan and in-flight-bio races that a topology change can create underneath it — Advanced Notes lists the ones that bite. That separation is the design decision worth carrying away from this chapter: a stackable storage framework is mostly a discipline about *when* you may change the graph, and GEOM's answer is "only from the event thread, only under the topology lock."
+
+## Glossary
+
+**provider** — A named, sized chunk of addressable storage published by a GEOM class (`struct g_provider`, `sys/geom/geom.h:205`); a consumer attaches to it, and it is what shows up as a device name.
+
+**consumer** — The single attach point through which a geom consumes a provider (`struct g_consumer`, `sys/geom/geom.h:174`); a provider has at most one live, non-orphaned consumer (Key Data Structures explains the orphaned exception), and the consumer is the handle you pass to `g_io_request()`.
+
+**geom** — One instance of a class: a node in the storage graph whose consumers attach *downward*, each to a provider published below it, and whose own providers face *upward*, to be consumed by the geoms above it (`struct g_geom`, `sys/geom/geom.h:130`).
+
+**class** — The type of a geom, registered globally with `DECLARE_GEOM_CLASS`; it supplies default method implementations and a `taste` function that invents geoms when new providers appear (`struct g_class`, `sys/geom/geom.h:93`).
+
+**bio** — The I/O request passed between layers, `struct bio` in `sys/sys/bio.h:85`; it carries an offset, a length, a completion callback, and the `bio_from`/`bio_to` pair that names the consumer and provider it is currently traversing.
+
+**taste** — An *optional* class callback that is handed every newly created provider and decides whether a geom should consume it; this is how partitions and labels discover devices without any driver knowing about them. `g_new_provider_event()` skips classes whose `taste` is `NULL` (the null pointer constant, i.e. a pointer that refers to nothing), and `g_vfs_class` supplies none.
+
+**wither / orphan** — The two halves of teardown. *Withering* marks a geom or provider dead (`G_GEOM_WITHER`, `G_PF_WITHER`) and orphans its providers; *orphaning* is the resulting state of a provider's consumer, which keeps a `G_CF_ORPHAN` flag and fails every I/O with `ENXIO` until it is re-attached or destroyed (`g_wither_geom()`, `g_wither_provider()`, `g_orphan_provider()`).
+
+**topology lock** — The single `struct sx topology_lock` in `sys/geom/geom_kern.c` that serialises all changes to the provider/consumer graph; `g_topology_assert()` is used to check that a function runs holding it.
 
 ## Architecture
 
-GEOM's architecture is defined by four core objects — `struct g_class`, `struct g_geom`, `struct g_consumer`, and `struct g_provider` — declared in `sys/geom/geom.h` and manipulated by the subsystem routines in `sys/geom/geom_subr.c`.
+### Where GEOM sits
 
-**Class.** A `struct g_class` is a named set of transformation callbacks. It is the unit that gets loaded as a module. The class carries function pointers for `taste`, `ctlreq`, `create_geom`, `destroy_geom`, `config`, `access`, `orphan`, `provgone`, `dumpconf`, and `resize`; the typedefs `g_taste_t`, `g_ctl_req_t`, `g_ctl_create_geom_t`, `g_ctl_destroy_geom_t`, `g_ctl_config_geom_t`, `g_init_t`, `g_fini_t`, `g_ioctl_t`, `g_access_t`, `g_orphan_t`, `g_start_t`, `g_spoiled_t`, `g_attrchanged_t`, `g_provgone_t`, `g_dumpconf_t`, and `g_resize_t` are all declared in `sys/geom/geom.h`. A class is registered with the `DECLARE_GEOM_CLASS(cp, modname)` macro, which ties the class struct to the module name so the loader can reference it. The `taste` callback is the discovery mechanism: when a new provider appears, GEOM calls every loaded class's `taste` with the provider and a set of flags (`G_TF_NORMAL`, `G_TF_INSIST`, `G_TF_TRANSPARENT`); a class returns a new geom if it claims the provider, or NULL to pass it on.
+GEOM occupies the layer that, in most operating systems, is split awkwardly between the block layer and the driver. The FreeBSD layout is:
 
-**Geom.** A `struct g_geom` is a single instance of a class's transformation. It links its consumers (the providers it reads from) to its one provider (the device it exposes upward). A geom owns a `softc` pointer for class-private state and a `rank` that orders geoms during retaste. The per-geom callbacks `start`, `spoiled`, `attrchanged`, `orphan`, `access`, `provgone`, `dumpconf`, and `resize` override the class defaults for that particular instance.
+```
+  filesystem (ffs, ufs, msdosfs, ...)        user process (read/write/ioctl)
+            |                                          |
+     struct buf / struct bufobj                 struct cdev / struct uio
+            |                                          |
+       geom_vfs.c                              geom_dev.c
+   (entry via buf_ops)                 (entry via the cdevsw vector)
+            |                                          |
+            +-------------------+----------------------+
+                                |
+                   ============ GEOM stack ============
+                   class after class (mirror, eli, part,
+                   label, stripe, concat, ufs_journal, ...)
+                                |
+                   geom_disk.c  (struct disk)
+                                |
+                   device driver (da, ada, iso, md, ...)
 
-**Consumer.** A `struct g_consumer` is the edge from a geom to the provider it consumes. It records the per-mode access counts (`acr` read, `acw` write, `ace` exclusive) and a `flags` word. A geom may have many consumers (a MIRROR geom consumes one consumer per member disk); a provider may have many consumers (a raw disk consumed by both a PART geom and a LABEL geom).
+  user utility (gctl, gpart, ...)
+            |
+     gctl_req ioctl
+            |
+       geom_ctl.c        configuration only (gctl ioctl); never carries I/O
+```
 
-**Provider.** A `struct g_provider` is the device [node](../netgraph/README.md#glossary) a geom exposes upward. It carries the geometry — `mediasize`, `sectorsize`, `stripesize`, `stripes`, `stripeoffset`, `sectors` — plus `media`, `mode`, `state`, `physpath`, and an `error` code. The `ace` count is the number of outstanding exclusive accesses; when it and the read/write counts drop to zero, the provider may be withered.
+The files that make up the core live in `sys/geom`:
 
-The I/O engine is in `sys/geom/geom_io.c`. Two static queues, `g_bio_run_down` and `g_bio_run_up` (both `struct g_bioq`), hold bios in flight. `g_io_request(bp, cp)` enqueues a bio to go down, aimed at consumer `cp`; `g_io_deliver(bp, error)` enqueues a bio to come back up with a completion `error`. The `g_down_td` thread loops on `g_io_schedule_down`, popping bios from `g_bio_run_down` and calling the target provider geom's `start`; the `g_up_td` thread loops on `g_io_schedule_up`, popping bios from `g_bio_run_up` and calling the bio's `bio_done` callback. Both threads run at `PRIBIO` priority, set in `g_up_procbody` and `g_down_procbody` in `sys/geom/geom_kern.c`.
+| File | Role |
+|---|---|
+| `sys/geom/geom.h` | Public API: `struct g_class`, `g_geom`, `g_consumer`, `g_provider`, `g_bioq`, method typedefs, `DECLARE_GEOM_CLASS` |
+| `sys/geom/geom_int.h` | Private API shared between core files: `g_run_events()`, `g_io_schedule_up()`, `g_io_schedule_down()`, `g_up_td`/`g_down_td` |
+| `sys/geom/geom_subr.c` | Graph surgery: `g_new_geomf()`, `g_new_consumer()`, `g_attach()`, `g_detach()`, `g_access()`, `g_wither_geom()`, `g_orphan_provider()`; quoted in Deep Dive 7 for the invariants it enforces |
+| `sys/geom/geom_io.c` | The I/O path: `g_io_request()`, `g_io_deliver()`, `g_io_schedule_up()`, `g_io_schedule_down()`, the `g_bio_run_up`/`g_bio_run_down` queues, bio allocation |
+| `sys/geom/geom_event.c` | The `g_event` thread, the event queue, `g_post_event()`, `g_waitfor_event()`, `one_event()` |
+| `sys/geom/geom_kern.c` | Thread creation (`g_up_procbody`, `g_down_procbody`, `g_event_procbody`), `struct sx topology_lock`, and the `M_GEOM` malloc type — a named tag the kernel allocator uses to account for and police each subsystem's allocations |
+| `sys/geom/geom_dev.c` | The [`geom(4)`](../../share/man/man4/geom.4) character device class — one geom per provider, so every provider gets a `/dev` node; see Deep Dive 8 for the syscall side of the bridge |
+| `sys/geom/geom_disk.c` | The bottom of the stack: turns a `struct disk` from a driver into a provider |
+| `sys/geom/geom_vfs.c` | The top of the stack: bridges `struct buf` I/O from a filesystem into bios |
+| `sys/geom/geom_slice.c` | Shared helper for classes that carve one provider into several (`g_slice_new()`, `g_slice_config()`, `g_slice_start()`) |
+| `sys/geom/geom_ctl.c` | The `gctl` ioctl interface used by [`gpart(8)`](../../lib/geom/part/gpart.8), [`gmirror(8)`](../../lib/geom/mirror/gmirror.8), [`geli(8)`](../../lib/geom/eli/geli.8) |
+| `sys/geom/geom_dump.c` | Serialises the graph to XML/text for [`gpart(8)`](../../lib/geom/part/gpart.8) and friends |
+| `sys/geom/geom_flashmap.c` | Flash-aware partition alignment (`g_flashmap_load()`, `g_flashmap_taste()`) |
 
-The topology engine is in `sys/geom/geom_event.c`. A single `g_event_td` thread runs `g_run_events()`, which drains a TAILQ of `struct g_event` items under `g_eventlock`. Any code that needs to change the graph posts an event with `g_post_event` (or `g_post_event_ep`/`g_post_event_x`) rather than mutating it inline; `g_waitfor_event` blocks until a named event completes. A separate TAILQ, `g_doorstep`, holds providers that still need to be tasted. `g_waitidle` blocks a thread until the event queue and the doorstep are empty, and is wired in as an AST (`ast_geom`, registered by `geom_event_init` via `ast_register(TDA_GEOM, ...)`) so that a thread that just tickled GEOM waits for the topology to settle before returning to userland.
+### Classes as transforms
+
+A class is a `struct g_class` with a name and a set of method pointers. The method pointers fall into two groups, and the split is visible in the struct itself: the first group is a set of *policy* hooks the class supplies when it needs one (`taste`, `ctlreq`, `init`, `fini`, `destroy_geom`), and the second group is a set of *default implementations* that a class may override. `sys/geom/geom.h:93` carries the comment `/* Default values for geom methods */` above the second group, and that comment is the whole design: `g_new_geom()` in `sys/geom/geom_subr.c` copies the class defaults into the new `struct g_geom`, so a class only writes the methods that differ from the standard behaviour. None of the first group is mandatory either: `taste` in particular is optional, and `g_new_provider_event()` skips classes whose `taste` is `NULL` (Deep Dive 7 quotes the `if (mp->taste == NULL) continue;` test), while `g_vfs_class` supplies no `taste` at all (Deep Dive 6).
+
+The transformation is expressed by the *shape* of the geom. A class that consumes one provider and publishes one provider (eli, concat) creates one consumer and one provider. A class that consumes one provider and publishes many (part, [label](../kern/README_cred.md#glossary), gpt) creates one consumer and N providers, usually with help from `struct g_slicer` (`sys/geom/geom_slice.h`): a `struct g_slice` is one byte range of the underlying provider, and the `g_slicer` is the table of those ranges plus the per-slice consumers — which is how `part` and `label` turn one disk into `da0p2` and friends. `label` reads the *disklabel* — the partition table stored at the start of a BSD disk, naming up to eight partitions within it — while `part` reads the partition table in the drive's own format, and `gpt` reads the GUID Partition Table (GPT), the successor to the 1980s DOS-style table that lifts its four-partition limit. GPT names each partition by a GUID — a Globally Unique Identifier, a 128-bit label that identifies a partition without depending on its position on the disk. GPT is the table used on machines with EFI (Extensible Firmware Interface), the firmware that replaced BIOS (Basic Input/Output System), the older PC firmware that ran hardware setup before the operating system booted, on PCs shipping since the mid-2000s. A class that consumes many providers and publishes one (mirror, stripe, raid3, ccd) creates N consumers and one provider. The framework does not care which of these a class is; it only enforces the invariant that a provider has at most one live, non-orphaned consumer (Key Data Structures and Deep Dive 7 explain the orphaned exception and where the check lives).
+
+### The three threads and the queues
+
+`g_init()` in `sys/geom/geom_kern.c` creates three kernel threads and one sleep-lock:
+
+```c
+	sx_init(&topology_lock, "GEOM topology");
+	g_io_init();
+	g_event_init();
+	g_ctl_init();
+	kproc_kthread_add(g_event_procbody, NULL, &g_proc, &g_event_td,
+	    RFHIGHPID, 0, "geom", "g_event");
+	kproc_kthread_add(g_up_procbody, NULL, &g_proc, &g_up_td,
+	    RFHIGHPID, 0, "geom", "g_up");
+		kproc_kthread_add(g_down_procbody, NULL, &g_proc, &g_down_td,
+	    RFHIGHPID, 0, "geom", "g_down");
+```
+
+`kproc_kthread_add()` is the kernel's own thread-creation call — it creates a kernel thread and hands back both the `struct thread *` and the `struct proc *` it belongs to — its full signature in `sys/kern/kern_kthread.c` is `int kproc_kthread_add(void (*func)(void *), void *arg, struct proc **procptr, struct thread **tdptr, int flags, int pages, const char *procname, const char *fmt, ...)` — and `RFHIGHPID` is the flag that places the new thread in the high-priority band, above ordinary user threads but still below the kernel's I/O class, which is why each thread body immediately raises itself to `PRIBIO` before it starts working.
+
+Each of the three thread bodies raises its own priority to `PRIBIO`, the kernel's I/O priority class — the same band block-device and filesystem threads run at, above ordinary user threads — and then loops forever. The comment block above `g_up_procbody()` states the design rationale directly: there is one thread per direction, [FIFO](../kern/README_ipc.md#glossary) (first-in, first-out — requests are served in the order they arrived) ordering, and more than one *could* be run without problems, but one was believed sufficient. The same comment explains that the I/O path holds a mutex purely as a debugging aid — sleeping in the up/down path stalls all I/O in that direction, so the lock turns a deadlock into a [witness](../kern/README_intr.md#glossary) violation instead. A *[lock order](../vm/README_bcache.md#glossary)* is the sequence in which two nested locks must always be acquired: if one thread takes L1 then L2 while another takes L2 then L1, each can end up waiting forever for the lock the other holds, and the system deadlocks. *Witness* is FreeBSD's lock-order validator: it records every lock acquisition on every thread and, at release time, checks the recorded order against the ones it has already seen, turning that silent hang into a runtime report.
+
+`g_up` and `g_down` do not decide which layer a bio belongs to next; they run whatever callback the bio already carries. They drain two bio queues, and each drain loop is one function — `g_io_schedule_up()` and `g_io_schedule_down()`, both declared in `sys/geom/geom_int.h` and both taking the thread they serve (`struct thread *tp`). Separately, each bio carries a `bio_done` callback that says who to hand the completed request to. That callback is installed by whoever created the bio — a class's own `g_std_done` or `g_slice_done`, `g_vfs_done()` at the top of the stack, `g_dev_done()` at the character-device end, or `NULL` when the issuer intends to wait on it with `biowait()` — and it is never set to one of the two scheduler functions. The queues themselves are `struct g_bioq` (`sys/geom/geom.h:162`):
+
+```c
+struct g_bioq {
+	TAILQ_HEAD(, bio)	bio_queue;
+	struct mtx		bio_queue_lock;
+	int			bio_queue_length;
+};
+```
+
+`TAILQ_HEAD(, bio) bio_queue;` is the first of the BSD list macros this chapter uses constantly. `TAILQ_HEAD`/`TAILQ_ENTRY` are macros that generate a *tail queue* — a doubly-linked list with constant-time insertion at both ends and cheap iteration — and `LIST_HEAD`/`LIST_ENTRY` generate a plain doubly-linked list. The `_HEAD` macro expands to the list [anchor](../netpfil/pf/README.md#glossary) you embed in a struct, and the `_ENTRY` macro expands to the links you embed in each element. Every graph linkage in this chapter — classes to geoms, geoms to consumers, providers to consumers, bios to queues — is one of these.
+
+The reason for a queue plus a worker thread, rather than calling the next layer synchronously, is that a class's `start` method is allowed to do arbitrary work — including sleeping. If `g_io_request()` called `start` inline, a filesystem thread issuing a read would end up executing mirror resynchronisation logic or waiting on a `g_access()` reference count. The queue is a scheduling boundary: the producer parks the bio and returns, and whichever layer is ready picks it up.
+
+### The event thread and the topology lock
+
+Every change to the graph — creating a geom, attaching a consumer, orphaning a provider, withering a geom — goes through `g_post_event()`, which appends a `struct g_event` to a queue drained by `g_event`. The event struct (`sys/geom/geom_event.c:66`) is deliberately tiny:
+
+```c
+struct g_event {
+	TAILQ_ENTRY(g_event)	events;
+	g_event_t		*func;
+	void			*arg;
+	int			flag;
+	void			*ref[G_N_EVENTREFS];
+};
+```
+
+The `ref[]` array is the interesting part. An event that will invalidate some object must name that object so that `g_cancel_event()` can find and remove the event before the object goes away — a classic use-after-free avoidance pattern. `g_post_event_ep_va()` `KASSERT`s that the caller did not pass more references than that. (`KASSERT` is a diagnostic-only assertion: it panics with the attached message if the condition is false, and is compiled out of non-`DIAGNOSTIC` kernels, so it costs nothing in a production build. The checks it encodes are therefore documentation that a diagnostic kernel enforces — several arguments later in this chapter rest on what a `KASSERT` proves, and that proof only exists in a kernel built with diagnostics on.)
+
+The topology lock is a plain sleep lock, `struct sx topology_lock`, declared in `sys/geom/geom_kern.c`. It is worth pausing on the type, because the chapter uses the other kernel lock freely alongside it — `g_eventlock`, `sc_mtx`, `d_lock`, `sc_queue_mtx` are all `struct mtx`. Both are *sleep locks*, meaning a thread that finds them held blocks rather than spinning, and both may be held across a call that sleeps. The difference is the number of holders. A `struct mtx` is strictly exclusive: one owner, and a second taker always waits. A `struct sx` is a *shared-exclusive* lock — the name says it — acquired either in shared mode by any number of readers at once (`sx_slock()`) or in exclusive mode by one writer (`sx_xlock()`), with a writer waiting for the readers to drain. An `sx` also has a hand-off: a releasing holder can pass the lock straight to a waiting thread instead of dropping it into the general contention pool, which avoids the wake-up storm that a queue of waiters would otherwise produce when the critical section (the run of code executed while the lock is held) is short and frequent. The event path wants the exclusive half of that: `g_run_events()` takes `topology_lock` across a whole `one_event()` drain precisely so that the handlers it calls — `g_new_geomf()`, `g_attach()`, `g_wither_geom()` — run with no other writer in the graph at all. The shared half is what would let several genuinely read-only walkers proceed in parallel with each other, but do not assume this chapter's read-only walkers actually use it: the `kern.geom.conf*` serialisers never take `topology_lock` on their own thread at all — Deep Dive 5 shows them handing the walk to the event thread with `g_waitfor_event()`, so they run under the *exclusive* half, because reading the graph from a [sysctl](../kern/README_cred.md#glossary) thread without the lock would be a race. Note that `g_run_events()` mixes the two types inside one function: it takes `g_eventlock`, a `struct mtx`, only around the short, non-blocking list operations on the event queue, and holds the `sx` across the handler call. That is the normal division of labour — a `mtx` where the critical section is a handful of instructions, an `sx` where it is a body of code that must be atomic (all-or-nothing, so that no other writer can observe or interleave with it half-done) with respect to every other writer.
+
+The lock protects the *identity and lifetime* of the objects in the graph: which providers exist, which consumer is attached to which provider, the `acr`/`acw`/`ace` [access](../fs/nfs/README.md#glossary) reference counts, and the `LIST`/`TAILQ` linkages that tie classes to geoms and geoms to providers. It does *not* serialise the data movement — a bio in flight is not holding the topology lock, and `g_io_schedule_up()`/`g_io_schedule_down()` run without it. That is why the `G_VALID_PROVIDER()` and `g_topology_assert()` checks appear around event dispatch rather than around `start` calls. (`G_VALID_PROVIDER(pp)` is a diagnostic macro that checks the provider is non-NULL and not already flagged for destruction, and compiles to nothing unless diagnostics are on — the same property as the `KASSERT`s above.)
 
 ## Key Data Structures
 
-The I/O primitive is `struct bio`, defined in `sys/sys/bio.h`:
+### `struct g_class` — the transform's type
+
+From `sys/geom/geom.h:93`:
 
 ```c
-/* sys/sys/bio.h */
+struct g_class {
+	const char		*name;
+	u_int			version;
+	u_int			spare0;
+	g_taste_t		*taste;
+	g_ctl_req_t		*ctlreq;
+	g_init_t		*init;
+	g_fini_t		*fini;
+	g_ctl_destroy_geom_t	*destroy_geom;
+	/*
+	 * Default values for geom methods
+	 */
+	g_start_t		*start;
+	g_spoiled_t		*spoiled;
+	g_attrchanged_t		*attrchanged;
+	g_dumpconf_t		*dumpconf;
+	g_access_t		*access;
+	g_orphan_t		*orphan;
+	g_ioctl_t		*ioctl;
+	g_provgone_t		*providergone;
+	g_resize_t		*resize;
+	void			*spare1;
+	void			*spare2;
+	/*
+	 * The remaining elements are private
+	 */
+	LIST_ENTRY(g_class)	class;
+	LIST_HEAD(,g_geom)	geom;
+};
+```
+
+Read the first block as "what the framework calls to *discover* storage" and the second block as "what the framework calls to *use* storage." `taste` is called with a newly created provider and is the mechanism by which a class notices a device: the framework walks the class list and invokes each class's `taste` callback for every provider that appears — but only for classes that supply one, since `g_new_provider_event()` skips a class whose `taste` is `NULL`. `ctlreq` handles the `gctl` ioctl that userland tools use to configure the class. The `spare` fields exist so that the struct can be versioned — `version` is set to `G_VERSION` by every class via `DECLARE_GEOM_CLASS`, and the framework can reject or adapt to a class built against a different ABI — *application binary interface*, the compiled contract of struct layouts and function signatures that lets separately built kernel modules interoperate.
+
+The `LIST_HEAD(,g_geom) geom` at the bottom is the registry of live instances. `g_load_class()` adds a class to the global `g_classes` list (declared in `sys/geom/geom_int.h` as `extern struct class_list_head g_classes;`), and every `g_new_geom()` links the new geom into its class's list.
+
+### `struct g_geom` — one instance of a transform
+
+From `sys/geom/geom.h:130`:
+
+```c
+struct g_geom {
+	char			*name;
+	struct g_class		*class;
+	LIST_ENTRY(g_geom)	geom;
+	LIST_HEAD(,g_consumer)	consumer;
+	LIST_HEAD(,g_provider)	provider;
+	TAILQ_ENTRY(g_geom)	geoms;	/* XXX: better name */
+	int			rank;
+	g_start_t		*start;
+	g_spoiled_t		*spoiled;
+	g_attrchanged_t		*attrchanged;
+	g_dumpconf_t		*dumpconf;
+	g_access_t		*access;
+	g_orphan_t		*orphan;
+	g_ioctl_t		*ioctl;
+	g_provgone_t		*providergone;
+	g_resize_t		*resize;
+	void			*spare0;
+	void			*spare1;
+	void			*softc;
+	unsigned		flags;
+#define	G_GEOM_WITHER		0x01
+#define	G_GEOM_VOLATILE_BIO	0x02
+#define	G_GEOM_IN_ACCESS	0x04
+#define	G_GEOM_ACCESS_WAIT	0x08
+};
+```
+
+Two things are worth pausing on. First, the geom carries its *own copies* of the method pointers rather than calling through `class->start`. That indirection cost is paid once at construction and saves a double dereference on every I/O, and it also lets a class override a method for one instance only — `g_new_geom()` in `sys/geom/geom_subr.c` copies the class defaults, and a class can then replace individual entries. Second, `softc` is the class's private state pointer; the framework never interprets it. `rank` is the ordering value used when the framework picks among geoms, and `G_GEOM_VOLATILE_BIO` marks geoms whose bios may complete out of order or be discarded, which matters for classes like `nop` and `uzip`.
+
+Note also that a geom holds a `LIST_HEAD(,g_consumer)` — plural — even though the common case is exactly one. The plural exists for the many-consumer classes in the taxonomy above: `mirror`, `stripe`, `raid3` and `ccd` each consume one provider per member disk while presenting a single volume, so the geom needs one consumer per disk, which is exactly what the framework rule allows — a geom may have several attach points, while a *provider* may have at most one consumer. Deep Dive 9 covers what that costs them. The slicer classes are the opposite shape and are not relevant here: one consumer, many providers, which is why they need the plural `LIST_HEAD(,g_provider)` rather than a plural consumer list.
+
+### `struct g_provider` and `struct g_consumer` — the graph edges
+
+From `sys/geom/geom.h:205`:
+
+```c
+struct g_provider {
+	char			*name;
+	LIST_ENTRY(g_provider)	provider;
+	struct g_geom		*geom;
+	LIST_HEAD(,g_consumer)	consumers;
+	int			acr, acw, ace;
+	int			error;
+	TAILQ_ENTRY(g_provider)	orphan;
+	off_t			mediasize;
+	u_int			sectorsize;
+	off_t			stripesize;
+	off_t			stripeoffset;
+	struct devstat		*stat;
+	u_int			spare1;
+	u_int			spare2;
+	u_int			flags;
+#define G_PF_WITHER		0x2
+#define G_PF_ORPHAN		0x4
+#define	G_PF_ACCEPT_UNMAPPED	0x8
+#define G_PF_DIRECT_SEND	0x10
+#define G_PF_DIRECT_RECEIVE	0x20
+	LIST_HEAD(,g_geom_alias) aliases;
+
+	/* Two fields for the implementing class to use */
+	void			*private;
+	u_int			index;
+};
+```
+
+From `sys/geom/geom.h:174`:
+
+```c
+struct g_consumer {
+	struct g_geom		*geom;
+	LIST_ENTRY(g_consumer)	consumer;
+	struct g_provider	*provider;
+	LIST_ENTRY(g_consumer)	consumers;	/* XXX: better name */
+	int			acr, acw, ace;
+	int			flags;
+#define G_CF_SPOILED		0x1
+#define G_CF_ORPHAN		0x4
+#define G_CF_DIRECT_SEND	0x10
+#define G_CF_DIRECT_RECEIVE	0x20
+	struct devstat		*stat;
+	u_int			nstart, nend;
+
+	/* Two fields for the implementing class to use */
+	void			*private;
+	u_int			index;
+};
+```
+
+One structural question deserves answering before you move on, because the struct looks like it
+contradicts the invariant stated above it. `struct g_provider` carries `LIST_HEAD(,g_consumer)
+consumers;` — plural — yet a provider is supposed to have at most one consumer. The list is *not*
+the enforcement mechanism: nothing in the data structure prevents a second entry from being linked
+in. What keeps the count at one is the deduplication loop in `g_new_provider_event()`
+(Deep Dive 7), which offers a provider to a class only when no live, non-orphaned consumer of that
+class already exists on it. The list is plural because a provider can transiently hold more than
+one consumer *handle*: the old one is still linked while it is orphaned (`G_CF_ORPHAN`) and being
+torn down, and the new one is being attached alongside it. `g_destroy_provider()`'s
+`KASSERT(LIST_EMPTY(&pp->consumers))` therefore checks for zero entries, not for one. Stated
+precisely, the invariant the code enforces is *at most one live, non-orphaned consumer per
+provider*.
+
+The `acr`, `acw`, `ace` triple — read, write, exclusive access reference counts — exists because a volume must refuse to be reconfigured while something is reading it, and must refuse to be read from while something is reconfiguring it. `g_access()` in `sys/geom/geom_subr.c` is the only sanctioned way to change them, and it propagates the request upward: taking write access on a geom requires write access on every provider below it, and takes exclusive access on the geom itself if no other consumer holds it. `G_GEOM_IN_ACCESS` and `G_GEOM_ACCESS_WAIT` on the geom exist so that a `g_access()` that must wait for in-flight I/O to drain can park the caller and be woken later.
+
+The `nstart`/`nend` pair on the consumer is a debugging aid: it counts `start` entries and exits so that a `KASSERT` can prove no class re-enters `start` for the same consumer. The `G_PF_DIRECT_SEND`/`G_PF_DIRECT_RECEIVE` flags on both provider and consumer are the fast path — when both sides set them, `g_io_request()` can deliver the bio inline instead of queueing it, which is how `geom_vfs` and `geom_disk` avoid a thread handoff for the bottom and top layers.
+
+### `struct bio` — the request
+
+From `sys/sys/bio.h:85` (GEOM-relevant fields):
+
+```c
 struct bio {
 	uint16_t bio_cmd;		/* I/O operation. */
 	uint16_t bio_flags;		/* General flags. */
@@ -49,134 +313,53 @@ struct bio {
 	struct cdev *bio_dev;		/* Device to do I/O on. */
 	struct disk *bio_disk;		/* Valid below geom_disk.c only */
 	off_t	bio_offset;		/* Offset into file. */
-	long	bio_bcount;		/* Number of (valid) bytes. */
-	caddr_t bio_data;		/* Data. */
-	long	bio_resid;		/* Remaining I/O (in bytes). */
+	long	bio_bcount;		/* Valid bytes in buffer. */
+	caddr_t	bio_data;		/* Memory, superblocks, indirect etc. */
+	struct vm_page **bio_ma;	/* Or unmapped. */
+	int	bio_ma_offset;		/* Offset in the first page of bio_ma. */
+	int	bio_ma_n;		/* Number of pages in bio_ma. */
+	long	bio_resid;		/* Remaining I/O in bytes. */
 	void	(*bio_done)(struct bio *);
-	void	*bio_caller1;
-	void	*bio_caller2;
-	struct g_consumer *bio_from;
-	struct g_provider *bio_to;
-};
+	void	*bio_driver1;		/* Private use by the provider. */
+	void	*bio_driver2;		/* Private use by the provider. */
+	void	*bio_caller1;		/* Private use by the consumer. */
+	void	*bio_caller2;		/* Private use by the consumer. */
+	TAILQ_ENTRY(bio) bio_queue;	/* Disksort queue. */
+	const char *bio_attribute;	/* Attribute for BIO_[GS]ETATTR */
+	struct  disk_zone_args bio_zone;/* Used for BIO_ZONE */
+	struct g_consumer *bio_from;	/* GEOM linkage */
+	struct g_provider *bio_to;	/* GEOM linkage */
+	off_t	bio_length;		/* Like bio_bcount */
+	off_t	bio_completed;		/* Inverse of bio_resid */
+	u_int	bio_children;		/* Number of spawned bios */
+	u_int	bio_inbed;		/* Children safely home by now */
+	struct bio *bio_parent;		/* Pointer to parent */
+	struct bintime bio_t0;		/* Time request started */
 ```
 
-`bio_cmd` takes values `BIO_READ`, `BIO_WRITE`, `BIO_DELETE`, `BIO_GETATTR`, `BIO_FLUSH`, `BIO_CMD0`..`BIO_CMD2`, `BIO_ZONE`, and `BIO_SPEEDUP` (all in `sys/sys/bio.h`). `bio_flags` carries `BIO_ERROR`, `BIO_DONE`, `BIO_ONQUEUE`, `BIO_ORDERED`, `BIO_UNMAPPED`, `BIO_TRANSIENT_MAPPING`, `BIO_VLIST`, `BIO_SWAP`, `BIO_EXTERR`, `BIO_SPEEDUP_WRITE`, and `BIO_SPEEDUP_TRIM`. The two `bio_callerN` pointers are the reason the core stays generic: each layer stashes its own private context there without the framework knowing what it is — for instance the VFS class stores the `struct buf` in `bio_caller2` (see `g_vfs_done` in `geom_vfs.c`). `bio_from` is the consumer the bio was sent through and `bio_to` is the provider it is aimed at, so the up/down threads always know where to route it.
+`bio_from` and `bio_to` are the pair that makes the stack walkable: at any moment a bio names the consumer it arrived at and the provider it is about to leave. `bio_children`/`bio_inbed`/`bio_parent` implement fan-out — a stripe or mirror geom increments `bio_children` for each clone it creates and only calls the parent's `bio_done` once `bio_inbed` reaches that count. `bio_cflags` and `bio_caller1`/`bio_caller2` are reserved for the consumer layer, which is why `geom_vfs` can stash the originating `struct buf` in `bio_caller2` and find it again in `g_vfs_done()` without any global table.
 
-The topology objects are declared in `sys/geom/geom.h`:
+### `struct disk` — the contract with drivers
 
-```c
-/* sys/geom/geom.h */
-struct g_class {
-	const char	*name;
-	u_int		version;
-	u_int		spare0;
-	g_taste_t	*taste;
-	g_ctl_req_t	*ctlreq;
-	g_init_t		*init;
-	g_fini_t		*fini;
-	g_ctl_destroy_geom_t *destroy_geom;
-	/* ... create_geom, config, access, orphan, provgone,
-	 *     dumpconf, resize method pointers follow ... */
-};
-
-struct g_geom {
-	const char	*name;
-	struct g_class	*class;
-	TAILQ_ENTRY(g_geom) geom;
-	LIST_HEAD(, g_consumer) consumer;
-	struct g_provider *provider;
-	/* ... rank, start, spoiled, attrchanged, orphan, access,
-	 *     provgone, dumpconf, resize, softc ... */
-};
-
-struct g_consumer {
-	struct g_geom	*geom;
-	TAILQ_ENTRY(g_consumer) consumer;
-	struct g_provider *provider;
-	/* ... acr, acw, ace access counts, flags ... */
-};
-
-struct g_provider {
-	const char	*name;
-	TAILQ_ENTRY(g_provider) provider;
-	struct g_geom	*geom;
-	LIST_HEAD(, g_consumer) consumers;
-	/* ... ace, error, mediasize, sectorsize, stripesize,
-	 *     stripes, stripeoffset, sectors, media, mode,
-	 *     state, physpath ... */
-};
-```
-
-The asymmetry is deliberate: a geom has *one* provider (the device it presents) but a *list* of consumers (the devices it is built from), while a provider has a *list* of consumers (everything that reads it). That is what makes the graph a tree of transformations rooted at physical disks.
-
-The event queue [item](../netgraph/README.md#glossary) is in `sys/geom/geom_event.c`:
+From `sys/geom/geom_disk.h:80`:
 
 ```c
-/* sys/geom/geom_event.c */
-struct g_event {
-	TAILQ_ENTRY(g_event) events;
-	g_event_t	*func;
-	void		*arg;
-	int		flag;
-	void		*ref[G_N_EVENTREFS];
-};
-
-#define EV_DONE		0x80000
-#define EV_WAKEUP	0x40000
-#define EV_CANCELED	0x20000
-#define EV_INPROGRESS	0x10000
-```
-
-The `ref[]` array is the answer to the comment at the top of `geom_event.c` ("How do we in general know that objects referenced in events have not been destroyed before we get around to handle the event?"): an event holds references to the objects it touches so they cannot be freed while the event is still queued.
-
-The slice abstraction in `sys/geom/geom_slice.h` is the workhorse that partitioning, stripe, mirror, and concat share. It exists because those classes all do the same thing — map a linear range of the output device onto one or more underlying providers — and it factors that out so a class only implements the mapping:
-
-```c
-/* sys/geom/geom_slice.h */
-struct g_slice {
-	off_t	offset;
-	off_t	length;
-	u_int	sectorsize;
-	struct	g_provider *provider;
-};
-
-struct g_slice_hot {
-	off_t	offset;
-	off_t	length;
-	int	ract;
-	int	dact;
-	int	wact;
-};
-
-struct g_slicer {
-	u_int			nslice;
-	u_int			nprovider;
-	struct g_slice		*slices;
-	u_int			nhotspot;
-	struct g_slice_hot	*hotspot;
-	void			*softc;
-	g_slice_start_t		*start;
-	g_event_t		*hot;
-};
-```
-
-`g_slice_new` builds a geom with `nprovider` consumers and `nslice` slices; `g_slice_config` fills in each slice's offset/length/sectorsize and the provider it maps to; and the class-supplied `start` (a `g_slice_start_t`) is called for each bio to pick the right slice. `g_slice_conf_hot` and the `g_slice_hot` records implement per-range access control (allow/deny/start/call via `G_SLICE_HOT_*`).
-
-The disk method table in `sys/geom/geom_disk.h` is what the DISK class (and the device layer in `geom_dev.c`) uses to talk to a physical driver:
-
-```c
-/* sys/geom/geom_disk.h */
 struct disk {
+	/* Fields which are private to geom_disk */
 	struct g_geom		*d_geom;
 	struct devstat		*d_devstat;
 	int			d_goneflag;
 	int			d_destroyed;
 	disk_init_level		d_init_level;
+
+	/* Shared fields */
 	u_int			d_flags;
 	const char		*d_name;
 	u_int			d_unit;
 	struct bio_queue_head	*d_queue;
 	struct mtx		*d_lock;
+
+	/* Disk methods  */
 	disk_open_t		*d_open;
 	disk_close_t		*d_close;
 	disk_strategy_t		*d_strategy;
@@ -184,172 +367,1112 @@ struct disk {
 	dumper_t		*d_dump;
 	disk_getattr_t		*d_getattr;
 	disk_gone_t		*d_gone;
-	u_int			d_sectorsize;
-	off_t			d_mediasize;
-	u_int			d_fwsectors;
-	u_int			d_fwheads;
-	u_int			d_maxsize;
-	off_t			d_delmaxsize;
-	off_t			d_stripeoffset;
-	off_t			d_stripesize;
-	char			d_ident[DISK_IDENT_SIZE];
-	char			d_descr[DISK_IDENT_SIZE];
-	/* ... HBA vendor/device ids, d_rotation_rate, d_attachment ... */
-	void			*d_drv1;
-	LIST_HEAD(,disk_alias)	d_aliases;
-	struct g_event		*d_cevent;
-	struct g_event		*d_devent;
+```
+
+`geom_disk.c` is the only GEOM class that a driver talks to. A driver fills in a `struct disk`, calls `disk_create()` (or `disk_alloc()`/`disk_destroy()` for a runtime-attached device), and from then on GEOM owns the device. `g_disk_start()` is the GEOM `start` method, and it is the terminal boundary where a bio stops being a GEOM object and becomes a driver call. The [softc](../ufs/README.md#glossary) is reached through the provider's `private` field — the same field `g_dev_destroy()` uses for the consumer in the opposite direction — and the bio is then cloned, re-based into physical blocks, and handed to the driver:
+
+```c
+static void
+g_disk_start(struct bio *bp)
+{
+	struct bio *bp2, *bp3;
+	struct disk *dp;
+	struct g_disk_softc *sc;
+	int error;
+	off_t off;
+
+	biotrack(bp, __func__);
+
+	sc = bp->bio_to->private;
+	dp = sc->dp;
+	KASSERT(dp != NULL && !dp->d_destroyed,
+	    ("g_disk_start(%p) on destroyed disk %s", bp, bp->bio_to->name));
+	error = EJUSTRETURN;
+	switch(bp->bio_cmd) {
+	case BIO_DELETE:
+		if (!(dp->d_flags & DISKFLAG_CANDELETE)) {
+			error = EOPNOTSUPP;
+			break;
+		}
+		/* fall-through */
+	case BIO_READ:
+	case BIO_WRITE:
+		...
+		off = 0;
+		bp3 = NULL;
+		bp2 = g_clone_bio(bp);
+		if (bp2 == NULL) {
+			error = ENOMEM;
+			break;
+		}
+		for (;;) {
+			if (g_disk_limit(dp, bp2)) {
+				off += bp2->bio_length;
+
+				/*
+				 * To avoid a race, we need to grab the next bio
+				 * before we schedule this one.  See "notes".
+				 */
+				bp3 = g_clone_bio(bp);
+				if (bp3 == NULL)
+					bp->bio_error = ENOMEM;
+			}
+			bp2->bio_done = g_disk_done;
+			bp2->bio_caller1 = sc;
+			bp2->bio_pblkno = bp2->bio_offset / dp->d_sectorsize;
+			bp2->bio_bcount = bp2->bio_length;
+			bp2->bio_disk = dp;
+			devstat_start_transaction_bio(dp->d_devstat, bp2);
+			dp->d_strategy(bp2);
+
+			if (bp3 == NULL)
+				break;
+
+			bp2 = bp3;
+			bp3 = NULL;
+			g_disk_advance(dp, bp2, off);
+		}
+		break;
+	...
+```
+
+Four things in that excerpt are the whole of the translation. The offset is converted from a byte offset in the provider into `bio_pblkno`, a physical block number, by dividing by `dp->d_sectorsize` — this is the last place in the stack where the byte/block distinction still exists, because below this line the driver speaks only in blocks. `bio_disk` and `bio_caller1` are set to the `struct disk` and the softc respectively, so the driver has everything it needs without a lookup: `bio_disk` is documented in `struct bio` as valid below `geom_disk.c` only, and `bio_caller1` is one of the two consumer-private scratch fields, which the convention from Deep Dive 1 says no layer below the consumer may clobber — at the bottom of the stack there is no consumer below `geom_disk` whose [scratch space](../cddl/dev/dtrace/README.md#glossary) needs protecting, so the field is free for it to hold its own softc. `g_disk_limit()` is called first and may [trim](../ufs/README.md#glossary) `bio_length` to what the driver can take in one transfer — the driver's own maximum, or the DMA [segment](../kern/README_busdma.md#glossary) limit for a `BIO_VLIST` bio — DMA (direct memory access) is how a controller reads the transfer buffer without the CPU copying it, and a *segment* is one physically contiguous run of memory, so a bio whose data is scattered across pages (`BIO_VLIST` is the flag saying the buffer is described by a list of page pointers rather than one contiguous block) may have to be split at every discontinuity, each piece no larger than the largest segment the controller can address — and because a single bio may be split across several transfers, the loop clones a successor (`bp3`) *before* scheduling the current one, which is the race the comment is warning about: once `dp->d_strategy(bp2)` is called, `bp2` belongs to the driver and cannot be touched again. And `bio_done` is set to `g_disk_done` on the clone, not on the original.
+
+The completion side is `g_disk_done()`, installed on that clone. It runs on whichever thread the driver's interrupt or completion path lands on, recovers the softc from `bio_caller1`, serialises against the destroy path using the softc's `done_mtx`, and then calls `g_io_deliver()` to send the bio back up the stack — the same upward path described in Deep Dive 3. The `error = EJUSTRETURN` initialisation and the function's tail tie the two halves together:
+
+```c
+	if (error != EJUSTRETURN)
+		g_io_deliver(bp, error);
+	return;
+```
+
+`EJUSTRETURN` is the "this bio is now owned by someone else, do not complete it" sentinel — set here because the read/write cases handed the clone to `dp->d_strategy()`, so the original `bp` must not be delivered. Only the cases that `g_disk_start()` handled itself — an unsupported `BIO_DELETE`, a `BIO_GETATTR` it could not answer — leave `error` set, and it is those that complete the bio inline.
+
+The `d_queue`/`d_lock` pair is the driver's own request queue and lock, allocated by `geom_disk.c` and handed to the driver so that the driver does not have to invent one — `struct bio_queue_head` from `sys/sys/bio.h:139` is the standard queue with a sorted insertion point:
+
+```c
+struct bio_queue_head {
+	TAILQ_HEAD(bio_queue, bio) queue;
+	off_t last_offset;
+	struct	bio *insert_point;
+	int total;
+	int batched;
 };
 ```
 
-`disk_alloc`, `disk_create`, and `disk_destroy` (also in `geom_disk.c`) manage the allocation; `d_strategy` is the function a physical driver (e.g. the CAM `ada` driver) calls back into to actually move bytes.
+The reason a block queue wants an `insert_point` rather than a plain `TAILQ` is locality:
+inserting each request at the position that keeps the queue in ascending `bio_offset` order
+means the driver can serve requests in the order they lie on the medium, so one rotation or
+one erase block is shared by as many requests as possible. Appending to the tail would throw
+that ordering away at every layer boundary.
+
+### `struct g_slice` and `struct g_slicer` — carving one device into many
+
+Classes like `part` and `label` need the same machinery: consume one provider, publish N providers at byte offsets, keep a table of ranges, and route I/O to the right one. Rather than reimplement it, they use `sys/geom/geom_slice.h`:
+
+```c
+struct g_slice {
+	off_t	offset;
+	off_t	length;
+	u_int	sectorsize;
+	struct	g_provider *provider;
+};
+```
+
+```c
+struct g_slicer {
+	u_int			nslice;
+	u_int			nprovider;
+	struct g_slice		*slices;
+
+	u_int			nhotspot;
+	struct g_slice_hot	*hotspot;
+
+	void			*softc;
+	g_slice_start_t		*start;
+	g_event_t		*hot;
+};
+```
+
+`g_slice_new()`, `g_slice_free()`, `g_slice_config()`, `g_slice_start()`, `g_slice_done()`, `g_slice_access()`, `g_slice_orphan()`, and `g_slice_spoiled()` in `sys/geom/geom_slice.c` implement the shared behaviour, and the class supplies only its own `start` via the `g_slice_start_t *start` [hook](../netgraph/README.md#glossary).
+
+`g_slice_start()` is the whole routing decision in one function. It recovers the slice table from `gp->softc`, finds the slice by the provider's `index`, and for a read/write/delete clones the bio, rebases its offset into the underlying provider's address space, and sends the clone down the geom's single consumer — note that the clone, not the original, is what crosses the boundary, and that `bio_done` is set to the shared `g_std_done`:
+
+```c
+static void
+g_slice_start(struct bio *bp)
+{
+	struct bio *bp2;
+	...
+	pp = bp->bio_to;
+	gp = pp->geom;
+	gsp = gp->softc;
+	cp = LIST_FIRST(&gp->consumer);
+	idx = pp->index;
+	gsl = &gsp->slices[idx];
+	switch(bp->bio_cmd) {
+	case BIO_READ:
+	case BIO_WRITE:
+	case BIO_DELETE:
+		if (bp->bio_offset > gsl->length) {
+			g_io_deliver(bp, EINVAL); /* XXX: EWHAT ? */
+			return;
+		}
+		...
+		bp2 = g_clone_bio(bp);
+		if (bp2 == NULL) {
+			g_io_deliver(bp, ENOMEM);
+			return;
+		}
+		if (bp2->bio_offset + bp2->bio_length > gsl->length)
+			bp2->bio_length = gsl->length - bp2->bio_offset;
+		bp2->bio_done = g_std_done;
+		bp2->bio_offset += gsl->offset;
+		g_io_request(bp2, cp);
+		return;
+```
+
+Two details in the elided middle are worth knowing about. The offset clamp (`bio_length` trimmed to the slice's `length`) is what stops a request that straddles the end of one slice from running into the next provider's address space. And the hotspot loop that runs before the clone consults each overlapping `struct g_slice_hot`'s action code for the current `bio_cmd` and either allows normal processing (`G_SLICE_HOT_ALLOW`), refuses the request with `EROFS` (`G_SLICE_HOT_DENY`), hands the bio to the class's own `gsp->start` (`G_SLICE_HOT_START`), or posts the class's `hot` handler as an event (`G_SLICE_HOT_CALL`). That last pair is how the hook is actually invoked: the slicer never calls `start` for ordinary I/O, only for ranges the class has marked as special. The `hotspot` array is a separate list of ranges that need different handling from ordinary slices — a hotspot is a region that must be excluded from, or specially treated by, the class's normal I/O path (the boot blocks and disklabel area of a slice, for instance, which `part` must not hand out as ordinary writable storage), so it cannot just be another slice: the slicer's `start` would route it identically. `struct g_slice_hot` carries per-range read, write, and "access changed" action codes:
+
+```c
+struct g_slice_hot {
+	off_t	offset;
+	off_t	length;
+	int	ract;
+	int	dact;
+	int	wact;
+};
+```
+
+### `struct gctl_req` — the userland configuration channel
+
+From `sys/geom/geom_ctl.h:63`:
+
+```c
+struct gctl_req {
+	u_int				version;
+	u_int				serial;
+	u_int				narg;
+	struct gctl_req_arg		*arg;
+	u_int				lerror;
+	char				*error;
+	/* remaining fields omitted here */
+
+	/* kernel only fields */
+	int				nerror;
+	struct sbuf			*serror;
+};
+```
+
+This is the argument-list structure that [`gpart(8)`](../../lib/geom/part/gpart.8), [`gmirror(8)`](../../lib/geom/mirror/gmirror.8), and [`geli(8)`](../../lib/geom/eli/geli.8) fill in and pass to the `gctl` ioctl. `g_ctl_ioctl()` in `sys/geom/geom_ctl.c` copies it in with `gctl_copyin()`, dispatches to the class's `ctlreq` method, and copies results back with `gctl_copyout()`. The accessor helpers (`gctl_get_param()`, `gctl_get_paraml()`, `gctl_get_asciiparam()`, `gctl_set_param()`, `gctl_error()`) are what a class's configure function uses to read and write named arguments, so that argument parsing is not reimplemented per class.
 
 ## Deep Dive
 
-### Bringing up a stack
+### 1. Entering the stack: `g_io_request()`
 
-When a physical driver attaches, it calls `disk_create`, which the DISK class turns into a `struct g_provider`. That new provider is placed on the `g_doorstep` queue, and a retaste is posted. `g_run_events` (in `geom_event.c`) takes the topology lock, pops the provider, and calls `g_retaste`, which walks every loaded class's `taste` callback in `rank` order. Each class that recognizes the provider builds a geom: it calls `g_new_geomf(cp, name)` to allocate the geom, `g_new_consumer(gp)` plus `g_attach(cp, pp)` to wire a consumer to the provider, `g_access(cp, dr, dw, de)` to take an access, and `g_new_providerf(gp, name)` to create the output provider. The canonical sequence, straight from the [`g_consumer(9)`](../../share/man/man9/g_consumer.9)/[`g_attach(9)`](../../share/man/man9/g_attach.9) man pages, is:
+Every bio in GEOM enters through one function, `g_io_request(struct bio *bp, struct g_consumer *cp)` in `sys/geom/geom_io.c`. The first thing it does is assert the invariants that every layer above owes it — a non-NULL consumer, an attached provider, sector-aligned offset and length, and that the consumer has not clobbered the provider-private bio fields:
 
 ```c
-g_topology_lock();
-cp = g_new_consumer(mygeom);
-if (g_attach(cp, pp) != 0) { g_destroy_consumer(cp); return; }
-if (g_access(cp, 1, 0, 0) != 0) { g_detach(cp); g_destroy_consumer(cp); return; }
-g_topology_unlock();
-/* ... do I/O without holding the topology lock ... */
-g_topology_lock();
-g_access(cp, -1, 0, 0);
-g_detach(cp);
-g_destroy_consumer(cp);
-g_topology_unlock();
+	pp = cp->provider;
+	KASSERT(pp != NULL, ("consumer not attached in g_io_request"));
+#ifdef DIAGNOSTIC
+	KASSERT(bp->bio_driver1 == NULL,
+	    ("bio_driver1 used by the consumer (geom %s)", cp->geom->name));
+	KASSERT(bp->bio_driver2 == NULL,
+	    ("bio_driver2 used by the consumer (geom %s)", cp->geom->name));
+	KASSERT(bp->bio_pflags == 0,
+	    ("bio_pflags used by the consumer (geom %s)", cp->geom->name));
 ```
 
-Notice the discipline: the topology lock is held only while the graph is being rewired, and released before any I/O happens. That is the whole point of the split — topology changes are rare and serialized, I/O is frequent and parallel.
+Those three `KASSERT`s encode a rule that is easy to violate by accident: a consumer layer may use `bio_caller1`/`bio_caller2`/`bio_cflags`, but a *provider* layer owns `bio_driver1`/`bio_driver2`/`bio_pflags`. `g_io_request()` is the boundary, so it checks that the provider-owned fields are still untouched when a bio crosses downward.
 
-### A bio going down
-
-When the VFS layer has a `struct buf` to write, `g_vfs_strategy` (the `bop_strategy` in the `g_vfs_bufops` table in `geom_vfs.c`) builds a `struct bio` from the buffer, records the buffer in `bio_caller2`, sets `bio_done = g_vfs_done`, and calls `g_io_request(bp, cp)` aimed at the provider the VFS opened. `g_io_request` enqueues the bio on `g_bio_run_down` and wakes `g_down_td`.
-
-`g_io_schedule_down` pops the bio and calls the target geom's `start`. A typical `start` (the pattern shown in [`g_bio(9)`](../../share/man/man9/g_bio.9)) clones the bio, sets a private `bio_done`, rewrites the offset/length for the underlying device, and forwards it one level down:
+It then stamps the bio with its position in the graph and starts the latency clock. The clock it starts is a `struct bintime` — the kernel's binary time representation, a pair of a 64-bit second count and a 32-bit fraction of a second, which avoids the floating-point and overflow problems of a plain nanosecond counter and is what `binuptime()` returns and [`gstat(8)`](../../usr.sbin/gstat/gstat.8) reports:
 
 ```c
-sc = bp->bio_to->geom->softc;
-if (sc == NULL) { g_io_deliver(bp, ENXIO); return; }
-cbp = g_clone_bio(bp);
-if (cbp == NULL) { g_io_deliver(bp, ENOMEM); return; }
-cbp->bio_done = g_std_done;	/* Standard 'done' function. */
-g_io_request(cbp, sc->ex_consumer);
+	bp->bio_from = cp;
+	bp->bio_to = pp;
+	bp->bio_error = 0;
+	bp->bio_completed = 0;
+
+	KASSERT(!(bp->bio_flags & BIO_ONQUEUE),
+	    ("Bio already on queue bp=%p", bp));
+
+	if ((g_collectstats & G_STATS_CONSUMERS) != 0 ||
+	    ((g_collectstats & G_STATS_PROVIDERS) != 0 && pp->stat != NULL))
+		binuptime(&bp->bio_t0);
+	else
+		getbinuptime(&bp->bio_t0);
+	if (g_collectstats & G_STATS_CONSUMERS)
+		devstat_start_transaction_bio_t0(cp->stat, bp);
+	if (g_collectstats & G_STATS_PROVIDERS)
+		devstat_start_transaction_bio_t0(pp->stat, bp);
 ```
 
-Each layer repeats this. A MIRROR `start` fans the bio out to every member consumer; a PART/LABEL `start` uses the slice table to translate the offset and forward to the single underlying provider; a stripe `start` splits the bio across stripes. The bio that finally reaches the DISK provider's `start` is handed to `d_strategy`, the physical driver's block routine.
+Note that this stamping is *not* a once-per-request event. `g_io_request()` runs at every layer of the stack — Deep Dive 2 shows a class's `start` calling it again for each cloned bio — so `bio_t0` is overwritten each time the bio crosses into a new layer, and it is a per-layer start time rather than a whole-stack one. The devstat transaction opened here — `devstat` is the kernel's per-device I/O statistics facility, which records transfer counts, byte counts and latency per device and per layer, and is what [`gstat(8)`](../../usr.sbin/gstat/gstat.8) and [`iostat(8)`](../../usr.sbin/iostat/iostat.8) read — is closed by the matching `devstat_end_transaction_bio_bt()` in `g_io_deliver()`, so a [`gstat(8)`](../../usr.sbin/gstat/gstat.8)-style latency number measures the time the bio spent in *that one layer*; whole-stack latency is the sum of the per-layer numbers, not something any single timestamp records. `g_collectstats`, tested here against the `G_STATS_PROVIDERS` and `G_STATS_CONSUMERS` bits, gates the `devstat` bookkeeping so that a system that does not want per-provider statistics can turn it off.
 
-### A bio coming back up
+### 2. The direct path versus the queued path
 
-When the driver finishes, it calls `g_io_deliver(bp, error)`, which sets the `BIO_ERROR` flag (if any) and enqueues the bio on `g_bio_run_up`, waking `g_up_td`. `g_io_schedule_up` pops it and calls `bp->bio_done(bp)`. Because each layer set its own `bio_done` when it cloned the bio, the completion walks back up the exact reverse path: each `done` translates the result back into its own coordinate space and calls `g_io_deliver` on its parent, until the top-level `g_vfs_done` runs. `g_vfs_done` (in `geom_vfs.c`) updates the mount's read/write statistics, then calls `biodone(bp)` to wake whoever is waiting on the buffer. If the error is `ENXIO` the device was pulled, and `g_vfs_done` routes through `g_vfs_orphan` to wither the geom so the vnode is detached cleanly.
-
-`g_std_done` is the generic completion used by classes that do nothing special on the way up: it just forwards the bio to its parent consumer's provider with the recorded error.
-
-### The VFS bridge
-
-`geom_vfs.c` registers a class named `"VFS"` with `DECLARE_GEOM_CLASS(g_vfs_class, g_vfs)` and a `buf_ops` table so the buffer cache calls back into GEOM:
+The most consequential branch in `g_io_request()` decides whether the bio runs inline on the caller's thread or is parked for `g_down`:
 
 ```c
-/* sys/geom/geom_vfs.c */
-static struct buf_ops __g_vfs_bufops = {
-	.bop_name =	"GEOM_VFS",
-	.bop_write =	bufwrite,
-	.bop_strategy =	g_vfs_strategy,
-	.bop_sync =	bufsync,
-	.bop_bdflush =	bufbdflush
-};
+	direct = (cp->flags & G_CF_DIRECT_SEND) != 0 &&
+	    (pp->flags & G_PF_DIRECT_RECEIVE) != 0 &&
+	    curthread != g_down_td &&
+	    ((pp->flags & G_PF_ACCEPT_UNMAPPED) != 0 ||
+	    (bp->bio_flags & BIO_UNMAPPED) == 0 || THREAD_CAN_SLEEP()) &&
+	    pace == 0;
+	if (direct) {
+		/* Block direct execution if less then half of stack left. */
+		size_t	st, su;
+		GET_STACK_USAGE(st, su);
+		if (su * 2 > st)
+			direct = 0;
+	}
+
+	if (direct) {
+		error = g_io_check(bp);
+		if (error >= 0) {
+			CTR3(KTR_GEOM, "g_io_request g_io_check on bp %p "
+			    "provider %s returned %d", bp, bp->bio_to->name,
+			    error);
+			g_io_deliver(bp, error);
+			return;
+		}
+		bp->bio_to->geom->start(bp);
+	} else {
+		g_bioq_lock(&g_bio_run_down);
+		first = TAILQ_EMPTY(&g_bio_run_down.bio_queue);
+		TAILQ_INSERT_TAIL(&g_bio_run_down.bio_queue, bp, bio_queue);
+		bp->bio_flags |= BIO_ONQUEUE;
+		g_bio_run_down.bio_queue_length++;
+		g_bioq_unlock(&g_bio_run_down);
+		/* Pass it on down. */
+		if (first)
+```
+
+Four separate conditions must hold for the inline path. Both sides must have asked for direct delivery (`G_CF_DIRECT_SEND` on the consumer, `G_PF_DIRECT_RECEIVE` on the provider) — this is opt-in per layer, and `g_vfs_open()` sets it on the consumer side with `cp->flags |= G_CF_DIRECT_SEND | G_CF_DIRECT_RECEIVE;`. The current thread must not already be `g_down_td`, because re-entering the down scheduler from itself would recurse. And the bio must be mappable: `BIO_UNMAPPED` marks a bio whose data is described by a list of pages (`bio_ma`) rather than by one contiguous kernel buffer, so if it carries that flag and the provider does not advertise `G_PF_ACCEPT_UNMAPPED`, the thread must be able to sleep so that `g_io_transient_map_bio()` can map pages temporarily. The fourth condition is `pace == 0`: `pace` is a file-scope flag in `sys/geom/geom_io.c`, and `g_io_deliver()` is its only setter — the allocation failure is detected in `g_io_deliver()`'s `ENOMEM` retry path, which then sets `pace = 1` (Deep Dive 3). While it is set every layer is pushed onto the queue instead of the direct path, so the stack stops recursing while it is under memory pressure. Note that `g_io_request()` only *reads* the flag; it does not allocate the bio that failed.
+
+The `GET_STACK_USAGE` check is the reason GEOM can afford to recurse. Each layer of the stack that takes the direct path calls `start` inline, and `start` may call `g_io_request()` again for a cloned bio — so a deep stack on a filesystem thread consumes real kernel stack. Bailing out to the queue when less than half the stack remains converts an unbounded recursion into one more thread handoff.
+
+`g_io_check()` runs before the class's `start` and is where the framework rejects requests that cannot possibly work — a write to a read-only provider, a request past `mediasize`, an unmapped bio the provider cannot take. It returns a negative value to say "this is fine, proceed" — the success case is `return (EJUSTRETURN)`, and `EJUSTRETURN` is defined as `-2` in `sys/sys/errno.h`, so it is negative like every other "proceed" return — or a non-negative value to say "complete the bio with this error". That is what makes the caller's `error >= 0` test below a *stop* test rather than a *success* test, and it is the same negative sentinel `g_disk_start()` initialises `error` to in Key Data Structures. Note the sense of the return value: `error >= 0` means *stop*, which is the opposite of the usual kernel convention and is a genuine trap for anyone reading the code for the first time.
+
+`g_io_check()` also does the clamping itself, in the tail of the same function, visible in the `KTR_GEOM` strings it emits:
+
+```c
+			if (excess > 0)
+				CTR3(KTR_GEOM, "g_down truncated bio "
+				    "%p provider %s by %d", bp,
+				    bp->bio_to->name, excess);
+		}
+
+		/* Deliver zero length transfers right here. */
+		if (bp->bio_length == 0) {
+			CTR2(KTR_GEOM, "g_down terminated 0-length "
+			    "bp %p provider %s", bp, bp->bio_to->name);
+			return (0);
+		}
+```
+
+The `g_down` prefix on those two `KTR_GEOM` strings is a leftover naming convention, not a sign that the code belongs to another function: the prefix names the *direction* the bio is travelling, and `g_io_check()` is the shared downward-phase validator, called both from the direct path in `g_io_request()` and from `g_io_schedule_down()` on the queued path. The messages therefore describe the phase of the transfer rather than the function that emitted them.
+
+A bio that arrives with `bio_length == 0` is completed on the spot rather than pushed into a driver, because no driver can meaningfully service a zero-length transfer. Similarly, a bio that extends past the provider's `mediasize` is truncated with a `KTR_GEOM` note rather than rejected, which is what lets `g_vfs`-style layers issue slightly-overlong requests without each class having to clamp them. Both happen on the way *down*, before any class's `start` is called.
+
+### 3. The completion path: `g_io_deliver()` and the up thread
+
+`g_io_deliver(bp, error)` is the mirror image of the descent: it moves a bio *upward*, from a provider back to the consumer that owns it, and it is the function every class calls to hand a completed bio to the next layer above. It takes the error to report and the bio whose `bio_to` names the provider it is leaving, and it hands that bio back along the edge the pair already names. That is why `bio_from`/`bio_to` are not decoration — they are the only record of where the bio is, and `g_io_deliver()` needs them to know which layer to hand the bio to next.
+
+Two things happen at each upward hop, and they are the reason the up path needs its own thread. First, the accounting is unwound: `bio_completed` is accumulated into the parent's progress and `bio_error` is latched, so that a fan-out geom can tell when every child is home. Second, the bio is either completed in place or parked on the `g_bio_run_up` queue for `g_up` to pick up. Which of the two happens is decided by the direct-versus-queued test below, not by any change to `bio_done`, which still holds the callback the bio's creator installed. A class that wants to complete a bio synchronously calls `g_io_deliver()` inline; a class that has finished its own work asynchronously (a mirror waiting for both halves, a `g_access()` that had to wait) calls it from whatever context the completion happened in, which is why the up path is decoupled from the thread that issued the request.
+
+#### The descent, in one line
+
+The return path is much easier to follow once one fact is fixed in mind, so state it here and lean on it throughout the rest of this subsection: **`g_io_request()` is the only function in the core that writes `bp->bio_from` and `bp->bio_to`.** Deep Dive 1 quotes the assignment, and `pp` there is `cp->provider`, so the pair always names one complete edge — the consumer the bio was issued through, and the provider that consumer is attached to. Everything else in the I/O path reads the pair; nothing else in it writes it.
+
+#### The completion hop
+
+The hop itself is worth reading, because it is much shorter than the prose suggests. The consumer the bio goes back to is not looked up in any table: `g_io_request()` already recorded it in `bp->bio_from`, and the provider being left is `bp->bio_to`, so the two ends of the edge are sitting in the bio. What `g_io_deliver()` then does is decide how the bio travels and latch the error:
+
+```c
+	pp = bp->bio_to;
+	KASSERT(pp != NULL, ("NULL bio_to in g_io_deliver"));
+	cp = bp->bio_from;
+	if (cp == NULL) {
+		bp->bio_error = error;
+		bp->bio_done(bp);
+		return;
+	}
+```
+
+That first branch is the top of the stack: with no consumer left to hand the bio to, the bio is completed in place, without ever being requeued. It is also the one place in the function that calls `bp->bio_done(bp)` directly rather than through `biodone()`, and the two are not interchangeable — `biodone()` is the kernel's own completion entry point (`sys/kern/vfs_bio.c`), so this branch skips it. That is safe only because the branch is reached with a non-NULL `bio_done`, and it is worth naming who guarantees that, since Key Data Structures says `bio_done` may be `NULL` when the issuer intends to wait on the bio with `biowait()`. The two cases are disjoint, and the code shows why: `bio_from` is written only by `g_io_request()`, so `cp == NULL` here means this bio was never issued through a consumer at all, whereas every bio the core issues for a synchronous operation — `g_io_zonecmd()`, `g_io_speedup()` and `g_io_flush()` in `sys/geom/geom_io.c` each set `bp->bio_done = NULL` and then park in `biowait()` — is issued through a real consumer, so their `bp->bio_from` is non-NULL and they never reach this branch. A bio arriving here with no callback would have nowhere to go: with no consumer there is no `g_up` hop to defer to, and with no callback there is no one to tell. The issuer is responsible for installing one.
+
+Otherwise the same direct-versus-queued test as on the way down is run, in the opposite direction, and then the error is latched:
+
+```c
+	direct = (pp->flags & G_PF_DIRECT_SEND) &&
+		 (cp->flags & G_CF_DIRECT_RECEIVE) &&
+		 curthread != g_up_td;
+	...
+	if (error != ENOMEM) {
+		bp->bio_error = error;
+		if (direct) {
+			biodone(bp);
+		} else {
+			g_bioq_lock(&g_bio_run_up);
+			first = TAILQ_EMPTY(&g_bio_run_up.bio_queue);
+			TAILQ_INSERT_TAIL(&g_bio_run_up.bio_queue, bp, bio_queue);
+			bp->bio_flags |= BIO_ONQUEUE;
+			g_bio_run_up.bio_queue_length++;
+			g_bioq_unlock(&g_bio_run_up);
+			if (first)
+				wakeup(&g_wait_up);
+		}
+		return;
+	}
+```
+
+`biodone(bp)` is the kernel's completion entry point, and it is what invokes `bp->bio_done(bp)` — the callback the bio's creator installed, such as the `g_vfs_done` at the top of the stack or the `g_dev_done` at the character-device end — so the bio is completed on the current thread when both sides have asked for direct delivery. The `else` branch is the hop: the bio is appended to `g_bio_run_up` and `g_up` is woken. `g_up` knows nothing about layers — it dequeues and calls `biodone(bp)`, which calls `bp->bio_done(bp)`. All of the layering lives in what `bio_done` is.
+
+#### How a bio climbs a layer
+
+The rule to hold on to is that `bio_done` is installed by the layer that issued the request, so for a bio in the middle of the stack it belongs to the layer *above* the one being completed, and it is that callback — never `g_io_deliver()` — that carries the request onward. The form the core supplies does exactly one thing:
+
+```c
+void
+g_std_done(struct bio *bp)
+{
+
+	g_io_deliver(bp, bp->bio_error);
+}
+```
+
+So `g_std_done()` is not itself the ascent; it is a single re-delivery. The ascent comes from the fact that a class never completes the bio it was handed directly. `start` clones it, and `g_clone_bio()` links the clone to its origin through `bio_parent` and counts it in `bio_children` (Key Data Structures). The clone crosses one edge downward, and when it comes back the class's own accounting — `bio_inbed` reaching `bio_children` — is what finishes the *parent*, whose pair names the edge above. Completing the parent is therefore exactly "hand this bio to the layer above."
+
+Worked end to end for a non-fan-out class, the slicer, because it is the simplest case: one clone, one child, count of one.
+
+1. The geom above the slicer issues `bp` through its own consumer `cpA`, which is attached to the slicer's provider `da0p2`. `g_io_request()` stamps `bp->bio_from = cpA` and `bp->bio_to = da0p2`, then calls `bp->bio_to->geom->start(bp)` — the slicer's `start`.
+2. `g_slice_start()` clones. `g_clone_bio()` links `bp2->bio_parent = bp` and takes `bp->bio_children` to one. The slicer installs `bp2->bio_done = g_std_done`, rebases `bp2->bio_offset` into the underlying provider's address space, and calls `g_io_request(bp2, cpS)`, where `cpS` is the slicer's own consumer, attached to the provider below. That second `g_io_request()` stamps `bp2` with the *lower* edge and calls the geom below's `start`. `bp` is untouched: its pair still names `cpA`/`da0p2`.
+3. The layer below finishes and calls `g_io_deliver(bp2, error)`. `g_io_deliver()` reads `bp2`'s pair to decide direct-versus-queued and to close the `devstat` transactions, and then calls `biodone(bp2)`. It does not write the pair.
+4. `biodone(bp2)` finds `bp2->bio_parent != NULL`, so this is not a top-level completion: the clone is counted into `bp->bio_inbed`. When that count reaches `bp->bio_children`, the parent is completed by calling `bp->bio_done(bp)` — the callback the geom above installed.
+5. `bp`'s pair is still `cpA`/`da0p2`, so that callback hands `bp` to the layer above. One clone, one child, one layer.
+
+So the ascent is one parent completion per clone, and the shape of the stack is reproduced by nesting: a mirror with N members has N clones whose returns complete one parent, and that parent's `bio_done` then carries the request up out of the mirror. The pair is only ever rewritten by `g_io_request()`, on the way down; nothing on the completion path repositions it.
+
+It is worth being precise about what that re-delivery does and does not do, because `g_std_done()` is the form a mid-stack class such as the slicer installs on the clone it hands to `g_io_request()` (Key Data Structures quotes `bp2->bio_done = g_std_done;`). It re-delivers on the pair already in the bio, so it is the right thing to call exactly when the pair already names the edge the bio belongs on — which is what the `ENOMEM` tail does: it clears the provider-private fields and re-issues `g_io_request(bp, cp)` on the *same* consumer, retrying the same edge rather than hopping a layer.
+
+The thread contributes no movement either: `g_io_schedule_up()` really is just a `biodone()` loop — its body is a single `for (;;)` that drains `g_bio_run_up` under `bio_queue_lock`, calling `biodone(bp)` for each bio it dequeues and sleeping on `g_wait_up` when the queue runs dry.
+
+The chain terminates at the top of the stack, where `bio_done` is a terminal rather than another parent completion: `g_vfs_done()` copies the outcome into the `struct buf` and calls `bufdone()`, and `g_dev_done()` copies it into the uio. The `biowait()` issuers are the other end of that chain: their bios carry a `NULL` `bio_done` because the issuer parks on the bio itself rather than installing a callback, and because they are issued through a real consumer they never reach the `cp == NULL` branch above. Note the `error != ENOMEM` test: `ENOMEM` is the one error that does *not* complete the bio. Instead the tail of the function clears the provider-private fields, re-issues `g_io_request(bp, cp)` to retry the descent, and sets `pace = 1` so that direct dispatch is turned off stack-wide while bio allocation is under pressure.
+
+The two drain loops are what route the bio. `g_io_schedule_up()` and `g_io_schedule_down()` are declared in `sys/geom/geom_int.h`:
+
+```c
+/* geom_int.h */
+void g_io_init(void);
+void g_io_schedule_down(struct thread *tp);
+void g_io_schedule_up(struct thread *tp);
+```
+
+Note the signature: each takes a `struct thread *`, not a `struct bio *`. They are the thread bodies' work functions, not `bio_done` callbacks — `bio_done` is `void (*)(struct bio *)` and could never hold a function of this shape. The `g_up` thread runs `g_io_schedule_up()`, and the `g_down` thread runs `g_io_schedule_down()`:
+
+```c
+static void
+g_up_procbody(void *arg)
+{
+
+	thread_lock(g_up_td);
+	sched_prio(g_up_td, PRIBIO);
+	thread_unlock(g_up_td);
+	for(;;) {
+		g_io_schedule_up(g_up_td);
+	}
+}
+```
+
+Note the `for (;;)` inside that body: `g_io_schedule_up()` does not return at all. It loops on `g_bio_run_up`, calling `biodone(bp)` for each bio it dequeues and sleeping on `g_wait_up` when the queue is empty, and that single `biodone(bp)` is the whole of its job — the upward *movement* is done by the `bio_done` callback it invokes, not by the thread. Because the inner loop never exits, the outer `for(;;)` in `g_up_procbody()` never takes its second iteration: it is a formality that keeps the shape of the three thread bodies uniform, not a defensive retry, and the same is true of `g_io_schedule_down()` on the way down.
+
+`g_is_geom_thread()` in `sys/geom/geom_kern.c` exists so that other subsystems can ask whether the current thread is one of the three GEOM threads (`g_up_td`, `g_down_td`, `g_event_td`, all declared in `sys/geom/geom_int.h`). This matters because a GEOM thread must not block on something that in turn needs GEOM.
+
+### 4. The event thread: `one_event()` and `g_run_events()`
+
+`g_run_events()` in `sys/geom/geom_event.c` is the entire `g_event` thread. It is short enough to read in full, and it explains the threading model:
+
+```c
+void
+g_run_events(void)
+{
+
+	for (;;) {
+		g_topology_lock();
+		while (one_event())
+			;
+		mtx_assert(&g_eventlock, MA_OWNED);
+		if (g_wither_work) {
+			g_wither_work = 0;
+			mtx_unlock(&g_eventlock);
+			g_wither_washer();
+			g_topology_unlock();
+		} else {
+			g_topology_unlock();
+			msleep(&g_wait_event, &g_eventlock, PRIBIO | PDROP,
+			    "-", 0);
+		}
+	}
+	/* NOTREACHED */
+}
+```
+
+The topology lock is taken *outside* the event loop and held across every `one_event()` call. That is the whole trick: because the lock is held for the duration of the drain, no event handler can observe a half-applied topology change, and no I/O thread can be modifying the graph underneath it. When the queue empties, `one_event()` returns zero, and the two locks are then released in a specific order: the `else` branch calls `g_topology_unlock()` to drop the topology `sx`, and then hands `&g_eventlock` — the `mtx` — to `msleep()`, which releases it with `PDROP` as it blocks. The thread sleeps on `g_wait_event` until `g_post_event()` wakes it. The `msleep()` there passes `PRIBIO | PDROP`: the first is the sleep priority, and `PDROP` tells `msleep()` that it owns the `g_eventlock` passed to it and must release that lock itself before going to sleep, so the caller must not unlock it again afterwards — the same flag the `g_up` and `g_down` drain loops use. The point of `PDROP` here is that the lock is held continuously from the queue check through the atomic drop-and-sleep: `msleep()` releases the lock and blocks in one indivisible step, so a wakeup posted after the queue was found empty cannot land in the window between unlocking and sleeping, where it would be lost.
+
+`one_event()` shows the two queues and the ordering rule between them:
+
+```c
+static int
+one_event(void)
+{
+	struct g_event *ep;
+	struct g_provider *pp;
+
+	g_topology_assert();
+	mtx_lock(&g_eventlock);
+	pp = TAILQ_FIRST(&g_doorstep);
+	if (pp != NULL) {
+		G_VALID_PROVIDER(pp);
+		TAILQ_REMOVE(&g_doorstep, pp, orphan);
+		mtx_unlock(&g_eventlock);
+		g_orphan_register(pp);
+		return (1);
+	}
+
+	ep = TAILQ_FIRST(&g_events);
+	if (ep == NULL) {
+		wakeup(&g_pending_events);
+		return (0);
+	}
+	ep->flag |= EV_INPROGRESS;
+	mtx_unlock(&g_eventlock);
+	g_topology_assert();
+	ep->func(ep->arg, 0);
+	g_topology_assert();
+	mtx_lock(&g_eventlock);
+	TSRELEASE("GEOM events");
+	TAILQ_REMOVE(&g_events, ep, events);
+	ep->flag &= ~EV_INPROGRESS;
+	if (ep->flag & EV_WAKEUP) {
+		ep->flag |= EV_DONE;
+		wakeup(ep);
+		mtx_unlock(&g_eventlock);
+	} else {
+		mtx_unlock(&g_eventlock);
+		g_free(ep);
+	}
+	return (1);
+}
+```
+
+Note the lock state at the bottom of that function, because it reads like a leak and is not. `one_event()` takes `mtx_lock(&g_eventlock)` at the top and releases it on the doorstep path and on the handler path — but the `ep == NULL` branch does `wakeup(&g_pending_events); return (0);` with the mutex *still held*. That is deliberate: it means `one_event()` returns with `g_eventlock` owned whether or not it ran an event, which is exactly what lets `g_run_events()` execute `mtx_assert(&g_eventlock, MA_OWNED);` immediately after the `while (one_event());` drain loop and then hand `&g_eventlock` to `msleep()` with `PDROP`. Without that invariant the assertion would fire on the empty-queue path, and the `PDROP` gloss above does not cover it: `PDROP` explains what `msleep()` does with a lock its caller already owns, not why the caller still owns it at that point.
+
+While in the excerpt, do not conflate the two wait channels it names. `g_wait_event` is the channel the event thread actually sleeps on — `g_run_events()` sleeps on it and `g_post_event_ep_va()` wakes it — so it carries "an event was posted." `g_pending_events` is a different channel, woken at the moment the queue runs dry, and it carries "the queue has been drained." Nothing in the code quoted in this chapter sleeps on `g_pending_events`; the event thread is never its waiter, which is precisely why the two channels are easy to mix up when reading the excerpt.
+
+The `g_doorstep` queue is checked *first*, before any ordinary event. This is a liveness decision: a doorstepped provider is one whose consumer has been detached and is waiting to be re-attached or destroyed, and if ordinary events were allowed to run ahead of it, a class could keep issuing I/O to a provider that is already logically gone. Handling it first bounds how long a torn-down device can linger.
+
+The `EV_INPROGRESS` flag is set before the handler runs and cleared after, with the `g_eventlock` dropped in between so that the handler is free to sleep. This is what lets `g_cancel_event()` skip events that are currently executing — you cannot cancel something that is on the stack, so the flag is the marker that says "not cancellable". The `TSRELEASE("GEOM events")` call is the witness release that pairs with the `TSHOLD("GEOM events")` taken in `g_post_event_ep_va()` (witness being the lock-order validator defined in Architecture), which is how it knows the event queue is a well-defined edge in the lock graph.
+
+### 5. Posting an event, and the asynchronous system trap fallback
+
+```c
+static void
+g_post_event_ep_va(g_event_t *func, void *arg, int wuflag,
+    struct g_event *ep, va_list ap)
+{
+	struct thread *td;
+	void *p;
+	u_int n;
+
+	ep->flag = wuflag;
+	for (n = 0; n < G_N_EVENTREFS; n++) {
+		p = va_arg(ap, void *);
+		if (p == NULL)
+			break;
+		g_trace(G_T_TOPOLOGY, "  ref %p", p);
+		ep->ref[n] = p;
+	}
+	KASSERT(p == NULL, ("Too many references to event"));
+	ep->func = func;
+	ep->arg = arg;
+	mtx_lock(&g_eventlock);
+	TSHOLD("GEOM events");
+	TAILQ_INSERT_TAIL(&g_events, ep, events);
+	mtx_unlock(&g_eventlock);
+	wakeup(&g_wait_event);
+
+	td = curthread;
+	if ((td->td_pflags & TDP_KTHREAD) == 0) {
+		td->td_pflags |= TDP_GEOM;
+		ast_sched(td, TDA_GEOM);
+	}
+}
+```
+
+The trailing block is the part that surprises people. If the caller is a user thread rather than a kernel thread, `g_post_event` marks it with `TDP_GEOM` and schedules an [AST](../kern/README_ipc.md#glossary) (`ast_sched(td, TDA_GEOM)`, handled by `ast_geom()`). An AST — Asynchronous System Trap — is the kernel's per-thread pending-work mechanism: it sets a flag on the thread that the kernel checks at a return path, so the thread runs the requested handler itself, on its own stack, at a point where it is already allowed to take locks and sleep. The reason is that some callers must not block: a `g_access()` from a signal handler or a `g_io_request()` from a context that cannot sleep still needs the event to run, and the AST gives the thread a safe point at which it will run pending GEOM work without the poster having to sleep on `g_waitfor_event()`. Kernel threads skip this because they are expected to call `g_waitfor_event()` explicitly when they need the result.
+
+`g_waitfor_event()` is the synchronous form: it posts the event with `EV_WAKEUP` set and then sleeps until `one_event()` sets `EV_DONE` and wakes it. This is what the sysctl handlers use — `sysctl_kern_geom_conftxt()` and friends in `sys/geom/geom_kern.c` call `g_waitfor_event(func, sb, M_WAITOK, NULL)` to have the graph serialised *by the event thread* into an sbuf — the kernel's growable in-kernel string buffer, used throughout the tree to build up text of unknown length before handing it to userland — because reading the graph from a sysctl thread without the topology lock would be a race.
+
+### 6. The VFS bridge: `struct buf` in, `struct bio` out
+
+`sys/geom/geom_vfs.c` is the smallest file in the core and the most instructive, because it shows the framework being used by something that is not really a storage transform at all. It registers a class with no methods but `orphan`:
+
+```c
+static g_orphan_t g_vfs_orphan;
 
 static struct g_class g_vfs_class = {
 	.name =		"VFS",
 	.version =	G_VERSION,
 	.orphan =	g_vfs_orphan,
 };
+
 DECLARE_GEOM_CLASS(g_vfs_class, g_vfs);
 ```
 
-`g_vfs_open` allocates a `struct g_vfs_softc` (holding a `struct mtx`, a `struct bufobj *sc_bo`, a `struct g_event *sc_event`, and state flags `sc_active`, `sc_orphaned`, `sc_enxio_active`, `sc_enxio_reported`), creates a consumer on the VFS geom, attaches it to the target provider, and takes an access. From that point on, every buffer operation on that vnode is a bio that travels the full GEOM stack. This is the single seam between the page-oriented [`buf(9)`](../../share/man/man9/buf.9) world and the block-oriented [`g_bio(9)`](../../share/man/man9/g_bio.9) world, which is why no GEOM class below it ever sees a `struct buf`.
+and installs a `buf_ops` vector so that a filesystem's buffer operations are routed into GEOM:
 
-### Why one topology lock and one event thread
+```c
+static struct buf_ops __g_vfs_bufops = {
+	.bop_name =	"GEOM_VFS",
+	.bop_write =	bufwrite,
+	.bop_strategy =	g_vfs_strategy,	
+	.bop_sync =	bufsync,	
+	.bop_bdflush =	bufbdflush
+};
 
-The provider/consumer graph is a shared, mutable data structure that many threads walk: the I/O threads walk it to route bios, the event thread walks it to rewire it, and userland `gctl(8)` walks it to configure it. Rather than protect every edge with a fine-grained lock (which would make walking the graph riddled with lock acquisitions and make it nearly impossible to reason about consistency), GEOM takes one global `sx` lock, `topology_lock` (declared in `sys/geom/geom_kern.c`), for the duration of any graph mutation. `g_topology_lock()` takes it exclusively and marks the current thread as holding it; `g_topology_assert()` and `g_topology_assert_not()` (macros in `geom.h`) let every function check, at debug time, whether it is being called with the lock held or not. The trade-off is that topology changes serialize — but they are rare (device hot-plug, `gctl` reconfiguration), so the cost is paid only when the graph actually changes, never on the I/O hot path.
+struct buf_ops *g_vfs_bufops = &__g_vfs_bufops;
+```
 
-The `g_event` thread exists for the same reason applied to time: a topology change often has to happen *later*, not now. A provider appearing in an interrupt context, a `gctl` request from userland, or a media-change notification cannot safely rewire the graph inline, because they may be running without the topology lock or in a context where sleeping is forbidden. So they post a `struct g_event` and let `g_event_td` do the real work under the lock. `g_waitfor_event` is the synchronous variant: the poster blocks until its event has run, which is how `gctl` gets a return value. The `ast_geom` AST is the safety net that guarantees a thread which triggered topology work does not race ahead of it — it calls `g_waitidle` before the thread returns to userland.
+`g_vfs_open()` is called by a filesystem at mount time. It builds a one-consumer geom named after the filesystem and the provider, attaches the consumer to the provider, takes access, and then swaps the [vnode](../kern/README_syscall.md#glossary)'s buffer operations. The vnode is the kernel object representing an open file; it owns the [bufobj](../vm/README_bcache.md#glossary), and the bufobj is what carries the buffer cache for that file, so replacing the vnode's buffer operations is what redirects the filesystem's I/O into GEOM.
+
+```c
+	gp = g_new_geomf(&g_vfs_class, "%s.%s", fsname, pp->name);
+	sc = g_malloc(sizeof(*sc), M_WAITOK | M_ZERO);
+	mtx_init(&sc->sc_mtx, "g_vfs", NULL, MTX_DEF);
+	sc->sc_bo = bo;
+	gp->softc = sc;
+	cp = g_new_consumer(gp);
+	error = g_attach(cp, pp);
+	if (error) {
+		g_wither_geom(gp, ENXIO);
+		return (error);
+	}
+		error = g_access(cp, 1, wr, wr);
+```
+
+Three flags appear in that excerpt — two allocation flags and one mutex type. `M_WAITOK` and `M_ZERO` are the allocation flags: `M_WAITOK` says the allocation may sleep until memory is available instead of failing with `ENOMEM`, which is what lets the caller skip the error path, and `M_ZERO` says to zero the block before returning it, so every field of `sc` starts out defined rather than holding whatever the previous free left there. `MTX_DEF` is not an allocation flag and does not appear inside the `g_malloc()` call; it is the type argument to the `mtx_init()` call two lines above it, and it selects the plain, always-compiled-in mutex implementation, as opposed to `MTX_SPIN`, which spins instead of sleeping and therefore may not be held across a call that blocks.
+
+Note the ordering: the geom and consumer are created, *then* attached, *then* accessed. `g_access()` comes after `g_attach()` because access counts are meaningless on a consumer with no provider, and it comes before the mount proceeds because the filesystem needs to know whether it is allowed to write. The `pp->mediasize == 0` check after `g_access()` exists because a provider's size is not necessarily known until something opens it — the source comment points at `g_disk_access()` for why — which is exactly the case for removable media and some RAID volumes.
+
+`g_vfs_strategy()` is the translation point. It is deliberately short:
+
+```c
+	sc->sc_active++;
+	mtx_unlock(&sc->sc_mtx);
+
+	bip = g_alloc_bio();
+	bip->bio_cmd = bp->b_iocmd;
+	bip->bio_offset = bp->b_iooffset;
+	bip->bio_length = bp->b_bcount;
+	bdata2bio(bp, bip);
+	if ((bp->b_flags & B_BARRIER) != 0) {
+		bip->bio_flags |= BIO_ORDERED;
+		bp->b_flags &= ~B_BARRIER;
+	}
+	if (bp->b_iocmd == BIO_SPEEDUP)
+		bip->bio_flags |= bp->b_ioflags;
+	bip->bio_done = g_vfs_done;
+	bip->bio_caller2 = bp;
+#if defined(BUF_TRACKING) || defined(FULL_BUF_TRACKING)
+	buf_track(bp, __func__);
+	bip->bio_track_bp = bp;
+#endif
+	g_io_request(bip, cp);
+```
+
+`B_BARRIER` is the buf flag for a sync (barrier) request — an ordering request that tells the device to flush everything it has already accepted to stable media before completing it — and the translation above converts it into the bio-level `BIO_ORDERED` before clearing the buf's copy, so the requirement survives the trip down the stack. (Deep Dive 9 covers why a mirror cannot push that ordering down to the drivers.) `sc_active` is incremented under `sc_mtx` before the bio is allocated, and `g_vfs_done()` decrements it. That counter is what makes orphan handling safe: `g_vfs_orphan()` cannot free the softc while bios are still in flight, so it sets `sc->sc_orphaned = true` and, if work is in flight, stashes a destroy event in `sc->sc_event` for `g_vfs_done()` to post later via `g_post_event_ep(g_vfs_destroy, cp, event, NULL)`. Stashing the `struct buf` in `bio_caller2` is the mechanism that lets `g_vfs_done()` find it again — no lookup table, no allocation, just one of the two consumer-private fields that `struct bio` reserves for the consumer. The convention is that no layer below may touch a consumer's scratch fields; the `KASSERT`s in `g_io_request()` police the opposite direction, checking that the provider-owned `bio_driver1`, `bio_driver2` and `bio_pflags` are still untouched when a bio crosses downward (Deep Dive 1).
+
+`g_vfs_done()` copies the bio's outcome back into the buf and then calls `bufdone(bp)`:
+
+```c
+	bp->b_ioflags = bip->bio_flags;
+	if (bip->bio_error)
+		bp->b_ioflags |= BIO_ERROR;
+	if ((bp->b_ioflags & BIO_EXTERR) != 0)
+		bp->b_exterr = bip->bio_exterr;
+	else
+		bp->b_error = bip->bio_error;
+	bp->b_resid = bp->b_bcount - bip->bio_completed;
+	g_destroy_bio(bip);
+```
+
+The ENXIO handling around this is a flood-suppression mechanism built on two separate latches. `BX_CVTENXIO` is a `struct buf` flag (`sys/sys/buf.h`) meaning "convert errors to `ENXIO`", set by a filesystem that wants every failure on this device reported as "device gone". `sc_enxio_active` is the "convert everything" flag: the first bio that fails with `ENXIO` and carries `BX_CVTENXIO` wins `atomic_cmpset_int(&sc->sc_enxio_active, 0, 1)` and prints `"converting all errors to ENXIO"`; from then on every bio's error is rewritten to `ENXIO`. `sc_enxio_reported` is a second, narrower latch that suppresses repeat *messages* only — the check `if (bip->bio_error != ENXIO || atomic_cmpset_int(&sc->sc_enxio_reported, 0, 1))` lets non-ENXIO errors through unconditionally while allowing exactly one ENXIO message. Both are atomics rather than plain ints because `g_vfs_done()` runs on whichever thread completed the bio, so several can race. *Atomic* here means a read-modify-write that the hardware performs without interruption, so two CPUs cannot interleave their halves and lose one of the updates; `atomic_cmpset_int()` is a compare-and-swap, which stores the new value only if the current value still matches what the caller expected, and reports whether it did. A plain `int` guarded by `if (x == 0) x = 1;` would let both racing threads read the zero and both print the message, which is exactly the duplicate the latch exists to prevent. Separately, `g_vfs_strategy()` short-circuits before allocating a bio at all when `sc->sc_orphaned || sc->sc_enxio_active` is already set, completing the buf with `ENXIO` inline — the point being that once the stack is known dead there is no reason to push another bio down it.
+
+### 7. The invariants in `sys/geom/geom_subr.c`, shown rather than asserted
+
+The chapter has repeatedly claimed two invariants: that a provider has at most one consumer,
+and that a new provider is offered to every class that wants it. Both live in
+`sys/geom/geom_subr.c`, and both are enforced by code rather than by convention.
+
+The "at most one consumer" rule is visible in the teardown path, which refuses to free a
+provider while anything is still attached to it:
+
+```c
+void
+g_destroy_provider(struct g_provider *pp)
+{
+	struct g_geom *gp;
+	struct g_geom_alias *gap, *gaptmp;
+
+	g_topology_assert();
+	G_VALID_PROVIDER(pp);
+	KASSERT(LIST_EMPTY(&pp->consumers),
+	    ("g_destroy_provider but attached"));
+	KASSERT (pp->acr == 0, ("g_destroy_provider with acr"));
+	KASSERT (pp->acw == 0, ("g_destroy_provider with acw"));
+	KASSERT (pp->ace == 0, ("g_destroy_provider with ace"));
+	g_cancel_event(pp);
+	LIST_REMOVE(pp, provider);
+	gp = pp->geom;
+	devstat_remove_entry(pp->stat);
+	/*
+	 * If a callback was provided, send notification that the provider
+	 * is now gone.
+	 */
+	if (gp->providergone != NULL)
+		gp->providergone(pp);
+	LIST_FOREACH_SAFE(gap, &pp->aliases, ga_next, gaptmp)
+		g_free(gap);
+	g_free(pp);
+	if ((gp->flags & G_GEOM_WITHER))
+		g_do_wither();
+}
+```
+
+Note that the `LIST_EMPTY(&pp->consumers)` assertion and the three access-counter assertions
+are checked together: a provider cannot be destroyed until its single consumer has been
+detached *and* every access reference has been dropped. That is the same `acr`/`acw`/`ace`
+triple from `g_access()`, and it is why `g_wither_geom_close()` exists — it walks the geom's
+consumers and calls `g_access(cp, -cp->acr, -cp->acw, -cp->ace)` before calling
+`g_wither_geom()`, so the teardown can actually make progress. The `g_cancel_event(pp)` call
+is the `ref[]` mechanism from Deep Dive 5 doing its job: any pending event that named this
+provider is removed before the provider is freed.
+
+The "every class gets offered every provider" rule is `g_new_provider_event()`, the handler
+that `g_new_providerf()` posts. It is the class-list walk this chapter described in prose:
+
+```c
+static void
+g_new_provider_event(void *arg, int flag)
+{
+	struct g_class *mp;
+	struct g_provider *pp;
+	struct g_consumer *cp, *next_cp;
+
+	g_topology_assert();
+	if (flag == EV_CANCEL)
+		return;
+	if (g_shutdown)
+		return;
+	pp = arg;
+	G_VALID_PROVIDER(pp);
+	if ((pp->flags & G_PF_WITHER) != 0)
+		return;
+	LIST_FOREACH_SAFE(cp, &pp->consumers, consumers, next_cp) {
+		if ((cp->flags & G_CF_ORPHAN) == 0 &&
+		    cp->geom->attrchanged != NULL)
+			cp->geom->attrchanged(cp, "GEOM::media");
+	}
+	if (g_notaste)
+		return;
+	LIST_FOREACH(mp, &g_classes, class) {
+		if (mp->taste == NULL)
+			continue;
+		LIST_FOREACH(cp, &pp->consumers, consumers)
+			if (cp->geom->class == mp &&
+			    (cp->flags & G_CF_ORPHAN) == 0)
+				break;
+		if (cp != NULL)
+			continue;
+		mp->taste(mp, pp, 0);
+		g_topology_assert();
+	}
+}
+```
+
+Three things here are worth carrying away. The `EV_CANCEL` early return is the cancellation
+protocol from Deep Dive 5: if `g_cancel_event()` removed this event because the provider is
+going away, the handler must not touch it. The inner loop is the *deduplication* that keeps
+"at most one consumer" true — a class is only offered the provider if no live, non-orphaned
+consumer of that class already exists, so a class cannot end up with two consumers on the same
+provider. This loop, not the `LIST_HEAD(,g_consumer) consumers` field on `struct g_provider`, is
+what enforces the invariant; the field is plural only so that an orphaned consumer being torn down
+can coexist with the one replacing it. And `mp->taste(mp, pp, 0)` is called with the topology lock held across each
+invocation (the `g_topology_assert()` immediately after it), which is why a `taste` callback
+may create geoms and consumers directly without taking any lock itself.
+
+The same shape appears in `g_resize_provider_event()`, which retastes after a size change and
+also carries the comment explaining that `g_dev_orphan` defers destroying, so the consumer's
+`G_CF_ORPHAN` flag must be checked to avoid scheduling the orphan method twice.
+
+### 8. The other bridge: `sys/geom/geom_dev.c`, syscall in
+
+Deep Dive 6 showed the filesystem side of the bridge. `sys/geom/geom_dev.c` is the mirror
+image, and reading the two together is the clearest way to see that "consumer" is just "whoever
+is holding the handle." The `DEV` class is what gives every provider a `/dev` node: it creates
+one geom per provider, and that geom's single consumer is the open file.
+
+The class itself has no `start` — it is a leaf, not a transform. That follows from what the node is: a character device is served through [`read(2)`](../../lib/libsys/read.2)/[`write(2)`](../../lib/libsys/write.2) and has no block layer above it and no further transform to hand the request to, so there is nothing for a `start` method to publish. What it supplies are the
+lifecycle hooks that keep a character device and its consumer alive in step:
+
+```c
+static struct g_class g_dev_class	= {
+	.name = "DEV",
+	.version = G_VERSION,
+	.init = g_dev_init,
+	.fini = g_dev_fini,
+	.taste = g_dev_taste,
+	.orphan = g_dev_orphan,
+	.attrchanged = g_dev_attrchanged,
+	.resize = g_dev_resize
+};
+```
+
+`taste` is why a `/dev` node appears at all: as each provider is offered to the classes
+(Deep Dive 7), `g_dev_taste` claims it, builds a one-consumer geom, and calls `make_dev_s()`
+with `args.mda_si_drv1 = sc` and `args.mda_si_drv2 = cp` — the softc and the consumer are hung
+off the `struct cdev` so that every later entry point can get straight back to the graph. The device is marked `dev->si_flags |= SI_UNMAPPED` — a `cdev` flag saying that I/O on this node may be issued against the user's buffer in place, mapped from its pages, rather than being copied into a kernel buffer first — and `dev->si_iosize_max = maxphys` — `maxphys` being the kernel's compile-time maximum I/O transfer size in bytes, which `si_iosize_max` uses to cap how large a single [`read(2)`](../../lib/libsys/read.2)/[`write(2)`](../../lib/libsys/write.2) the node will accept — and the `g_dev_cdevsw` vector is what the kernel calls into:
+
+```c
+static struct cdevsw g_dev_cdevsw = {
+	.d_version =	D_VERSION,
+	.d_open =	g_dev_open,
+	.d_close =	g_dev_close,
+	.d_read =	physread,
+	.d_write =	physwrite,
+	.d_ioctl =	g_dev_ioctl,
+	.d_strategy =	g_dev_strategy,
+	.d_name =	"g_dev",
+	.d_flags =	D_DISK | D_TRACKCLOSE,
+		.d_kqfilter =	g_dev_kqfilter,
+};
+```
+
+Two of those flags are worth naming: `D_DISK` marks the node as a disk-like device, so that the generic disk-handling code and the disk utilities treat it as one, and `D_TRACKCLOSE` asks the kernel to track closes per file descriptor, so that `g_dev_close()` is called for each descriptor as it goes away rather than only once when the device is finally released — which is what makes the per-open access accounting below balance.
+
+The softc is deliberately small, and its one interesting field is `sc_active`, a single atomic word — updated through the atomic helpers rather than by plain assignment, so that a count change and a flag change from two different CPUs cannot interleave and clobber each other (Deep Dive 6 glosses what atomic means here) — that packs a count and two flags into one place: the low 30 bits, isolated by the `SC_A_ACTIVE` mask, hold a count of the in-flight I/Os on this device, while `SC_A_OPEN` (bit 30) and `SC_A_DESTROY` (bit 31) are flag bits sitting above that count:
+
+```c
+struct g_dev_softc {
+	struct mtx	 sc_mtx;
+	struct cdev	*sc_dev;
+	struct cdev	*sc_alias;
+	int		 sc_open;
+	u_int		 sc_active;
+	struct selinfo	 sc_selinfo;
+#define	SC_A_DESTROY	(1 << 31)
+#define	SC_A_OPEN	(1 << 30)
+#define	SC_A_ACTIVE	(SC_A_OPEN - 1)
+};
+```
+
+So `SC_A_ACTIVE` is the mask that isolates the in-flight count from the two flag bits above it, and `SC_A_OPEN`/`SC_A_DESTROY` are those two flags. Packing the flags above the count is what lets `g_dev_close()` wait for in-flight I/O without racing the destroy path: the close path tests `(sc->sc_active & SC_A_ACTIVE) != 0` — that is, the in-flight count is non-zero — and sleeps on `&sc->sc_active` until that count drains, while `SC_A_DESTROY` records that the consumer is going away even if the count already reads zero.
+
+`g_dev_open()` and `g_dev_close()` are where the access counts are taken and released, and
+they show the topology lock discipline in miniature — the lock is taken only around the
+`g_access()` call, never around the softc mutex:
+
+```c
+	g_topology_lock();
+	error = g_access(cp, r, w, e);
+	g_topology_unlock();
+	if (error == 0) {
+		sc = dev->si_drv1;
+		mtx_lock(&sc->sc_mtx);
+		if (sc->sc_open == 0 && (sc->sc_active & SC_A_ACTIVE) != 0)
+			wakeup(&sc->sc_active);
+		sc->sc_open += r + w + e;
+		if (sc->sc_open == 0)
+			atomic_clear_int(&sc->sc_active, SC_A_OPEN);
+		else
+			atomic_set_int(&sc->sc_active, SC_A_OPEN);
+		KNOTE_LOCKED(&sc->sc_selinfo.si_note, NOTE_OPEN);
+		mtx_unlock(&sc->sc_mtx);
+	}
+```
+
+`r`, `w` and `e` are derived from `FREAD`, `FWRITE` and (under `#ifdef notyet`) `O_EXCL`, which
+is the direct translation of a userland [`open(2)`](../../lib/libsys/open.2) into the `acr`/`acw`/`ace` triple. A
+zero-length request is rejected with `EINVAL` before any of this happens, and the comment in
+`g_dev_close()` explains why the deltas are computed from the flags rather than by zeroing
+`cp->acr` outright: `vgonel(9)` from a forced [devfs](../kern/README_cdev.md#glossary) unmount — *devfs* is the kernel filesystem that creates and
+removes the `/dev` device nodes automatically — calls `VOP_CLOSE(9)` with neither
+flag set, and a zero delta would panic in `g_access()`.
+
+`g_dev_strategy()` is the point where a [`read(2)`](../../lib/libsys/read.2) or [`write(2)`](../../lib/libsys/write.2) becomes a bio. `physread` and
+`physwrite` hand the request down to it with the caller's `struct uio` — the kernel object that
+describes the userland buffer, its length and its current position — attached to the bio in the
+consumer-private fields, exactly as `geom_vfs` attaches the `struct buf` in `bio_caller2`. From
+there the path is identical to the one in Deep Dive 1: `g_alloc_bio()` supplies the bio, the
+offset and length come from the uio's position and residual count, `bio_done` is set to
+`g_dev_done`, and `g_io_request()` takes it into the stack. The uio pointer rides in the consumer-private fields on the way down, and the convention from Deep Dive 1 is that no layer below may touch a consumer's scratch fields, so the pointer is still intact when the bio crosses into a class; what the `KASSERT`s at the top of `g_io_request()` check is the other half of that rule — that the provider-owned `bio_driver1`, `bio_driver2` and `bio_pflags` have not been claimed by the consumer above.
+
+`g_dev_done()` is the return trip. It runs on whichever thread completed the bio — the `g_up`
+thread in the common case — and copies the outcome back into the uio before releasing it: the
+bytes actually transferred come from `bio_completed`, the status from `bio_error`, and the uio's
+residual count is adjusted accordingly so that a short read is visible to the caller as a short
+[`read(2)`](../../lib/libsys/read.2) rather than as an error. This is the same shape as `g_vfs_done()` in Deep Dive 6, and
+the difference is only in what gets updated: a buf's `b_resid`/`b_error` versus a uio's
+transferred count and error.
+
+The teardown pair is where `geom_dev.c` earns its keep. `g_dev_orphan()` is called when the
+provider below disappears; it does *not* free the consumer immediately, because a process may
+still hold the open file descriptor. It marks the consumer orphaned, sets `SC_A_DESTROY`, and
+defers the real work to `g_dev_destroy()`, which is posted as an event and runs under the
+topology lock:
+
+```c
+static void
+g_dev_destroy(void *arg, int flags __unused)
+{
+	struct g_consumer *cp;
+	struct g_geom *gp;
+	struct g_dev_softc *sc;
+	char buf[SPECNAMELEN + 6];
+
+	g_topology_assert();
+	cp = arg;
+	gp = cp->geom;
+	sc = cp->private;
+	g_trace(G_T_TOPOLOGY, "g_dev_destroy(%p(%s))", cp, gp->name);
+	snprintf(buf, sizeof(buf), "cdev=%s", gp->name);
+	devctl_notify("GEOM", "DEV", "DESTROY", buf);
+		knlist_clear(&sc->sc_selinfo.si_note, 0);
+	knlist_destroy(&sc->sc_selinfo.si_note);
+	if (cp->acr > 0 || cp->acw > 0 || cp->ace > 0)
+		g_access(cp, -cp->acr, -cp->acw, -cp->ace);
+	g_detach(cp);
+	g_destroy_consumer(cp);
+	g_destroy_geom(gp);
+	mtx_destroy(&sc->sc_mtx);
+	g_free(sc);
+}
+```
+
+`devctl_notify()` raises a kernel event that userland daemons such as [`devd(8)`](../../sbin/devd/devd.8) receive over a socket and can act on — here it is how [`devd(8)`](../../sbin/devd/devd.8) learns the node is going away. It is a separate mechanism from the one `g_dev_attrchanged()` uses later in this subsection: that method is invoked through the class's `attrchanged` attribute path with `"GEOM::media"` as the attribute string, and it is that method which in turn raises its own `devctl_notify("DEVFS", "CDEV", "MEDIACHANGE", ...)` event. `knlist_clear()` wakes and detaches everything currently waiting on the note list and `knlist_destroy()` frees the list itself; a [knote](../kern/README_ipc.md#glossary) list is the queue of processes blocked in [`select(2)`](../../lib/libsys/select.2), [`poll(2)`](../../lib/libsys/poll.2) or [`kqueue(2)`](../../lib/libsys/kqueue.2) on this device, so both have to run before the `softc` that contains the list is freed.
+
+Read that against `g_destroy_provider()` in Deep Dive 7 and the ordering constraint is
+explicit: the access counts must be driven to zero *before* `g_detach()`, and the consumer must
+be detached before `g_destroy_consumer()`, because both of those functions `KASSERT` on
+exactly that. The `g_access()` call is also taken under the topology lock, which `g_dev_open()`
+takes itself but which is already held here by the event thread.
+
+Two smaller hooks complete the class. `g_dev_attrchanged()` is called when a provider's
+attributes change — `g_new_provider_event()` in Deep Dive 7 fires it with `"GEOM::media"` when
+the media changes, and `g_dev_set_physpath()` re-reads `"GEOM::physpath"` to create or destroy
+the alias device — and it is what makes a `devctl_notify("DEVFS", "CDEV", "MEDIACHANGE", ...)`
+reach userland. `g_dev_resize()` is called from `g_resize_provider_event()` when a provider
+changes size; for a device class it means the `/dev` node's notion of the medium's extent has
+to be refreshed rather than recreated, which is why the class supplies a resize handler at all
+instead of orphaning and re-tasting.
+
+### 9. How a class composes: the mirror as an example
+
+`struct g_mirror_softc` in `sys/geom/mirror/g_mirror.h:169` shows what a multi-consumer, single-provider class needs that the framework does not provide:
+
+```c
+	struct g_geom	*sc_geom;
+	struct g_provider *sc_provider;
+	int		sc_provider_open;
+
+	struct sx	 sc_lock;
+	struct bio_queue sc_queue;
+	struct mtx	 sc_queue_mtx;
+	struct proc	*sc_worker;
+	struct bio_queue sc_inflight; /* In-flight regular write requests. */
+	struct bio_queue sc_regular_delayed; /* Delayed I/O requests due to
+						collision with sync requests. */
+	struct bio_queue sc_sync_delayed; /* Delayed sync requests due to
+					     collision with regular requests. */
+
+	LIST_HEAD(, g_mirror_disk) sc_disks;
+	u_int		sc_ndisks;	/* Number of disks. */
+```
+
+The mirror keeps three bio queues of its own — in-flight, delayed-regular, and delayed-sync — because a sync (barrier) request — an ordering request that tells the device to flush everything it has already accepted to stable media before completing it — must not overtake a regular write on a mirrored device, or the two halves of the mirror could end up with different data at different points in the log. That ordering constraint is intrinsic to the RAID-1 semantics and cannot be pushed down to the drivers, which is precisely why it lives in the class rather than in `geom_disk.c`. The class holds its own `sc_lock`, its own worker `proc`, and its own `sc_done_mtx`; the framework supplies only the geom, the consumers, and the provider.
+
+The same pattern repeats across the tree: `sys/geom/stripe` and `sys/geom/raid3` are multi-consumer classes with their own queues and workers; `sys/geom/eli` is a single-consumer/single-provider class that transforms data in place; `sys/geom/part` and `sys/geom/label` are one-consumer/many-provider classes that use `struct g_slicer`; `sys/geom/nop`, `sys/geom/zero`, and `sys/geom/uzip` are synthetic providers with no consumer at all. Because they are all classes, they stack: `eli` on top of a `mirror` on top of `part` on top of `label` on top of `disk` is just a chain of providers and consumers, and none of the five knows the other four exist. That chain is a simplification worth naming, though, and it is worth naming in the right direction. Reading top-down, `eli` consumes the mirror's single published provider, so there is exactly one `eli` and one `eli` consumer — the fan-in is not up there. It is at the `mirror`, which is N-consumer/1-provider: each of its N consumers is attached to a provider published *below* it, and each of those providers is the top of a complete member stack of its own (`part` over `label` over `disk`, one per member disk). So the real shape is one `eli` over one `mirror` over N parallel `part`/`label`/`disk` chains, and the diagram in the next section draws two of those member branches to show it.
 
 ## Flow / Diagram
 
+The diagram below shows a bio entering at a filesystem and descending a real stack — VFS bridge, encrypted volume, mirror, partition table, disklabel, driver — and then the completion path back up. The mirror is drawn with two of its member branches so that the N-consumer shape is visible. The dashed edges are the control-plane traffic (events and topology changes) that run on `g_event` under the topology lock, as opposed to the solid data-plane edges that run on `g_up` and `g_down`.
+
 ```mermaid
 flowchart TD
-  subgraph UserlandGroup ["Userland"]
-    U["read(2) / write(2) / gctl(8)"]
-  end
-  subgraph VFSGroup ["VFS / buffer cache"]
-    BUF["struct buf"]
-    GVFS["geom_vfs: g_vfs_strategy / g_vfs_done"]
-  end
-  subgraph GStack_grp ["GEOM provider/consumer graph"]
-    P1["PART provider  ada0p1"]
-    P2["LABEL provider  ada0p1"]
-    P3["MIRROR provider mirror/da"]
-    P4["DISK provider  ada0"]
-  end
-  DRV["CAM ada driver (struct disk)"]
-  subgraph ThreadsGroup ["Kernel threads (PRIBIO)"]
-    DOWN["g_down_td: g_io_schedule_down"]
-    UP["g_up_td: g_io_schedule_up"]
-    EVT["g_event_td: g_run_events"]
-  end
-  TLOCK["topology_lock (sx)"]
+  FS["Filesystem (ffs, ufs, msdosfs)"] --> BO["struct buf / struct bufobj"]
+  BO --> VFSC["sys/geom/geom_vfs.c<br/>g_vfs_strategy()"]
+  VFSC -->|"g_alloc_bio() + bdata2bio()"| GIOR["g_io_request(bp, cp)"]
 
-  U --> BUF
-  BUF --> GVFS
-  GVFS -->|"g_io_request (bio down)"| P1
-  P1 --> P2
-  P2 --> P3
-  P3 --> P4
-  P4 --> DRV
-  DRV -->|"g_io_deliver (bio up)"| P4
-  P4 --> P3
-  P3 --> P2
-  P2 --> P1
-  P1 --> GVFS
-  GVFS -->|"biodone(buf)"| BUF
-  BUF --> U
-  EVT -.->|"taste / attach / wither under lock"| TLOCK
-  TLOCK -.->|"topology changes"| GStack
+  subgraph CoreGroup ["GEOM core (sys/geom)"]
+    GIOR --> CHK["g_io_check()"]
+    CHK -->|"error >= 0: complete now"| DELIV["g_io_deliver(bp, error)"]
+    CHK -->|"proceed"| DIRECT{"direct path allowed?"}
+    DIRECT -->|"yes: both DIRECT flags,<br/>stack has room"| START["gp->start(bp)"]
+    DIRECT -->|"no"| QUEUE["g_bio_run_down queue<br/>struct g_bioq"]
+    QUEUE --> DOWN["g_down thread<br/>g_io_schedule_down()"]
+    DOWN --> START
+  end
+
+  subgraph StackGroup_grp_grp ["Class stack (each layer is a transform)"]
+    START --> ELI["eli: encrypt/decrypt<br/>1 consumer, 1 provider"]
+    ELI --> MIR["mirror: RAID-1<br/>N consumers, 1 provider<br/>(two member branches shown)"]
+    MIR -->|"member 1"| PART["part: partition table<br/>1 consumer, N providers"]
+    MIR -->|"member 2"| PARTB["part: second member<br/>1 consumer, N providers"]
+    PART --> LAB["label: disklabel<br/>1 consumer, N providers"]
+    PARTB --> LABB["label: second member<br/>1 consumer, N providers"]
+    LAB --> DISKC["sys/geom/geom_disk.c<br/>g_disk_start()"]
+    LABB --> DISKC
+  end
+
+  DISKC -->|"dp->d_strategy(bp)"| DRV["Device driver (da, ada, nvme)"]
+  DRV -->|"completes bio"| GIDD["g_disk_done()"]
+  GIDD -->|"g_io_deliver() up"| UP["g_up thread<br/>g_io_schedule_up()"]
+  UP --> LABU["label completion<br/>(one member branch shown)"] --> PARTU["part completion"]
+  PARTU --> MIRU["mirror: wait bio_inbed == bio_children"]
+  MIRU --> ELIU["eli completion"]
+  ELIU --> DELIV
+  DELIV -->|"bio_done = g_vfs_done"| VFSD["g_vfs_done()"]
+  VFSD -->|"copy bio_error to b_error,<br/>bufdone(bp)"| BO
+
+  subgraph ControlGroup ["Control plane: g_event thread"]
+    EVT["g_post_event()"] --> EQ["g_events queue<br/>struct g_event"]
+    DS["g_doorstep queue"] --> ONE["one_event()"]
+    EQ --> ONE
+    ONE --> LOCK["g_topology_lock() held<br/>across the whole drain"]
+    LOCK --> HANDLER["event handler<br/>g_new_geomf / g_attach /<br/>g_wither_geom / g_orphan_provider"]
+    HANDLER --> TASTE["class taste() discovers<br/>new providers"]
+  end
+
+  TASTE -.->|"creates geoms, consumers,<br/>providers"| StackGroup_grp
+  HANDLER -.->|"attaches / detaches"| StackGroup_grp
+  VFSC -.->|"g_vfs_orphan() posts destroy"| EVT
 ```
 
-The solid arrows are the bio data path: down through `g_io_request` and each geom's `start`, into the driver, and back up through `g_io_deliver` and each geom's `bio_done`. The dotted arrows are the control path: the `g_event` thread performs topology changes under `topology_lock`, and those changes reshape the graph that the solid path walks.
+Reading the diagram top to bottom gives the data path; reading the subgraphs gives the two planes that must not be confused. A bio never holds the topology lock, and a topology change never waits for a bio to finish — the two planes meet only at the points where a class explicitly calls `g_access()` or posts an event.
 
 ## Advanced Notes
 
-**Debugging with [DDB](../kern/README_kdb.md#glossary).** The `db_show_geom*` family — `db_show_geom_class`, `db_show_geom_geom`, `db_show_geom_consumer`, `db_show_geom_provider` (in `geom_subr.c`) — dumps a class, geom, consumer, or provider from the kernel debugger, which is the fastest way to see why a stack is not forming. `db_print_bio_cmd` and `db_print_bio_flags` decode a bio's command and flag words. From userland, `gctl(8)` is the live equivalent: `gctl list` walks the whole graph, and the sysctls `kern.geom.confdot`, `kern.geom.conftxt`, and `kern.geom.confxml` (implemented by `g_confdot`, `g_conftxt`, `g_confxml` in `geom_dump.c`) emit the topology in several formats. To watch I/O live, build the kernel with the `KTR` option and then set the `debug.ktr.mask` sysctl to include the `KTR_GEOM` trace-class bit (defined in `sys/sys/ktr_class.h`); `geom_io.c` guards its CTR trace points with the local `KTR_GEOM_ENABLED` macro, which is true only when both the compile-time mask (`KTR_COMPILE`) and the runtime mask (`ktr_mask`) include `KTR_GEOM`.
+### Reading the graph at runtime
 
-**Performance.** The two I/O threads are a deliberate serialization point: `g_io_schedule_down` and `g_io_schedule_up` each service their queue in FIFO order, so a slow `start` at one level can hold up the others in that direction. The comment in `geom_kern.c` notes the threads "could be part of I/O prioritization by deciding which bios/bioqs to service in what order," and that more than one thread per direction can be run. `geom_io.c` also has a `pace` variable that backs off [direct dispatch](../net/README.md#glossary) when bio allocation is failing (`nomem_count`/`pause_count` track the pressure), trading a little latency to relieve memory pressure. The `biozone` [UMA](../vm/README_bcache.md#glossary) [zone](../vm/README.md#glossary) is where bios come from, so a bio allocation failure is a real, observable condition, not just a theoretical one.
+The graph is observable without a debugger. `sysctl kern.geom.conftxt` prints one line per geom, consumer, and provider; `kern.geom.confxml` prints the same information as XML (Extensible Markup Language, the tag-based text format userland parsers read); `kern.geom.confdot` prints it in Graphviz `dot` format. These are implemented by `sysctl_kern_geom_conftxt()`, `sysctl_kern_geom_confxml()`, and `sysctl_kern_geom_confdot()` in `sys/geom/geom_kern.c`, which all funnel through `sysctl_kern_geom_confany()`. That helper does something worth noticing:
 
-**Locking discipline and pitfalls.** The single most common GEOM bug is sleeping while holding `topology_lock` or calling a topology-mutating function from the I/O path. `g_topology_assert()` / `g_topology_assert_not()` exist precisely to catch this: a `start`/`done` handler should assert *not* holding the lock, while a `taste`/`create_geom`/`destroy_geom` handler should assert it *is* holding it. The `g_event` `ref[]` array is the other subtle trap — an event that references a geom or provider must hold a reference in `ref[]` or the object can be freed before the event runs, which is exactly the question the header comment in `geom_event.c` raises. `g_wither_geom` / `g_wither_provider` / `g_do_wither` are the sanctioned teardown path: withering posts the destruction as an event so it happens under the lock and after all in-flight bios have drained, rather than freeing a geom that a bio is still walking.
+```c
+	if (req->oldptr == NULL) {
+		sb = sbuf_new(NULL, NULL, PAGE_SIZE, SBUF_FIXEDLEN |
+		    SBUF_INCLUDENUL);
+		sbuf_set_drain(sb, sbuf_count_drain, &len);
+		g_waitfor_event(func, sb, M_WAITOK, NULL);
+		req->oldidx = *hint = len;
+	} else {
+		sb = sbuf_new(NULL, NULL, *hint, SBUF_AUTOEXTEND |
+		    SBUF_INCLUDENUL);
+		g_waitfor_event(func, sb, M_WAITOK, NULL);
+		*hint = sbuf_len(sb);
+		error = SYSCTL_OUT(req, sbuf_data(sb), sbuf_len(sb));
+	}
+```
 
-**Connecting to OS theory.** GEOM is a concrete instance of the device-driver layering and the "device-independent / device-dependent" split that textbook OS courses describe: the `struct bio` is the device-independent I/O request (analogous to the generic `bio`/`request` in the literature), and `d_strategy` is the device-dependent [hook](../netgraph/README.md#glossary). The topology lock is a textbook example of choosing a coarse lock over fine-grained locking when the protected structure is a graph that is read constantly but written rarely — the same reasoning that justifies a single global lock for a configuration database. The `g_event` thread is the standard "defer work to a dedicated thread" pattern used to keep interrupt and I/O contexts free of long critical sections, and the AST (`ast_geom`) is FreeBSD's mechanism for deferring that wait to a safe point (return to userland) rather than blocking in the middle of a system call.
+The first pass runs with `req->oldptr == NULL` and uses `sbuf_count_drain` merely to learn the length; the second pass allocates that much and serialises for real. (The `sbuf` is the kernel's growable in-kernel string buffer — `SBUF_FIXEDLEN` refuses to grow past the initial `PAGE_SIZE`, `SBUF_AUTOEXTEND` lets it grow, and `SBUF_INCLUDENUL` keeps the terminating NUL inside the counted length.) The graph is walked twice, by the event thread both times, because a single pass cannot know in advance how large the output will be and cannot hold the topology lock across a copyout to userland. If you add a class and want it in these dumps, implement the `dumpconf` method pointer on your `struct g_class`; the serialisation code calls it for every geom, consumer and provider it walks.
+
+### Tracing
+
+GEOM's own tracing is `g_trace()`, a macro in `sys/geom/geom.h` gated by the `g_debugflags` variable. The trace levels used throughout the core are `G_T_BIO` and `G_T_TOPOLOGY`, which is why the bio path logs `g_trace(G_T_BIO, "bio_request(%p) from %p(%s) to %p(%s) cmd %d", ...)` and the topology path logs `g_trace(G_T_TOPOLOGY, "g_post_event_x(%p, %p, %d, %d)", ...)`. Turning the flags up gives you a chronological interleaving of bio movement and graph mutation in one stream, which is exactly the view you need when a device disappears mid-I/O.
+
+Alongside `g_trace()`, the bio path in `sys/geom/geom_io.c` emits `KTR_GEOM` kernel trace records through the `CTR2`/`CTR3` macros — visible in the truncation and zero-length snippets quoted above, e.g. `CTR3(KTR_GEOM, "g_down truncated bio %p provider %s by %d", ...)`. These go to the kernel trace ring rather than to the `g_debugflags` [filter](../kern/README_ipc.md#glossary), so they are captured whether or not `g_debugflags` is set.
+
+For DTrace specifically — DTrace is FreeBSD's kernel dynamic tracing framework: it lets you enable probes in already-running kernel code and collect data from them, without recompiling or rebooting the kernel — the most stable [probe](../cddl/dev/dtrace/README.md#glossary) points are the two non-static entry points listed at the end of this subsection. `disk_strategy_t *d_strategy` is a function pointer in `struct disk`, and `struct g_disk_softc`'s `done_mtx` and `state` fields mark the completion side. `g_io_request()` and `g_io_deliver()` are ordinary non-static functions in `sys/geom/geom_io.c` and are probed directly with FBT (function boundary tracing), which instruments every function the compiler left out of line, `static` ones included. Aggregate on scalars, not on kernel structs:
+
+```sh
+# dtrace -qn 'fbt:kernel:g_io_request:entry,fbt:kernel:g_io_deliver:entry { @[probefunc] = count(); }'
+```
+
+That counts how often each half of the boundary is crossed, which is enough to see the direct-versus-queued balance and to spot a layer being entered far more often than the others. Note what the script deliberately does *not* do: dereference kernel structs. A tempting variant is `@[copyinstr(arg1->geom->name)]`, and the reason to avoid it is safety rather than syntax. The expression is three nested dereferences through `struct g_consumer *`, `struct g_geom *` and `char *`, and the probe fires on whatever thread happens to be executing `g_io_request()` — which is not holding the topology lock. Between the probe firing and the script reading the pointer, the consumer can be detached and its geom freed, so the dereference races against memory that is being torn down. That is the rule this section states at its end, and it is the reason to prefer the sysctls. (Two smaller mistakes sit in that expression, and fixing them does not remove the race: `arg1` is an untyped integer, so the typed spelling is `args[1]->geom->name`, which DTrace can resolve because `GENERIC` builds the kernel with `WITH_CTF=1` type data; and `copyinstr()` copies a string from user space, so a kernel string is read with the D `stringof` operator instead.) For per-class attribution, read the `kern.geom.conf*` sysctls described above instead; they already attribute every geom, consumer and provider by name. The driver handoff can be probed too: `fbt:kernel:g_disk_start:entry` and `fbt:kernel:g_disk_done:entry` exist on a stock kernel, because both functions are reached only through function pointers (`.start = g_disk_start` in the class, `bio_done = g_disk_done` on the clone) and so are never inlined. They are fine for a one-off measurement; for a script you intend to keep, count `g_io_deliver()` entries instead, which is where every completed disk bio re-enters the framework, for the stability reason below.
+
+The caveat is about which entry points are *stable enough* to depend on. `g_io_request()` and `g_io_deliver()` have kept their names and signatures across releases and are safe to build a script on. Beyond those two, nothing is guaranteed. `g_io_check()` is `static` to `sys/geom/geom_io.c`, and so are `g_disk_start()` and `g_disk_done()` in `sys/geom/geom_disk.c`. Being `static` does not hide them from FBT, which has probes for all three; what it removes is the promise. A `static` function can be renamed, split or inlined by a later compiler without notice, and its probe then silently disappears. `g_io_schedule_up()` and `g_io_schedule_down()` are non-`static`, but only because `sys/geom/geom_kern.c` calls them from the thread bodies: they are declared in `sys/geom/geom_int.h`, which is private to `sys/geom/` and is not part of any public API, so their names and `struct thread *` signatures are a contract between two files in one directory rather than a promise made to the tree. Per-class internals (`struct g_mirror_softc`, `struct g_dev_softc`) change with the class. Prefer the two stable entry points, or read the graph through the `kern.geom.conf*` sysctls instead of dereferencing kernel pointers from a probe. `sys/geom/geom_dbg.h` provides `db_show_geom_class()`, `db_show_geom_geom()`, `db_show_geom_provider()`, and `db_show_geom_consumer()` for walking the graph by hand from a debugger. Because the graph is protected by a single lock, a DTrace script that wants provider names must not try to reach them by dereferencing pointers from a probe. Taking `g_topology_lock()` from inside an FBT probe is not a fix for that: the probe fires on a thread that may already be inside GEOM, so locking there is the very hazard the preceding paragraphs describe, not a way around it. Read the graph through the `kern.geom.conf*` sysctls instead; they already do the right thing by running the walk on the event thread.
+
+### Performance characteristics
+
+Three properties of the design determine GEOM's cost profile.
+
+The first is the queue-versus-direct trade-off already described. On a shallow stack, `G_CF_DIRECT_SEND`/`G_PF_DIRECT_RECEIVE` lets a filesystem thread call `start` inline and avoid two thread handoffs per I/O. On a deep stack, the `GET_STACK_USAGE` guard forces the queued path, and each layer costs a queue insert, a `wakeup`, and a context switch. An `eli` over a `mirror` over `part` over `label` over `disk` is five `start` calls and potentially several handoffs; this is real overhead and it is the reason GEOM is not usually the right answer for a workload that needs every last IOPS — input/output operations per second, a count of separate completed transfers rather than of bytes — from a single fast NVMe device (Non-Volatile Memory Express, the protocol for flash drives attached directly to the PCIe bus — the high-speed serial bus such drives plug into — which is several times faster than the SATA path, Serial ATA, the older disk interface the `da` and `ada` drivers serve).
+
+The second is the single-threaded event model. Topology changes are serialised by `topology_lock`, so a class that does slow work inside an event handler blocks *all* other topology work in the system. `g_run_events()` holds the lock across the entire `while (one_event());` drain, which means a handler that sleeps for a long time delays every queued event behind it. The `g_wither_work` escape hatch in `g_run_events()` is related, but note precisely what it releases: as the snippet in Deep Dive 4 shows, it clears the flag and drops `g_eventlock` — and only `g_eventlock` — and then calls `g_wither_washer()` *before* `g_topology_unlock()`. The sweep is graph surgery, so it runs under the topology lock like every other handler; what it gains is that the event-queue mutex is not held across it. That matters because every thread that wants to post or cancel an event takes `g_eventlock`, so holding it across an expensive graph walk would stall the whole system's topology traffic. It buys no parallelism for the sweep itself: a long wither still delays every other topology change, which is why the advice below it stands. If you write a class with a `ctlreq` that takes minutes (a full RAID rebuild, say), it must post its own worker thread — `struct g_mirror_softc` has `struct proc *sc_worker` for precisely this reason — rather than doing the work in the event handler.
+
+The third is the `devstat` bookkeeping. `g_collectstats` is tested against the `G_STATS_PROVIDERS` and `G_STATS_CONSUMERS` bits in `g_io_request()`, which calls `devstat_start_transaction_bio_t0()` for each side that has a `stat`. Every layer of the stack with a provider gets its own statistics, so a deep stack multiplies the devstat cost. This is tunable, and on a system that does not use per-provider statistics it is worth turning off.
+
+### Pitfalls when writing a class
+
+**Re-entering `start`.** The `nstart`/`nend` counters on `struct g_consumer` exist because a class that calls `g_io_request()` on its own consumer from inside `start` creates an infinite descent. Cloned bios must target a *different* consumer, which is why multi-provider classes create one consumer per slice.
+
+**Sleeping in the up/down path.** The comment above `g_up_procbody()` in `sys/geom/geom_kern.c` states that sleeping in the I/O path "almost invariably result[s] in deadlocks since it stalls all I/O processing in the given direction." A `start` method that needs to sleep must queue its work and return, not block.
+
+**Posting an event without naming its references.** `g_post_event()` takes a variadic list of object pointers, stored in `ep->ref[]`, specifically so `g_cancel_event()` can find and remove the event when one of those objects is about to be freed. An event that invalidates a provider but does not name it is a use-after-free waiting for a teardown race. The `KASSERT(p == NULL, ("Too many references to event"))` in `g_post_event_ep_va()` caps this at `G_N_EVENTREFS` slots, so a class that needs more references than that must restructure.
+
+**Forgetting the orphan path.** Every class must handle `orphan` being called on its consumer. `g_vfs_orphan()` in `sys/geom/geom_vfs.c` is the model: set a flag under the softc lock, and if work is in flight, stash the destroy event in `sc->sc_event` and let `g_vfs_done()` post it when the last bio returns. A class that frees its softc in `orphan` while bios are outstanding will crash under a cable pull.
+
+**Assuming `mediasize` is known.** As the comment in `g_vfs_open()` notes, a provider's `mediasize` may be zero until something accesses it. Any class that sizes a structure from `pp->mediasize` at creation time must handle the zero case or defer.
+
+### Connection to OS theory
+
+GEOM is a concrete instance of a pattern that appears throughout operating system design: a *layered, extensible I/O stack with a uniform request type*. Textbook treatments of the I/O subsystem usually present a single block layer with a fixed set of operations, because that is what a monolithic kernel needs. GEOM's contribution is to make the layering itself data — the stack is a graph built at runtime from registered classes, so the set of transformations available is not fixed at compile time.
+
+It is worth contrasting the two ways a storage system can move data. GEOM's transforms are, for the most part, *in place*: `eli` changes the bytes in flight but leaves the layout of the underlying provider alone, and `part` and `label` only reinterpret addresses. A [copy-on-write](../kern/README_process.md#glossary) (a scheme in which modified data is written to a new block instead of overwriting the original) filesystem does the opposite — it writes modified blocks to fresh locations on disk and swaps the pointer rather than overwriting the old block in place, so the previous copy survives for snapshots. That difference is why GEOM's layering can be so cheap: a transform that never relocates data has nothing to keep consistent across a crash, and so needs no journal of its own. It is also why the two compose cleanly — GEOM publishes an address space, and whatever sits on top is free to relocate within it or not.
+
+The provider/consumer split is also an instance of the *capability* idea: a consumer is the only handle through which a geom's storage can be reached, and the `acr`/`acw`/`ace` triple is a set of rights on that capability that must be explicitly granted and revoked. Comparing this to Unix file permissions is instructive — both are reference-counted, both propagate (taking write access on a geom requires write access on everything below it, exactly as writing to a directory requires write permission on it), and both must be revoked before the underlying object is destroyed.
+
+The single-threaded event model with a topology lock is the storage-framework answer to the same problem the kernel solves with the Big Kernel Lock — the single global lock the whole kernel shared for many years, under which no two subsystems could run concurrently at all — or, more recently, with per-subsystem locks: it converts a concurrency problem into a scheduling problem. The trade-off is explicit in the code — `g_run_events()` holds one lock across a whole drain, accepting reduced parallelism in exchange for the ability to reason about the graph as if it were immutable during any single event. For a workload where topology changes are measured in minutes and I/O in nanoseconds, that is the right side of the trade.
 
 ## See Also
 - [Buffer Cache — Block I/O Subsystem](../vm/README_bcache.md)
 - [CAM — Common Access Method Storage Stack](../cam/README.md)
 - [ZFS — Pooled Storage and Copy-on-Write Filesystem](../contrib/openzfs/README_freebsd.md)
 
+**Source directories to read next**
 
+- [`sys/geom/geom_subr.c`](geom_subr.c) — the graph surgery functions this chapter has only named: `g_new_geomf()`, `g_new_consumer()`, `g_attach()`, `g_detach()`, `g_access()`, `g_wither_geom()`, `g_wither_provider()`, `g_orphan_provider()`, `g_retaste()`, `g_resize_provider()`.
+- [`sys/geom/geom_dev.c`](geom_dev.c) — the [`geom(4)`](../../share/man/man4/geom.4) character-device class, and the `g_dev_strategy()`/`g_dev_done()` pair that turns a [`read(2)`](../../lib/libsys/read.2) or [`write(2)`](../../lib/libsys/write.2) into a bio. Also `g_dev_orphan()` and `g_dev_resize()`.
+- [`sys/geom/geom_disk.c`](geom_disk.c) and [`sys/geom/geom_disk.h`](geom_disk.h) — `disk_create()`, `disk_destroy()`, `disk_alloc()`, `g_disk_start()`, `g_disk_done()`, `disk_media_changed()`, `disk_resize()`, and the `struct disk_alias` mechanism behind `disk_add_alias()`.
+- [`sys/geom/geom_slice.c`](geom_slice.c) and [`sys/geom/geom_slice.h`](geom_slice.h) — the shared slicer machinery (`g_slice_new()`, `g_slice_config()`, `g_slice_start()`, `g_slice_done()`, `g_slice_spoiled()`) used by every class that publishes more than one provider.
+- [`sys/geom/geom_ctl.c`](geom_ctl.c) and [`sys/geom/geom_ctl.h`](geom_ctl.h) — the `gctl` ioctl and the `gctl_get_param()`/`gctl_set_param()`/`gctl_error()` accessor family.
+- [`sys/geom/geom_dump.c`](geom_dump.c) — `g_confxml()`, `g_conftxt()`, `g_confdot()`, `g_conf_specific()`, and the escaping helpers behind the `kern.geom.conf*` sysctls.
+- [`sys/geom/geom_flashmap.c`](geom_flashmap.c) — `g_flashmap_load()`, `g_flashmap_taste()`, `g_flashmap_modify()`, and the `struct g_flashmap_slice` alignment logic that `part` uses to align partitions to erase-block boundaries.
 
-- [`sys/geom/geom.h`](geom.h), [`sys/geom/geom_subr.c`](geom_subr.c), [`sys/geom/geom_io.c`](geom_io.c), [`sys/geom/geom_event.c`](geom_event.c) — the core framework: topology objects, the I/O engine, and the event thread.
-- [`sys/geom/geom_dev.c`](geom_dev.c), [`sys/geom/geom_disk.c`](geom_disk.c), [`sys/geom/geom_disk.h`](geom_disk.h) — the device layer and the `struct disk` method table that physical drivers fill in.
-- [`sys/geom/geom_vfs.c`](geom_vfs.c), [`sys/geom/geom_vfs.h`](geom_vfs.h) — the `struct buf` to `struct bio` bridge.
-- [`sys/geom/geom_slice.c`](geom_slice.c), [`sys/geom/geom_slice.h`](geom_slice.h) — the slice abstraction shared by part, label, stripe, mirror, and concat.
-- [`sys/geom/geom_ctl.c`](geom_ctl.c), [`sys/geom/geom_ctl.h`](geom_ctl.h) — the `gctl(8)` control plane (`gctl_req`, `gctl_copyin`, `gctl_copyout`, `gctl_get_param`, `gctl_set_param`).
-- [`sys/geom/geom_dump.c`](geom_dump.c) — topology dumpers (`g_confdot`, `g_conftxt`, `g_confxml`) behind the `kern.geom.*` sysctls.
-- Class implementations: [`sys/geom/part`](part), [`sys/geom/label`](label), [`sys/geom/mirror`](mirror), [`sys/geom/eli`](eli), [`sys/geom/stripe`](stripe), [`sys/geom/raid`](raid), [`sys/geom/cache`](cache), [`sys/geom/journal`](journal), [`sys/geom/concat`](concat), [`sys/geom/uzip`](uzip), [`sys/geom/zero`](zero).
-- Man pages: [`g_bio(9)`](../../share/man/man9/g_bio.9), [`g_geom(9)`](../../share/man/man9/g_geom.9), `g_class(9)`, [`g_provider(9)`](../../share/man/man9/g_provider.9), [`g_consumer(9)`](../../share/man/man9/g_consumer.9), `g_new_geom(9)`, [`g_attach(9)`](../../share/man/man9/g_attach.9), [`g_access(9)`](../../share/man/man9/g_access.9), `g_io_request(9)`, `g_io_deliver(9)`, [`g_event(9)`](../../share/man/man9/g_event.9), [`sx(9)`](../../share/man/man9/sx.9), [`lock(9)`](../../share/man/man9/lock.9), [`buf(9)`](../../share/man/man9/buf.9), `gctl(8)`, [`disk(4)`](../../share/man/man4/disk.4).
+**Class implementations, in increasing order of complexity**
+
+- [`sys/geom/nop/`](nop) and [`sys/geom/zero/`](zero) — the smallest possible classes; read these first to see the minimum a `struct g_class` needs.
+- [`sys/geom/concat/`](concat) — one consumer, one provider, no transformation of the data itself, only of the address space.
+- [`sys/geom/label/`](label) and [`sys/geom/part/`](part) — one consumer, many providers, built on `struct g_slicer`.
+- [`sys/geom/eli/`](eli) — a single-provider transform that changes the bytes in flight; `g_eli_crypto_run()` and the `struct g_eli_softc` per-CPU state.
+- [`sys/geom/stripe/`](stripe) and [`sys/geom/raid3/`](raid3) — many consumers, one provider, with fan-out via `bio_children`/`bio_inbed`.
+- [`sys/geom/mirror/`](mirror) — many consumers, one provider, plus resynchronisation, sync-request ordering, and metadata on disk (`mirror_metadata_encode()`).
+- [`sys/geom/geom_ccd.c`](geom_ccd.c) — concatenated and interleaved disks, with `ccdinterleave()` and `ccdbuffer()` as the transformation core.
+
+**Related chapters**
+
+- The buffer cache and `struct buf` — this chapter treats `struct buf` as an opaque input to `g_vfs_strategy()`; the buffer-cache chapter covers `b_iooffset`, `b_bcount`, `b_iocmd`, and `bufdone()`.
+- The device driver interface — `struct disk` and `disk_strategy_t` are the handoff point; the driver chapter covers how a driver registers with a `devclass` — the kernel's per-driver-type device registry, which owns the minor numbers and the `/dev` entries — and publishes a `struct disk`.
+- Locking and witness — `TSRELEASE("GEOM events")` and `TSHOLD("GEOM events")` are witness annotations (witness is glossed in Architecture); the locking chapter explains how they build the lock order graph, that is, the recorded sequence in which nested locks must be acquired.
+- [`sys/kern/vfs_bio.c`](../kern/vfs_bio.c) and the `bio` API — `bdata2bio()`, and the `struct bio_queue_head` used by `struct disk`'s `d_queue`.
+
+**Man pages**
+
+- [`geom(4)`](../../share/man/man4/geom.4), `geom_bde(4)`, `geom_eli(4)`, `geom_part(4)`, `geom_label(4)`, `mirror(4)`, [`ccd(4)`](../../share/man/man4/ccd.4) — the class documentation.
+- [`gpart(8)`](../../lib/geom/part/gpart.8), [`gmirror(8)`](../../lib/geom/mirror/gmirror.8), [`geli(8)`](../../lib/geom/eli/geli.8) — the userland tools that drive classes through the `gctl` ioctl. [`gpart(8)`](../../lib/geom/part/gpart.8) is also the tool that configures the `label`, `part` and `disk` classes.
+- [`gstat(8)`](../../usr.sbin/gstat/gstat.8) — reads the `devstat` statistics that `g_io_request()` starts with `devstat_start_transaction_bio_t0()`.
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-08-26 17:27 UTC using model `Qwen3.8-27B-UD-Q8_K_XL` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-09 09:10 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b13007-8f50b1db9`). AI-generated content — verify against source before relying on it._

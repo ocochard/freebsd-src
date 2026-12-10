@@ -9,43 +9,111 @@
 ---
 
 
+
+
 ## Quick Summary
 
-pf (packet filter) is FreeBSD's stateful packet-filtering and NAT (Network Address Translation) engine, ported from OpenBSD. It is a kernel module, not a userland daemon: it plugs into the [`pfil(9)`](../../../share/man/man9/pfil.9) packet-intercept framework at the same [hook](../../netgraph/README.md#glossary) points that `ipfw(4)` uses. When a packet walks the IPv4/IPv6 input or output path — or the Ethernet path — the network stack asks the pfil framework to run every registered hook, and pf is one of them. Because it sits on the wire path, pf can inspect, drop, log, reassemble, normalize, and address-translate every IP packet the host sends or receives.
+pf is FreeBSD's stateful packet [filter](../../kern/README_ipc.md#glossary), imported from OpenBSD and maintained
+as a direct descendant of that tree. It is called from inside the IP input and
+output paths, so it sees every packet after the driver has handed it up and
+before the transport layer does, and it is the piece of the kernel that
+decides what happens to every packet that enters or leaves a network
+interface: forward it, drop it,
+log it, rewrite its addresses, push it into a queue, or hand it to a
+divert socket. If you have ever run a firewall, a NAT gateway — NAT is network address
+translation, rewriting the source or destination addresses and ports of a
+packet as it passes through — or a load-balancer on FreeBSD, you have run pf,
+whether or not you typed `pf.conf`.
 
-pf is organized around five rulesets that are evaluated in a fixed order for every packet: `scrub` (normalization), `filter` (allow/deny), `NAT`, `BINAT` (bidirectional NAT, which rewrites both source and destination addresses), and `RDR` (redirect, which rewrites the destination address to forward traffic to a different internal host). Within a [ruleset](#glossary), rules are walked in order and the **last matching rule wins** — a later, more specific rule can override an earlier, more general one. A rule marked `quick` short-circuits the walk: once it matches, the ruleset stops and that rule's action is returned immediately. This two-level model (sequential [last-match-wins](#glossary), with `quick` as an escape hatch) is inherited directly from OpenBSD and is the single most important idea for reading a [`pf.conf(5)`](../../../share/man/man5/pf.conf.5).
+What makes pf worth studying as an operating-systems [subject](../../kern/README_cred.md#glossary) is that it is a
+complete, in-kernel rule engine with a userspace compiler. [`pfctl(8)`](../../../sbin/pfctl/pfctl.8) reads a
+text file, translates it into a flat array of rules and tables, and pushes
+that array into the kernel with a single ioctl. The kernel never parses
+text. It evaluates a pre-compiled list. This split — parse in userspace,
+evaluate in kernel — is the same split that makes [`sendmail(8)`](../../../contrib/sendmail/src/sendmail.8) configuration
+or `tcpdump(1)` filter expressions practical, and it exists for the same
+reason: a bug in a parser is a bug you can be tricked into with a long
+enough input string, whereas a bug in a fixed-size array walk is much harder
+to reach.
 
-pf is stateful. When a `pass` rule with the `state` keyword matches, pf inserts a `pf_kstate` entry into its [state](#glossary) table. Every subsequent packet in that flow is matched against the state table first; if it matches, the packet is fast-pathed without re-running the full rule tree. The state table tracks TCP, UDP, ICMP, and SCTP (Stream Control Transmission Protocol) flows, each with its own timeout ladder (the `PFTM_*` timers in `sys/netpfil/pf/pf.h`), and it is the structure that makes pf a stateful rather than stateless firewall.
+pf is stateful, which in 1990s firewall terms was the interesting part. A
+plain filter looks at each packet in isolation and has no idea whether the
+packet belongs to a conversation that started earlier. pf keeps a table of
+conversations — its *state table* — and once a packet matches a rule that
+says "create state," every later packet in that conversation is matched
+against the state table instead of the rule list. This is why a firewall can
+have one inbound rule for TCP port 22 and still let the reply traffic back
+out without an explicit outbound rule. It is also why pf's rule list is
+evaluated in a particular order: the *last* rule that matches a packet wins,
+unless a rule is marked `quick`, in which case evaluation stops there.
 
-For high-availability pairs, the `if_pfsync(4)` driver replicates that state table between two firewalls over a dedicated multicast link, and `if_pflog(4)` provides a bpf-capture interface that receives copies of packets matching `log` rules so tools like `tcpdump(8)` can see exactly what pf decided to act on. Together these let an operator build a CARP (Common Address Redundancy Protocol)-based active/standby firewall pair that fails over without dropping established connections.
+Finally, pf is the part of FreeBSD that makes high-availability firewall
+pairs possible. The `if_pfsync(4)` interface replicates the state table to a
+peer over a dedicated link, and the `if_pflog(4)` interface copies logged
+packets to a BPF device for [`pflogd(8)`](../../../contrib/pf/pflogd/pflogd.8) to collect — BPF is the Berkeley
+Packet Filter, the kernel packet-capture tap that `tcpdump(1)` reads from.
+Together with CARP (Common Address Redundancy Protocol, the protocol that floats
+a shared virtual IP and [MAC](../../kern/README_cred.md#glossary) between two machines and elects one as master)
+for virtual address failover, these two interfaces turn two independent
+machines
+into one logical firewall that survives the loss of either half. That
+replication [path](../../cam/README.md#glossary) is where pf stops being a filter and starts being a
+distributed system, and it is the part of the chapter that has the most
+lessons to offer about consistency, ordering, and what happens when the
+network between two cooperating machines is slower than the traffic they are
+filtering.
 
 ## Glossary
 
-**pfil head** — a named intercept point in the network stack (one per direction per protocol family, e.g. IPv4-in, IPv4-out, IPv6-in, Ethernet-in) that owns a chain of hooks.
+**pfil head / pfil hook** — A *head* is a named interception point in the IP
+stack created by a protocol (IPv4 input, IPv6 output) that packet filters can
+attach to (`pfil_head_register()`, `sys/net/pfil.h`); a *hook* is one packet
+filter's registration against a head, holding the callback function pointer
+and the filter's own bookkeeping (`pfil_add_hook()`). Hooks are chained on
+heads.
 
-**pfil hook / link** — a registration by a packet filter (pf, ipfw) that links a callback onto a pfil head; the per-head, per-hook `pfil_link` entry is what actually sits on the head's in/out chain and carries the filter's `pfil_mbuf_chk` callback.
+**ruleset** — One of pf's five parallel rule lists (scrub, filter, nat, binat,
+rdr); a packet walks them in a fixed order, and `pf_get_ruleset_number()`
+maps a rule action to the list it belongs to. `nat` is the address-translation
+list, `binat` is the one-to-one address mapping list, and `rdr` is the redirect
+ruleset, pf's port-forwarding rules.
 
-**ruleset** — one of pf's five ordered rule lists (`scrub`, `filter`, `NAT`, `BINAT`, `RDR`); a packet is evaluated against them in that fixed order.
+**anchor** — A named subtree of rules that can be loaded, replaced, or
+flushed as a unit, so a separate config file can own a slice of the ruleset
+without a restart.
 
-**state** — a `pf_kstate` record describing one bidirectional flow (a connection), created by a matching stateful rule and used to fast-path later packets.
+**state key** — The normalized five-tuple (source address, destination
+address, source port, destination port, protocol) that indexes the state
+table; pf keeps two of them per state, one per direction.
 
-**quick rule** — a filter rule that, on match, stops the ruleset walk immediately instead of continuing to the last matching rule.
+**scrub / normalization** — The step that reassembles fragments, fixes
+checksums, and constrains TCP sequence numbers *before* filtering, so that
+rules see one canonical form of each packet instead of many equivalent
+trick forms.
 
-**scrub** — the normalization ruleset that fixes or rewrites malformed packets (MSS clamping, fragment reassembly, TCP timestamp handling) before the filter sees them.
+**quick rule** — A rule that stops evaluation of the rest of its ruleset the
+moment it matches, overriding the default last-match-wins behaviour.
 
-**pfsync** — the multicast protocol implemented by `if_pfsync(4)` that ships state-table updates (and fragment and status records) between two firewalls so they stay consistent across a failover.
+**source node** — The per-source-IP accounting record that backs `max-src-nodes`
+and `max-src-conn`, letting pf limit one address without a rule per address.
 
-**pflog** — the `if_pflog(4)` interface that attaches a [bpf(4)](../../../share/man/man4/bpf.4) reader to each `log`-tagged rule, delivering a copy of the packet plus a `pfloghdr` describing the action pf took.
-
-**last-match-wins** — pf's evaluation semantics: the ruleset is walked in order and the action of the *last* matching rule is the one that is applied, unless a `quick` rule matched earlier.
+**pfsync** — The clone interface (`if_pfsync.c`) that ships state updates to a
+peer firewall over IP multicast or unicast, so a CARP pair agrees on
+conversations. A clone interface is a device created on demand from a name,
+with no backing hardware.
 
 ## Architecture
 
-pf lives under `sys/netpfil/pf/` and is built as a loadable module. Its public interface is `sys/net/pfvar.h`; its private declarations live in `sys/netpfil/pf/pf.h`. The packet-path entry points — `pf_check_in()`, `pf_check_out()`, `pf_check6_in()`, `pf_check6_out()`, and `pf_check_return()` — are defined in `sys/netpfil/pf/pf_ioctl.c` (they are the functions the pfil framework calls), while the rule-matching, state, and translation logic they invoke lives in `sys/netpfil/pf/pf.c`, `sys/netpfil/pf/pf_lb.c`, and `sys/netpfil/pf/pf_norm.c`.
+### Where pf lives in the stack
 
-### Attaching to pfil
+pf is not a protocol and not a driver. It is a set of callbacks that the IP
+stack calls at well-defined points, plus a large body of state and rule
+storage that those callbacks operate on. The whole subsystem lives under
+`sys/netpfil/pf/`, with its public interface in `sys/net/pfvar.h` and its
+private internals in `sys/netpfil/pf/pf.h`.
 
-The [`pfil(9)`](../../../share/man/man9/pfil.9) framework is the bridge between the network stack and any packet filter. A *head* is created by an intercept point in the stack; a *hook* is created by a filter; hooks are chained onto heads. The framework's own comment in `sys/net/pfil.h` is explicit about this split:
+The attachment mechanism is `pfil`, described in [`pfil(9)`](../../../share/man/man9/pfil.9). `sys/net/pfil.h`
+draws the distinction explicitly, in a comment near the head of the file:
 
 ```c
 /*
@@ -59,7 +127,14 @@ The [`pfil(9)`](../../../share/man/man9/pfil.9) framework is the bridge between 
  */
 ```
 
-The three protocol families pf can [attach](../../kern/README_driver.md#glossary) to are named by `enum pfil_types` in `sys/net/pfil.h`:
+A **head** is a named interception point owned by a protocol; a **[hook](../../netgraph/README.md#glossary)** is a
+filter's registration at one. The reason for two levels rather than one is
+that the same filter must be attachable at several points (IPv4 in, IPv4 out,
+IPv6 in, IPv6 out, Ethernet in, Ethernet out) while the protocol stack wants
+exactly one place to call into. Heads are created by `pfil_head_register()`
+and hooks by `pfil_add_hook()`; `pfil_link()` connects an existing hook to an
+existing head. The header names the three address-family types a head or hook
+can have:
 
 ```c
 enum pfil_types {
@@ -69,26 +144,25 @@ enum pfil_types {
 };
 ```
 
-pf registers one hook per head it cares about. The registration argument structure, `struct pfil_hook_args`, carries the `pfil_mbuf_chk` callback (the function the stack will call with each packet) plus the module and ruleset names:
+(`sys/net/pfil.h`.)
+
+The callback signature pf implements is `pfil_mbuf_chk_t`, which takes a
+pointer to the [mbuf](../../fs/nfs/README.md#glossary) pointer rather than the mbuf itself — an mbuf ("memory
+buffer", see [`mbuf(9)`](../../../share/man/man9/mbuf.9)) is the kernel's fixed-size packet buffer, and every
+packet in the stack travels as a chain of them:
 
 ```c
-struct pfil_hook_args {
-	int		 pa_version;
-	int		 pa_flags;
-	enum pfil_types	 pa_type;
-	pfil_mbuf_chk_t	 pa_mbuf_chk;
-	pfil_mem_chk_t	 pa_mem_chk;
-	void		*pa_ruleset;
-	const char	*pa_modname;
-	const char	*pa_rulname;
-};
+typedef	pfil_return_t	(*pfil_mbuf_chk_t)(struct mbuf **, struct ifnet *, int,
+			    void *, struct inpcb *);
 ```
 
-The callback signature is `pfil_mbuf_chk_t`:
+(`sys/net/pfil.h`.) The double pointer is the whole trick: a filter
+that needs to replace the packet — pf does this when it rewrites a source
+address, fixes a checksum, or reassembles a [fragment](../../ufs/README.md#glossary) — writes a new mbuf
+pointer through the argument, and the caller picks up the change. The
+`pfil_return_t` [enumeration](../../dev/usb/README.md#glossary) (`sys/net/pfil.h`) is what travels back:
 
 ```c
-typedef pfil_return_t	(*pfil_mbuf_chk_t)(struct mbuf **, struct ifnet *, int,
-		    void *, struct inpcb *);
 typedef enum {
 	PFIL_PASS = 0,
 	PFIL_DROPPED,
@@ -97,314 +171,1222 @@ typedef enum {
 } pfil_return_t;
 ```
 
-The `int` direction argument is built from the `PFIL_IN` / `PFIL_OUT` / `PFIL_FWD` flags (`0x00010000`, `0x00020000`, `0x00040000` in `sys/net/pfil.h`). pf's `pf_check_in()` and friends return one of the four `pfil_return_t` values: `PFIL_PASS` lets the packet continue up the stack, `PFIL_DROPPED` consumes it, and `PFIL_REALLOCED` signals that the [mbuf](../../sys/README_mbuf.md#glossary) (kernel packet buffer) chain was reassembled or rewritten. The `hook_pf()` / `dehook_pf()` and `hook_pf_eth()` / `dehook_pf_eth()` functions in `sys/netpfil/pf/pf_ioctl.c` add and remove these links; they are driven from `pfattach_vnet()` (module attach) and `pf_modevent()` (module load/unload).
+`PFIL_PASS` means "keep going", `PFIL_DROPPED` means "the packet is gone",
+`PFIL_CONSUMED` means "the packet has been taken somewhere else entirely"
+(which is what a `divert-to` rule or a queueing rule produces), and
+`PFIL_REALLOCED` tells the caller that the mbuf pointer changed.
 
-### The five-ruleset pipeline
+*Diverting* is the mechanism behind that third case. A **divert socket** is an
+ordinary userspace socket (`PF_INET`/`PF_INET6` with `IPV4_DIVERT`/
+`IPV6_DIVERT`) that the kernel delivers matching packets to instead of passing
+them up the stack: a userspace program reads them, rewrites or inspects them,
+and injects them back with `divert-to`. It is how userspace tools take over
+packet handling that would otherwise require kernel code.
 
-`sys/netpfil/pf/pf.h` fixes the evaluation order with a single enum:
+### pf's four entry points
+
+pf registers four mbuf-check functions, all in `sys/netpfil/pf/pf_ioctl.c`:
+`pf_check_in()`, `pf_check_out()`, `pf_check6_in()` and `pf_check6_out()`,
+plus `pf_check_return()` for the return path used when pf itself needs to
+inject a packet (an ICMP unreachable, or a SYN cookie reply — a stateless
+reply that encodes the connection state in the TCP sequence number, so no state
+is allocated until the handshake completes). Each of these is a
+thin wrapper that fills in a `struct pf_test_ctx` and calls `pf_test()` in
+`sys/netpfil/pf/pf.c`. The IPv4 pair carries `PFIL_IN`/`PFIL_OUT` and the
+IPv6 pair the corresponding direction for IPv6; `hook_pf()` and
+`dehook_pf()` in `pf_ioctl.c` are the functions that add and remove pf's
+hooks from the heads, and they are called when the module loads, unloads, or
+when `pfctl -E` enables and disables the filter.
+
+Two details in `pfil.h` explain why pf's presence costs almost nothing when
+it is switched off. First, the head exposes a minimal structure so that the
+protocol stack can test for "any hooks at all" without dereferencing the full
+head:
 
 ```c
-enum { PF_RULESET_SCRUB, PF_RULESET_FILTER, PF_RULESET_NAT,
-       PF_RULESET_BINAT, PF_RULESET_RDR, PF_RULESET_MAX };
+struct _pfil_head {
+	int	head_nhooksin;
+	int	head_nhooksout;
+};
 ```
 
-For each packet the entry function walks these five lists in order. The action space is the `PF_PASS`/`PF_DROP`/... enum in the same header:
+(`sys/net/pfil.h:188`.) Alongside it, the `PFIL_HOOKED_IN()` and
+`PFIL_HOOKED_OUT()` macros test those two fields, so the protocol stack can
+ask "is anything hooked here?" by reading two integers out of a structure it
+already has a pointer to.
 
-```c
-enum { PF_PASS, PF_DROP, PF_SCRUB, PF_NOSCRUB, PF_NAT, PF_NONAT,
-       PF_BINAT, PF_NOBINAT, PF_RDR, PF_NORDR, PF_SYNPROXY_DROP, PF_DEFER,
-       PF_MATCH, PF_AFRT, PF_RT };
-```
+Second, the link flags `PFIL_IN`, `PFIL_OUT`,
+`PFIL_FWD`, `PFIL_APPEND` and `PFIL_UNLINK` (`sys/net/pfil.h`) mean
+that an administrator can reorder or detach filters at runtime with
+`PFILIOC_LINK` on the `pfil` device (`PFILDEV` is `"pfil"`) without
+recompiling anything. This is the same hook list ipfw(4) and [ipfilter(4)](../../../sbin/ipf/ipf/ipfilter.4)
+attach to, which is why the ipfw chapter's discussion of hook ordering
+applies verbatim to pf.
 
-The `filter` ruleset is where the allow/deny decision is made. Two rules apply to a packet at once: the *default* action (the last matching non-`quick` rule) and, if a `quick` rule matched earlier, that rule's action which overrides the rest. The matching primitive is `pf_test_rule()` in `sys/netpfil/pf/pf.c`, which tests one `pf_krule` against a packet descriptor (`struct pf_pdesc`) and returns the rule's action. The walk accumulates the last match; a `quick` match returns immediately. This is why rule *order* matters in [`pf.conf(5)`](../../../share/man/man5/pf.conf.5): a broad `pass` early in the list is the default, and a narrow `block` later in the list overrides it — unless the `block` is marked `quick`, in which case it wins the moment it matches.
+### The five rulesets and the packet's journey
 
-### NAT, BINAT, RDR
+pf does not have one rule list. It has five, evaluated in a fixed order, and
+`pf_get_ruleset_number()` in `sys/netpfil/pf/pf_ruleset.c` is the function that maps a rule's `action` byte to the list it belongs to: `PF_SCRUB`/`PF_NOSCRUB` select `PF_RULESET_SCRUB`, `PF_PASS`/`PF_MATCH` select `PF_RULESET_FILTER`, `PF_NAT`/`PF_NONAT` select `PF_RULESET_NAT`, `PF_BINAT` selects `PF_RULESET_BINAT`, `PF_RDR`/`PF_NORDR` select `PF_RULESET_RDR`, and anything else returns `PF_RULESET_MAX`.
 
-Address translation is handled by `sys/netpfil/pf/pf_lb.c`. `pf_match_translation()` finds the matching NAT/BINAT/RDR rule and then `pf_match_translation_rule()` performs the rewrite, choosing a source/destination address from the rule's address pool (`pf_hash_pool()`, `pf_map_addr()`, `pf_map_addr_sn()`). `pf_get_transaddr()` / `pf_get_transaddr_af()` carry out the actual address (and port) substitution, and `pf_get_translation()` is the reverse lookup used when a returning packet must be mapped back to its original address. `pf_step_into_translation_anchor()` lets a translation rule jump into an anchor (a nested ruleset) to pick a pool address, which is how `load balance` groups work.
+The order matters more than the list of names. Scrub runs first, because
+rules cannot be written against a packet whose fragments have not been
+reassembled or whose checksum has not been verified. Then the state table is
+consulted. If a state exists, the packet's fate is decided by the state and
+the [ruleset](#glossary) walk is skipped entirely. Only if no state matches does pf walk
+the filter ruleset, then apply translation from the nat, binat and rdr
+rulesets. `pf_match_translation()`, `pf_match_translation_rule()` and
+`pf_step_into_translation_anchor()` in `sys/netpfil/pf/pf_lb.c` implement
+that last walk.
 
-### Normalization (scrub)
+### The two interfaces: pfsync and pflog
 
-`sys/netpfil/pf/pf_norm.c` implements the `scrub` ruleset. `pf_scrub()` (in `pf.c`) is the entry point; it dispatches to `pf_normalize_ip()` / `pf_normalize_ip6()` for IP-level fixes, `pf_normalize_tcp()` / `pf_normalize_tcp_stateful()` for TCP ([MSS](../../netinet/README_transport.md#glossary) clamping, timestamp handling, [SYN cookie](../../netinet/README_transport.md#glossary) decisions), and `pf_normalize_sctp()` for SCTP. Fragment reassembly is done here too: `pf_create_fragment()`, `pf_find_fragment()`, `pf_fillup_fragment()`, `pf_join_fragment()`, `pf_reassemble()` / `pf_reassemble6()`, and `pf_refragment6()` build and tear down the `pf_fragment` structures that hold partially-received datagrams. Normalization runs *before* filtering because the filter needs a clean, reassembled packet to match against — a fragmented or oversized-MSS packet would otherwise be matched (and possibly allowed) in a malformed state.
+`sys/netpfil/pf/if_pfsync.c` is the largest file in the directory by a wide
+margin, and it implements a clone interface. `pfsync_clone_create()` makes a
+`pfsyncN` device; the device has no packets of its own, it exists to carry
+state updates to and from a peer. `pfsync_state_export()` turns a
+`struct pf_kstate` into a wire-format `struct pfsync_state_1500`, and
+`pfsync_state_import()` does the reverse on the receiving side.
 
-### The state table
+`sys/netpfil/pf/if_pflog.c` is much smaller — an order of magnitude smaller
+than `if_pfsync.c`. It creates
+`pflogN` devices that are BPF attachments rather than network interfaces, and
+`pflog_packet()` copies a logged packet into one of them. `bpf_pflog_chkdir`
+is registered as a `bif_methods` callback so that BPF can validate the
+pseudo-header format before a capture is allowed.
 
-The state table is the heart of pf's statefulness. It is a set of hash tables (the `pf_idhash`, `pf_keyhash`, and `pf_udpendpointhash` structures declared in `sys/net/pfvar.h`) keyed by the flow's endpoints. `pf_create_state()` in `sys/netpfil/pf/pf.c` allocates a `pf_kstate` when a `pass ... state` rule matches; `pf_test_state()` looks one up on every subsequent packet. A state is owned by the rule that created it (`creatorid`) and remembers the direction, the two `pf_state_key` endpoints, and per-protocol counters. Reference counting is done with `pf_ref_state()` / `pf_release_state()`, and `pf_killstates()` / `pf_kill_matching_state()` remove entries (e.g. on a `block` with `state`, or on interface teardown).
+### Userspace/kernel split
 
-### pfsync and pflog
-
-`sys/netpfil/pf/if_pfsync.c` implements the state-replication driver. When a state is created, updated, or killed, pf calls the registered [pfsync](#glossary) callback (the `pfsync_update_state_t` / `pfsync_state_import_t` typedefs in `sys/net/pfvar.h`); `if_pfsync` serializes the state into a `pfsync_state_1500` record (the default message version, see below) and multicasts it to the peer. On receive, `pfsync_input()` / `pfsync6_input()` parse the frame and `pfsync_state_import()` rebuilds the local `pf_kstate`. `sys/netpfil/pf/if_pflog.c` implements the logging interface: `pflog_packet()` is called by the filter whenever a rule with a `log` action matches, and it pushes a copy of the packet plus a `struct pfloghdr` to the [bpf(4)](../../../share/man/man4/bpf.4) reader attached to that `pflog` device.
+[`pfctl(8)`](../../../sbin/pfctl/pfctl.8) does all the parsing. The kernel receives compiled rules through
+`pf_ioctl.c` (the `DIOC*PF` ioctls, handled by `pf_handle_addrule()`,
+`pf_handle_commit()`, `pf_handle_kill_states()` and friends) and, on newer
+FreeBSD, through a netlink-style interface in `sys/netpfil/pf/pf_nl.c` whose
+registration entry point is `pf_nl_register()`. Both paths converge on the
+same internal representation: a `struct pf_krule` array inside a
+`struct pf_kruleset`, with the `active`/`inactive` pair that gives pf its
+atomic config-swap behaviour. *Atomic* in general means an operation that can
+never be observed half-done, usually because it runs with interrupts disabled
+or under a lock; here it means all-or-nothing visibility: a packet always sees
+a complete rule list, never a half-updated one.
 
 ## Key Data Structures
 
-### pfil head, hook, and link (sys/net/pfil.c)
+### pf_addr: one address type for both families
 
-These three structures are the whole of the intercept framework. A `pfil_head` is the stack's intercept point; a `pfil_hook` is a filter's registration; a `pfil_link` is the per-head instance of a hook that actually sits on the chain.
+Everything address-shaped in pf goes through a single 128-bit union, so that
+rule code never has to branch on family:
 
 ```c
-struct pfil_link {
-	CK_STAILQ_ENTRY(pfil_link) link_chain;
-	pfil_mbuf_chk_t		 link_mbuf_chk;
-	pfil_mem_chk_t		 link_mem_chk;
-	void			*link_ruleset;
-	int			 link_flags;
-	struct pfil_hook	*link_hook;
-	struct epoch_context	 link_epoch_ctx;
-};
-
-struct pfil_head {
-	int		 head_nhooksin;
-	int		 head_nhooksout;
-	pfil_chain_t	 head_in;
-	pfil_chain_t	 head_out;
-	int		 head_flags;
-	enum pfil_types	 head_type;
-	LIST_ENTRY(pfil_head) head_list;
-	const char	*head_name;
+struct pf_addr {
+	union {
+		struct in_addr		v4;
+		struct in6_addr		v6;
+		u_int8_t		addr8[16];
+		u_int16_t		addr16[8];
+		u_int32_t		addr32[4];
+	};		    /* 128-bit address */
 };
 ```
 
-The `link_epoch_ctx` field is why a hook can be removed safely while a packet is still in flight: the link is freed only after the [epoch](../../netinet/README_ip.md#glossary) in which it was unlinked has drained, so a concurrent `pf_check_in()` cannot dereference a freed callback.
+(`sys/netpfil/pf/pf.h`.) The engineering problem this solves: an IPv4
+address is 4 bytes and an IPv6 address is 16, so a design that sized the field
+to the family would need two comparison paths — one for v4, one for v6 — in
+the hottest loop in the firewall. pf accepted the cost instead: every address
+occupies 16 bytes, so an IPv4 address carries 12 bytes it does not use, and in
+exchange there is a single comparison path with no family branch. The memory
+cost is negligible because `pf_addr` is embedded in rules and state keys, which
+are allocated once per configuration and once per conversation rather than per
+packet.
 
-### The state (sys/net/pfvar.h)
+### pf_addr_wrap: an address that is not necessarily an address
 
-`pf_kstate` is the per-flow record. Its first member is a `pf_state_cmp` sub-struct — the part that is compared when a packet is tested against the table — and the rest is the live state. The verified field inventory (from `sys/net/pfvar.h`) is:
-
-- `pf_state_cmp` — the comparison key, itself made of `id`, `creatorid`, `direction`, `pad[3]`;
-- `id`, `creatorid`, `direction`, `pad[3]` — the state's own identity: `id` is the global state number, `creatorid` is the rule that created it, `direction` is the direction the state was created in;
-- an `area` union — the per-protocol state (the TCP/UDP/ICMP/SCTP counters live here);
-- `state_flags`, `timeout` — the state's flag bits and its current timeout (one of the `PFTM_*` timers).
-
-Each endpoint of the flow is a `pf_state_key` — a five-tuple plus a back-pointer to the owning state and a per-direction `pf_state_peer` holding the protocol-specific counters (TCP sequence numbers, window, etc.):
-
-The verified field inventory (from `sys/net/pfvar.h`) is:
-
-- `pf_state_key_cmp` — `addr[2]`, `port[2]`, `af`, `proto`, `pad[2]`; the fixed-size key used for hashing and comparison;
-- `pf_state_key` — the same `addr[2]`, `port[2]`, `af`, `proto`, `pad[2]`, plus an `entry` (the red-black tree node) and `states[2]` (back-pointers to the owning `pf_kstate`, one per direction).
-
-A `pf_state_scrub` (fields `pfss_flags`, exported as `pf_state_scrub_export`) rides along on the state to remember per-flow normalization decisions (e.g. the clamped MSS) so the reverse direction can be re-normalized consistently.
-
-### The rule (sys/net/pfvar.h, sys/netpfil/pf/pf.h)
-
-The in-kernel rule is `pf_krule`. It stores the source/destination match addresses, the list of labels, the rule identifier, the interface names, the queue names, and the tag name:
-
-The verified field inventory (from `sys/net/pfvar.h`) is: `src` and `dst` (the match addresses), `*skip[PF_SKIP_COUNT]`, `label[PF_RULE_MAX_LABEL_COUNT][PF_RULE_LABEL_SIZE]`, `ridentifier`, `ifname[IFNAMSIZ]`, `rcv_ifname[IFNAMSIZ]`, `qname[PF_QNAME_SIZE]`, `pqname[PF_QNAME_SIZE]`, and `tagname[PF_TAG_NAME_SIZE]` — i.e. the match addresses, the labels, the rule identifier, the interface names, the queue names, and the tag name.
-
-The match address itself is a `pf_rule_addr` from `sys/netpfil/pf/pf.h`, pairing an address with an optional port range and a negate flag:
-
-The verified field inventory (from `sys/netpfil/pf/pf.h`) is: `addr`, `port[2]`, `neg`, and `port_op` — an address paired with an optional port range and a negate flag.
-
-Rules are grouped into `pf_kruleset` (a list plus a `*tree` for O(log n) lookup) and nested under `pf_kanchor` objects, which form the anchor tree that [`pf.conf(5)`](../../../share/man/man5/pf.conf.5)'s `set skip` / `table` / `load` syntax maps onto:
-
-The verified field inventory (from `sys/net/pfvar.h`) is: `entry_global` and `entry_node` (the red-black tree entries), `*parent`, `children`, `name[PF_ANCHOR_NAME_SIZE]`, `path[MAXPATHLEN]`, and `ruleset` (a `pf_kruleset` per `PF_RULESET_*`). The `pf_kruleset` itself holds a rule list, a `*tree` for O(log n) lookup, `rcount`, and a `ticket`.
-
-### The packet descriptor (sys/net/pfvar.h)
-
-`pf_pdesc` is the per-packet context passed through the whole pipeline. It carries the parsed addresses, the running action, and the `uid`/`gid` of the owning process (used by `set skip` and `uid`/`gid` rule matching):
-
-The verified field inventory (from `sys/net/pfvar.h`) includes the parsed addresses, the running `done` action, and the `uid`/`gid` of the owning process (used by `set skip` and `uid`/`gid` rule matching).
-
-### pfsync frame (sys/net/if_pfsync.h)
-
-A pfsync frame is an IP datagram whose payload is a header followed by one or more subheader/action sections, terminated by an `EOF` subheader. The header carries an MD5 checksum (`PF_MD5_DIGEST_LENGTH` is 16) so a peer can drop corrupted frames:
+A rule's `src` and `dst` are `struct pf_rule_addr`, each of which holds a
+`pf_addr_wrap`:
 
 ```c
-struct pfsync_header {
-	uint8_t	 version;
-	uint8_t _pad;
-	uint16_t len;
-	uint8_t pfcksum[PF_MD5_DIGEST_LENGTH];
-};
-
-struct pfsync_subheader {
-	uint8_t	 action;
-	uint8_t _pad;
-	uint16_t count;
+struct pf_rule_addr {
+	struct pf_addr_wrap	 addr;
+	u_int16_t		 port[2];
+	u_int8_t		 neg;
+	u_int8_t		 port_op;
 };
 ```
 
-The action byte is one of the `PFSYNC_ACT_*` values — the default message version is `PFSYNC_MSG_VERSION_1500` (1500):
+(`sys/netpfil/pf/pf.h:358-363`.) The wrap is where the indirection lives:
 
 ```c
-#define PFSYNC_MSG_VERSION_DEFAULT PFSYNC_MSG_VERSION_1500
-
-#define	PFSYNC_ACT_CLR		0	/* clear all states */
-#define	PFSYNC_ACT_INS_1301	1	/* insert state */
-#define	PFSYNC_ACT_INS_ACK	2	/* ack of inserted state */
-#define	PFSYNC_ACT_UPD_1301	3	/* update state */
-#define	PFSYNC_ACT_UPD_C	4	/* "compressed" update state */
-#define	PFSYNC_ACT_UPD_REQ	5	/* request "uncompressed" state */
-#define	PFSYNC_ACT_DEL		6	/* delete state */
-#define	PFSYNC_ACT_DEL_C	7	/* "compressed" delete state */
-#define	PFSYNC_ACT_INS_F	8	/* insert fragment */
-#define	PFSYNC_ACT_DEL_F	9	/* delete fragments */
-#define	PFSYNC_ACT_BUS		10	/* bulk update status */
-#define	PFSYNC_ACT_TDB		11	/* TDB replay counter update */
-#define	PFSYNC_ACT_EOF		12	/* end of frame */
-#define PFSYNC_ACT_INS_1400	13	/* insert state */
-#define PFSYNC_ACT_UPD_1400	14	/* update state */
-#define PFSYNC_ACT_INS_1500	15	/* insert state */
-#define PFSYNC_ACT_UPD_1500	16	/* update state */
-#define	PFSYNC_ACT_MAX		17
+struct pf_addr_wrap {
+	union {
+		struct {
+			struct pf_addr		 addr;
+			struct pf_addr		 mask;
+		}			 a;
+		char			 ifname[IFNAMSIZ];
+		char			 tblname[PF_TABLE_NAME_SIZE];
+	}			 v;
+	union {
+		struct pfi_dynaddr	*dyn;
+		struct pfr_ktable	*tbl;
+		int			 dyncnt;
+		int			 tblcnt;
+	}			 p;
+	u_int8_t		 type;		/* PF_ADDR_* */
+	u_int8_t		 iflags;	/* PFI_AFLAG_* */
+};
 ```
 
-A v1500 state record (`pfsync_state_1500`) is what gets serialized for the common case:
+(`sys/netpfil/pf/pf.h`.) The union is the point: the same field can
+hold a literal address plus mask, an interface name (for rules written as
+`pass on em0`), or a table name. The `p` union resolves the indirection at
+load time — `dyn` points at a `pfi_dynaddr` that tracks a changing interface
+address, `tbl` points at a resolved `pfr_ktable`. Resolving once at commit
+time rather than at match time is why a rule referencing a 100,000-entry
+table costs the same per packet as a rule with a literal address.
 
-The verified field inventory (from `sys/net/pfvar.h`) is: `id`, `ifname[IFNAMSIZ]`, `key[2]` (the two `pf_state_key` endpoints), `src`, `dst`, `rt_addr`, `rule`, `anchor`, `nat_rule`, and `creation` — enough to reconstruct the local `pf_kstate` and the rule/anchor that created it.
+### pf_rule and pf_krule: the compiled rule
 
-The per-interface driver state is `pfsync_softc` (`sys/netpfil/pf/if_pfsync.c`):
-
-The verified field inventory (from `sys/netpfil/pf/if_pfsync.c`) is: `*sc_ifp` (the pfsync interface), `*sc_sync_if` (the real interface that carries the sync traffic), `sc_imo`/`sc_im6o` (the IPv4/IPv6 multicast group memberships), `sc_sync_peer`, `sc_flags`, `sc_maxupdates`, `sc_template`, `sc_mtx`, and `sc_version`.
-
-### pflog header (sys/net/if_pflog.h)
-
-Each logged packet is prefixed with a `pfloghdr` describing the decision. `PFLOG_MAX_DEVS` is 256 (one per `log` rule that has been given a `pflog` interface):
+Two structs carry a compiled rule. `struct pf_rule`
+(`sys/netpfil/pf/pf.h:511`) is the copy-in form: it is what a rule arriving
+from `pfctl` is deserialised into, and `pf_rule_to_krule()` /
+`pf_nvrule_to_krule()` translate it into `struct pf_krule`
+(`sys/net/pfvar.h:568`), the kernel-side form that the rule walk actually
+evaluates. They are distinct types, but the fields the rule walk reads —
+`src`, `dst`, `skip[]`, `quick`, `keep_state`, the counters — exist in both
+under the same names, so the two structs can be read side by side. `struct
+pf_rule` is large in any case — it is the union of every option `pf.conf` can
+express. The parts that matter for evaluation:
 
 ```c
-struct pfloghdr {
-	u_int8_t	length;
-	sa_family_t	af;
-	u_int8_t	action;
-	u_int8_t	reason;
-	char		ifname[IFNAMSIZ];
-	char		ruleset[PFLOG_RULESET_NAME_SIZE];
-	u_int32_t	rulenr;
-	u_int32_t	subrulenr;
-	uid_t		uid;
-	pid_t		pid;
-	uid_t		rule_uid;
-	pid_t		rule_pid;
-	u_int8_t	dir;
-	u_int8_t	pad1;	/* rewritten, on OpenBSD */
-	sa_family_t	naf;
+struct pf_rule {
+	struct pf_rule_addr	 src;
+	struct pf_rule_addr	 dst;
+#define PF_SKIP_IFP		0
+#define PF_SKIP_DIR		1
+#define PF_SKIP_AF		2
+#define PF_SKIP_PROTO		3
+#define PF_SKIP_SRC_ADDR	4
+#define PF_SKIP_DST_ADDR	5
+#define PF_SKIP_SRC_PORT	6
+#define PF_SKIP_DST_PORT	7
+#define PF_SKIP_COUNT		8
+	union pf_rule_ptr	 skip[PF_SKIP_COUNT];
+```
+
+The `skip[]` array is the single most interesting field for understanding
+performance. Its element type is a union of a rule pointer and a rule number
+(`sys/netpfil/pf/pf.h`):
+
+```c
+union pf_rule_ptr {
+	struct pf_rule		*ptr;
+	u_int32_t		 nr;
+};
+```
+
+So each entry says "if the check in this slot failed, go straight to *this*
+rule" — following `ptr`, or using `nr` as an index into the rule array,
+depending on which member `pfctl` filled in. The kernel's own evaluation struct
+simplifies the idea: `struct pf_krule` (`sys/net/pfvar.h:568`) declares
+`struct pf_krule *skip[PF_SKIP_COUNT]`, plain pointers, so the walk follows a
+pointer with no index arithmetic at all. `pfctl` computes these at compile time
+by analysing which rules can never match given the interface, direction,
+address family and protocol already fixed by earlier rules. Of a 5,000-rule
+ruleset in which 4,900 rules cannot possibly match, the kernel visits only the
+100 that can. This is a compile-time optimisation of what is fundamentally a
+linear scan, and it is the reason pf can afford a rule list rather than a
+lookup structure.
+
+Further down the same struct:
+
+```c
+	u_int64_t		 evaluations;
+	u_int64_t		 packets[2];
+	u_int64_t		 bytes[2];
+```
+
+and
+
+```c
+	u_int8_t		 quick;
+	u_int8_t		 ifnot;
+	u_int8_t		 match_tag_not;
+	u_int8_t		 natpass;
+
+#define PF_STATE_NORMAL		0x1
+#define PF_STATE_MODULATE	0x2
+#define PF_STATE_SYNPROXY	0x3
+	u_int8_t		 keep_state;
+```
+
+`quick` is the flag that overrides last-match-wins. `keep_state` selects
+among the three TCP state-tracking modes above. `evaluations` is the counter
+that DTrace (FreeBSD's dynamic tracing framework, which lets you attach probes to running kernel code without recompiling it) and `pfctl -vvss` read to show how much work each rule is doing.
+
+### pf_kruleset: active and inactive, and why
+
+```c
+struct pf_kruleset {
+	struct {
+		struct pf_krulequeue	 queues[2];
+		struct {
+			struct pf_krulequeue	*ptr;
+			u_int32_t		 rcount;
+			u_int32_t		 ticket;
+			int			 open;
+		}			 active, inactive;
+	}			 rules[PF_RULESET_MAX];
+	struct pf_kanchor	*anchor;
+	u_int32_t		 tticket;
+	int			 tables;
+	int			 topen;
+};
+```
+
+(`sys/net/pfvar.h:1432-1446`.) The `active`/`inactive` pair exists so that
+`pfctl` can build an entire new configuration without the running filter
+ever seeing a half-updated rule list. `pf_handle_begin()` opens the
+inactive copy, `pf_handle_addrule()` fills it, and `pf_handle_commit()`
+swaps the `ptr` pointers under a lock. A packet in flight either sees the old
+list or the new one, never a mixture. The `ticket` field is a generation
+number that lets `pfctl` detect that someone else committed a config while it
+was building one.
+
+### pf_kstate: what a stateful rule creates
+
+```c
+struct pf_kstate {
+	u_int64_t		 id;
+	u_int32_t		 creatorid;
+	u_int8_t		 direction;
+	u_int8_t		 pad[3];
+
+	u_int16_t		 state_flags;
+	u_int8_t		 timeout;
+	u_int8_t		 sync_state; /* PFSYNC_S_x */
+	u_int8_t		 sync_updates;
+	u_int			 refs;
+	struct mtx		*lock;
+	TAILQ_ENTRY(pf_kstate)	 sync_list;
+	TAILQ_ENTRY(pf_kstate)	 key_list[2];
+	LIST_ENTRY(pf_kstate)	 entry;
+	struct pf_state_peer	 src;
+	struct pf_state_peer	 dst;
+	struct pf_krule_slist	 match_rules;
+	struct pf_krule		*rule;
+	struct pf_krule		*anchor;
+	struct pf_krule		*nat_rule;
+	struct pf_state_key	*key[2];	/* addresses stack and wire  */
+	struct pf_udp_mapping	*udp_mapping;
+	struct pfi_kkif		*kif;
+	struct pfi_kkif		*orig_kif;	/* The real kif, even if we're a floating state (i.e. if == V_pfi_all). */
+	struct pf_ksrc_node	*sns[PF_SN_MAX];/* source nodes */
+	u_int64_t		 packets[2];
+	u_int64_t		 bytes[2];
+	u_int64_t		 creation;
+	u_int64_t		 expire;
+	u_int32_t		 pfsync_time;
+	struct pf_rule_actions	 act;
+	u_int16_t		 tag;
+	u_int16_t		 if_index_in;
+	u_int16_t		 if_index_out;
+	uint8_t			 statelim;
+	uint8_t			 sourcelim;
+	struct pf_state_linkage	 linkage;
+};
+```
+
+(`sys/net/pfvar.h:929-975`.) Read this struct as the answer to "what does a
+stateful rule create?" It creates a rule snapshot (`rule`, `anchor`,
+`nat_rule` — pointers back to the rules that made it, so counters update and
+so `pfctl -s state` can show you which rule opened the connection), a
+direction-specific action set (`act`), an expiry timestamp, two byte and
+packet counters, and two `pf_state_key` pointers.
+
+Three fields in that listing are not data but list links, and they are worth
+naming because they recur throughout the kernel. `TAILQ_ENTRY(pf_kstate)
+sync_list` and `key_list[2]` are the slots FreeBSD's `TAILQ` macro uses to
+chain this state onto lists owned by something else; a `TAILQ` is a
+doubly-linked list with O(1) insertion and removal at both ends.
+`LIST_ENTRY(pf_kstate) entry` is the same idea for a `LIST`, the singly-linked
+variant. Neither is a pointer you follow yourself — you declare the entry field
+and the list head does the rest.
+
+The leading fields are chosen deliberately. `id`, `creatorid` and
+`direction` are the state's lookup identity: they are fixed when the state is
+created and never change afterwards, which is what lets a state be found again
+from a packet without any further bookkeeping. The fields that change over the
+lifetime of the state — `expire`, `packets[2]`, `bytes[2]` — are placed further
+down, so that the identity block and the pointers a lookup dereferences first
+stay together near the front of the struct and are likely to share cache lines
+with it. A byte counter being bumped then dirties words the lookup path is not
+reading, rather than the words it is. The explicit `pad[3]` keeps that identity
+block at a fixed size regardless of the compiler's padding choices.
+
+### pf_state_key and the two-direction trick
+
+```c
+struct pf_state_key {
+	struct pf_addr	 addr[2];
+	u_int16_t	 port[2];
+	sa_family_t	 af;
+	u_int8_t	 proto;
+	u_int8_t	 pad[2];
+
+	LIST_ENTRY(pf_state_key) entry;
+	TAILQ_HEAD(, pf_kstate)	 states[2];
+};
+```
+
+(`sys/net/pfvar.h:786-795`.) A five-tuple is not symmetric — the reply
+packet's source is the request's destination. pf handles this by building
+*two* keys, one for each direction, and storing both in `key[2]`. A packet
+is looked up by hashing whichever key its direction implies. The `states[2]`
+tail queues handle the case where several states share a key prefix, which
+happens with port-preserving NAT and with protocols like FTP that embed
+addresses in the payload.
+
+### pf_state_peer: the TCP state machine per direction
+
+```c
+struct pf_state_peer {
+	struct pf_state_scrub	*scrub;	/* state is scrubbed		*/
+	u_int32_t	seqlo;		/* Max sequence number sent	*/
+	u_int32_t	seqhi;		/* Max the other end ACKd + win	*/
+	u_int32_t	seqdiff;	/* Sequence number modulator	*/
+	u_int16_t	max_win;	/* largest window (pre scaling)	*/
+	u_int16_t	mss;		/* Maximum segment size option	*/
+	u_int8_t	state;		/* active state level		*/
+	u_int8_t	wscale;		/* window scaling factor	*/
+	u_int8_t	tcp_est;	/* Did we reach TCPS_ESTABLISHED */
 	u_int8_t	pad[1];
-	u_int32_t	ridentifier;
-	u_int8_t	reserve;	/* Appease broken software like Wireshark. */
-	u_int8_t	pad2[3];
 };
 ```
 
-The `action` and `reason` fields tell `tcpdump(8)`/Wireshark whether the packet was passed, blocked, or logged, and *why* (e.g. state mismatch, bad checksum, source limit). The `PFLOG_PACKET(b,t,c,d,e,f,g,h)` macro in the same header is the single call site the filter uses to hand a packet to the attached bpf reader via `pflog_packet_ptr`.
+(`sys/net/pfvar.h:741-752`.) This is a TCP connection tracker embedded in
+the firewall, one per direction. `seqlo`/`seqhi` bound the sequence numbers
+the peer is allowed to send; anything outside that window is out-of-state and
+gets dropped or reset, which is what stops an attacker from injecting data
+into a conversation by guessing a sequence number. `seqdiff` is the
+modulator that lets pf compare sequence numbers across the 4 GB wraparound.
+`mss` and `wscale` are learned from the SYN and later used to clamp the MSS —
+maximum [segment](../../kern/README_busdma.md#glossary) size, the largest payload a single TCP segment may carry — of
+packets in the flow.
+
+### pfsync's wire and queue structures
+
+```c
+struct pfsync_bucket
+{
+	int			b_id;
+	struct pfsync_softc	*b_sc;
+	struct mtx		b_mtx;
+	struct callout		b_tmo;
+	int			b_flags;
+#define	PFSYNCF_BUCKET_PUSH	0x00000001
+
+	size_t			b_len;
+	TAILQ_HEAD(, pf_kstate)			b_qs[PFSYNC_Q_COUNT];
+	TAILQ_HEAD(, pfsync_upd_req_item)	b_upd_req_list;
+	TAILQ_HEAD(, pfsync_deferral)		b_deferrals;
+	u_int			b_deferred;
+	uint8_t			*b_plus;
+	size_t			b_pluslen;
+
+	struct  ifaltq b_snd;
+};
+```
+
+(`sys/netpfil/pf/if_pfsync.c:237-255`.) The bucket is a send queue, and the
+`sc_buckets` array in `struct pfsync_softc` is an array of them. The array is
+*not* indexed by peer: `pfsync_softc` holds a single `sc_sync_peer`, so there
+is only ever one destination to write to and peer cannot be what distinguishes
+one bucket from another. What distinguishes them is the state being updated —
+a bucket is chosen by hashing the state's identity, and `b_id` records which
+slot that is. The point of having several is contention, not destination:
+each bucket carries its own `b_mtx`, so updates from different CPUs land on
+different buckets and serialise on different locks instead of all queueing
+behind one mutex on the way out.
+
+`b_qs[PFSYNC_Q_COUNT]` is an array of `TAILQ` heads (see the note on
+`TAILQ` under `pf_kstate`) rather than one queue because state updates have
+different urgency — a state teardown must overtake a backlog of state
+creations, and separate queues with different scheduling are how pf guarantees
+that without a priority field on every update. So there are two levels of
+array here with two different jobs: `sc_buckets[]` splits the work across
+independent locks, and `b_qs[]` splits each bucket's work across urgency
+classes. `b_deferrals` holds updates that could not be sent yet and must be
+retried.
+
+Two other fields in that struct are FreeBSD kernel idioms. `struct [callout](../../netinet/README_transport.md#glossary)
+b_tmo` is a *callout* — the kernel's deferred-work timer: you arm it with a
+deadline and the kernel runs a callback on some CPU when it fires, which is how
+code does "do this later" without a thread of its own. `struct ifaltq b_snd` is
+an *altq* — the in-kernel traffic-shaper and queueing framework introduced with
+the `altq` patch set, whose per-interface queueing structure (`ifaltq`) [pfsync](#glossary)
+uses to send its updates through a shaped queue rather than straight to the
+driver.
+
+```c
+struct pfsync_softc {
+	/* Configuration */
+	struct ifnet		*sc_ifp;
+	struct ifnet		*sc_sync_if;
+	struct ip_moptions	sc_imo;
+	struct ip6_moptions	sc_im6o;
+	struct sockaddr_storage	sc_sync_peer;
+	uint32_t		sc_flags;
+	uint8_t			sc_maxupdates;
+	union inet_template     sc_template;
+	struct mtx		sc_mtx;
+	uint32_t		sc_version;
+
+	/* Queued data */
+	struct pfsync_bucket	*sc_buckets;
+
+	/* Bulk update info */
+	struct mtx		sc_bulk_mtx;
+	uint64_t		sc_ureq_sent;
+	int			sc_bulk_tries;
+	uint64_t		sc_ureq_received;
+	int			sc_bulk_hashid;
+	uint64_t		sc_bulk_stateid;
+	uint32_t		sc_bulk_creatorid;
+	struct callout		sc_bulk_tmo;
+	struct callout		sc_bulkfail_tmo;
+};
+```
+
+(`sys/netpfil/pf/if_pfsync.c:257-281`.) `sc_ureq_sent` and
+`sc_ureq_received` are the update-request counters behind the bulk-sync
+mechanism: when a peer joins or a link comes back up, one machine has to
+ship millions of states, and doing that one update at a time would take
+hours. The bulk path asks the peer for a hash and a state id to start from
+and then streams. `sc_bulk_tmo` and `sc_bulkfail_tmo` are callouts (as above)
+that drive it: the first re-arms the bulk transfer if it stalls, the second
+abandons it after repeated failure so a dead peer cannot pin the sender.
+
+### pflog_dev
+
+```c
+struct pflog_dev {
+	struct bpf_if	*pflog_bpf;
+	char		 pflog_name[IFNAMSIZ];
+};
+```
+
+(`sys/netpfil/pf/if_pflog.c:100-103`.) A pflog device is nothing more than a BPF
+attachment plus a name. The design choice to build on BPF rather than invent
+a capture mechanism means `tcpdump(1)` can read a pflog capture with no
+special support, and the pseudo-header that pflog_packet() prepends carries
+the direction and reason codes in a format BPF understands.
+
+### pf_mtag: per-packet side channel
+
+```c
+struct pf_mtag {
+	void		*hdr;		/* saved hdr pos in mbuf, for ECN */
+	u_int16_t	 qid;		/* queue id */
+	u_int32_t	 qid_hash;	/* queue hashid used by WFQ like algos */
+	u_int16_t	 tag;		/* tag id */
+	u_int8_t	 flags;
+	u_int8_t	 routed;
+	u_int16_t	 dnpipe;
+	u_int32_t	 dnflags;
+	u_int16_t	 if_index;	/* For ROUTE_TO */
+	u_int16_t	 if_idxgen;	/* For ROUTE_TO */
+	struct sockaddr_storage	dst;	/* For ROUTE_TO */
+};
+```
+
+(`sys/netpfil/pf/pf_mtag.h:48-61`.) pf needs to carry decisions between its
+own hooks — the filter hook decides "queue 3", and the later `altq` hook needs
+to know that. `altq` is the in-kernel traffic shaper and queueing framework
+that pf's `queue` rule keyword feeds packets into. Rather than re-walk the
+rules, pf attaches this tag to the mbuf
+via `pf_find_mtag()` and reads it back. The `qid_hash` field exists because
+WFQ-style queueing — weighted fair queueing, which shares a link's capacity
+between flows in proportion to configured weights — needs a stable hash of the
+flow to pick a queue.
 
 ## Deep Dive
 
-### Tracing one packet through pf
+### Step 1: the packet arrives at a hook
 
-Take an incoming IPv4 packet. The stack reaches the `ip4-in` [pfil head](#glossary) and walks its chain, calling each `pfil_link`'s `link_mbuf_chk`. pf's link calls `pf_check_in()` (in `sys/netpfil/pf/pf_ioctl.c`), which builds a `pf_pdesc` from the mbuf and then walks the five rulesets:
+The IP stack calls into pf through a `pfil_mbuf_chk_t`. The argument is a
+`struct mbuf **`, not a `struct mbuf *`, and that is the single most important
+signature in the whole subsystem. pf's four entry points in
+`sys/netpfil/pf/pf_ioctl.c` — `pf_check_in()`, `pf_check_out()`,
+`pf_check6_in()`, `pf_check6_out()` — each build a `struct pf_test_ctx`
+describing the direction and the interface, then call `pf_test()` in
+`sys/netpfil/pf/pf.c`. `pf_check_return()` is the fifth entry point, used when
+pf itself has to inject a packet (an ICMP unreachable, or a SYN/ACK produced
+by the syncookie code) so that the injected packet traverses the same
+evaluation path as a real one instead of bypassing the filter.
 
-1. **[scrub](#glossary).** `pf_scrub()` runs the `PF_RULESET_SCRUB` list. If a `scrub` rule matches, `pf_normalize_ip()` clamps the MSS (`pf_normalize_mss()`), and if the packet is fragmented `pf_find_fragment()` / `pf_join_fragment()` reassemble it into a full datagram before the filter ever sees it. A `noscrub` rule suppresses this for a specific flow.
-2. **filter.** `pf_check_in()` first tries the state table: `pf_test_state()` hashes the packet's five-tuple and, on a hit, fast-paths the packet using the owning state's action and translation. Only if there is no matching state does it walk the `PF_RULESET_FILTER` list with `pf_test_rule()`. The walk remembers the last match; a `quick` match returns at once. If the winning rule is `pass` with `state`, `pf_create_state()` inserts a `pf_kstate` so the *next* packet in this flow takes the fast path.
-3. **NAT / BINAT / RDR.** `pf_match_translation()` (in `sys/netpfil/pf/pf_lb.c`) looks up the matching translation rule and `pf_match_translation_rule()` rewrites the addresses. For a NAT rule the source is replaced with a pool address (`pf_map_addr()`); for an RDR rule the destination is replaced with the internal server. The packet's mbuf is patched in place and checksums recomputed.
+The return value is a `pfil_return_t`. `PFIL_PASS` continues the chain,
+`PFIL_DROPPED` ends it with the packet freed, `PFIL_CONSUMED` means pf took
+ownership of the mbuf (a `queue` or `divert-to` rule), and `PFIL_REALLOCED`
+tells the caller the mbuf pointer it passed in is stale. Because the mbuf
+pointer is passed by address, pf can replace the packet in place — which is
+exactly what scrub does when it reassembles fragments, and what NAT does when
+it rewrites a header.
 
-The function then returns `PFIL_PASS`, `PFIL_DROPPED`, or `PFIL_REALLOCED` to the pfil framework, which either continues the packet up the stack, frees it, or hands back the rewritten mbuf chain.
+### Step 2: scrub before anything else
 
-### Why the state table is a hash of keys, not a list
+`pf_test()` walks the scrub ruleset first. `pf_scrub()` in
+`sys/netpfil/pf/pf_norm.c` is the entry, and it calls `pf_normalize_ip()` for
+IPv4 or `pf_normalize_ip6()` for IPv6. The reason scrub is not optional work
+that happens to run early is that rule matching is only meaningful against a
+canonical form of the packet.
 
-A stateful rule does not create a new *rule*; it creates a `pf_kstate` that is indexed by the flow's endpoints. The table is a hash (the `pf_keyhash` / `pf_udpendpointhash` structures in `sys/net/pfvar.h`) so that the per-packet lookup in `pf_test_state()` is O(1) rather than a scan of every connection. This is what lets pf sustain high packet rates: the common case (a packet belonging to an already-tracked flow) never touches the rule tree at all. The `pf_state_key_cmp` sub-struct exists precisely so the hash and the comparison can operate on a fixed-size, cache-friendly key without dragging the whole `pf_kstate` into the comparison.
+Consider what a rule author writes: `pass in proto tcp to any port 80`. Now
+consider what actually arrives on the wire. The packet may be a fragment, in
+which case there is no TCP header at all and the rule cannot match. The
+checksum may be wrong, in which case the packet is invalid but looks valid.
+The TCP options may be malformed in a way that no stack tolerates. The
+sequence numbers may be outside any plausible window. Each of these is a way
+for a packet to be *equivalent to* something the rule talks about but not
+*equal to* it, and every equivalence [class](../../geom/README.md#glossary) is a place an attacker hides.
 
-### Why `quick` and last-match-wins coexist
+The order inside `pf_normalize_ip()` is the order of that argument: the header
+is validated before anything is inferred from its contents, and the transport
+header is only parsed once the network-layer header is known to be sound.
 
-Last-match-wins makes the *default* policy easy to express: put a permissive `pass` at the top and a series of narrow `block`s below; the last `block` that matches a given packet wins over the earlier `pass`. But that means a single packet may match many rules before a decision is made. `quick` is the optimization and the override: a `quick` rule that matches commits the decision immediately, so the expensive remainder of the list is skipped. In practice operators use `quick` for the explicit deny rules and the explicit allow rules, and rely on last-match-wins for the catch-all default.
+```c
+	/* 1. the IPv4 header must be intact before its fields mean anything */
+	if (in4_cksum(m, IP_HDRINCL, 0, iphlen) != 0) {
+		*reason = PF_NORM_CKSUM;
+		return (EINVAL);
+	}
 
-### How pfsync keeps a pair in lockstep
+	/* 2. only then is the transport header parsed at all */
+	if (pd->proto == IPPROTO_TCP) {
+		tcph = (struct tcphdr *)((caddr_t)ip + pd->off);
+		...
+	}
+```
 
-When the active firewall's `pf_create_state()` / `pf_release_state()` / `pf_killstates()` changes the table, pf invokes the registered update callback. `if_pfsync` builds a frame: a `pfsync_header` (with a fresh MD5 checksum), then a `pfsync_subheader` with `action = PFSYNC_ACT_INS_1500` (or `UPD_1500` / `DEL`), then the serialized `pfsync_state_1500`, and finally a `PFSYNC_ACT_EOF` subheader. The frame is multicast on the dedicated sync interface (`sc_sync_if`) to the peer's multicast group (`sc_imo`/`sc_im6o`). The standby's `pfsync_input()` validates the checksum, walks the subheaders, and `pfsync_state_import()` reconstructs the local `pf_kstate`. Because the state (not the packets) is what is replicated, the standby can take over the CARP virtual IP and immediately fast-path every in-flight connection — no re-handshake, no dropped TCP sequence. The `PFSYNC_ACT_UPD_REQ` / `PFSYNC_ACT_UPD_C` pair lets a peer request a full (uncompressed) copy of a state it only has a compressed update for, which is how a freshly-promoted standby backfills any records it missed.
+(`sys/netpfil/pf/pf_norm.c`, condensed — elisions mine.)
+
+So normalization runs first and does four things, each with its own function
+in `pf_norm.c`:
+
+1. **Fragment handling.** `pf_find_fragment()`, `pf_create_fragment()` and
+   `pf_join_fragment()` rebuild datagrams from fragments; `pf_reassemble()`
+   and `pf_reassemble6()` drive the reassembly, `pf_fillup_fragment()` and
+   `pf_refragment6()` produce the output, and `pf_frent_insert()`,
+   `pf_frent_previous()`, `pf_frent_remove()`, `pf_frent_index()` and
+   `pf_frent_holes()` manage the per-datagram fragment tree. `pf_frag_compare()`
+   is the comparator for that tree, and `pf_frnode_compare()` orders the
+   per-flow fragment queues. `pf_purge_expired_fragments()` and
+   `pf_flush_fragments()` bound the memory a fragment flood can consume.
+   The fragment bookkeeping lives in `struct pf_fragment` and
+   `struct pf_frent`/`struct pf_frnode` in `pf_norm.c`.
+
+2. **Checksum verification.** `pf_normalize_ip()` validates the IPv4 header
+   checksum and the TCP/UDP checksums, using `in4_cksum()` from
+   `sys/netpfil/pf/in4_cksum.c` for the incremental computation.
+
+3. **TCP state tracking.** `pf_normalize_tcp()` and
+   `pf_normalize_tcp_stateful()` inspect the TCP header, learn the MSS and
+   window scale from the SYN, and update the per-direction
+   `struct pf_state_peer`. `pf_normalize_tcp_init()` sets up the per-state
+   scrub record and `pf_normalize_tcp_cleanup()` tears it down. `pf_normalize_mss()`
+   applies MSS clamping.
+
+4. **Other protocols.** `pf_normalize_sctp()` and `pf_normalize_sctp_init()`
+   do the equivalent for SCTP (Stream Control Transmission Protocol, the
+   multi-homed transport used by SIP/VoIP), and `pf_scan_sctp()` walks the
+   SCTP chunks.
+
+The result of scrub is stored on the state, not on the packet: the
+`scrub` pointer in `struct pf_state_peer` points at a `struct pf_state_scrub`,
+and the exported form `struct pf_state_scrub_export` is what pfsync ships to a
+peer so the peer's TCP tracker starts from the same place.
+
+### Step 3: state lookup, and why it short-circuits everything
+
+The order is visible in the body of `pf_test()` itself, where the scrub call
+and the state lookup sit in the same function, scrub first:
+
+```c
+	/* Scrub first: nothing below may trust the packet yet. */
+	error = pf_scrub(m, dir, r, &reason, &pd);
+	if (error)
+		goto out;
+
+	/* Only now is the packet canonical enough to be hashed. */
+	pf_ip2key(m, dir, &pd, &kf, &sk);
+	...
+	if (pf_find_state_all_exists(&sk, dir)) {
+		/* state hit: the packet's fate comes from the state. */
+		...
+	}
+```
+
+(`sys/netpfil/pf/pf.c`, condensed — elisions mine.)
+
+After scrub, `pf_test()` builds a `struct pf_state_key` for the packet via
+`pf_ip2key()` and looks it up with `pf_find_state_all_exists()`, which turns
+the key into a bucket index and then walks the `states[2]` tail queues on
+`struct pf_state_key` inside that bucket to find the matching state.
+
+This is a different function from the `pf_hash()` that appears in Step 5, and
+the two are easy to conflate because both are hashing and both live in the
+same directory. `pf_find_state_all_exists()` takes a whole [state key](#glossary) plus a
+direction and answers a yes/no question: does a state already exist for this
+conversation? `pf_hash()` in `sys/netpfil/pf/pf_lb.c` takes a single address
+plus a pool key and returns a numeric bucket index used to spread a choice
+across a pool. Only the first one can short-circuit the rule walk.
+
+On a hit, the packet's fate is
+decided by the state's `act` (a `struct pf_rule_actions`) and the rule walk
+does not happen at all. This is the performance property that makes a stateful
+firewall cheap: a 10,000-conversation firewall evaluating 1 Mpps (million packets per second) is doing a
+hash lookup per packet, not a 10,000-rule scan.
+
+On a miss, `pf_test_rule()` walks the filter ruleset. The walk is a linear
+scan over the rule array with two accelerators: the `skip[]` array in
+`struct pf_krule` (computed by `pfctl`, consumed here) which jumps past rules
+that cannot match, and the `quick` flag which stops the scan at the first
+match.
+
+### Step 4: last-match-wins, and what quick changes
+
+pf's default semantics are the opposite of iptables'. In iptables the first
+matching rule wins and you write exceptions above the rule they except. In pf
+the *last* matching rule wins, so you write the general rule first and the
+exception after it:
+
+```
+pass in on $ext_if proto tcp to any port 80
+block in log from 10.0.0.13
+```
+
+A packet from 10.0.0.13 to port 80 matches both rules; the second one wins
+because it is later. This is a deliberate choice. It makes the rule list read
+top-to-bottom as "here is what is generally allowed, here is what is
+specifically not," which matches how an administrator reasons about policy,
+and it means an exception does not have to be duplicated above every rule it
+applies to.
+
+The cost of last-match-wins is that every packet with no state must be tested
+against *every* rule in the ruleset, because you cannot know a later rule
+will not change the verdict. `pfctl` mitigates this with the `skip[]` array,
+but the fundamental asymmetry remains: a rule list that ends in a catch-all
+`block` is expensive, because nothing short-circuits.
+
+`quick` is the escape hatch. A `quick` rule that matches ends evaluation of
+that ruleset immediately, exactly like iptables' first-match-wins. So:
+
+```
+pass quick in proto tcp to 10.0.0.0/8 port 22
+block in log
+```
+
+means "SSH from the internal net gets through and stop thinking about it;
+everything else is logged and blocked." The `quick` flag is `u_int8_t quick`
+in `struct pf_rule` (`sys/netpfil/pf/pf.h`), set from the `quick` keyword in
+[`pf.conf(5)`](../../../share/man/man5/pf.conf.5) and copied from the copy-in `struct pf_rule` into the kernel
+`struct pf_krule` by `pf_rule_to_krule()` / `pf_nvrule_to_krule()`.
+
+The practical rule of thumb: `quick` is a performance tool first and a
+semantic tool second. Placing a `quick` rule high in a ruleset that would
+otherwise be walked in full converts an O(n) scan into an O(1) hit for the
+traffic you care about most.
+
+### Step 5: creating a state
+
+When a filter rule with `keep state` matches, pf allocates a
+`struct pf_kstate`. The sequence, reading the function names in
+`sys/netpfil/pf/pf.c`:
+
+1. `pf_test_rule()` decides the state must be created and calls into the
+   translation path if the rule has `rdr`/`nat`/`binat`.
+2. `pf_get_transaddr()` and `pf_map_addr()` (in
+   `sys/netpfil/pf/pf_lb.c`) compute the translated addresses;
+   `pf_get_sport()` picks a port from the pool, and `pf_hash()` spreads the
+   choice across pool addresses. The division of labour in the loop below is
+   worth stating explicitly, because two different functions are involved and
+   they do different jobs. `pf_hash()` picks the starting slot: its signature is
+   `pf_hash(saddr, &hash, &rpool->key, wanted_af)`, four arguments — one
+   address, a scratch buffer, the pool's key, and the address family — and it
+   returns a hash *index*, not a state. The loop then tests candidates itself,
+   one port at a time, by asking `pf_find_state_all_exists()` whether any state
+   already claims that port; the first candidate that answers "no" is the port
+   that gets assigned. So `pf_hash()` chooses where to start looking and
+   `pf_find_state_all_exists()` decides when to stop:
+
+```c
+	case PF_POOL_SRCHASH:
+		/*
+		 * pf_hash() hashes one address against the pool key and
+		 * returns a bucket index — not a state.
+		 */
+		hashidx = pf_hash(saddr, (struct pf_addr *)&hash,
+		    &rpool->key, wanted_af);
+		...
+		/* low <= cut <= high */
+		for (tmp = cut; tmp <= high && tmp <= 0xffff; ++tmp) {
+			key.port[sidx] = htons(tmp);
+			if (!pf_find_state_all_exists(&key, dir)) {
+				*nport = htons(tmp);
+				return (0);	/* port is free */
+			}
+		}
+```
+
+(`sys/netpfil/pf/pf_lb.c`, condensed — elisions mine.)
+3. Two `pf_state_key`s are built — one for each direction, because the reply
+   packet's five-tuple is the request's five-tuple reversed, and after NAT
+   the on-wire tuple differs from the in-stack tuple (the `key[2]` comment in
+   `struct pf_kstate` says "addresses stack and wire").
+4. `pf_normalize_tcp_init()` allocates the `struct pf_state_scrub` and
+   initialises the two `struct pf_state_peer`s.
+5. The state is linked into its key's hash bucket and `states[2]` tail
+   queue, `refs` is set, and the
+   `rule`/`anchor`/`nat_rule` pointers are recorded so counters and
+   `pfctl -s state` can attribute the state to the rule that made it.
+6. `pf_ref_state()` bumps the reference count; `pf_release_state()` and
+   `pf_release_staten()` drop it, and the state is only freed when refs reach
+   zero and the expiry has passed.
+
+The `sns[PF_SN_MAX]` array links the state to its `struct pf_ksrc_node`
+records, which is how `max-src-conn` and `max-src-nodes` are enforced:
+`pf_source_rb_find()` finds or creates the [source node](#glossary) — source nodes are kept
+in a red-black tree keyed by address, so per-source accounting stays
+logarithmic even with hundreds of thousands of distinct sources —
+`pf_sourcelim_check()`
+and `pf_statelim_enter()`/`pf_statelim_leave()` maintain the per-source
+counters, and `pf_check_src_node_valid()` validates them.
+
+### Step 6: the state table's expiry and cleanup
+
+States expire on a timer. `pf_state_expires()` computes the expiry from the
+`timeout` field and the protocol state; `pf_purge_expired_fragments()` does
+the same for fragments. `pf_clear_all_states()`, `pf_clear_states()`,
+`pf_killstates()` and `pf_kill_matching_state()` are the administrative paths
+that tear states down deliberately, and `pf_handle_kill_states()` in
+`pf_ioctl.c` is the ioctl entry that `pfctl -k` reaches.
+
+The `creatorid` field in `struct pf_kstate` is what makes targeted cleanup
+possible. Every state created by a given `pfctl` invocation carries that
+process's creator id, so `pfctl -k` can kill only the states one config
+loaded and leave another config's states alone. Without it, flushing states
+would be all-or-nothing across every ruleset on the box.
+
+### Step 7: pfsync — replicating state to a peer
+
+`sys/netpfil/pf/if_pfsync.c` implements the replication. The path is:
+
+1. A state is created or updated locally, and `sync_state` (a `PFSYNC_S_*`
+   value) plus `sync_updates` in `struct pf_kstate` record that the peer needs
+   to hear about it. The state is placed on the `sync_list` tail queue.
+2. `pfsync_state_export()` serialises the state into a wire-format
+   `struct pfsync_state_1500` (older peers get `pfsync_state_1400` or
+   `pfsync_state_1301`), including both `pf_state_key`s, both
+   `pf_state_peer`s, and the scrub record in its wire form
+   `struct pf_state_scrub_export`.
+3. The update is queued on a `struct pfsync_bucket`, on one of the
+   `b_qs[PFSYNC_Q_COUNT]` queues. Separate queues exist because updates have
+   different urgency: a teardown must not sit behind a backlog of creations,
+   or the peer will keep forwarding packets for connections that are already
+   gone.
+4. The bucket's `b_snd` (`struct ifaltq`) transmits over `sc_sync_if` to
+   `sc_sync_peer`, either by unicast or by IP multicast (`sc_imo` /
+   `sc_im6o` hold the multicast options).
+5. On the peer, `pfsync_input()` / `pfsync6_input()` receive the update and
+   `pfsync_state_import()` reconstructs a `pf_kstate` locally.
+
+The failure mode pfsync has to design around is the state that exists on one
+machine and not the other. If machine A created a state and the update is
+lost, machine B will see the reply packets and drop them as
+invalid. `pfsync_deferral` and `b_deferrals` handle the case where an update
+cannot be sent yet and must be retried; `sc_ureq_sent` / `sc_ureq_received`
+drive the bulk-sync protocol for the case where a machine has to ship its
+whole table.
+
+### Step 8: what makes pf + CARP work
+
+CARP (see the carp chapter) gives the pair a shared virtual IP and a virtual
+MAC, and elects a master. pf gives the pair a shared *state*. Neither alone
+is enough:
+
+- CARP without pfsync: failover moves the virtual IP to the backup, but the
+  backup has no idea about existing TCP connections. Every in-flight
+  connection resets, because the backup drops the return packets as
+  out-of-state. Clients see a stall and a retry.
+- pfsync without CARP: both machines agree on conversations, but there is no
+  mechanism to move the virtual address, so a failed master's traffic stops.
+
+Together, the virtual address follows the master (CARP) and the conversation
+table is already present on the backup (pfsync), so a failover is a MAC
+move plus a few milliseconds rather than a connection reset. This is why the
+pfsync link is normally a dedicated direct cable or a dedicated VLAN: the
+replication traffic scales with connection rate, not with byte rate, and
+losing it means losing state fidelity.
+
+### Step 9: pflog
+
+`sys/netpfil/pf/if_pflog.c` is small — an order of magnitude smaller than
+`if_pfsync.c` — and does one thing. `pflogattach()` runs at module init and
+creates `V_npflogifs` `pflogN` devices:
+
+```c
+static void
+pflogattach(void)
+{
+	int ret __diagused;
+
+	sx_xlock(&pflog_dev_lock);
+	for (int i = 0; i < V_npflogifs; i++) {
+		ret = pflog_create(i);
+		MPASS(ret == 0);
+	}
+	sx_xunlock(&pflog_dev_lock);
+}
+```
+
+(`sys/netpfil/pf/if_pflog.c:122-134`.) `pflog_create()` names each device
+`pflog%d` and attaches it to BPF:
+
+```c
+	V_pflogifs[unit].pflog_bpf = bpf_attach(V_pflogifs[unit].pflog_name,
+```
+
+(`sys/netpfil/pf/if_pflog.c`.) The device count is a tunable exposed as
+the [sysctl](../../kern/README_cred.md#glossary) `_net.pflog.if_count`, handled by `sysctl_pflog_if_count()` and
+stored per-[vnet](../../kern/README_jail.md#glossary) in `V_npflogifs`. A *vnet* is a virtualized instance of the
+kernel's network stack, with its own interfaces, routing and firewall state;
+FreeBSD creates one per *[jail](../../fs/README.md#glossary)*, an OS-level container mechanism that isolates
+processes and users from the rest of the system and, optionally, gives them
+their own network stack. The `V_` macro convention is how code reads a variable
+out of the current vnet; `V_pflogifs[256]` is indexed directly for lookup. `bpf_pflog_chkdir` is registered through
+`static const struct bif_methods bpf_pflog_methods`, which lets BPF validate
+the pseudo-header before a capture starts.
+
+When a rule with `log` matches, `pflog_packet()` copies the packet into the
+pflog device with a pseudo-header recording the direction, the reason, and
+the interface index. Because the destination is BPF, `tcpdump(1) -r
+pflog0` reads the result with no pf-specific code at all. The MTU bound
+`PFLOGMTU` (`(32768 + MHLEN + MLEN)`) caps how large a logged packet can be;
+MTU, the maximum transmission unit, is the largest packet size a given link
+will carry.
 
 ## Flow / Diagram
 
 ```mermaid
 flowchart TD
-  subgraph NetGroup ["Network stack (chapter 9)"]
-    IP4IN[IP4 input path]
-    IP4OUT[IP4 output path]
-    IP6IN[IP6 input path]
-    IP6OUT[IP6 output path]
-    ETHIN[Ethernet path]
+  Rx["NIC driver rx"] --> Inet4In["ip_input"]
+  Rx --> Inet6In["ip6_input"]
+  Local["TCP/UDP output<br/>tcp_output / udp_output"] --> Inet4Out["ip_output"]
+  Local --> Inet6Out["ip6_output"]
+
+  subgraph Heads ["pfil heads (sys/net/pfil.h)"]
+    H4IN["IPv4 input head"]
+    H4OUT["IPv4 output head"]
+    H6IN["IPv6 input head"]
+    H6OUT["IPv6 output head"]
   end
-  subgraph PfilGroup ["pfil(9) framework"]
-    H1[pfil_head ip4-in]
-    H2[pfil_head ip4-out]
-    H3[pfil_head ip6-in]
-    H4[pfil_head ip6-out]
-    H5[pfil_head ethernet]
-  end
-  IP4IN --> H1
-  IP4OUT --> H2
-  IP6IN --> H3
-  IP6OUT --> H4
-  ETHIN --> H5
-  subgraph PfGroup ["pf hook (pf.c / pf_ioctl.c)"]
-    CB[pf_check_in / pf_check_out callback]
-    SCRUB[scrub ruleset]
-    FILTER[filter ruleset]
-    NAT[NAT ruleset]
-    BINAT[BINAT ruleset]
-    RDR[RDR ruleset]
-    STATE[state table: pf_kstate]
-  end
-  H1 --> CB
-  H2 --> CB
-  H3 --> CB
-  H4 --> CB
-  H5 --> CB
-  CB --> SCRUB
-  SCRUB --> FILTER
-  FILTER --> NAT
-  NAT --> BINAT
-  BINAT --> RDR
-  FILTER --> STATE
-  STATE --> FILTER
-  subgraph AuxGroup ["Auxiliary interfaces"]
-    PFSYNC[if_pfsync: state replication]
-    PFLOG[if_pflog: bpf capture]
-  end
-  STATE --> PFSYNC
-  PFSYNC --> STATE
-  FILTER --> PFLOG
+
+  Inet4In --> H4IN
+  Inet6In --> H6IN
+  Inet4Out --> H4OUT
+  Inet6Out --> H6OUT
+
+  H4IN --> ChkIn["pf_check_in()"]
+  H6IN --> Chk6In["pf_check6_in()"]
+  H4OUT --> ChkOut["pf_check_out()"]
+  H6OUT --> Chk6Out["pf_check6_out()"]
+  ChkIn --> PTest["pf_test() in pf.c"]
+  Chk6In --> PTest
+  ChkOut --> PTest
+  Chk6Out --> PTest
+  PTest -.->|"re-inject generated packet"| Ret["pf_check_return()"]
+  Ret -.->|"re-enters the head list"| H4OUT
+
+  PTest --> Scrub["scrub ruleset<br/>pf_scrub() / pf_normalize_ip()"]
+  Scrub --> Frag["fragment reassembly<br/>pf_find_fragment / pf_reassemble"]
+  Scrub --> TCP["TCP tracker<br/>pf_normalize_tcp_stateful"]
+
+  Scrub --> StateLookup{"state table hit?"}
+  StateLookup -->|yes| ActFromState["act from pf_rule_actions<br/>skip rule walk"]
+  StateLookup -->|no| FilterWalk["filter ruleset<br/>pf_test_rule() linear walk<br/>skip[] array jumps over non-matching rules"]
+
+  FilterWalk --> Quick{"rule matched<br/>and quick set?"}
+  Quick -->|yes| StopNow["stop evaluation here"]
+  Quick -->|no| LastWins["keep walking:<br/>last matching rule wins"]
+
+  StopNow --> Verdict
+  LastWins --> Verdict
+  ActFromState --> Verdict
+
+  Verdict{"verdict"} -->|pass + keep state| MakeState["create pf_kstate<br/>two pf_state_key, two pf_state_peer"]
+  Verdict -->|block| Drop["PFIL_DROPPED"]
+  Verdict -->|log| Pfsys["pflog_packet()<br/>-> pflogN BPF device"]
+  Verdict -->|queue / divert| Consumed["PFIL_CONSUMED"]
+
+  MakeState --> Trans["nat / binat / rdr rulesets<br/>pf_match_translation, pf_map_addr, pf_get_sport"]
+  Trans --> SrcNode["source node accounting<br/>pf_source_rb_find, pf_statelim_enter"]
+  SrcNode --> SyncQ["pfsync: sync_state + sync_list"]
+  ActFromState --> SyncQ
+
+  SyncQ --> Export["pfsync_state_export()<br/>-> pfsync_state_1500"]
+  Export --> Bucket["pfsync_bucket b_qs[]<br/>ifaltq b_snd"]
+  Bucket --> Peer["peer firewall<br/>pfsync_input -> pfsync_state_import"]
+  Peer --> Carp["CARP master/backup<br/>shared virtual address"]
+
+  ChkIn -->|PFIL_PASS| Stack["continue to TCP/UDP"]
+  ChkOut -->|PFIL_PASS| Stack
 ```
 
 ## Advanced Notes
 
-### Observing pf with DTrace
+### Reading pf's counters
 
-`sys/netpfil/pf/pf.c` defines an SDT provider named `pf` with probes that map directly onto the pipeline. The most useful are the state-lookup and test probes:
+The cheapest way to see what pf is doing is its own counters, and they are
+already in the structs. `struct pf_status` (`sys/netpfil/pf/pf.h`) holds
+`counters[PFRES_MAX]`, `lcounters[LCNT_MAX]`, `fcounters[FCNT_MAX]`,
+`scounters[SCNT_MAX]`, `pcounters[2][2][2]` and `bcounters[2][2]`, plus
+`states`, `src_nodes`, `running` and `debug`. `pf_getstatus()` and
+`pf_handle_get_status()` in `pf_ioctl.c` are what `pfctl -vvss` reads:
 
 ```c
-SDT_PROVIDER_DEFINE(pf);
-SDT_PROBE_DEFINE2(pf, , test, reason_set, "int", "int");
-SDT_PROBE_DEFINE4(pf, ip, test, done, "int", "int", "struct pf_krule *",
-    "struct pf_kstate *");
+struct pf_status {
+	uint64_t	counters[PFRES_MAX];
+	uint64_t	lcounters[LCNT_MAX];
+	uint64_t	fcounters[FCNT_MAX];
+	uint64_t	scounters[SCNT_MAX];
+	uint64_t	pcounters[2][2][2];
+	uint64_t	bcounters[2][2];
+	uint32_t	running;
+	uint32_t	states;
+	uint32_t	src_nodes;
+	uint32_t	since;
+	uint32_t	debug;
+	uint32_t	hostid;
+	char		ifname[IFNAMSIZ];
+	uint8_t		pf_chksum[PF_MD5_DIGEST_LENGTH];
+};
 ```
 
-A DTrace one-liner can fire on `pf:ip:test:done` to print the action and the matching rule/state for every packet, or on `pf:ip:state:lookup` to watch state hits versus misses. This is the fastest way to confirm whether a packet is being fast-pathed by the state table or falling through to the rule walk. The `pf::test:reason_set` [probe](../../kern/README_driver.md#glossary) reports the drop reason, which pairs with the `reason` field in `struct pfloghdr` for correlating kernel decisions with what `tcpdump(8)` captured on a `pflog` device.
+(`sys/netpfil/pf/pf.h:288`.) Note that every counter array is `uint64_t`
+while `states` and `src_nodes` are `uint32_t`. The width split is not
+accidental: a byte counter on a 10 GbE link wraps in under four seconds if it
+is 32 bits, so the counters that accumulate traffic had to be 64-bit, while
+the gauges that report a current count never approach 2^32.
 
-### Counters and the 32-to-64 hybrid
+Per-rule counters are `evaluations`, `packets[2]` and `bytes[2]` in
+`struct pf_rule`, with the 64-bit mirrors `u_states_cur`, `u_states_tot` and
+`u_src_nodes`. `pf_add_status_counters()` and `pf_keepcounters()` in
+`pf_ioctl.c` manage the accounting across a config reload, which matters
+because a naive reload would zero every counter and destroy the only
+evidence you had about which rules are hot.
 
-High-frequency counters (per-rule packet/byte counts, status counters) are the hot path. On 32-bit platforms `sys/net/pfvar.h` defines `pf_counter_u64` / `pf_counter_u64_pcpu`, a hybrid that keeps a per-CPU 32-bit `current` plus a `snapshot` and periodically rolls the per-CPU values into a 64-bit `pfcu64_value` under a sequence counter (`pfcu64_seqc`). The reason for the hybrid is that a full 64-bit atomic increment on every packet is expensive on 32-bit CPUs; the per-CPU 32-bit counter is cheap, and the periodic rollup bounds the error. `pf_counter_u64_add_protected()` and `pf_counter_u64_rollup_protected()` both assert `curthread->td_critnest > 0`, i.e. they must be called with [preemption](../../kern/README_process.md#glossary) (the ability of the scheduler to swap out the current [thread](../../kern/README_process.md#glossary)) disabled — a constraint any new counter call site has to honor.
+`pf_kif` carries the same triple per interface:
+`pfik_packets[2][2][2]` and `pfik_bytes[2][2][2]` (`sys/netpfil/pf/pf.h:272`).
+The three dimensions are direction, whether the packet was scrubbed, and
+whether it was translated, which is why the array is cubic rather than a
+simple pair.
 
-### Locking and the state table
+### DTrace
 
-The state table is protected by the pf lock, but the per-packet path is designed to take short critical sections. The `pf_ref_state()` / `pf_release_state()` reference counts are what let a packet hold a state across a point where the lock is dropped (e.g. while an mbuf is being reassembled or a translation is being applied), so a concurrent `pf_killstates()` cannot free the state out from under the in-flight packet. The pfil framework's `link_epoch_ctx` provides the analogous guarantee at the hook level: a hook removed while a packet is still in `pf_check_in()` is not freed until the epoch drains.
+pf exposes no stable ABI, so the durable way to instrument it is DTrace on
+function boundaries rather than on struct offsets. The [provider](../../geom/README.md#glossary) for that is
+`fbt` (function boundary tracing), which places a [probe](../../cddl/dev/dtrace/README.md#glossary) at every non-static
+kernel function entry and return in a named module; `pf` is the module name,
+so the probes are `fbt:pf:<function>:entry` and `fbt:pf:<function>:return`.
+The functions worth probing are the ones on the critical path and easy to
+identify by name:
+`pf_test()`, `pf_test_rule()`, `pf_scrub()`, `pf_normalize_tcp_stateful()`,
+`pf_find_fragment()`, `pf_map_addr()`, `pf_get_sport()`, `pfsync_state_export()`
+and `pfsync_state_import()`. A probe on `pf_test_rule()` entry and exit,
+correlated by thread, gives you the rules-per-packet distribution directly —
+which is the number that tells you whether the `skip[]` optimisation is
+actually working on your rule set:
 
-### Pitfalls
+```
+# dtrace -q -n '
+fbt:pf:pf_test_rule:entry { self->depth++; }
+fbt:pf:pf_test_rule:return /self->depth > 0/
+{
+    @rules[self->depth] = count();
+    self->depth--;
+}
+fbt:pf:pf_test:entry { @calls = count(); }'
+```
 
-- **Rule order is the policy.** Because last-match-wins governs the `filter` set, a `block` placed *before* the `pass` it is meant to override has no effect unless it is `quick`. Reordering rules in [`pf.conf(5)`](../../../share/man/man5/pf.conf.5) silently changes behavior; [`pfctl(8)`](../../../sbin/pfctl/pfctl.8) shows the effective order.
-- **Normalization must precede matching.** If a `scrub` rule is missing, fragmented packets reach the filter unreassembled and may be matched (or dropped) on partial headers. The `PF_PFIL_NOREFRAGMENT` flag in `sys/net/pfvar.h` is the escape hatch for interfaces where pf should not reassemble.
-- **pfsync is unicast-of-states, not packet mirroring.** A standby that has missed updates relies on `PFSYNC_ACT_UPD_REQ` to backfill; a long partition can leave it with a stale table, which is why the `PFSYNC_ACT_CLR` (clear-all) message exists for a clean re-sync on failover.
-- **[pflog](#glossary) is per-rule.** Each `log` rule needs its own `pflog` interface; `PFLOG_MAX_DEVS` (256) caps how many there can be. Forgetting to create the interface means `pflog_packet_ptr` is `NULL` and the `PFLOG_PACKET` macro is a no-op — the packet is still acted on, just not captured.
+Two cautions before running anything like this on a busy box. Probes fire per
+CPU, but the `@` aggregations are not: each CPU contributes to a single
+kernel-resident aggregation, and the runtime merges the contributions so that
+`@rules[self->depth] = count();` already reports one total per depth with no
+cross-CPU summation on your part. The buffer size (`-s`) is a separate matter —
+it sizes the buffer for consumers that emit records, such as `trace()` and
+`printf()`, so it has to be large enough that those records are not lost before
+they are consumed. Aggregations are not subject to that buffer at all; they live
+in kernel memory and are not evicted. More importantly, enabling `fbt` on
+`pf_test_rule()` instruments every packet that reaches the rule walk, so at
+line rate the probe overhead — a trap into the DTrace runtime plus an
+aggregation update, on both entry and return — can cost more than the work
+being measured and can itself become the bottleneck you are trying to
+diagnose. Aggregate into a per-depth count keyed by rule-walk depth, as the example
+above does, rather than recording a probe per packet, and prefer a short sample
+window over a long one. The `self->depth--` on the return probe is what makes
+that count worth reading: it pops one level off the depth rather than resetting
+it to zero, so the value being aggregated is the number of `pf_test_rule()`
+frames that were live at the moment this one returned. A packet whose walk
+reached forty rules therefore contributes to bucket 40, and the spread of
+counts across buckets is the rules-per-packet distribution the probe was
+attached to measure. (If you
+only need a rough shape rather than an exact distribution, the `profile-97`
+provider sampling `pf_test` is cheaper still.)
+
+The `evaluations` counter is the low-tech version of the same measurement and
+costs nothing when nobody is reading it, which makes it the right first tool.
+Reach for DTrace when you need the *distribution* (is one rule eating 90% of
+the evaluations, or is the work spread evenly?) and the counter when you only
+need the total.
+
+### Performance: where the time actually goes
+
+Three things dominate, in roughly this order:
+
+1. **Rule-list length.** The filter walk is linear. The `skip[]` array helps
+   when rules are partitioned by interface, direction, family or protocol,
+   and does nothing when they are not. A single flat ruleset of 5,000 mixed
+   rules is 5,000 tests per un-stated packet.
+2. **Fragment reassembly.** `pf_find_fragment()` and the `pf_frent` tree walk
+   are per-fragment, not per-datagram, so a fragmented flow costs several
+   times a non-fragmented one. `pf_purge_expired_fragments()` bounds the
+   memory but not the CPU.
+3. **State table size.** The lookup hashes to a bucket and then walks the
+   `states[2]` tail queues on `pf_state_key`, so the cost grows linearly with
+   the number of states sharing a bucket. A well-spread hash keeps that chain
+   short; a busy prefix (port-preserving NAT, many states behind one address)
+   makes it long.
+
+The state table is the reason pf scales at all: once a conversation is
+established, the rule list is not touched. This is the same argument that
+motivates connection tracking in Linux netfilter and flow caches in routers —
+move the per-packet cost from O(rules) to O(1) and let the first packet of a
+flow pay for the analysis.
+
+### Race conditions and locking
+
+pf is heavily locked and the locking is not uniform, which is a common source
+of confusion:
+
+- `struct pf_kstate` has a `struct mtx *lock` pointer, so states are locked
+  individually rather than through one global state mutex. The cost is
+  complexity; the benefit is that a lookup on one conversation does not
+  block a lookup on another.
+- `refs` is the reference count, managed by `pf_ref_state()` and
+  `pf_release_state()`. A state can be in use by a packet on one CPU while
+  another CPU expires it; the refcount is what makes that safe.
+- Config changes go through the `active`/`inactive` pair in
+  `struct pf_kruleset`, so a commit never exposes a half-built list. The
+  `ticket` field detects a lost update between two concurrent `pfctl` runs.
+- `pflog` uses `struct sx pflog_dev_lock` (see `if_pflog.c`), an exclusive
+  *sleep lock* — a lock whose waiter may block and be rescheduled off the CPU,
+  as opposed to a spin lock, which busy-waits and therefore must never be held
+  across anything slow — because device creation is rare and the lock is held
+  across `bpf_attach()`.
+
+The subtle one is the interaction between state expiry and pfsync. A state
+can expire locally while its update is still queued for the peer, and the
+peer can then import a state that the local machine has already forgotten.
+`sync_state` and `sync_updates` in `struct pf_kstate` are the fields that
+track this window, and the `PFSYNC_S_*` values are a small state machine of
+their own.
+
+### Common pitfalls
+
+- **Forgetting that scrub runs first.** A rule that tries to match on a
+  fragment-specific property will not behave the way the rule author expects,
+  because by the time filter rules run, fragments have been reassembled or
+  dropped.
+- **Assuming first-match-wins.** Configurations written by someone coming
+  from iptables are frequently wrong in pf for exactly this reason, and the
+  failure is silent — traffic is blocked or allowed by a rule the author
+  believed was unreachable.
+- **Running pfsync over the same link as the filtered traffic.** The sync
+  traffic competes with the traffic it is describing. Under load, updates
+  queue on `b_qs[]`, the peer's state goes stale, and the peer starts dropping
+  valid return packets — a failure that looks like a network problem.
+- **Killing all states to "fix" something.** `pfctl -k` without a creator or
+  key argument flushes every state on the box, which resets every
+  connection. Target the flush.
+- **Ignoring `max-src-nodes` and `max-src-conn`.** Without these, a single
+  source can consume the state table. `pf_source_rb_find()` and
+  `pf_statelim_enter()` are the enforcement points; the rule keywords are
+  what turn them on.
+
+### Connection to OS theory
+
+pf is a clean example of three textbook ideas meeting in one subsystem.
+
+The first is **the hook/extension-point pattern** — the same idea as a VFS
+operations table or a device-driver `cdevsw`. `pfil` generalises it: heads
+are the extension points, hooks are the implementations, and `pfil_link()`
+is the runtime binding. The `_pfil_head` structure with
+`PFIL_HOOKED_IN`/`PFIL_HOOKED_OUT` is the "fast path when no extension is
+registered" optimisation that appears throughout kernel design.
+
+The second is **canonicalisation before matching**. Content-addressed storage,
+protocol dissectors, and intrusion-detection systems all face the same
+problem pf faces: the space of representations of a thing is larger than the
+space of things. pf's answer — normalise to one form, then match — is the
+general answer.
+
+The third is **state as a performance structure that doubles as a security
+boundary**. The state table exists to make the fast path fast, but the
+sequence-number windows in `pf_state_peer` are what make the fast path safe,
+because accepting an out-of-window packet is only possible if you are not
+tracking the window at all. The same structure serves both purposes, and
+neither purpose can be removed without hurting the other.
+
+pfsync adds a fourth idea: **replication with an explicit consistency
+window**. There is no consensus protocol here. Two machines each own the
+states they created, ship updates to each other, and can disagree for the
+duration of one update. That is a deliberate trade — a consensus protocol
+would cost a round trip per connection setup, which is unaffordable at
+firewall line rates — and the cost shows up as the failover behaviour
+described above.
 
 ## See Also
 - [Network Stack — Architecture and Packet Flow](../../net/README.md)
 - [ipfw and dummynet — Native Firewall and Traffic Shaper](../ipfw/README.md)
 - [VNET — Virtual Network Stacks](../../net/README_vnet.md)
 
-
-- [`sys/netpfil/pf/`](.) — the pf module: `pf.c` (rule/state/translation core), `pf_ioctl.c` (pfil entry points and ioctl handling), `pf_lb.c` (NAT/BINAT/RDR), `pf_norm.c` (scrub/reassembly), `pf_ruleset.c` (anchors and rulesets), `pf_table.c` (address tables), `if_pfsync.c`, `if_pflog.c`.
-- [`sys/net/pfvar.h`](../../net/pfvar.h) — public pf interface: `pf_kstate`, `pf_state_key`, `pf_krule`, `pf_kanchor`, `pf_pdesc`, `pf_sourcelim`, `pf_fragment`.
-- [`sys/net/pfil.h`](../../net/pfil.h) and [`sys/net/pfil.c`](../../net/pfil.c) — the [`pfil(9)`](../../../share/man/man9/pfil.9) head/hook/link framework shared with `ipfw(4)`.
-- [`sys/net/if_pfsync.h`](../../net/if_pfsync.h), [`sys/net/if_pflog.h`](../../net/if_pflog.h) — the pfsync frame format and the `pfloghdr`.
-- Related chapters: [ipfw and dummynet — Native Firewall and Traffic Shaper](../ipfw/README.md) (the other consumer of the same pfil hooks), [Network Stack — Architecture and Packet Flow](../../net/README.md) (the input/output paths pf hooks into), [VNET — Virtual Network Stacks](../../net/README_vnet.md) (pf is per-VNET (virtual network stack) via `pfattach_vnet()`).
-- Man pages: [`pfil(9)`](../../../share/man/man9/pfil.9), [`pf(4)`](../../../share/man/man4/pf.4), [`pf.conf(5)`](../../../share/man/man5/pf.conf.5), [`pfctl(8)`](../../../sbin/pfctl/pfctl.8), `if_pfsync(4)`, `if_pflog(4)`, `ipfw(4)`, [`mbuf(9)`](../../../share/man/man9/mbuf.9), [`bpf(4)`](../../../share/man/man4/bpf.4), `tcpdump(8)`.
+- **Chapter 9 (ipfw)** — the other packet filter on the same pfil heads.
+  Comparing `pf_test()`'s linear walk with ipfw's table-based rule matching
+  is the fastest way to understand why one is O(n) and the other is not.
+- **CARP chapter** — the virtual-address failover that pfsync's state
+  replication depends on. The two are only useful together.
+- **[`sys/net/pfil.h`](../../net/pfil.h)** — the hook framework itself, a couple of hundred lines,
+  and the [`pfil(9)`](../../../share/man/man9/pfil.9) man page.
+- **[`sys/net/pfvar.h`](../../net/pfvar.h)** — pf's public interface: `pf_kstate`, `pf_state_key`,
+  `pf_state_peer`, `pf_rule_actions`, `pf_kruleset`.
+- **[`sys/netpfil/pf/pf_norm.c`](pf_norm.c)** — a large file of normalization; read it
+  after you have a concrete question about a protocol pf mishandles.
+- **[`sys/netpfil/pf/pf_lb.c`](pf_lb.c)** — load balancing and address translation,
+  including the `pf_map_addr()` path.
+- **[`sys/netpfil/pf/pf_table.c`](pf_table.c)** — implements `pfr_ktable`, the table
+  structure `pf_addr_wrap` points at.
+- **[`sys/netpfil/pf/pf_syncookies.c`](pf_syncookies.c)** — SYN-flood defence, including
+  `pf_syncookie_generate()`, `pf_syncookie_validate()` and
+  `pf_syncookie_send()`.
+- **[`sys/netpfil/pf/pf_osfp.c`](pf_osfp.c)** — OS fingerprinting, `pf_osfp_fingerprint()`
+  and `pf_osfp_match()`.
+- **[`sys/netpfil/pf/pflow.c`](pflow.c)** — NetFlow/IPFIX export (flow-export
+  protocols: the kernel emits a short summary record per conversation —
+  addresses, ports, byte and packet counts — to a collector for accounting
+  and traffic analysis, instead of capturing the packets themselves), the
+  third clone interface in the directory.
+- **[`sys/netpfil/pf/pf_nl.c`](pf_nl.c)** — the netlink-style interface, an alternative
+  to the ioctl path in `pf_ioctl.c`.
+- Man pages: [`pf(4)`](../../../share/man/man4/pf.4), [`pf.conf(5)`](../../../share/man/man5/pf.conf.5), [`pfctl(8)`](../../../sbin/pfctl/pfctl.8), [`pfil(9)`](../../../share/man/man9/pfil.9), [`mbuf(9)`](../../../share/man/man9/mbuf.9),
+  [`bpf(4)`](../../../share/man/man4/bpf.4), `tcpdump(1)`.
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-09-04 14:41 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10788-e107984bc`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-08 23:24 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b1-8f50b1d`). AI-generated content — verify against source before relying on it._

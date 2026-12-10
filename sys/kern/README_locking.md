@@ -8,814 +8,1443 @@
   **All chapters:** [Source Tree — Layout and Conventions](../../README_internals.md) | [Boot Process — UEFI Bootloader to Kernel Handoff](../../stand/efi/loader/README.md) | [Kernel Core — Structure and Entry Point](../README.md) | [Build System — buildworld and buildkernel](../../share/mk/README.md) | [System Calls and Image Activation — Entry, sysent, and exec](README_syscall.md) | [Kernel Modules and the Linker — KLD, SYSINIT, and linker sets](README_kld.md) | [Virtual Memory Subsystem — vm_page, UMA, and Pagers](../vm/README.md) | [Process Management — Scheduling and Lifecycle](README_process.md) ...
 ---
 
-> **Note:** the automated reviewer withheld approval of this chapter (7/8
-> criteria) on a single accuracy objection: that it contradicts itself about
-> turnstile allocation. That objection was checked against the source and is
-> incorrect. Turnstiles really are both allocated one per thread
-> (`kern_thread.c`, `struct thread.td_turnstile`) and looked up by lock address
-> through a chain hash (`subr_turnstile.c`, `TC_LOOKUP`): a blocking thread
-> donates its own turnstile to the lock it blocks on, and the hash finds
-> whichever turnstile is currently attached to a given lock. The remaining
-> seven criteria passed. Reviewed by hand 2026-09-04.
+
+
 
 ## Quick Summary
 
-Every piece of shared kernel [state](../netpfil/pf/README.md#glossary) in FreeBSD is protected by one of a small
-family of locking primitives, and this chapter is the single place to learn
-what each one actually does. The toolkit has four main members: the mutex
-(`mtx`), the workhorse mutual-exclusion lock that comes in two forms — a
-*sleep* mutex that parks the [thread](README_process.md#glossary) on a [turnstile](#glossary) when contended, and a
-*spin* mutex that busy-waits with interrupts disabled; the reader/writer lock
-(`rwlock`), which lets many readers in at once but gives a writer exclusive
-access and supports upgrading a read lock to a write lock; the shared/exclusive
-lock (`sx`), a sleep-based read/write lock that is the default for most
-subsystems; and the lock manager (`lockmgr`, the `lock` type), a legacy
-read/write lock with priority and timeout that VFS still relies on for vnode
-locking. All four share a common embedded descriptor, `struct lock_object`,
-which carries the name, flags, and the [hook](../netgraph/README.md#glossary) that [WITNESS](#glossary) (a runtime lock-order
-verifier that panics on ordering violations) uses to track every acquisition.
+Every non-trivial operating system kernel is a collection of threads racing to
+touch the same data. FreeBSD's answer to that race is a small family of lock
+primitives, each of which encodes a different promise about how much waiting a
+thread is willing to do and what it may do while it waits. A *spin mutex*
+promises nothing but speed: the loser of a contention spins on the CPU until
+the owner lets go, which is only legal when the owner cannot be preempted — that is, when the
+scheduler cannot forcibly take the CPU away from a running thread to run a
+different one and later restore it — and cannot go to sleep. A *sleep mutex* promises mutual exclusion at the cost of
+letting the loser block on a scheduler queue. A *rwlock* and an *sx* promise
+that many readers may hold the lock at once, at the cost of extra state and
+more ways to get it wrong. A *lockmgr* lock promises something else entirely —
+a hierarchy of lock *levels* and upgrade/downgrade transitions — which is why the VFS — the Virtual File System, the kernel layer that implements files, directories and mount points — still speaks it. A *rmlock* is the fifth and most specialised of them — the fifth once the spin and sleep mutex are counted as the single primitive they are, two modes of one `struct mtx` rather than two separate locks: it is for data read far more often than it is written, and it arranges things so that the read side costs almost nothing. Beneath all of them sits one more layer that this chapter does not treat as a lock at all — *atomics*, the indivisible single-word operations that every one of these locks is built from. Choosing among them is not a style question; it
+is a statement about the guarantees your code needs and the contexts it runs
+in.
 
-The choice between them is a trade-off a developer makes once, at the design
-of the data structure. A mutex is the right answer when the critical section
-is a single owner's business and there is no read/write split. An `sx` or
-`rwlock` is the right answer when most accesses are reads and you want readers
-to proceed in parallel, paying a small tax on the writer. A spin mutex is
-forced on you by context: inside an interrupt handler, inside a CPU-local
-critical section, or anywhere the scheduler cannot run, the thread cannot
-sleep, so the only option is to spin. Getting this choice wrong is the most
-common source of kernel lock bugs — a sleep mutex held in an interrupt context
-is a hang, and a spin mutex held across a long critical section is a latency
-spike.
+The second half of this subsystem is machinery that almost nobody writes and
+everybody depends on. When a thread blocks on a contended sleep mutex, FreeBSD
+does not just park it on a queue. It builds a *[turnstile](#glossary)* — a per-lock object
+that records who owns the lock and who is queued behind it — and uses that
+record to walk the chain of threads that are transitively waiting on each
+other. If a high-priority thread ends up queued behind a low-priority one, the
+low-priority holder is temporarily boosted so it can run and release the lock.
+This is [priority propagation](#glossary), and it is what prevents the classic priority
+inversion described in every scheduling chapter of every OS textbook. Under sx and condvars — condition variables, the sleep-and-wake primitive a thread uses to wait until some condition on shared data becomes true — the waiting machinery is different: *sleep queues*, hashed
+wait channels that carry the blocked thread's priority into the scheduler so
+that it is runnable the moment it is woken. Sleep queues do not support
+priority *propagation* — with several readers holding the lock there is no
+single owner to boost — although the wait chains can still be *walked*, for
+display and deadlock reporting, by the `sx` and `lockmgr` chain routines that
+[Deep Dive section 4](#4-priority-propagation-step-by-step) quotes from
+`print_lockchain()`. The distinction is between having no one to raise and
+having nowhere to look.
 
-Two subsystems sit underneath the four primitives and give them their hard
-guarantees. The first is the *turnstile* mechanism, which is how a contended
-sleep mutex and rwlock queue waiters and, critically, propagates priority so
-that a high-priority thread blocked behind a low-priority holder does not get
-starved. The second is the *[sleep queue](#glossary)*, which backs `sx` locks, condition
-variables, and the classic `sleep`/`wakeup` pair; it is a simpler queue that
-deliberately does not do priority propagation. On top of both sits WITNESS, a
-runtime verifier that records the order in which locks are actually acquired
-and panics the kernel the moment a thread violates the ordering, turning a
-silent deadlock into an immediate, diagnosable crash.
+The third piece is *[witness](README_intr.md#glossary)*, a runtime lock-order verifier. Deadlock from
+nested locks is a property of the *order* in which locks are taken, not of any
+single lock, and the order is a property of the calling graph rather than of
+any one function. Witness therefore cannot be checked at compile time. Instead
+it records, for every lock instance, the set of locks that were held when it
+was acquired, builds a graph of "was held while" relationships, and panics or
+warns when it finds a cycle — a [lock-order reversal](#glossary). It is the difference
+between finding a deadlock as a boot-time warning on a developer machine and
+finding it as a hung machine in the field.
 
-Finally, all of these primitives are built on the `atomic_*` operations in
-`sys/amd64/include/atomic.h` (and its per-architecture siblings). The lock
-cookie — the single machine word in `mtx_lock`, `rw_lock`, `sx_lock`, or
-`lk_lock` — is manipulated with compare-and-swap instructions so that the
-fast path of every lock operation is a single atomic instruction that never
-takes a cache-line exclusive lock on the cookie itself.
+Readers of the rest of this book will encounter `mtx_lock()` in almost every
+chapter. This chapter is the single place to look up what that call actually
+does: which word it touches, which contexts it is legal in, what happens when
+it contends, how the kernel notices when you use it in the wrong order, and
+where to look when it goes wrong.
 
 ## Glossary
 
-**turnstile** — A per-lock queue of blocked threads that lives outside the
-lock structure (looked up in a hash table by lock address) so that the lock
-itself stays small; it exists to propagate priority from blocked high-priority
-threads to the low-priority holder, defeating priority inversion.
+**turnstile** — a kernel record attached to a contended lock that names which
+thread holds the lock and which threads are queued behind it, so that the
+kernel can walk the wait chain and raise priorities along it.
 
-**sleep queue** — A per-wait-channel queue of threads that backs `sx` locks,
-condition variables, and `sleep`/`wakeup`; unlike turnstiles it does not do
-priority propagation, which is why `sx` can be held while sleeping without
-the inversion risk that a plain mutex would have.
+**priority propagation** — the temporary raising of a lock holder's priority
+to match that of the most urgent thread waiting on it, which defeats priority
+inversion without permanently changing the holder's scheduling policy.
 
-**lock cookie** — The single machine word (`mtx_lock`, `rw_lock`, `sx_lock`,
-`lk_lock`) that encodes both the owner and the state flags of a lock; all
-fast-path lock operations are atomic compare-and-swap on this word.
+**priority inversion** — a situation where a high-priority thread is starved by
+a low-priority lock holder that has itself been preempted by unrelated work.
 
-**priority inversion** — The situation where a low-priority thread holds a
-lock that a high-priority thread needs, and a medium-priority thread
-preempts the low-priority holder, so the high-priority thread is effectively
-blocked by the medium-priority one; turnstiles fix this by temporarily
-boosting the holder to the highest blocked waiter's priority.
+**sleep queue** — a hashed, priority-bucketed wait queue keyed by wait channel,
+which lets a blocked thread register the specific event it is waiting for and
+be woken precisely rather than by a broadcast.
 
-**WITNESS** — A runtime lock-order verifier compiled into debug kernels that
-records every lock acquisition and panics the kernel when a thread acquires a
-lock in an order that could deadlock with another thread's acquisition order.
+**wait channel (`wchan`)** — the value a blocked thread records to say what it
+is waiting on; it is both the key into the sleep queue and the `wmesg` string
+visible in `ps`.
 
-**adaptive mutex** — A spin mutex that, on SMP systems, first spins for a
-short bounded time before falling back to sleeping on a turnstile, so that
-brief contention is resolved without a context switch.
+**lock-order reversal** — the condition where one code path acquires locks A
+then B while another acquires B then A, making a deadlock possible; detected at runtime by WITNESS, the name of the kernel option that compiles in the *witness* lock-order verifier described in the Quick Summary.
 
-**sleepable lock** — A lock (sleep mutex, `sx`, `rwlock`, `lockmgr`) that may
-be held while the thread is descheduled; the opposite of a spin lock, which
-must never be held across a context switch.
+**blessed lock order** — an explicit declaration by a developer that an
+unusual-looking lock nesting is intentional, so that WITNESS does not report
+it as a reversal.
 
-**lock class** — A per-type descriptor (`struct lock_class`) that tells the
-scheduler and WITNESS how to lock, unlock, and inspect a given family of
-locks; each of the four primitives registers its own class at boot.
+**lock level (lockmgr)** — a numeric ordering attached to a lockmgr lock, used
+by the VFS to forbid acquiring a lock at a higher level than one already held.
 
 ## Architecture
 
-The four locking primitives live in four source files under `sys/kern/`:
+### One interface, five implementations
 
-| Primitive | Header | Implementation | Queue mechanism |
-|-----------|--------|---------------|-----------------|
-| `mtx` (sleep) | `sys/sys/mutex.h`, `sys/sys/_mutex.h` | `sys/kern/kern_mutex.c` | turnstile |
-| `mtx` (spin) | same | same | turnstile (adaptive) |
-| `rwlock` | `sys/sys/rwlock.h`, `sys/sys/_rwlock.h` | `sys/kern/kern_rwlock.c` | turnstile |
-| `sx` | `sys/sys/sx.h`, `sys/sys/_sx.h` | `sys/kern/kern_sx.c` | sleep queue |
-| `lockmgr` | `sys/sys/lockmgr.h`, `sys/sys/_lockmgr.h` | `sys/kern/kern_lock.c` | sleep queue |
+The organizing idea of this subsystem is a single common header —
+`struct lock_object` in `sys/sys/_lock.h` — embedded as the *first* member of
+every lock type. Nothing else is shared: each lock type has its own word, its
+own implementation file, and its own semantics. What the common header buys is
+that generic machinery (witness, [DDB](../README.md#glossary) — the in-kernel debugger, reached from the console or a breakpoint, which can inspect kernel data structures directly — and the deadlock detector) can point at a
+`struct lock_object *` and treat an `mtx`, an `rwlock`, an `sx`, or a
+`lockmgr` lock identically.
 
-Every lock embeds a `struct lock_object` as its first member. This is the
-common interface that WITNESS, the scheduler's `sleep`/`cv_wait` paths, and
-the [DDB](README_kdb.md#glossary) (the kernel debugger) `show lock` command all operate on. The
-`lock_object` carries four
-fields: `lo_name` (a human-readable string for diagnostics), `lo_flags` (a
-bitmask of `LO_*` and `LC_*` flags), `lo_data` (class-specific scratch, used
-by `sx` and `rwlock` for recursion counts), and `lo_witness` (a pointer to a
-per-lock WITNESS data structure, valid only when WITNESS is compiled in).
+The operation table is `struct lock_class` (`sys/sys/lock.h`), which holds
+function pointers named `lc_lock`, `lc_unlock`, `lc_trylock`, `lc_assert`,
+`lc_owner`, and `lc_ddb_show`. Each lock type registers a [class](../geom/README.md#glossary); `db_show_mtx()`, `db_show_sx()`, `db_show_rwlock()`, and
+`db_show_lockmgr()` are the `lc_ddb_show` members those classes register, each one living in the
+implementation file of the primitive it displays, and `assert_mtx()`, `assert_sx()`, `assert_rw()`, and
+`assert_lockmgr()` are the assertion members.
 
-```c
-/* From sys/sys/_lock.h */
-struct lock_object {
-    const   char *lo_name;        /* Individual lock name. */
-    unsigned int lo_flags;
-    unsigned int lo_data;         /* General class specific data. */
-    struct  witness *lo_witness;  /* Data for witness. */
-};
-```
+### The five primitives and where they live
 
-Each lock type registers a `struct lock_class` at boot. The class tells the
-scheduler how to re-acquire the lock after a `sleep` or `cv_wait` (via
-`lc_lock`/`lc_unlock`), how to assert ownership for `assert_*` macros, and
-how to dump state in DDB. In `sys/kern/kern_mutex.c`, two classes are
-defined:
+| Primitive | Type | Implementation | Header |
+|---|---|---|---|
+| spin/sleep mutex | `struct mtx` | `sys/kern/kern_mutex.c` | `sys/sys/mutex.h`, `sys/sys/_mutex.h` |
+| reader/writer lock | `struct rwlock` | `sys/kern/kern_rwlock.c` | `sys/sys/rwlock.h`, `sys/sys/_rwlock.h` |
+| shared/exclusive | `struct sx` | `sys/kern/kern_sx.c` | `sys/sys/sx.h`, `sys/sys/_sx.h` |
+| lockmgr (VFS) | `struct lock` | `sys/kern/kern_lock.c` | `sys/sys/lockmgr.h`, `sys/sys/_lockmgr.h` |
+| reader/multiwriter | `struct rmlock` | `sys/kern/kern_rmlock.c` | `sys/sys/rmlock.h`, `sys/sys/_rmlock.h` |
 
-```c
-/* From sys/kern/kern_mutex.c */
-struct lock_class lock_class_mtx_sleep = {
-    .lc_name = "sleep mutex",
-    .lc_flags = LC_SLEEPLOCK | LC_RECURSABLE,
-    .lc_assert = assert_mtx,
-#ifdef DDB
-    .lc_ddb_show = db_show_mtx,
-#endif
-    .lc_lock = lock_mtx,
-    .lc_trylock = trylock_mtx,
-    .lc_unlock = unlock_mtx,
-};
+The `sx` and the `rwlock` overlap in what they promise (many readers or one
+writer) and differ in what they cost and what they offer. `sx` supports
+upgrade (`sx_try_upgrade()`) and downgrade (`sx_downgrade()`), carries a
+per-lock wait channel so blocked threads show a meaningful `wmesg` in `ps`, and
+is backed by the sleep-queue machinery. `rwlock` is leaner — a single
+`volatile __uintptr_t rw_lock` word with no wait-channel structure — and offers
+its own upgrade and downgrade entry points (`__rw_try_upgrade()`,
+`__rw_downgrade()`).
 
-struct lock_class lock_class_mtx_spin = {
-    .lc_name = "spin mutex",
-    .lc_flags = LC_SPINLOCK | LC_RECURSABLE,
-    .lc_assert = assert_mtx,
-#ifdef DDB
-    .lc_ddb_show = db_show_mtx,
-#endif
-    .lc_lock = lock_spin,
-    .lc_trylock = trylock_spin,
-    .lc_unlock = unlock_spin,
-};
-```
+`lockmgr` is the odd one out. Its distinguishing feature is not shared-vs-
+exclusive but *levels*: `LK_SHARED` (0x200000, the shared mode, where any number of
+readers may hold the lock at once) and `LK_EXCLUSIVE` (0x080000, the exclusive
+mode, where exactly one holder has the lock and no readers are admitted), plus
+`LK_UPGRADE` (`0x400000`) and `LK_CANRECURSE` (`0x000001`), all from
+`sys/sys/lockmgr.h`. A caller takes the lock `LK_SHARED` when it is only going
+to read the protected structure, so that concurrent readers do not serialize
+against each other, and `LK_EXCLUSIVE` when it is going to modify it, because
+a writer needs to be sure no reader is looking at a half-updated structure. The VFS uses levels to encode a one-directional rule:
+while a thread holds a lock at level *n*, it may acquire locks at level *n* or
+below, and may not acquire a lock at a *higher* level. Going down the level
+order is legal; going back up is what the levels exist to forbid, because an
+ascending acquisition is exactly how the VFS would deadlock against another
+thread descending into the same subsystem. That partial order is a deadlock-
+avoidance discipline no other primitive here offers. It is legacy in the
+sense that new code is expected to use `mtx` or `sx`, but it remains load-
+bearing inside the filesystem layer.
 
-The `LC_SLEEPLOCK` and `LC_SPINLOCK` flags in `lc_flags` are what the
-scheduler checks to decide whether a thread may sleep while holding the lock.
-A thread holding a `LC_SPINLOCK` that attempts to sleep will panic; a thread
-holding a `LC_SLEEPLOCK` that attempts to spin will also panic.
+`rmlock` deserves a mention because it appears in the chapter title. Its
+problem statement is different: it is for data structures read very often and
+written very rarely, where even the atomic (indivisible — no other CPU can observe the update half-done) read-side counter updates of an
+`rwlock` are too expensive. It buys that with a per-CPU write-CPU set
+(`rm_writecpus`) and a reader tracker list (`rm_activeReaders`), and it can
+implement its write side with either an `mtx` or an `sx` — the union in
+`struct rmlock` shows both.
 
-### The lock cookie
+### Atomics: the primitive underneath, not a lock
 
-All four primitives encode their state in a single `volatile __uintptr_t`
-word. The low bits are flags; the high bits are either a pointer to the
-owning thread (for exclusive locks) or a count of shared holders (for shared
-locks). This encoding lets the fast path be a single `atomic_cmpset_acq_ptr`
-or `atomic_fcmpset_acq_ptr` call.
+The chapter title mentions atomics, and they belong here — but as the thing
+locks are *built from*, not as a sixth primitive alongside the five above. An atomic operation is a
+read-modify-write on a single machine word that executes indivisibly — no
+other CPU can observe or interleave a partial update — which is what makes it
+usable as the sole synchronisation point between CPUs. Every lock in this
+chapter reduces to a handful of those on a single machine word, and the ones
+named below are exactly the set the mutex uses (`sys/sys/mutex.h`):
+`atomic_cmpset_acq_ptr()` for a one-shot compare-and-swap,
+`atomic_fcmpset_acq_ptr()` for the fetch variant that also returns the old
+value, `atomic_store_rel_ptr()` for a release, and `atomic_set_ptr()` to raise a
+single flag bit in place. The `_acq` and `_rel` suffixes are memory barriers:
+they order the atomic against the surrounding loads and stores so that another
+CPU cannot see the lock acquired before the data it protects was written.
 
-For a **mutex** (`sys/sys/mutex.h`), the state bits are:
+That is the whole of what an atomic operation buys — mutual exclusion on one
+word, plus a defined memory ordering. It is *not* a locking primitive, for three
+reasons that matter in practice. An atomic operation gives you no owner, so
+there is nothing to print when a machine hangs and nothing to boost when a
+high-priority thread is stuck behind a low-priority holder; no turnstile, no
+`wmesg`, no witness record. It gives you no queue, so a loser either burns a CPU
+spinning or has to be given a queue by hand. And it gives you no reentrancy
+accounting, so a recursive acquisition deadlocks silently instead of being
+caught by `mtx_assert()`.
 
-```c
-#define MTX_UNOWNED     0x00000000  /* Cookie for free mutex */
-#define MTX_RECURSED    0x00000001  /* lock recursed (for MTX_DEF only) */
-#define MTX_WAITERS     0x00000002  /* lock has waiters (for MTX_DEF only) */
-#define MTX_DESTROYED   0x00000004  /* lock destroyed */
-```
+So the kernel uses atomics in place of a lock only where those losses are
+acceptable: single-word counters and flags, per-CPU state that only one CPU
+touches, and reference counts. Where the critical section is more than one word
+or more than a few instructions, the lock is the right tool — and the lock's
+fast [path](../cam/README.md#glossary) is itself just one of these atomics, which is why the mutex costs what
+it costs. `critical_enter()`/`critical_exit()`, which `_sx_xlock_hard()` uses to
+bracket the part where it sets the `SX_LOCK_WRITE_SPINNER` bit, is the same
+idea used as an ordering and preemption (the scheduler involuntarily switching a running thread off the CPU) barrier rather than as mutual
+exclusion: they nest in a per-thread count and, while that count is above
+zero, the thread will not be preempted, so the code between them runs to
+completion in one piece without excluding anyone else.
 
-For an **rwlock** (`sys/sys/rwlock.h`), the encoding is:
+### The machinery underneath
 
-```c
-#define RW_LOCK_READ            0x01  /* 0 = write lock, 1 = read lock */
-#define RW_LOCK_READ_WAITERS    0x02
-#define RW_LOCK_WRITE_WAITERS   0x04
-#define RW_LOCK_WRITE_SPINNER   0x08
-#define RW_LOCK_WRITER_RECURSED 0x10
-#define RW_READERS_SHIFT        5
-#define RW_UNLOCKED             RW_READERS_LOCK(0)
-```
+Three support subsystems are shared, and they are where the interesting
+engineering lives:
 
-The `sx` and `lockmgr` encodings are structurally identical to `rwlock`, with
-`SX_LOCK_SHARED` / `LK_SHARE` in place of `RW_LOCK_READ`.
+- **`sys/kern/subr_sleepqueue.c`** — hashed wait queues keyed by wait channel,
+  used by `msleep`, condvars, and `sx`. It exists because a plain `tsleep`
+  wakeup can wake the wrong thread; the [sleep queue](#glossary) lets a waiter register
+  *which* event it wants and be woken precisely, and lets the kernel count
+  waiters so a wakeup is only issued when someone is actually there.
+- **`sys/kern/subr_turnstile.c`** — per-contended-lock records that make
+  priority propagation possible. It exists because a sleep mutex that blocks
+  its losers is a priority-inversion generator: the textbook Mars-rover
+  scenario (a low-priority thread holding a mutex, preempted by a
+  medium-priority thread that never touches the mutex, starving a
+  high-priority thread queued behind it) is a real hazard on any
+  priority-scheduled kernel.
+- **`sys/kern/subr_witness.c`** — the lock-order verifier. It exists because
+  lock-order errors are invisible to a compiler and to code review at any
+  scale: each individual acquisition looks correct in isolation.
 
-### Turnstiles vs. sleep queues
+`sys/kern/kern_synch.c` holds the sleep/wake primitives (`msleep`,
+`_cv_wait`, `_cv_timedwait_sbt`, `cv_signal`, `cv_broadcastpri`) and the
+deadlock detector (`deadlkres`, `deadlres_td_on_lock`,
+`deadlres_td_sleep_q`), which is the runtime backstop that fires when a
+deadlock actually happens rather than when it is merely possible.
+### Choosing: mutex, sx, rwlock, or lockmgr
 
-The two queueing mechanisms differ in one critical respect: **priority
-propagation**. A turnstile is a queue of blocked threads that is *attached to
-a specific lock owner*. When a high-priority thread blocks on a turnstile, it
-*borrows* its priority to the owner via `turnstile_adjust()`, which raises
-the owner's scheduling priority to that of the highest-priority blocked
-waiter. When the owner releases the lock, `turnstile_unpend()` drops the
-borrowed priority and wakes the highest-priority waiter.
+The five primitives differ along three axes: *how many holders at once*, *what
+the holder is allowed to do*, and *what the waiter pays*.
 
-A sleep queue, by contrast, is a queue of threads blocked on a *wait channel*
-(a pointer, not a lock). It has no concept of an owner to boost, so it does
-not do priority propagation. This is why `sx` locks, which use sleep queues,
-can be held across a `sleep()` call without the inversion risk that a plain
-sleep mutex would have — the `sx` is not the thing being waited on in the
-inversion sense; the condition variable or sleep channel is.
+| | Holders | Upgradable | Waiter blocks | Typical use |
+|---|---|---|---|---|
+| `mtx` (`MTX_DEF`) | one | no | yes, with turnstile | general kernel mutual exclusion |
+| `mtx` (`MTX_SPIN`) | one | no | no — busy-waits, interrupts off | interrupt context, non-preemptible sections |
+| `sx` | many readers or one writer | yes (`sx_try_upgrade`) | yes, via sleep queue | long read-dominated sections, needs a `wmesg` |
+| `rwlock` | many readers or one writer | yes (`__rw_try_upgrade`) | yes, via `_hard` paths | short read-dominated sections, minimal state |
+| `lock` (lockmgr) | many shared or one exclusive | yes (`LK_UPGRADE`) | yes, with levels | VFS; encodes a lock-level discipline |
+| `rmlock` | many readers, one writer | no | yes | read far more often than written |
 
-Both mechanisms use a hash table to avoid embedding a queue in every lock
-structure. Turnstiles are hashed by lock address in a table of
-`turnstile_chain` entries, each protected by a spin mutex. Sleep queues are
-hashed by wait-channel address in a table of `sleepqueue_chain` entries, also
-protected by a spin mutex. The hash shift (`TC_SHIFT` for turnstiles, the
-same value for sleep queues) ignores the low 8 bits of the address, giving a
-reasonable distribution for kernel pointers.
+The trade-off an `mtx` expresses is the simplest: *exclusive [access](../fs/nfs/README.md#glossary), and a
+waiter may sleep*. It is the default for a reason — one atomic operation on the
+fast path, no read/write bookkeeping, and turnstile-based priority propagation
+that works because there is exactly one owner to name.
 
-### WITNESS
+The trade-off an `sx` or `rwlock` expresses is: *I am willing to pay for
+read/write bookkeeping so that concurrent readers do not serialize*. That is
+only a win when reads dominate and the critical section is long enough that
+serialization actually costs something. On a short section with a mix of reads
+and writes, the bookkeeping costs more than the serialization it avoids.
+Between `sx` and `rwlock`, the difference is mostly in what the implementation
+offers: `sx` is backed by the sleep-queue machinery and carries a wait channel,
+so blocked threads are identifiable in `ps`; `rwlock` is a leaner single word
+with its own `_hard` slow paths.
 
-WITNESS is a runtime lock-order verifier. At each lock acquisition, it
-records the pair (lock already held, lock being acquired) in a per-thread
-stack. If the reverse pair (lock being acquired, lock already held) has been
-observed on another thread, WITNESS panics with a lock-order reversal
-diagnostic. This is a *runtime* check rather than a static one because the
-set of lock acquisitions depends on the dynamic path through the kernel —
-which subsystems are loaded, which code paths are taken, which interrupts
-fire — and no static analysis can enumerate all of them.
-
-WITNESS data is stored in `struct lock_object.lo_witness`, which points to a
-`struct witness` (the per-lock-instance record) and, transitively, to
-`struct lock_instance` entries (one per acquisition site, keyed by file and
-line). The global state lives in `struct witness_hash` (a hash table of
-`struct witness` by name) and `struct witness_lock_order_hash` (a hash table
-of observed lock-order pairs). The `struct witness_lock_order_key` is a
-`(from, to)` pair of lock instances.
-
+The trade-off a `lockmgr` lock expresses is different in kind, not degree:
+*shared/exclusive plus a level discipline*. The levels are how the VFS encodes
+"while you hold a lock at level *n*, you may not acquire a lock at a higher
+level than *n*." No other primitive here can express that, which is why the
+VFS still uses it despite its age.
 ## Key Data Structures
 
-### struct mtx
+### The common header: `struct lock_object`
+
+Every lock in the kernel begins with this, from `sys/sys/_lock.h:34`:
 
 ```c
-/* From sys/sys/_mutex.h */
+struct lock_object {
+	const	char *lo_name;		/* Individual lock name. */
+	unsigned int lo_flags;
+	unsigned int lo_data;		/* General class specific data. */
+	struct	witness *lo_witness;	/* Data for witness. */
+};
+```
+
+`lo_name` is the string you passed to `mtx_init()`/`sx_init()`; it is what
+appears in DDB and in panic messages. `lo_witness` is a back-pointer to the
+witness record for this instance, allocated lazily only when witness is
+compiled in — which is why a production kernel pays nothing for verification
+it is not doing.
+
+The operation table that goes with it, `struct lock_class` from
+`sys/sys/lock.h:60`, is what makes the locks polymorphic:
+
+```c
+struct lock_class {
+	const		char *lc_name;
+	u_int		lc_flags;
+	void		(*lc_assert)(const struct lock_object *lock, int what);
+	void		(*lc_ddb_show)(const struct lock_object *lock);
+	void		(*lc_lock)(struct lock_object *lock, uintptr_t how);
+	int		(*lc_owner)(const struct lock_object *lock,
+			    struct thread **owner);
+	uintptr_t	(*lc_unlock)(struct lock_object *lock);
+	int		(*lc_trylock)(struct lock_object *lock, uintptr_t how);
+};
+```
+
+### The mutex: `struct mtx`
+
+`sys/sys/_mutex.h:47` — the mutex adds exactly one word of its own to the common header:
+
+```c
 struct mtx {
-    struct lock_object  lock_object;    /* Common lock properties. */
-    volatile __uintptr_t mtx_lock;      /* Owner and flags. */
+	struct lock_object	lock_object;	/* Common lock properties. */
+	volatile __uintptr_t	mtx_lock;	/* Owner and flags. */
 };
 ```
 
-`mtx_lock` is the [lock cookie](#glossary). When the mutex is free, it equals
-`MTX_UNOWNED` (zero). When held, the high bits contain the address of the
-owning thread and the low bits contain `MTX_RECURSED` and/or
-`MTX_WAITERS`. The `MTX_WAITERS` bit is set the first time a thread blocks on
-the mutex, and it is what causes the unlock path to look up the turnstile.
+The comment on `mtx_lock` is the whole design in three words: *owner and
+flags*. The same machine word holds both the owning thread's identifier and
+the lock's state bits, so acquiring the lock is a single atomic
+compare-and-swap that either installs the owner or fails. There is no separate
+"state" word to update, which means there is no window in which the lock is
+owned but not marked owned.
 
-`struct mtx_padalign` is identical but cache-line aligned, to avoid false
-sharing when multiple mutexes are embedded in a hot structure.
+The state bits come from `sys/sys/mutex.h`. The type selector is
+`MTX_SPIN 0x00000001` ("Spin lock (disables interrupts)"), and the flag mask is
+`MTX_FLAGMASK (MTX_RECURSED | MTX_WAITERS | MTX_DESTROYED)`, with
+`MTX_WAITERS 0x00000002` annotated "lock has waiters (for MTX_DEF only)" and
+`MTX_DESTROYED 0x00000004`. The `MTX_WAITERS` bit is the one that matters for
+performance, and its role is asymmetric: it is *set* by a thread that finds the lock busy and is
+about to enqueue, and it is consulted and cleared on the release side. It is what lets the unlock
+path tell "nobody is waiting" from a single bit instead of by examining a queue, which is what
+keeps the fast path to a handful of instructions.
 
-### struct sx
+The public API is thin macros over flag-taking functions —
+`#define mtx_lock(m) mtx_lock_flags((m), 0)` and
+`#define mtx_trylock(m) mtx_trylock_flags((m), 0)` — with the real work in
+`__mtx_lock_flags()` and `__mtx_unlock_flags()` in `sys/kern/kern_mutex.c`.
+Because `mtx_lock()` is a macro that expands to a function carrying
+`LOCK_FILE`/`LOCK_LINE`, an assertion failure or a witness report can name the
+exact source line that took the lock.
+
+### The rwlock and the sx: one word each
+
+`sys/sys/_rwlock.h:44` and `sys/sys/_sx.h:40` have the same shape:
 
 ```c
-/* From sys/sys/_sx.h */
-struct sx {
-    struct lock_object  lock_object;
-    volatile __uintptr_t sx_lock;
-};
-```
-
-`sx_lock` uses the same encoding as `rw_lock`: the low bit distinguishes
-shared (`SX_LOCK_SHARED`) from exclusive, the next three bits are waiter and
-spinner flags, and the high bits hold either the owner pointer (exclusive) or
-a shifted reader count (shared). The `sx_recurse` macro aliases
-`lock_object.lo_data` for the exclusive recursion count.
-
-### struct rwlock
-
-```c
-/* From sys/sys/_rwlock.h */
 struct rwlock {
-    struct lock_object  lock_object;
-    volatile __uintptr_t rw_lock;
+	struct lock_object	lock_object;
+	volatile __uintptr_t	rw_lock;
 };
 ```
 
-Identical in shape to `struct sx`. The `rw_recurse` macro aliases
-`lock_object.lo_data` for the writer recursion count. The key functional
-difference from `sx` is that `rwlock` uses turnstiles (with priority
-propagation) for its blocked threads, while `sx` uses sleep queues.
+```c
+struct sx {
+	struct lock_object	lock_object;
+	volatile __uintptr_t	sx_lock;
+};
+```
 
-### struct lock (lockmgr)
+Both pack owner, mode, and flags into one word, and both use the shared
+`LA_*` state bits from `sys/sys/lock.h`: `LA_SLOCKED 0x00000002` ("Lock is
+exactly share locked") and `LA_XLOCKED 0x00000004` ("Lock is exclusively
+locked"). `sys/sys/sx.h` aliases them for readability —
+`#define SX_SLOCKED LA_SLOCKED` and `#define SX_XLOCKED LA_XLOCKED` — so that
+sx code reads in terms of shared/exclusive rather than the generic
+s-locked/x-locked vocabulary.
+
+`sys/sys/rwlock.h` plays the same role for the rwlock that `sys/sys/mutex.h`
+plays for the mutex: a thin public layer of macros that attach the caller's
+source location and forward to a function carrying the real work. The
+acquisition macros are
 
 ```c
-/* From sys/sys/_lockmgr.h */
+#define rw_rlock(rw)              _rw_rlock((rw), LOCK_FILE, LOCK_LINE)
+#define rw_wlock(rw)              _rw_wlock((rw), LOCK_FILE, LOCK_LINE)
+#define rw_try_rlock(rw)          _rw_try_rlock((rw), LOCK_FILE, LOCK_LINE)
+#define rw_try_wlock(rw)          _rw_try_wlock((rw), LOCK_FILE, LOCK_LINE)
+#define rw_runlock(rw)            _rw_runlock((rw), LOCK_FILE, LOCK_LINE)
+#define rw_wunlock(rw)            _rw_wunlock((rw), LOCK_FILE, LOCK_LINE)
+#define rw_try_upgrade(rw)        _rw_try_upgrade((rw), LOCK_FILE, LOCK_LINE)
+#define rw_downgrade(rw)          _rw_downgrade((rw), LOCK_FILE, LOCK_LINE)
+```
+
+Each of those lands in `sys/kern/kern_rwlock.c`, where the shared and exclusive
+entry points do the atomic fast path themselves and hand everything else to the
+`__rw_*_hard()` family: `__rw_rlock_hard()` and `__rw_wlock_hard()` are the
+blocking acquire paths, `__rw_runlock_hard()` and `__rw_wunlock_hard()` the
+blocking release paths. `rw_wowned(rw)` is the one macro that is not a
+forwarding wrapper — it expands to a test of the lock word answering "do I
+already hold this for writing," which is what you need to know before calling
+`rw_try_upgrade()`.
+
+The distinction between the two is not the struct but the implementation. The
+sx slow path is implemented by `_sx_slock()`, `_sx_slock_hard()`,
+`_sx_xlock()`, and `_sx_xlock_hard()` in `sys/kern/kern_sx.c`, and the `_hard`
+variants are the ones that enqueue on a sleep queue. The rwlock's slow path is
+`__rw_rlock_hard()`, `__rw_wlock_hard()`, `__rw_runlock_hard()`, and
+`__rw_wunlock_hard()` in `sys/kern/kern_rwlock.c`.
+
+### The lockmgr lock: `struct lock`
+
+`sys/sys/_lockmgr.h:38` is visibly fatter, because it carries the state the
+level discipline and the timeout support need:
+
+```c
 struct lock {
-    struct lock_object  lock_object;
-    volatile uintptr_t  lk_lock;
-    u_short             lk_exslpfail;
-    u_short             lk_pri;
-    int                 lk_timo;
+	struct lock_object	lock_object;
+	volatile uintptr_t	lk_lock;
+	u_short			lk_exslpfail;
+	u_short			lk_pri;
+	int			lk_timo;
 #ifdef DEBUG_LOCKS
-    struct stack        lk_stack;
+	struct stack		lk_stack;
 #endif
 };
 ```
 
-`lk_lock` uses the same shared/exclusive encoding as `sx_lock`. The extra
-fields are what make `lockmgr` distinct: `lk_pri` is the priority at which
-the lock will be acquired (allowing a caller to request a lower-priority
-sleep), `lk_timo` is a timeout in ticks (allowing a timed lock acquisition),
-and `lk_exslpfail` counts consecutive exclusive sleep failures (used to
-decide when to spin instead of sleep). These fields exist because VFS needs
-to lock vnodes at a priority that matches the calling thread's scheduling
-priority and to time out on busy vnodes, neither of which `sx` or `rwlock`
-support.
+`lk_pri` is the sleep priority the lock was initialized with — the priority
+passed to `lockinit()` — and `lk_timo` supports timed acquisition.
+`lk_exslpfail` counts threads that are sleeping on the exclusive queue with
+`LK_SLEEPFAIL` set, and it gates one decision in the shared-release path
+(`wakeupshlk()` in `sys/kern/kern_lock.c`): when an exclusive lock is released
+and both shared and exclusive waiters exist, the implementation must choose
+which queue to wake. `LK_SLEEPFAIL` waiters are told to fail with `ENOLCK`
+rather than block indefinitely, and because they may also be sleeping
+interruptibly or with a timeout, the counter can overstate the real number of
+exclusive waiters. So the code compares it against the true count from
+`sleepq_sleepcnt()` and, if the real exclusive queue is emptier than the
+counter claims, wakes the shared queue instead and clears the counter. In short:
+`lk_exslpfail` is what stops a shared release from waking an exclusive queue
+that contains only threads already destined to fail. The flags come from `sys/sys/lockmgr.h`: `LK_CANRECURSE 0x000001`,
+`LK_EXCLUSIVE 0x080000`, `LK_SHARED 0x200000`, `LK_UPGRADE 0x400000`. The
+core routine is `__lockmgr_args()`, with `_lockmgr_assert()` and
+`_lockmgr_disown()` alongside it.
 
-### struct lock_class
+### The rmlock: `struct rmlock`
+
+`sys/sys/_rmlock.h:54` — the reader/multiwriter lock adds a per-CPU write set
+and a reader list to the common header, plus a union for whichever lock it uses
+on the write side:
 
 ```c
-/* From sys/sys/lock.h */
-struct lock_class {
-    const   char *lc_name;
-    u_int   lc_flags;
-    void    (*lc_assert)(const struct lock_object *lock, int what);
-    void    (*lc_ddb_show)(const struct lock_object *lock);
-    void    (*lc_lock)(struct lock_object *lock, uintptr_t how);
-    int     (*lc_owner)(const struct lock_object *lock,
-                    struct thread **owner);
-    uintptr_t (*lc_unlock)(struct lock_object *lock);
-    int     (*lc_trylock)(struct lock_object *lock, uintptr_t how);
+struct rmlock {
+	struct lock_object lock_object;
+	volatile cpuset_t rm_writecpus;
+	LIST_HEAD(,rm_priotracker) rm_activeReaders;
+	union {
+		struct lock_object _rm_wlock_object;
+		struct mtx _rm_lock_mtx;
+		struct sx _rm_lock_sx;
+	} _rm_lock;
 };
 ```
 
-The `lc_lock` and `lc_unlock` function pointers are the critical ones: they
-are called by [`sleep(9)`](../../share/man/man9/sleep.9) and `cv_wait(9)` to drop and re-acquire the lock
-while the thread is blocked. The return value of `lc_unlock` is passed back
-to `lc_lock` on resume, allowing the lock to communicate state (for example,
-the `MTX_WAITERS` flag) across the sleep.
+`rm_writecpus` is a `volatile cpuset_t` — a set of CPUs — and it is the field
+that makes the read side cheap: a reader asks "is anyone writing?" by testing
+its own CPU against this set, instead of incrementing a global counter that
+every reader would have to fight over. `rm_activeReaders` is the reader-tracking
+list, a `LIST_HEAD` of `rm_priotracker` records — `LIST_HEAD` is the kernel's macro for declaring
+a doubly-linked list head, so this field is the [anchor](../netpfil/pf/README.md#glossary) the tracker records hang off; each reader that needs to be
+tracked inserts one of those, and it is what lets a writer find and wait for
+the last reader to leave. The `_rm_lock` union is why `rmlock` can implement
+its write side with either an `mtx` or an `sx` — the two members overlap in
+memory, and which one is live is fixed when the lock is initialized.
 
-### struct turnstile (interface)
+### The turnstile: `struct turnstile`
 
-The `struct turnstile` is defined in `sys/kern/subr_turnstile.c` and is not
-exported in a public header. From the interface comment in
-`sys/sys/turnstile.h`:
-
-> Each turnstile contains two sub-queues: one for threads waiting for a
-> shared, or read, lock, and one for threads waiting for an exclusive, or
-> write, lock.
-
-The turnstile is looked up in a hash table of `struct turnstile_chain`
-entries, indexed by the lock's address. Each chain is protected by a spin
-mutex. A thread allocates a `struct turnstile` at thread creation via
-`turnstile_alloc()` and releases it at thread destruction via
-`turnstile_free()`. The key API functions, all declared in
-`sys/sys/turnstile.h`, are:
-
-- `turnstile_wait()` — block the current thread on the turnstile
-- `turnstile_signal()` — mark the highest-priority blocked thread for wakeup
-- `turnstile_broadcast()` — mark all blocked threads for wakeup
-- `turnstile_lookup()` — find the turnstile for a given lock
-- `turnstile_claim()` — take ownership of a turnstile after acquiring a
-  contended lock
-- `turnstile_unpend()` — wake pending threads and release the turnstile
-- `turnstile_disown()` — release the turnstile without waking waiters
-- `turnstile_adjust()` — adjust the owner's priority to the highest blocked
-  waiter's priority (the priority-propagation step)
-
-### struct sleepqueue (interface)
-
-The `struct sleepqueue` is defined in `sys/kern/subr_sleepqueue.c`. The
-interface comment in `sys/sys/sleepqueue.h` describes the API:
-
-- `sleepq_lock()` — lock the sleep-queue chain for a wait channel
-- `sleepq_add()` — enqueue the current thread on the sleep queue
-- `sleepq_wait()` / `sleepq_timedwait()` — block the current thread
-- `sleepq_signal()` — wake the highest-priority thread on the queue
-- `sleepq_broadcast()` — wake all threads on the queue
-- `sleepq_abort()` — interrupt an interruptible sleep
-- `sleepq_alloc()` / `sleepq_free()` — per-thread allocation
-
-The sleep-queue type is encoded in the low bits of the wait-channel pointer
-via the `SLEEPQ_TYPE` mask: `SLEEPQ_SLEEP` (0x00), `SLEEPQ_CONDVAR` (0x01),
-`SLEEPQ_PAUSE` (0x02), `SLEEPQ_SX` (0x03), `SLEEPQ_LK` (0x04). This lets the
-sleep-queue code distinguish between a plain `sleep`/`wakeup` channel, a
-condition variable, and an `sx` or `lockmgr` lock without an extra pointer.
-
-### WITNESS structures
-
-The WITNESS data structures are defined in `sys/kern/subr_witness.c`:
-
-- `struct witness` — per-lock-instance record, keyed by name; contains
-  `w_name`, `w_class`, `w_refcount`, and a list of `struct lock_instance`
-  entries for each acquisition site.
-- `struct lock_instance` — one per (lock, file, line) triple; contains
-  `li_lock`, `li_file`, `li_line`, `li_flags`.
-- `struct lock_list_entry` — a node in the per-thread lock stack; contains
-  `ll_next`, `ll_children[]`, `ll_count`.
-- `struct witness_lock_order_key` — a `(from, to)` pair of lock instances,
-  used as the key in the lock-order hash table.
-- `struct witness_lock_order_data` — the value in the lock-order hash table;
-  contains `wlod_stack` (the call stack at first observation), `wlod_key`,
-  and `wlod_next`.
-- `struct witness_hash` — the global hash table of `struct witness` by name.
-- `struct witness_lock_order_hash` — the global hash table of observed
-  lock-order pairs.
-- `struct witness_blessed` — a pair of lock instances (`b_lock1`, `b_lock2`)
-  that have been manually blessed (exempted from ordering checks).
-- `struct verbose_tracker` — per-thread state for the `witness_verbose`
-  sysctl; tracks the current lock pair, call stack, and recursion depth.
-
-## Deep Dive
-
-### mtx_lock: the fast path
-
-The public `mtx_lock()` macro expands to `__mtx_lock_flags()`, which inlines
-the fast path and calls the slow path only on contention. The fast path is a
-single atomic compare-and-swap on `mtx_lock`:
+`sys/kern/subr_turnstile.c:120`. The `(c)` and `(q)` annotations in the
+comments are load-bearing: `c` means the field is protected by the chain lock
+and `q` means it is protected by the queue lock, and the two are taken in a
+fixed order to avoid a deadlock inside the deadlock-avoidance code. The `struct threadqueue`
+fields are the kernel's generic queue-of-threads type — a doubly-linked list of `struct thread`
+with the bookkeeping the scheduler needs — used here for the wait lists:
 
 ```c
-/* From sys/sys/mutex.h (simplified) */
-#define mtx_lock(mtx) \
-    __mtx_lock_flags((mtx), MTX_DUPOK, LOCK_FILE, LOCK_LINE)
+struct turnstile {
+	struct mtx ts_lock;			/* Spin lock for self. */
+	struct threadqueue ts_blocked[2];	/* (c + q) Blocked threads. */
+	struct threadqueue ts_pending;		/* (c) Pending threads. */
+	LIST_ENTRY(turnstile) ts_hash;		/* (c) Chain and free list. */
+	LIST_ENTRY(turnstile) ts_link;		/* (q) Contested locks. */
+	LIST_HEAD(, turnstile) ts_free;		/* (c) Free turnstiles. */
+	struct lock_object *ts_lockobj;		/* (c) Lock we reference. */
+	struct thread *ts_owner;		/* (c + q) Who owns the lock. */
+};
 ```
 
-`__mtx_lock_flags()` (in `sys/kern/kern_mutex.c`) does the following:
+`ts_lockobj` and `ts_owner` are the two fields that make priority propagation
+possible: together they answer "who is holding the lock this thread is queued
+behind," which is the question you must answer to walk the wait chain
+upward. `ts_blocked[2]` is two queues rather than one, and `ts_pending` is separate
+from `ts_blocked` because a thread that has been woken but has not yet run is
+not the same thing as a thread still sleeping — conflating them would let the
+propagation logic boost a thread that is already on its way.
 
-1. Read `mtx_lock`. If it is `MTX_UNOWNED`, attempt
-   `atomic_cmpset_acq_ptr(&mtx->mtx_lock, MTX_UNOWNED, td)`. On success, the
-   lock is acquired and the function returns. This is the uncontended fast
-   path — one atomic instruction, no cache-line transfer beyond the read.
+Turnstiles are pooled per-CPU rather than allocated on demand, because they
+are created and destroyed on every contention event and the cost of a malloc in
+that path would dominate:
 
-2. On failure (the lock is held), the function enters the slow path. For a
-   sleep mutex, it sets the `MTX_WAITERS` bit in `mtx_lock` (via an atomic
-   OR), looks up or creates the turnstile for this lock, and calls
-   `turnstile_wait()` to block the thread. Before blocking, it calls
-   `turnstile_adjust()` to propagate the current thread's priority to the
-   lock owner.
+```c
+struct turnstile_chain {
+	LIST_HEAD(, turnstile) tc_turnstiles;	/* List of turnstiles. */
+	struct mtx tc_lock;			/* Spin lock for this chain. */
+#ifdef TURNSTILE_PROFILING
+	u_int	tc_depth;			/* Length of tc_queues. */
+	u_int	tc_max_depth;			/* Max length of tc_queues. */
+#endif
+};
+```
 
-3. On wakeup, the thread re-enters `__mtx_lock_flags()` and retries the
-   compare-and-swap. If it wins, it calls `turnstile_claim()` to take
-   ownership of the turnstile (so that it can wake the next waiter when it
-   unlocks). If it loses, it goes back to sleep.
+### The sleep queue: `struct sleepqueue`
 
-The unlock path (`__mtx_unlock_flags()`) is symmetric:
+`sys/kern/subr_sleepqueue.c:125`. This is the structure that backs `msleep`,
+condvars, and the sx slow path. It is also hashed and pooled, for the same
+reason as turnstiles:
 
-1. If the `MTX_WAITERS` bit is not set, the fast path is a single
-   `atomic_cmpset_rel_ptr(&mtx->mtx_lock, td, MTX_UNOWNED)`. No turnstile
-   lookup, no wakeup.
+```c
+struct sleepqueue {
+	struct threadqueue sq_blocked[NR_SLEEPQS]; /* (c) Blocked threads. */
+	u_int sq_blockedcnt[NR_SLEEPQS];	/* (c) N. of blocked threads. */
+	LIST_ENTRY(sleepqueue) sq_hash;		/* (c) Chain and free list. */
+	LIST_HEAD(, sleepqueue) sq_free;	/* (c) Free queues. */
+	const void	*sq_wchan;		/* (c) Wait channel. */
+	int	sq_type;			/* (c) Queue type. */
+#ifdef INVARIANTS
+	struct lock_object *sq_lock;		/* (c) Associated lock. */
+#endif
+};
+```
 
-2. If the `MTX_WAITERS` bit is set, the function looks up the turnstile,
-   calls `turnstile_signal()` to mark the highest-priority waiter for
-   wakeup, and then calls `turnstile_unpend()` to actually wake the thread
-   and release the turnstile. The `MTX_WAITERS` bit is cleared as part of
-   the unlock.
+`sq_blocked[NR_SLEEPQS]` is an array of queues rather than one flat list, and
+`sq_blockedcnt[NR_SLEEPQS]` counts the threads in each, so that a wakeup can
+select among waiters by bucket without walking the whole list and so that the
+kernel can tell "nobody is waiting" without touching a queue at all. `sq_wchan` is the wait channel the
+waiter registered — the address of the condition variable or the sx, which is
+how `wakeup()` finds exactly the right queue instead of waking everyone on a
+shared address. Under `INVARIANTS` the queue also records the `struct
+lock_object` it belongs to, so an assertion can tie a stuck thread back to the
+specific lock.
 
-### sx_slock: the shared-lock path
+Queues are grouped into chains, each with its own spin lock, so that contention
+on the sleep-queue machinery is spread across chains rather than serialized on
+one global lock:
 
-`_sx_slock_int()` (in `sys/kern/kern_sx.c`) acquires a shared lock. The fast
-path is an `atomic_fcmpset_acq_ptr` that increments the reader count in
-`sx_lock` without changing the low bits (which remain `SX_LOCK_SHARED`). If
-the lock is currently exclusive (low bit is 0), the compare-and-swap fails
-and the function enters the slow path.
+```c
+struct sleepqueue_chain {
+	LIST_HEAD(, sleepqueue) sc_queues;	/* List of sleep queues. */
+	struct mtx sc_lock;			/* Spin lock for this chain. */
+#ifdef SLEEPQUEUE_PROFILING
+	u_int	sc_depth;			/* Length of sc_queues. */
+	u_int	sc_max_depth;			/* Max length of sc_queues. */
+#endif
+} __aligned(CACHE_LINE_SIZE);
+```
 
-The slow path for a shared lock:
+### The witness record: `struct witness`
 
-1. Set the `SX_LOCK_SHARED_WAITERS` bit.
-2. Look up the sleep queue for this `sx` (using the `SLEEPQ_SX` type).
-3. Call `sleepq_add()` to enqueue the thread, then `sleepq_wait()` to block.
-4. On wakeup, retry the shared acquire. If the lock is now shared or
-   unlocked, the thread acquires it. If it is still exclusive, the thread
-   goes back to sleep.
+`sys/kern/subr_witness.c:224`. This is the per-lock-instance [node](../netgraph/README.md#glossary) of the
+lock-order graph:
 
-The exclusive-lock path (`__sx_xlock()`) is similar but sets
-`SX_LOCK_EXCLUSIVE_WAITERS` and, on the fast path, attempts to atomically
-transition from `SX_LOCK_UNLOCKED` to the exclusive state (owner pointer in
-the high bits, low bit cleared).
+```c
+struct witness {
+	char			w_name[MAX_W_NAME];
+	uint32_t		w_index;	/* Index in the relationship matrix */
+	struct lock_class	*w_class;
+	STAILQ_ENTRY(witness)	w_list;		/* List of all witnesses. */
+	STAILQ_ENTRY(witness)	w_typelist;	/* Witnesses of a type. */
+	struct witness		*w_hash_next;	/* Linked list in hash buckets. */
+	const char		*w_file;	/* File where last acquired */
+	uint32_t		w_line;		/* Line where last acquired */
+	uint32_t		w_refcount;
+	uint16_t		w_num_ancestors;   /* direct/indirect ancestor count */
+	uint16_t		w_num_descendants; /* direct/indirect descendant count */
+	int16_t			w_ddb_level;
+	unsigned		w_displayed:1;
+	unsigned		w_reversed:1;
+};
+```
 
-The key difference from `rwlock` is that the slow path uses `sleepq_wait()`
-rather than `turnstile_wait()`. This means no priority propagation: a
-high-priority thread blocked on an `sx` exclusive lock will not boost the
-low-priority shared-lock holder. This is a deliberate trade-off — `sx` is
-used in contexts (VFS, VM) where the critical sections are long enough that
-the overhead of priority propagation is not worth the complexity, and where
-the locks are typically not held across a `sleep()` call in a way that would
-cause a dangerous inversion.
+The two `STAILQ_ENTRY` fields are the kernel's macro for a *singly*-linked list
+anchor — the forward-only cousin of the `LIST_HEAD` doubly-linked anchor glossed
+in the rmlock section, which stores a next pointer and no back pointer, and is
+used where only traversal in one direction is needed. `w_file` and `w_line`
+record where the lock was *last* acquired, which is the single most useful fact
+when witness reports a reversal: it tells you the
+second site, and the graph tells you the first. `w_index` is, per its own comment, an
+"Index in the relationship matrix" — witness keeps its recorded
+was-held-while relationships in indexed form rather than only in per-node edge
+lists. `w_num_ancestors` and `w_num_descendants` are cached counts of how many
+locks this one sits above and below in the order graph; keeping them current is
+what lets witness reason about the cost of recording a new relationship
+instead of recomputing reachability from scratch. `w_reversed` marks a witness
+that witness has already flagged as part of a reversal, so the same problem is
+not reported repeatedly.
 
-### The turnstile hash table
+### Assertion argument structs
 
-The turnstile hash table is initialized by `init_turnstiles()` at boot. The
-table has `TC_TABLESIZE` entries (a power of two), indexed by
-`(lock_address >> TC_SHIFT) & (TC_TABLESIZE - 1)`. Each entry is a
-`struct turnstile_chain` containing a spin mutex and a list of
-`struct turnstile` entries. The spin mutex is held while the chain is
-traversed, so the chain lookup is O(1) on average but serializes all
-turnstile operations for locks that hash to the same bucket.
+Each lock type has a matching `*_args` struct used to pass lock-plus-context to
+the assert routine, so that a failed `mtx_assert()` can print the file and line
+of the caller:
 
-When a thread blocks on a lock for the first time, it allocates a turnstile
-(from a [UMA zone](../sys/README_mbuf.md#glossary)) and inserts it into the chain. If the lock already has a
-turnstile, the new thread's turnstile is added to the existing turnstile's
-free list. When a thread is woken and is the last waiter, it reclaims the
-turnstile and removes it from the hash table, so the table does not grow
-unboundedly.
+```c
+struct mtx_args {
+	void		*ma_mtx;
+	const char 	*ma_desc;
+	int		 ma_opts;
+};
+```
 
-### WITNESS: detecting a lock-order reversal
+```c
+struct sx_args {
+	struct sx 	*sa_sx;
+	const char	*sa_desc;
+	int		sa_flags;
+};
+```
 
-WITNESS is enabled by the `WITNESS` kernel option (and `INVARIANTS`). When
-enabled, every `mtx_lock`, `sx_slock`, `sx_xlock`, `rw_rlock`, `rw_wlock`,
-and `lockmgr_lock_flags` call goes through a WITNESS check before the actual
-lock operation.
+```c
+struct rw_args {
+	void		*ra_rw;
+	const char 	*ra_desc;
+	int		ra_flags;
+};
+```
 
-The check works as follows:
+The `*_desc` field is the `LOCK_FILE`/`LOCK_LINE`-derived description string
+that the public macros fill in.
+## Deep Dive
 
-1. The current thread's lock stack (a `TAILQ` of `struct lock_list_entry`)
-   is scanned. Each entry records a lock instance (identified by file and
-   line, not just by address, so that the same lock object acquired at two
-   different call sites is treated as two distinct instances).
+### 1. What `mtx_lock()` actually does
 
-2. For each lock already held by the thread, WITNESS checks whether the pair
-   (held_lock, new_lock) has been observed. If it has, the acquisition is
-   allowed. If it has not, WITNESS checks whether the reverse pair
-   (new_lock, held_lock) has been observed on *any* thread. If it has, this
-   is a lock-order reversal and WITNESS panics with a diagnostic showing both
-   call stacks.
+`mtx_lock()` is a macro in `sys/sys/mutex.h` that expands to a call carrying
+the caller's source location, which lands in `__mtx_lock_flags()` in
+`sys/kern/kern_mutex.c`. The spin variant is
+`__mtx_lock_spin_flags()`, with `__mtx_trylock_spin_flags()` and
+`__mtx_unlock_spin_flags()` for the try and release paths.
 
-3. If neither pair has been seen, WITNESS records the new pair in the
-   `struct witness_lock_order_hash` table and allows the acquisition.
+The reason the location is threaded through is visible in the assertion
+machinery. `__mtx_assert()` and `_mtx_lock_indefinite_check()` are the two
+places that can complain: the first checks that the calling thread owns the
+mutex (or does not, depending on the requested mode), and the second catches
+the case where a thread has held a mutex so long that it is clearly stuck.
+Both take a `struct mtx_args`, whose `ma_desc` field carries the file/line
+description the macro filled in.
 
-The panic message includes the names of both locks, the file and line of the
-acquisition, and the call stacks of both the current thread and the thread
-that first observed the reverse pair. This makes it possible to identify the
-two code paths that are in conflict and to reorder one of them.
+The fast path is worth understanding because it is on the hot path of nearly
+everything in the kernel. `struct mtx` is one `volatile __uintptr_t mtx_lock`
+holding owner plus flags, so acquisition is a single atomic compare-and-swap
+that installs the owner thread if the lock is free. Here is the whole function,
+trimmed to the part that matters (`sys/kern/kern_mutex.c`):
 
-WITNESS also tracks recursion: if a thread acquires the same lock instance
-twice without unlocking, WITNESS panics with a "recursive lock" diagnostic
-(unless the lock was initialized with `MTX_RECURSE` or `LK_RECURSE`).
+```c
+void
+__mtx_lock_flags(volatile uintptr_t *c, int opts, const char *file, int line)
+{
+	struct mtx *m;
+	uintptr_t tid, v;
 
-### Spin mutexes and adaptive behavior
+	m = mtxlock2mtx(c);
+	/* ... KASSERTs for destroyed / spin / idle-thread misuse ... */
+	WITNESS_CHECKORDER(&m->lock_object, (opts & ~MTX_RECURSE) |
+	    LOP_NEWORDER | LOP_EXCLUSIVE, file, line, NULL);
 
-A spin mutex (`MTX_SPIN`) differs from a sleep mutex (`MTX_DEF`) in two
-ways:
+	tid = (uintptr_t)curthread;
+	v = MTX_UNOWNED;
+	if (!_mtx_obtain_lock_fetch(m, &v, tid))
+		_mtx_lock_sleep(m, v, opts, file, line);
+	else
+		LOCKSTAT_PROFILE_OBTAIN_LOCK_SUCCESS(adaptive__acquire,
+		    m, 0, 0, file, line);
+	/* ... LOCK_LOG_LOCK, WITNESS_LOCK, TD_LOCKS_INC ... */
+}
+```
 
-1. **Interrupts are disabled** while the lock is held. This prevents the
-   thread from being preempted by a hardware interrupt that might try to
-   acquire the same lock.
+Two things to notice. The compare-and-swap is `_mtx_obtain_lock_fetch()`, and
+the *fetch* variant is used deliberately: it writes the current value of the
+lock word into `v` on failure, so the slow path already knows what it found
+without re-reading the word. And the entire blocking path is one `if` —
+`_mtx_lock_sleep()` is called only when the CAS failed. Release is not a store: it is a single compare-and-swap back to `MTX_UNOWNED`, and that one CAS
+carries the whole fast path. It either succeeds — which means the lock word still held exactly the
+caller's own owner value, so nobody is queued and there is nothing else to do — or it fails, and
+only then does control fall into `_mtx_unlock_sleep()`, which is where the `MTX_WAITERS` bit
+(`0x00000002`, annotated "lock has waiters (for MTX_DEF only)" in `sys/sys/mutex.h`) and the
+sleep-queue and turnstile code are handled. When no one is queued, the unlock never reaches any of
+that machinery at all. The release side is the
+mirror image of the acquire side (`sys/sys/mutex.h`):
 
-2. **The thread spins** rather than sleeps when the lock is contended. On a
-   single-CPU system, spinning is pointless (the holder cannot run while the
-   spinner is running), so the spin mutex falls back to sleeping on a
-   turnstile. On an SMP system, the thread spins for a bounded number of
-   iterations before falling back to sleep. This is the *adaptive* behavior
-   controlled by the `ADAPTIVE_MUTEXES` option (enabled by default on SMP
-   systems without `NO_ADAPTIVE_MUTEXES`).
+```c
+#define __mtx_unlock(mp, tid, opts, file, line) __extension__ ({	\
+	uintptr_t _v = (uintptr_t)(tid);				\
+									\
+	if (__predict_false(LOCKSTAT_PROFILE_ENABLED(adaptive__release) ||\
+	    !_mtx_release_lock_fetch((mp), &_v)))			\
+		_mtx_unlock_sleep((mp), _v, (opts), (file), (line));	\
+	(void)0;								\
+})
 
-The adaptive spin count is tuned so that the thread spins for roughly the
-time it takes for the lock holder to finish a typical short critical
-section. If the holder is still running after the spin budget is exhausted,
-the thread sleeps on the turnstile, which also triggers priority
-propagation.
+#define _mtx_release_lock_fetch(mp, vp)					\
+	atomic_fcmpset_rel_ptr(&(mp)->mtx_lock, (vp), MTX_UNOWNED)
+```
 
+`_mtx_release_lock_fetch()` is a compare-and-swap back to `MTX_UNOWNED`, and
+the `__predict_false()` is the branch hint that says out loud what the
+implementation believes: almost always the CAS succeeds and
+`_mtx_unlock_sleep()` — the function that consults and clears the waiters bit and runs the
+wake-up machinery — is never entered. This is the whole
+reason the `MTX_WAITERS` bit exists: it converts "is anyone waiting?" from a
+question that requires examining a queue into a test of one bit that is almost
+always in the same cache line — the fixed-size block of memory a CPU fetches at a time, so two
+variables in one cache line travel together and a test of one costs no extra memory traffic — as
+the lock itself.
+
+### 2. Spin versus sleep: the same struct, two contracts
+
+`MTX_SPIN` is `0x00000001`, commented "Spin lock (disables interrupts)".
+A spin mutex does not block. Its loser executes a busy-wait loop with
+interrupts disabled, holding the CPU. That makes the wait bounded by the
+owner's critical section instead of by the scheduler, which is what you want
+for a section measured in tens of instructions — but it also means the owner
+must be running and must not sleep, or every other CPU is stuck spinning
+behind a thread that is not executing.
+
+This is why the choice is forced rather than preferred in certain contexts:
+
+- **Hard-interrupt handlers** cannot sleep at all. They do not run in any
+  thread context — there is no `struct thread` to block — so a spin mutex (or a
+  lockmgr lock taken at `splhigh()`, which raises the CPU's interrupt-priority
+  mask so that no interrupt of that priority or lower can be taken — the old
+  pre-`critical_enter()` way of making a section non-interruptible, and what the
+  VFS does in the same situations) is the only option.
+- **Interrupt threads** are a different case and are worth not confusing with
+  the above. An interrupt thread *does* have a thread context — that is what
+  makes it a thread — so it is in principle capable of blocking. It is still
+  expected not to: the work it does is deferred interrupt work that should
+  finish quickly, and a thread that blocks there stalls the interrupt thread
+  pool rather than just one caller. Use a spin mutex for the short,
+  non-blocking part and hand anything genuinely long-running off to a worker
+  thread.
+- **Code that must not be preempted while it holds the lock** — a short
+  section on per-CPU data, for instance — uses a spin mutex so that the owner
+  cannot be context-switched away mid-section and strand every other CPU.
+- **Anything that might call into code that can block** must use a sleep
+  mutex. The hazard runs the other way from how it is usually stated: a spin mutex is held with
+  interrupts disabled, so calling a blocking function while one is held means the CPU cannot take
+  the interrupt that would ever deliver the wakeup it is sleeping for, and the machine hangs.
+  `mtx_lock()` on an `MTX_DEF` mutex may put the caller to sleep, so it is the one that belongs in
+  such a code path.
+
+The distinction is not cosmetic. `MTX_FLAGMASK` is
+`(MTX_RECURSED | MTX_WAITERS | MTX_DESTROYED)`, and the `MTX_WAITERS` comment
+explicitly scopes that bit to `MTX_DEF` — a spin mutex has no waiters to
+record, because there is no queue to record them on.
+
+### 3. Contention on a sleep mutex: building the turnstile
+
+When `__mtx_lock_flags()` finds the mutex already owned, it cannot just
+sleep. It must first record *why* it is sleeping, because the answer to that
+question is needed later by other threads. That recording is the turnstile.
+
+`turnstile_wait()` in `sys/kern/subr_turnstile.c` is the entry point. It
+attaches a turnstile to the contended lock, records the lock's owner in
+`ts_owner` and the lock itself in `ts_lockobj`, and enqueues the blocked
+thread. The turnstile is drawn from the per-CPU free list in the
+`turnstile_chain` structure rather than allocated, because this path runs on
+every contention event. The tail of the function is the part that matters
+(`sys/kern/subr_turnstile.c`):
+
+```c
+	/* Save who we are blocked on and switch. */
+	lock = ts->ts_lockobj;
+	td->td_tsqueue = queue;
+	td->td_blocked = ts;
+	td->td_lockname = lock->lo_name;
+	td->td_blktick = ticks;
+	TD_SET_LOCK(td);
+	mtx_unlock_spin(&tc->tc_lock);
+	propagate_priority(td);
+	/* ... */
+	mi_switch(SW_VOL | SWT_TURNSTILE);
+```
+
+Read the assignments as a record: `td_blocked` is the turnstile this thread is
+now waiting on, `ts_lockobj` is the lock, and `td_lockname` is the string that
+will later be printed so a human can read the chain. Note the order —
+`propagate_priority()` is called *before* `mi_switch()`, the kernel's
+context-switch (the CPU switching from one thread to another, saving the outgoing thread's state and restoring the incoming thread's) entry point, the function that picks the next thread to run and
+hands the CPU to it, so the boost is in place by the time the thread actually
+leaves the CPU. The owner is recorded by
+the helper that both this function and the acquire path use:
+
+```c
+static void
+turnstile_setowner(struct turnstile *ts, struct thread *owner)
+{
+	mtx_assert(&td_contested_lock, MA_OWNED);
+	MPASS(ts->ts_owner == NULL);
+
+	/* A shared lock might not have an owner. */
+	if (owner == NULL)
+		return;
+
+	MPASS(owner->td_proc->p_magic == P_MAGIC);
+	ts->ts_owner = owner;
+	LIST_INSERT_HEAD(&owner->td_contested, ts, ts_link);
+}
+```
+
+The `mtx_assert(&td_contested_lock, MA_OWNED)` at the top is the `q` lock named in
+the struct comments above: despite its `td_` prefix, `td_contested_lock` is not a
+field of anything — it is a file-scope `static struct mtx` in
+`sys/kern/subr_turnstile.c`, the one global spin mutex guarding every thread's
+list of contested turnstiles, which is why it needs no `->` qualifier here and why
+the function takes no `td` argument. The comment "A shared lock might not have an
+owner" is the seed of the whole difference between `mtx` and `sx`: an `mtx` always has exactly one nameable
+owner, so `ts_owner` is always filled in and the chain can be walked.
+
+The reason this bookkeeping exists is stated in the design comment at the top
+of `sys/kern/subr_turnstile.c`: a thread that blocks on a lock is not merely
+waiting, it is *waiting on a thread*, and that thread may itself be waiting on
+another thread. Without the record, the kernel has no way to discover that
+chain, and [priority inversion](#glossary) is unavoidable.
+
+### 4. Priority propagation, step by step
+
+`propagate_priority()` in `sys/kern/subr_turnstile.c` is the routine that
+walks the chain. The walk itself is a loop that follows `ts_owner` upward for
+as long as each holder is itself blocked; the same traversal appears in
+readable form in `print_lockchain()`, the DDB routine that prints a wait chain
+for a human, and it is worth reading there first:
+
+```c
+	/*
+	 * Follow the chain.  We keep walking as long as the thread is
+	 * blocked on a lock that has an owner.
+	 */
+	while (!db_pager_quit) {
+		/* ... */
+		if (TD_ON_LOCK(td)) {
+			ts = td->td_blocked;
+			lock = ts->ts_lockobj;
+			class = LOCK_CLASS(lock);
+			db_printf("blocked on lock %p (%s) \"%s\"\n",
+			    lock, class->lc_name, lock->lo_name);
+			if (ts->ts_owner == NULL)
+				return;
+			td = ts->ts_owner;
+			break;
+		} else if (TD_ON_SLEEPQ(td)) {
+			/* ... lockmgr_chain() / sx_chain() ... */
+		}
+	}
+```
+
+`td = ts->ts_owner` is the one line that makes the chain walkable: from a
+blocked thread you get its turnstile, from the turnstile you get the owner, and
+from the owner you get its own `td_blocked` if it too is blocked. `propagate_priority()`
+does the same walk but interleaves it with `td_contested_lock` and the chain
+lock, in a fixed order, because the walk has to read state that other CPUs are
+concurrently changing. The logic, step by step:
+
+1. Start from the thread that is blocked and about to sleep.
+2. Find the turnstile it is queued on, and read `ts_owner` — the thread that
+   holds the lock it wants.
+3. If that owner is running and is not itself blocked, stop: there is no
+   inversion, and the blocker is just making progress.
+4. If the owner is *also* blocked on another lock, recurse — follow the chain
+   one link further up.
+5. On the way back down, raise each thread's priority to at least that of the
+   thread that is waiting on it, and mark the thread so the scheduler will run
+   it.
+
+The effect is a temporary boost that travels *down* the wait chain from the
+most urgent waiter to the thread actually holding the resource. You can see the
+loan being made when a waiter finally takes the lock — `turnstile_claim()`
+raises the new owner to the priority of the most urgent waiter before
+relinquishing the turnstile:
+
+```c
+	td = turnstile_first_waiter(ts);
+	/* ... */
+	/*
+	 * Update the priority of the new owner if needed.
+	 */
+	thread_lock(owner);
+	if (td->td_priority < owner->td_priority)
+		sched_lend_prio(owner, td->td_priority);
+	thread_unlock(owner);
+```
+
+and being un-made again on release, when
+`turnstile_calc_unlend_prio_locked()` feeds `sched_unlend_prio()` to return
+the loan; neither will lower a thread below its base priority, which is what
+the comment "don't lower the priority below the base priority however" is
+saying. The boost is returned, not kept. The holder
+runs at the boosted priority, finishes its critical section, releases the
+lock, and its priority is restored — the boost is a loan, not a change of
+policy.
+
+Note what this buys and what it does not. It defeats priority inversion,
+where a high-priority thread is starved by a low-priority holder that is being
+preempted by unrelated work. It does not make the lock fair: there is no [FIFO](README_ipc.md#glossary)
+discipline — first-in-first-out, where waiters are served in the order they
+arrived — across the whole queue, and a thread that arrives later can be served
+first. Fairness is a separate mechanism, and FreeBSD's mutexes do not
+provide one.
+
+The companion routine `turnstile_signal()` runs on the unlock side, and
+`deadlkres()` in `sys/kern/kern_synch.c` is the backstop: it walks the same
+wait chains looking for a cycle, and when it finds one it reports a deadlock
+with the full chain of threads and locks. `deadlres_td_on_lock()` and
+`deadlres_td_sleep_q()` are the two halves of that walk — one for threads
+blocked on a lock, one for threads blocked in a sleep queue.
+
+### 5. The sx slow path and the sleep queue
+
+`sx_xlock()` in `sys/sys/sx.h` expands to `sx_xlock_((sx), LOCK_FILE,
+LOCK_LINE)`, and the exclusive slow path is `_sx_xlock_hard()` in
+`sys/kern/kern_sx.c`. The `_hard` suffix is the tree's convention for "the
+part that must block" — `_sx_slock_hard()`, `_sx_sunlock_hard()`,
+`_sx_xunlock_hard()` are its siblings, alongside the non-hard
+`_sx_slock()`, `_sx_xlock()`, and `_sx_sunlock()`.
+
+The hard path cannot use a turnstile, because sx is not a mutex: there is no
+single owner to name in `ts_owner` when the lock is shared. Instead it uses
+the sleep queue. The entry point shows the split between fast and hard path
+(`sys/kern/kern_sx.c`):
+
+```c
+int
+_sx_xlock(struct sx *sx, int opts, const char *file, int line)
+{
+	uintptr_t tid, x;
+	int error = 0;
+
+	/* ... KASSERTs, WITNESS_CHECKORDER ... */
+	tid = (uintptr_t)curthread;
+	x = SX_LOCK_UNLOCKED;
+	if (!atomic_fcmpset_acq_ptr(&sx->sx_lock, &x, tid))
+		error = _sx_xlock_hard(sx, x, opts, LOCK_FILE_LINE_ARG);
+	else
+		LOCKSTAT_PROFILE_OBTAIN_RWLOCK_SUCCESS(sx__acquire, sx,
+		    0, 0, file, line, LOCKSTAT_WRITER);
+	/* ... */
+	return (error);
+}
+```
+
+Note that the failing CAS passes the stale value `x` into the hard path, exactly
+as the mutex does — the slow path starts from what it observed rather than
+re-reading. Inside `_sx_xlock_hard()`, the adaptive-spinning logic eventually
+gives up and falls through to the `sleepq:` [label](README_cred.md#glossary), where the thread takes the
+sleep-queue chain lock and re-checks the lock word before committing to block:
+
+```c
+sleepq:
+#endif
+		sleepq_lock(&sx->lock_object);
+		x = SX_READ_VALUE(sx);
+retry_sleepq:
+
+		/*
+		 * If the lock was released while spinning on the
+		 * sleep queue chain lock, try again.
+		 */
+		if (x == SX_LOCK_UNLOCKED) {
+			sleepq_release(&sx->lock_object);
+			sx_drop_critical(x, &in_critical, &extra_work);
+			continue;
+		}
+```
+
+The re-check under the chain lock is not paranoia: the lock may have been
+released while the thread was waiting for the chain lock, and sleeping then
+would lose the wakeup. The enqueue itself is the standard three-call pattern
+that every blocking lock in this subsystem converges on — `sleepq_lock()`/
+`sleepq_release()` to bracket the enqueue with the chain lock, `sleepq_add()` to register on the
+queue, then one of the `sleepq_wait*()` variants to block. The
+lockmgr implementation shows it plainly (`sleeplk()` in `sys/kern/kern_lock.c`):
+
+```c
+	sleepq_add(&lk->lock_object, NULL, wmesg, SLEEPQ_LK | (catch ?
+	    SLEEPQ_INTERRUPTIBLE : 0), queue);
+	if ((flags & LK_TIMELOCK) && timo)
+		sleepq_set_timeout(&lk->lock_object, timo);
+
+	/*
+	 * Decisional switch for real sleeping.
+	 */
+	if ((flags & LK_TIMELOCK) && timo && catch)
+		error = sleepq_timedwait_sig(&lk->lock_object, pri);
+	else if ((flags & LK_TIMELOCK) && timo)
+		error = sleepq_timedwait(&lk->lock_object, pri);
+	else if (catch)
+		error = sleepq_wait_sig(&lk->lock_object, pri);
+	else
+		sleepq_wait(&lk->lock_object, pri);
+```
+
+`sleepq_wait()` in `sys/kern/subr_sleepqueue.c` is the generic "put me on a
+queue and block" routine, and the queue is selected by wait channel — the
+address of the `struct sx` itself. That is what makes `wakeup(&sx)` find exactly
+this lock's waiters.
+
+The same machinery backs condvars. `_cv_wait()`, `_cv_wait_sig()`,
+`_cv_wait_unlock()`, and `_cv_timedwait_sbt()` in `sys/kern/kern_synch.c` all
+funnel into the sleep queue, with `cv_signal()`, `cv_broadcastpri()`, and
+`cv_destroy()` on the waking side. `cv_broadcastpri()` is the variant that
+considers priority when choosing whom to wake, which is the condvar-level
+analogue of the priority handling the turnstiles do for mutexes.
+
+The reason sx needs sleep queues where mtx needs turnstiles is the shared
+mode. Priority propagation works by naming a single owner; a lock held by
+several readers at once has no such name, so the chain cannot be walked the
+same way.
+
+### 6. WITNESS: why lock order is a runtime property
+
+`witness_checkorder()` in `sys/kern/subr_witness.c` is called on every lock
+acquisition when witness is compiled in. It answers a question no compiler can
+answer: *given that the caller already holds locks A and B, is it legal to
+acquire C here?*
+
+The reason this must be a runtime check is structural. Whether "A then B" and
+"B then A" both occur in the system depends on the *calling graph* — which
+functions call which, transitively, across every caller in the kernel. A
+function that takes lock X is correct in isolation; it becomes part of a
+deadlock only in combination with another function that takes X and Y in the
+opposite order, reached by a different path. That combination is a property of
+the whole program's call graph, not of any function body, so it cannot be
+decided by looking at code. Witness instead builds the graph as execution
+proceeds and detects the cycle when it forms.
+
+Each acquisition records a relationship between the lock being taken and the
+locks already held, stored in the `struct witness` nodes with `w_file` and
+`w_line` recording where the last acquisition happened. The cached
+`w_num_ancestors` and `w_num_descendants` counts let witness avoid recomputing
+reachability for every check, and `w_reversed` marks a witness already known
+to be part of a reversal so the same problem is reported once rather than on
+every acquisition.
+
+Two supporting pieces are worth knowing about. `blessed()` and the
+`witness_blessed` struct let a developer explicitly mark a known-safe ordering
+as intentional, which is how code that deliberately breaks the general rule
+avoids drowning in false reports. `add_verbose_lockpair()` lets a developer
+declare a pair of locks that are expected to nest, so that a legitimate but
+unusual order is recorded rather than flagged.
+
+`witness_lock_order_data` and `witness_lock_order_hash` back the lock-order
+data structure, and `witness_pendhelp` is the slot where a CPU that is itself
+inside a witness check parks a request for another CPU to perform a check on
+its behalf, so that a thread which cannot re-enter witness recursively still
+gets its acquisition verified.
+
+### 7. Asserting what you already hold
+
+Every lock type provides an assert entry point: `assert_mtx()`, `assert_sx()`,
+`assert_rw()`, and `assert_lockmgr()`, plus the lower-level `__mtx_assert()`,
+`_sx_assert()`, `__rw_assert()`, and `_lockmgr_assert()`. These take the
+`*_args` structs described above and are how a developer encodes the
+precondition "this function must be called with the lock held." Calling
+`mtx_assert()` where the lock is not held is a panic in an `INVARIANTS` kernel
+and a no-op in a production one, which is the right trade: the check costs
+nothing when it is not needed and catches the bug immediately when it is.
+
+`_rw_wowned()` is the rwlock-specific query that answers "do I hold this for
+writing," which is the question you need answered before deciding whether a
+`__rw_try_upgrade()` will deadlock.
 ## Flow / Diagram
 
 ```mermaid
 classDiagram
-    class lock_object {
-        +lo_name char
-        +lo_flags uint
-        +lo_data uint
-        +lo_witness witness
-    }
+  class lock_object {
+    +char lo_name
+    +witness lo_witness
+  }
+  class thread {
+    +turnstile td_blocked
+    +turnstile td_contested
+  }
+  class lock_class {
+    +char lc_name
+    +u_int lc_flags
+    +lc_assert()
+    +lc_ddb_show()
+    +lc_lock()
+    +lc_owner()
+    +lc_unlock()
+    +lc_trylock()
+  }
+  class mtx {
+    +lock_object lock_object
+    +uintptr_t mtx_lock
+  }
+  class rwlock {
+    +lock_object lock_object
+    +uintptr_t rw_lock
+  }
+  class sx {
+    +lock_object lock_object
+    +uintptr_t sx_lock
+  }
+  class lock {
+    +lock_object lock_object
+    +uintptr_t lk_lock
+    +u_short lk_exslpfail
+    +u_short lk_pri
+    +int lk_timo
+  }
+  class rmlock {
+    +lock_object lock_object
+    +cpuset_t rm_writecpus
+    +rm_priotracker rm_activeReaders
+  }
+  class rm_priotracker {
+    +rm_queue rmp_cpuQueue
+    +rmlock rmp_rmlock
+    +thread rmp_thread
+    +int rmp_flags
+  }
+  class turnstile {
+    +mtx ts_lock
+    +threadqueue ts_blocked
+    +threadqueue ts_pending
+    +lock_object ts_lockobj
+    +thread ts_owner
+  }
+  class turnstile_chain {
+    +turnstile tc_turnstiles
+    +mtx tc_lock
+  }
+  class sleepqueue {
+    +threadqueue sq_blocked
+    +u_int sq_blockedcnt
+    +void sq_wchan
+    +int sq_type
+  }
+  class sleepqueue_chain {
+    +sleepqueue sc_queues
+    +mtx sc_lock
+  }
+  class witness {
+    +char w_name
+    +uint32_t w_index
+    +lock_class w_class
+    +char w_file
+    +uint32_t w_line
+    +uint16_t w_num_ancestors
+    +uint16_t w_num_descendants
+  }
 
-    class mtx {
-        +lock_object lock_object
-        +mtx_lock uintptr_t
-    }
-
-    class sx {
-        +lock_object lock_object
-        +sx_lock uintptr_t
-    }
-
-    class rwlock {
-        +lock_object lock_object
-        +rw_lock uintptr_t
-    }
-
-    class lock {
-        +lock_object lock_object
-        +lk_lock uintptr_t
-        +lk_pri u_short
-        +lk_timo int
-    }
-
-    class lock_class {
-        +lc_name char
-        +lc_flags uint
-        +lc_lock()
-        +lc_unlock()
-        +lc_trylock()
-        +lc_assert()
-    }
-
-    class turnstile {
-        +exclq thread_list
-        +sharedq thread_list
-        +owner thread
-        +pend thread
-        +prio int
-    }
-
-    class turnstile_chain {
-        +mtx mtx
-        +list turnstile_list
-    }
-
-    class sleepqueue {
-        +mtx mtx
-        +head thread_list
-    }
-
-    class sleepqueue_chain {
-        +mtx mtx
-        +list sleepqueue_list
-    }
-
-    class witness {
-        +w_name char
-        +w_class lock_class
-        +w_refcount int
-    }
-
-    class lock_instance {
-        +li_lock lock_object
-        +li_file char
-        +li_line int
-    }
-
-    class witness_lock_order_key {
-        +from lock_instance
-        +to lock_instance
-    }
-
-    lock_object <|-- mtx
-    lock_object <|-- sx
-    lock_object <|-- rwlock
-    lock_object <|-- lock
-    mtx --> lock_class : lock_class_mtx_sleep
-    sx --> lock_class : lock_class_sx
-    rwlock --> lock_class : lock_class_rw
-    lock --> lock_class : lock_class_lockmgr
-    mtx --> turnstile : contended path
-    rwlock --> turnstile : contended path
-    sx --> sleepqueue : contended path
-    lock --> sleepqueue : contended path
-    turnstile --> turnstile_chain : hashed by lock addr
-    sleepqueue --> sleepqueue_chain : hashed by channel addr
-    lock_object --> witness : lo_witness
-    witness --> lock_instance : per-site
-    witness --> witness_lock_order_key : order pairs
+  mtx --> lock_object : embeds
+  rwlock --> lock_object : embeds
+  sx --> lock_object : embeds
+  lock --> lock_object : embeds
+  rmlock --> lock_object : embeds
+  rmlock --> rm_priotracker : tracks readers
+  rm_priotracker --> rmlock : rmp_rmlock
+  lock_object --> witness : lo_witness
+  lock_object --> lock_class : dispatched via
+  turnstile_chain --> turnstile : pools
+  sleepqueue_chain --> sleepqueue : pools
+  turnstile --> lock_object : ts_lockobj
+  turnstile --> thread : ts_owner
+  thread --> turnstile : td_blocked
+  thread --> turnstile : td_contested list
+  witness --> lock_class : w_class
 ```
 
+The diagram shows the two-layer design. The upper layer is the family of lock
+types — `mtx`, `rwlock`, `sx`, `lock`, `rmlock` — each of which embeds a
+`lock_object` as its first member and is therefore interchangeable wherever
+generic code needs a lock. The `lock_class` operation table is what makes that
+interchangeability real: witness and DDB never call `mtx_lock()` directly, they
+call `lc_lock()` on whatever class the lock registered.
+
+The lower layer is the machinery. A contended `mtx` produces a `turnstile`, and
+turnstiles chain to one another through `ts_owner` and the owner's own
+`td_blocked`, while the owner's `td_contested` list — the `LIST_INSERT_HEAD(&owner->td_contested, ts,
+ts_link)` in the `turnstile_setowner()` excerpt — is the return path that lets the
+kernel find every lock a thread holds and so give the loan back on release. Those
+two directions together are the structure `propagate_priority()` walks. An `sx` or a condvar produces a
+`sleepqueue` instead, keyed by wait channel. Both turnstiles and sleepqueues
+are pooled through chain structures (`turnstile_chain`, `sleepqueue_chain`)
+rather than allocated, because both are created and destroyed on the contention
+path.
+
+Three notes on reading the diagram. `witness`'s `w_name` is declared in C as
+`char w_name[MAX_W_NAME]` — a fixed-size character array holding the lock's
+name — and the diagram writes it as `+char w_name` for the same reason `lo_name`
+is shown without its `const char *`; read the array as "a string". `lock_object`
+shows only `lo_name` and `lo_witness`; its `lo_flags` and `lo_data` fields are plain `unsigned int`
+scalars that carry no relationship worth drawing. And `rmlock`'s reader field
+`rm_activeReaders` is declared in C as a `LIST_HEAD` of `rm_priotracker`; the
+diagram names the list by its element type, `rm_priotracker`, so read the
+`rmlock --> rm_priotracker` edge as "the list heads a chain of these".
 ## Advanced Notes
 
-### Debugging with DDB
+### Reading a lock problem from a hung machine
 
-The DDB `show lock` command dumps the state of every lock in the system,
-using the `lc_ddb_show` function pointer from each lock's `struct lock_class`.
-For a mutex, `db_show_mtx()` (in `sys/kern/kern_mutex.c`) prints the owner,
-the `MTX_WAITERS` and `MTX_RECURSED` flags, and the turnstile state if the
-lock is contended. For an `sx`, `db_show_sx()` prints the owner or reader
-count, the waiter flags, and the sleep-queue state.
+When a FreeBSD machine hangs, the first question is which lock is involved and
+who holds it. Three tools answer it, all of them reachable from DDB, `dmesg`, or `ps`:
 
-The `show mutex` command in DDB (via `db_show_mtx`) shows the owner's thread
-ID and the file/line where the lock was last acquired (when `LOCK_DEBUG` is
-enabled). This is the first thing to run when a system is hung on a lock.
+- **DDB lock display.** `db_show_mtx()`, `db_show_sx()`, `db_show_rwlock()`,
+  and `db_show_lockmgr()` are the `lc_ddb_show` members of each lock class.
+  Because they hang off the class table, DDB can print *any* lock from a
+  `struct lock_object *` without knowing its type — which is exactly what you
+  need when you have a pointer from a stuck thread and no idea what it points
+  at.
+- **`wmesg` in `ps`.** A thread blocked in `msleep` or on an sx records a wait
+  channel message. Since the sleep queue is keyed by wait channel, the wmesg
+  is the human-readable form of the queue key, and it is usually enough to
+  identify the subsystem. `sleepq_prof` in `sys/kern/subr_sleepqueue.c`
+  makes this systematic: it records `sp_wmesg` and an `sp_count` per wait
+  channel, so `dump_sleepq_prof_stats()` produces a ranked list of *which*
+  wait channels are blocking the most threads. `enable_sleepq_prof()` turns
+  the collection on.
+- **The deadlock detector.** `deadlkres()` in `sys/kern/kern_synch.c` walks
+  wait chains looking for a cycle and, when it finds one, dumps the whole
+  chain. `deadlres_td_on_lock()` and `deadlres_td_sleep_q()` are the two
+  walkers. This is the tool that turns "the machine is stuck" into "thread A
+  holds lock X and wants Y; thread B holds Y and wants X."
 
-### Debugging with WITNESS
+### WITNESS in practice
 
-WITNESS is the primary tool for finding lock-order bugs before they become
-production deadlocks. Build the kernel with `options WITNESS` and
-`options INVARIANTS`. WITNESS will panic the kernel the first time a
-lock-order reversal is detected, and the panic message includes:
+Witness is a compile-time option; the all-caps `WITNESS` used in the Glossary
+and in this heading is that option's name, and the lowercase *witness* is the
+verifier it compiles in. It is the single most valuable debugging tool in this
+subsystem. Its output is a lock-order reversal report naming two
+acquisition sites, which is possible because each `struct witness` records
+`w_file` and `w_line` for its most recent acquisition.
 
-- The names of the two locks in conflict.
-- The file and line of the current acquisition.
-- The call stack of the current thread.
-- The call stack of the thread that first observed the reverse pair.
+Two things will bite you:
 
-To suppress a known-benign ordering (for example, a pair of locks that are
-never held simultaneously in practice but are acquired in different orders on
-different rare paths), use the `witness_blessed` mechanism: add the pair to
-the blessed list at boot. The `blessed()` function in
-`sys/kern/subr_witness.c` checks the blessed list before panicking.
+**False positives from legitimate but unusual orderings.** Some code
+deliberately nests locks in an order that looks wrong in isolation — the
+classic case being a lock taken at a level that the general rule says must be
+outermost. `blessed()` and the `witness_blessed` structure let you declare such
+an ordering intentional. `add_verbose_lockpair()` does the related job of
+declaring a pair of locks that are expected to nest, so the pair is tracked
+rather than flagged.
 
-### Performance considerations
+**Cost.** `struct verbose_tracker` in `sys/kern/subr_witness.c` shows what
+verbose tracking involves: it carries two `struct witness` nodes, a `struct
+stack`, an `sbuf` (the kernel's growable in-kernel string buffer — a character
+buffer that resizes itself as text is appended, used here to build the report
+witness prints), and arrays sized by `MAX_LOCKCHAIN_RECURSION`
+(`pairs`, `recursion_list`, `found`, `iter`). This is why witness is off by
+default in production kernels — the bookkeeping per acquisition is not free,
+and the `struct lock_object`'s `lo_witness` pointer is null when it is not in
+use.
 
-The fast path of every lock operation is a single atomic compare-and-swap on
-the lock cookie. On x86_64, this is a `lock cmpxchg` instruction, which
-acquires the cache line in exclusive state. The cost of the fast path is
-therefore dominated by the cache-line transfer, not by the atomic operation
-itself. This is why `mtx_padalign` and `rwlock_padalign` exist: they prevent
-two frequently-acquired locks from sharing a cache line, which would cause
-every acquisition of one lock to invalidate the other's cache line.
+### Measuring contention with DTrace
 
-The slow path (contention) is where the choice of queue mechanism matters.
-Turnstiles are more expensive than sleep queues because they do priority
-propagation (an extra `turnstile_adjust()` call per wakeup) and because the
-turnstile hash table lookup adds an extra spin-mutex acquisition. Sleep
-queues are cheaper but do not prevent [priority inversion](#glossary). The practical
-guideline is: use a sleep mutex (turnstile) when the lock is held across a
-`sleep()` call and the holder's priority can be lower than the waiter's; use
-an `sx` (sleep queue) when the lock is held for a long critical section and
-priority inversion is not a concern.
+Lock acquisition is one of the most heavily instrumented paths in the kernel, and
+the instrumentation is visible in the excerpts above: every acquire and release
+in `kern_mutex.c` and `kern_sx.c` is bracketed by `LOCKSTAT_PROFILE_*` macros.
+The release path is the one the excerpt shows in full — `__mtx_unlock()` tests
+`LOCKSTAT_PROFILE_ENABLED(adaptive__release)` *before* it attempts the
+compare-and-swap, short-circuiting into `_mtx_unlock_sleep()` when profiling is
+on. That ordering is worth noticing, because it means the instrumentation is not
+a tax you pay when you are not measuring it — the profiling branch is the thing
+that forces the slow path when profiling is on, which is why lock profiling
+numbers are always slightly pessimistic.
 
-### Common pitfalls
+Three things you can measure, and what they tell you. **Acquisition latency** —
+the time a thread spends between asking for a lock and getting it — separates
+"the lock is contended" from "the lock is held too long," and the two need
+opposite fixes. **Spin-versus-sleep split** — `_sx_xlock_hard()` counts its
+adaptive spins in `lda.spin_cnt` and consults the `sx_delay` tunables, which are
+exposed as the `_debug.mtx.delay_base` and `_debug.mtx.delay_max` sysctls in
+`sys/kern/kern_mutex.c` (and the `mtx_spin` equivalents for spin mutexes). If
+you are seeing high spin counts with low sleep counts, the critical sections are
+too long for adaptive spinning and the tunables are mis-set; if both are high,
+the section itself is the problem. **Wait-channel ranking** — `sleepq_prof`,
+described above, gives the same information from the other direction, ranked by
+how many threads are parked on each queue.
 
-1. **Holding a sleep mutex in interrupt context.** A sleep mutex can be held
-   while the thread sleeps. If the thread is an interrupt handler (or is
-   running with interrupts disabled), it cannot sleep, and the kernel will
-   panic with a "sleeping with interrupts disabled" diagnostic. Use a spin
-   mutex in interrupt context.
+The general rule for reading these numbers: contention on a lock is a property
+of the *holder's* critical section far more often than it is a property of the
+lock type, so measure before replacing a mutex with an `rwlock` or an `rmlock`.
+DTrace instrumentation of the lock primitives in detail — the [probe](../cddl/dev/dtrace/README.md#glossary) list, the
+aggregation scripts, and how to attribute latency to a call site — is covered in
+the DTrace chapter of this book rather than repeated here.
 
-2. **Holding a spin mutex across a `malloc`.** A spin mutex disables
-   interrupts (on SMP, it also disables [preemption](README_process.md#glossary)). A `malloc` can sleep
-   (if the page allocator needs to free pages), which is not allowed while
-   holding a spin mutex. Pre-allocate memory before taking the spin lock, or
-   use a sleep mutex.
+### Performance: what each choice actually costs
 
-3. **Lock-order reversal.** Acquiring lock A then lock B on one path, and
-   lock B then lock A on another path, is a deadlock waiting to happen.
-   WITNESS will catch this in a debug kernel, but in a production kernel the
-   deadlock will manifest as a hang. Always establish a global lock order and
-   acquire locks in that order.
+The cost differences between these primitives are dominated by two things:
+whether the fast path is one atomic operation, and whether contention sends
+you into the sleep-queue or turnstile machinery.
 
-4. **Recursive lock on a non-recursive mutex.** Acquiring a mutex that is
-   already held by the current thread will deadlock (the thread will sleep
-   waiting for itself to release the lock). Initialize the mutex with
-   `MTX_RECURSE` if recursion is needed, or restructure the code to avoid it.
+**The mutex fast path is one atomic op.** `struct mtx` is a single
+`volatile __uintptr_t mtx_lock` holding owner plus flags, so acquisition is one
+compare-and-swap. Release is one compare-and-swap back to `MTX_UNOWNED`: when it succeeds, nobody was
+waiting and nothing else happens; only when it fails does the unlock enter `_mtx_unlock_sleep()`,
+which is where the `MTX_WAITERS` bit and the queue are handled. The practical consequence: an uncontended `mtx_lock()`/`mtx_unlock()`
+pair is cheap enough that developers should not reach for a spin mutex to
+"optimize" it. Reach for `MTX_SPIN` for the *context* it permits, not for the
+speed.
 
-5. **Using `sx` where priority propagation is needed.** An `sx` lock does not
-   do priority propagation. If a high-priority thread can block on an `sx`
-   held by a low-priority thread, and the low-priority thread can be
-   preempted by a medium-priority thread, the high-priority thread will be
-   starved. Use a sleep mutex or `rwlock` (both use turnstiles) in this
-   situation.
+**Reader/writer locks cost more than mutexes even when uncontended.** An
+`rwlock` or `sx` must maintain enough state to admit multiple readers, which
+means the read-side acquisition touches shared state that every reader contends
+on. If your critical sections are read-dominated and short, an `sx` may be
+slower than a plain `mtx`. Measure before choosing.
+
+**`rmlock` exists because that read-side cost is the problem.** Its
+`rm_writecpus` is a `volatile cpuset_t` — a set of CPUs — so a reader can
+determine "is anyone writing?" by testing its own CPU against a set, rather
+than by incrementing a global counter that every reader must fight over. The
+`rm_activeReaders` list and the per-reader `rm_priotracker` (whose first member
+is an `rm_queue rmp_cpuQueue`, annotated "Must be first") are the bookkeeping
+that makes a writer's wait possible. The trade is a more expensive write side
+and a much more expensive implementation, which is why `rmlock` is used in a
+small number of places rather than everywhere.
+
+**Turnstiles are pooled for a reason.** `turnstile_chain` and
+`sleepqueue_chain` each hold a free list under their own spin lock, and both
+structures are `__aligned(CACHE_LINE_SIZE)` where the annotation applies — that is, forced to start
+on a cache-line boundary so that two chains do not share a cache line and contend on it.
+Contention on a mutex is by definition already expensive; allocating a
+turnstile with `malloc` on that path would make the contended case dramatically
+worse than the uncontended one, which is the opposite of what you want.
+
+### Pitfalls
+
+**Sleeping while holding a spin mutex.** The most common and most fatal
+mistake. A spin mutex is taken with interrupts disabled; anything that can
+block — `malloc` with `M_WAITOK`, `msleep`, a [vnode](README_syscall.md#glossary) operation, an sx acquire —
+will hang the CPU. (`M_WAITOK` and `M_NOWAIT` are the two allocation flags every
+`malloc()` call must pass: `M_WAITOK` means "block and sleep until memory is
+available" and may return nothing but a valid pointer, while `M_NOWAIT` means
+"return immediately, and return `NULL` if you cannot satisfy the request." The
+choice between them is really a choice about which locks you are allowed to
+hold: you may only use `M_WAITOK` when you are certain no lock you hold forbids
+sleeping — which is precisely why it is fatal under a spin mutex, and why a
+caller that might be in interrupt context has to use `M_NOWAIT` and handle the
+`NULL`.) If you find yourself wanting to call a blocking function
+under a spin mutex, the answer is almost always to shrink the critical section
+and take the spin mutex only for the part that genuinely cannot be preempted.
+
+**Upgrading a shared lock without checking.** `sx_try_upgrade()` and
+`__rw_try_upgrade()` exist precisely because a naive upgrade deadlocks: if
+another thread grabs the lock for writing between your read release and your
+write acquire, you wait for yourself. The try-variants return a failure you
+must handle by dropping the read lock, doing the work, and re-acquiring — which
+means the data may have changed underneath you and must be revalidated.
+`_rw_wowned()` is the query that tells you whether you already hold the rwlock
+for writing.
+
+**Assuming the mutex is fair.** FreeBSD's mutexes do not provide FIFO
+(first-in-first-out) discipline. Priority propagation makes the *most urgent* waiter progress; it
+does not queue everyone in arrival order. Code that depends on fairness — a
+lock used to serialize a resource where starvation matters — will not get it
+from `mtx`.
+
+**Forgetting that `lockmgr` levels are a discipline, not a feature.** The
+`LK_*` flags in `sys/sys/lockmgr.h` let a thread hold a lock at a level and
+then acquire at that same level or a lower one. Acquiring at a *higher* level
+than one you hold is the error the levels exist to prevent, and it is enforced
+by `_lockmgr_assert()` rather than by the type system. New code should not use
+lockmgr; when reading VFS code, treat the level as part of the function's
+contract.
 
 ### Connection to OS theory
 
-The turnstile mechanism is a direct implementation of the *priority
-inheritance protocol* described in real-time systems literature. In the
-classic formulation, when a high-priority task blocks on a resource held by
-a low-priority task, the low-priority task inherits the high-priority task's
-priority until it releases the resource. FreeBSD's `turnstile_adjust()` does
-exactly this: it raises the owner's priority to the highest blocked
-waiter's priority. The difference from the textbook formulation is that
-FreeBSD's turnstile handles the case where multiple threads are blocked on
-the same lock, and where the lock can be shared (the `SX_LOCK_SHARED` /
-`RW_LOCK_READ` case), which the classic protocol does not address.
+Textbooks present the dining philosophers and the Mars rover as illustrations
+of why locks need care. FreeBSD's implementation shows the difference between
+*stating* the problem and *solving* it.
 
-WITNESS is an implementation of *dynamic lock-order checking*, as opposed to
-the static analysis approaches used by tools like Helgrind (Valgrind) or
-ThreadSanitizer. The dynamic approach is more precise (it only flags
-orderings that are actually observed) but less complete (it cannot flag an
-ordering that has not yet been observed). The static approach can flag all
-potential orderings but produces many false positives. FreeBSD chose the
-dynamic approach because the kernel's lock graph is too large and too
-dynamically loaded (modules) for static analysis to be practical.
+Priority inversion is the standard textbook example: a low-priority task holds
+a mutex, a medium-priority task preempts it, and a high-priority task that
+needs the mutex is starved indefinitely by work that has nothing to do with
+the lock. The textbook solutions are priority inheritance (boost the holder)
+or priority ceiling (prevent the medium task from ever holding the lock).
+FreeBSD implements the first, and `propagate_priority()` in
+`sys/kern/subr_turnstile.c` is the implementation. What the textbook does not
+tell you is that it requires *recording the wait chain in the kernel* — which
+is the entire reason `struct turnstile` exists, and why a mutex in FreeBSD is
+not just a word but a word plus a lazily-attached graph node.
 
-The `atomic_*` operations that underpin all four primitives are a direct
-implementation of the *compare-and-swap* (CAS) instruction, which is the
-fundamental primitive for lock-free data structures. The lock cookie
-encoding (owner pointer in the high bits, flags in the low bits) is a
-standard technique for *tagged pointers*, which allows a single CAS to
-simultaneously check the owner and set/clear flags without a separate
-atomic operation.
+Deadlock detection is the other half. The textbook says "avoid deadlock by
+imposing a global [lock order](../vm/README_bcache.md#glossary)." That is a sound rule and it is impossible to
+verify statically, because the order is a property of the transitive calling
+graph across the whole kernel. Witness is what happens when you take the
+textbook rule seriously and then discover you need a runtime checker for it.
+The lockmgr level scheme in the VFS is a third approach — a partial order
+coarser than "every lock gets a number," chosen so that the filesystem's
+call graph fits inside it.
 
+Three approaches to the same problem, all present in one kernel, each
+appropriate to a different layer. That is the most useful thing this subsystem
+teaches.
 ## See Also
 - [Process Management — Scheduling and Lifecycle](README_process.md)
 - [Interrupt Handling — Threads, Filters, and Dispatch](README_intr.md)
 - [Kernel Core — Structure and Entry Point](../README.md)
 
+### Source files to read
 
+**The primitives:**
+- [`sys/kern/kern_mutex.c`](kern_mutex.c) — `__mtx_lock_flags()`, `__mtx_lock_spin_flags()`,
+  `__mtx_unlock_flags()`, `__mtx_assert()`, `_mtx_destroy()`, `_mtx_init()`
+- [`sys/kern/kern_rwlock.c`](kern_rwlock.c) — `__rw_rlock_hard()`, `__rw_wlock_hard()`,
+  `__rw_try_upgrade()`, `__rw_downgrade()`, `_rw_wowned()`
+- [`sys/kern/kern_sx.c`](kern_sx.c) — `_sx_slock_hard()`, `_sx_xlock_hard()`,
+  `_sx_sunlock_hard()`, `_sx_assert()`
+- [`sys/kern/kern_lock.c`](kern_lock.c) — `__lockmgr_args()`, `_lockmgr_assert()`,
+  `_lockmgr_disown()`, plus the DDB display routines
+- [`sys/kern/kern_rmlock.c`](kern_rmlock.c) — the reader/multiwriter implementation
 
-  the scheduler that turnstiles interact with via `turnstile_adjust()`;
-  thread priorities and the `TD_ONRUNQ`/`TD_SLEEPING` states.
-  the UMA zone allocator used by `turnstile_alloc()` and `sleepq_alloc()`;
-  the VM subsystem is the heaviest user of `sx` locks.
-  the context in which spin mutexes are required; ithread creation and the
-  `SCHED_OTHER`/`SCHED_REALTIME` policies.
-  `mtx_lock`/`mtx_unlock` pairs that protect the file descriptor table and
-  the process structure during a system call.
-- [`sys/kern/kern_mutex.c`](kern_mutex.c) — the mutex implementation, including the
-  adaptive spin logic.
-- [`sys/kern/kern_sx.c`](kern_sx.c) — the `sx` implementation.
-- [`sys/kern/kern_rwlock.c`](kern_rwlock.c) — the `rwlock` implementation.
-- [`sys/kern/kern_lock.c`](kern_lock.c) — the `lockmgr` implementation.
-- [`sys/kern/subr_turnstile.c`](subr_turnstile.c) — the turnstile hash table and
-  priority-propagation logic.
-- [`sys/kern/subr_sleepqueue.c`](subr_sleepqueue.c) — the sleep-queue hash table.
-- [`sys/kern/subr_witness.c`](subr_witness.c) — the WITNESS lock-order verifier.
-- [`sys/sys/lock.h`](../sys/lock.h) — the `struct lock_class` definition and the `LO_*` /
-  `LC_*` flag definitions.
-- [`sys/sys/turnstile.h`](../sys/turnstile.h) — the turnstile API.
-- [`sys/sys/sleepqueue.h`](../sys/sleepqueue.h) — the sleep-queue API.
-- Man pages: [`lock(9)`](../../share/man/man9/lock.9), [`mutex(9)`](../../share/man/man9/mutex.9), [`sx(9)`](../../share/man/man9/sx.9), [`rwlock(9)`](../../share/man/man9/rwlock.9), `lockmgr(9)`,
-  `turnstile(9)`, [`sleepqueue(9)`](../../share/man/man9/sleepqueue.9), [`witness(4)`](../../share/man/man4/witness.4), [`atomic(9)`](../../share/man/man9/atomic.9).
+**The machinery underneath:**
+- [`sys/kern/subr_turnstile.c`](subr_turnstile.c) — `turnstile_wait()`, `turnstile_signal()`,
+  `propagate_priority()`; read the design comment at the top of the file first
+- [`sys/kern/subr_sleepqueue.c`](subr_sleepqueue.c) — `sleepq_wait()` and the sleep-queue pools
+- [`sys/kern/subr_witness.c`](subr_witness.c) — `witness_checkorder()`, `blessed()`,
+  `add_verbose_lockpair()`
+- [`sys/kern/kern_synch.c`](kern_synch.c) — `msleep`, `_cv_wait()`, `_cv_timedwait_sbt()`,
+  `cv_signal()`, `cv_broadcastpri()`, and the deadlock detector `deadlkres()`
+
+**Headers:**
+- [`sys/sys/_lock.h`](../sys/_lock.h) — `struct lock_object`, the common header
+- [`sys/sys/lock.h`](../sys/lock.h) — `struct lock_class`, the `LA_SLOCKED`/`LA_XLOCKED` state
+  bits, and the `assert_*()` declarations
+- [`sys/sys/mutex.h`](../sys/mutex.h), [`sys/sys/_mutex.h`](../sys/_mutex.h) — the `MTX_*` flags and the public
+  macros
+- [`sys/sys/sx.h`](../sys/sx.h), [`sys/sys/_sx.h`](../sys/_sx.h), [`sys/sys/rwlock.h`](../sys/rwlock.h), [`sys/sys/_rwlock.h`](../sys/_rwlock.h)
+- [`sys/sys/lockmgr.h`](../sys/lockmgr.h), [`sys/sys/_lockmgr.h`](../sys/_lockmgr.h) — the `LK_*` flags
+- [`sys/sys/rmlock.h`](../sys/rmlock.h), [`sys/sys/_rmlock.h`](../sys/_rmlock.h)
+- [`sys/sys/turnstile.h`](../sys/turnstile.h), [`sys/sys/sleepqueue.h`](../sys/sleepqueue.h) — declarations for the
+  support structures
+
+### Related chapters
+
+- **Scheduling** — where a boosted thread actually gets the CPU, and how
+  `propagate_priority()`'s priority changes reach the scheduler
+- **Sleep/wake and condvars** — `msleep()`, `wakeup()`, and the condition
+  variables that share the sleep-queue machinery documented here
+- **VFS and vnode locking** — the consumer of lockmgr, and the codebase where
+  lock levels are load-bearing
+- **Device drivers** — the driver-facing view of which lock to use in which
+  context, including the interrupt-context rules that force spin mutexes
+- **Memory allocation** — why the two `malloc()` allocation flags, `M_WAITOK`
+  (may sleep until memory is available) and `M_NOWAIT` (must return at once,
+  possibly with `NULL`), decide which locks you may hold across an allocation
+
+### Man pages
+
+- [`LOCK_PROFILING(9)`](../../share/man/man9/LOCK_PROFILING.9) — the lock-statistics option that instruments the
+  subsystem
+- [`BUF_LOCK(9)`](../../share/man/man9/BUF_LOCK.9), [`BUF_UNLOCK(9)`](../../share/man/man9/BUF_UNLOCK.9) — the macro-wrapping style that every lock in
+  this chapter uses, and the reason a lock call carries file and line
+- [`lock(9)`](../../share/man/man9/lock.9) — the generic lock-manipulation entry points
+
+The per-primitive man pages live under `share/man/man9/`; browsing that
+directory alongside the headers listed above is the fastest way to see which
+options each primitive accepts.
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-09-03 02:15 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-08 23:22 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b13007-8f50b1db9`). AI-generated content — verify against source before relying on it._

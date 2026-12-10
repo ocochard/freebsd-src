@@ -9,199 +9,984 @@
 ---
 
 
+
 ## Quick Summary
 
-DTrace is a dynamic tracing framework that lets an administrator or developer
-observe a running FreeBSD system without stopping it or recompiling anything.
-A DTrace *[probe](../../../kern/README_driver.md#glossary)* is a fixed point in the kernel or in a user process at which
-something interesting happens — a function entry, a system call, a timer tick,
-a process exit. A *provider* is the module that owns a family of such points
-and registers them with the framework. The framework itself, in
-`sys/cddl/contrib/opensolaris/uts/common/dtrace/dtrace.c`, keeps every
-registered probe in hash tables and in an identifier-indexed array, and is the
-single place that decides what to do when a probe fires. This chapter focuses
-on the machinery the higher-level overview skips: how a provider actually
-fires a probe, how the kernel turns user-supplied D code into a bounded, safe
-in-kernel execution, and how the per-[thread](../../../kern/README_process.md#glossary) and per-CPU [state](../../../netpfil/pf/README.md#glossary) that makes all of
-that possible is laid out.
+DTrace lets an operator write a small program in a purpose-built language and
+have that program run *inside the running kernel* at the instant an interesting
+event occurs. The kernel holds no knowledge of what the operator wants to
+measure. What it holds is a small framework — a registry of *probes*, an
+interpreter for a compact bytecode, and per-CPU buffers — plus a set of
+*providers* that own the probes. A [provider](#glossary) is just a chunk of code that knows
+where an event happens and calls into the framework when it does. The `sdt`
+provider exposes statically declared probes; `fbt` patches instructions at the
+entry and return of every kernel function; `syscall` hooks the system call
+entry and exit paths; `profile` fires from a timer. Userspace processes are covered by
+fasttrap, which is not a provider in its own right but the kernel machinery
+that implements two providers — `pid`, and any number of per-process [USDT](#glossary)
+providers — so the probes you enable are named after the process and its own
+instrumentation points, never after `fasttrap`.
 
-The userspace [`dtrace(1)`](../../../../cddl/contrib/opensolaris/cmd/dtrace/dtrace.1) command is where a person's intent enters the system.
-It parses a script written in the D language, compiles that script into
-[DIF](#glossary) (DTrace Intermediate Format) bytecode, and hands the bytecode
-to the kernel through the `/dev/dtrace` character device. From then on the
-tracing logic runs in the kernel, not in userspace: when a probe fires, the
-framework executes the compiled DIF instructions against the probe's context and
-either appends a record to a buffer or folds the event into an in-kernel
-[aggregation](#glossary). [`dtrace(1)`](../../../../cddl/contrib/opensolaris/cmd/dtrace/dtrace.1) reads the buffer back, or pulls out the
-aggregated summary, and prints it.
+The reason this is a framework rather than a pile of debug prints is that the
+kernel cannot afford to run operator-supplied logic carelessly. DTrace's answer
+is a two-part design. First, the language the operator writes is compiled in
+userspace by [`dtrace(1)`](../../../../cddl/contrib/opensolaris/cmd/dtrace/dtrace.1) into a flat bytecode called DIF (DTrace Instruction Format), and only that DIF
+object is handed to the kernel. The interpreter walks a fixed-length array of
+32-bit instructions; every constant it can touch lives in a table attached to
+the object, and every variable [access](../../../fs/nfs/README.md#glossary) carries an explicit declared size. There
+is no pointer arithmetic the operator can express, no way to call into the
+kernel, and no unbounded loop. Second, the work each [probe](#glossary) does on firing is
+bounded up front: when an enabling is registered the framework computes exactly
+how many bytes of buffer that enabling will need, and if neither the current
+nor a freshly swapped-in buffer has that much room, the record is dropped and
+a counter incremented. Nothing in
+the firing [path](../../../cam/README.md#glossary) can block, fault, or grow without limit.
 
-This split is the whole point. A script that printed one line per event would
-cost a context switch (the kernel saving one thread's state and restoring
-another's) and a userspace write for every single event — fatal for
-a probe that fires millions of times a second. By running the logic in-kernel
-and aggregating there, DTrace turns millions of raw events into a small summary
-that crosses the userspace boundary once. The same split is why DTrace is safe
-to leave compiled in: a probe that is not enabled costs almost nothing, because
-the framework skips over it without evaluating any user code.
+That bounding is what makes DTrace usable on a production machine. The
+alternative — recompiling the kernel with `printf()` calls scattered through
+the code you are debugging — requires a reboot, ships code you did not intend
+to ship, and produces output that is itself a performance problem: a serial
+console print inside a hot path changes the thing you are trying to measure.
+DTrace moves the cost to the point of interest, aggregates results in kernel
+memory so that a million events produce one record instead of a million, and
+can be turned off again without touching the kernel image. The FreeBSD
+handbook is blunt about the access model: on FreeBSD only root may use DTrace,
+and `/dev/dtrace/dtrace` is strictly limited to root, because the facility can
+read private kernel data.
 
-FreeBSD's implementation is the OpenSolaris DTrace port, kept under the CDDL
-(Common Development and Distribution License) in `sys/cddl/`, with a thin
-BSD-licensed adapter in `sys/cddl/dev/dtrace/`. The adapter is what lets the
-CDDL core talk to the GENERIC kernel (GENERIC is FreeBSD's default kernel
-configuration): it extends `struct proc` and `struct
-thread` with `kdtrace_proc_t` and `kdtrace_thread_t` (in
-`sys/cddl/dev/dtrace/dtrace_cddl.h`), wires the framework into the trap
-handler, and hosts the FreeBSD-specific providers `fbt`, `sdt`, `profile`, and
-`systrace` under `sys/cddl/dev/`.
+The rest of this chapter walks the implementation. The framework core is a
+single large file inherited from OpenSolaris,
+`sys/cddl/contrib/opensolaris/uts/common/dtrace/dtrace.c` (about 18,500 lines),
+with the FreeBSD-specific glue — module load and unload, the ioctl surface, the
+character device, anonymous tracing, [vtime](#glossary) hooks — under `sys/cddl/dev/dtrace/`.
+Providers live beside it: `sys/cddl/dev/fbt/`, `sys/cddl/dev/sdt/`,
+`sys/cddl/dev/profile/`, and the userspace-probe machinery in
+`sys/cddl/contrib/opensolaris/uts/common/dtrace/fasttrap.c`.
 
 ## Glossary
 
-**DIF** — DTrace Intermediate Format; the RISC (Reduced Instruction Set
-Computer)-like bytecode that [`dtrace(1)`](../../../../cddl/contrib/opensolaris/cmd/dtrace/dtrace.1) produces from D source and that the
-in-kernel interpreter executes.
+**probe** — a named point of interest in the system, identified by the tuple
+`<provider, module, function, name>`, which fires when the event it describes
+occurs.
 
-**DOF** — DTrace Object Format; the container [`dtrace(1)`](../../../../cddl/contrib/opensolaris/cmd/dtrace/dtrace.1) uses to describe a
-script's probes, options, and DIF to the kernel in one structure.
+**provider** — a module that owns a set of probes and supplies the framework
+with a callback vector (`dtrace_pops_t`) telling it how to enable, disable, and
+read arguments for them.
 
-**ECB** — Enabling Control Block; the object that binds one enabled probe to a
-predicate and a list of actions, so a single probe can serve several consumers.
+**DIF / DIFO (DTrace Instruction Format, and Instruction Format Object)** —
+DIF is the fixed-width bytecode produced by the userspace compiler and
+interpreted in-kernel. A compiled snippet is a `dtrace_difo_t`: the container
+that holds the bytecode together with the parallel tables it indexes into —
+integers, strings and variables. Every predicate and every action carries its
+own.
 
-**Aggregation** — an in-kernel summary (count, sum, avg, lhist, quantize) that
-folds many probe events into a small table instead of delivering each event to
-userspace.
+**ECB (Enabling Control Block)** — the kernel object that binds one consumer's
+predicate and action list to one probe, so that several independent consumers
+can attach to the same probe without interfering with each other.
 
-**Probe context** — the per-CPU state (registers, stack, DIF interpreter
-registers) that is set up when a probe fires and torn down when it completes.
+**EPID (Enabled Probe ID)** — the small integer stamped in front of every
+record; because an ECB always records a fixed layout, the EPID alone is enough
+for the consumer to decode the payload that follows it.
 
-**FBT** — Function Boundary Tracing; the provider that instruments every kernel
-function's entry and return at load time by patching a trap instruction into
-the code.
+**USDT** — Userspace Statically Defined Tracing: [`SDT(9)`](../../../../share/man/man9/SDT.9) probes compiled into
+an application binary. fasttrap discovers them and registers each one as a
+provider of the traced process, named after the application rather than after
+fasttrap itself.
 
-**Fasttrap** — the provider that instruments user-space instructions by
-replacing them with a trap and single-stepping the original from kernel scratch
-space.
+**vtime** — the framework's virtual-time notion, maintained by
+`dtrace_vtime_switch()`, which lets tick-based providers advance once per CPU
+without a timer interrupt per probe.
 
-**Toxic range** — a span of kernel addresses that must never be patched or
-traced (early boot, the double-fault handler); touching one would panic the
-machine.
+**scratch space** — a per-thread chunk carved out of a page mapped into a
+traced process, used by the ISA-specific fasttrap code to hold emulated
+instruction state.
 
 ## Architecture
 
-The framework is split across two license boundaries. The CDDL core lives in
-`sys/cddl/contrib/opensolaris/uts/common/dtrace/` and owns the probe tables,
-the DIF interpreter, the [ECB](#glossary) and aggregation machinery, and the userspace
-`fasttrap` provider. The BSD adapter in `sys/cddl/dev/dtrace/` owns the
-FreeBSD-specific glue: the `/dev/dtrace` device and its ioctl path
-(`dtrace_ioctl.c`), module load/unload (`dtrace_load.c`, `dtrace_unload.c`),
-the provider list sysctl (`dtrace_sysctl.c`), the per-CPU debug ring
-(`dtrace_debug.c`), and the anonymous-enabling bootstrap (`dtrace_anon.c`).
-The FreeBSD-specific providers — `fbt`, `sdt`, `profile`, and `systrace` —
-live one level up in `sys/cddl/dev/`.
+The framework is deliberately a *hub*, and everything else is a *spoke*. The
+spokes are providers; the hub knows nothing about syscalls, timers, or
+breakpoints — only about probes and the callbacks a provider supplies.
 
-The single choke point is `dtrace_probe()`. Every provider, on every
-architecture, reaches the framework through exactly one call: it passes a
-probe identifier and up to five arguments, and the framework does the rest.
-`dtrace.c` is organized into named blocks — [probe context](#glossary), probe hashing,
-matching, provider-to-framework API, probe management, DIF object, predicate,
-ECB, buffer, enabling, [DOF](#glossary), and consumer state — and the provider-to-framework
-API block is where `dtrace_probe()` sits. The identifier is the provider's
-mechanism for saying "this probe fired"; `dtrace_probe()` maps it into the
-corresponding `dtrace_probe` structure and walks that probe's list of enabling
-control blocks.
+### The provider contract
 
-A probe is identified by a unique `<provider, module, function, name>` tuple
-and given a numeric identifier. To make lookups fast from any one element of
-that tuple, `dtrace_load()` builds three hash tables over the probe array —
-`dtrace_bymod`, `dtrace_byfunc`, and `dtrace_byname` — each keyed on the
-respective field and its next/prev links. A fourth, linear array indexed by
-identifier is the fast path used when a probe actually fires, because the
-provider only knows the id, not the tuple. Probes that are not tied to an
-instruction address (the `profile` ticks) are *unanchored*: they carry no
-module or function and are driven by per-CPU callouts instead of by code
-execution.
+A provider registers with the framework and hands over a vector of operations.
+The vector is small enough to read in one sitting, from
+`sys/cddl/contrib/opensolaris/uts/common/sys/dtrace.h:2135`:
 
-The trap path is what turns an instruction into a probe. `dtrace_load()`
-installs three hooks at module-load time: `dtrace_trap_func = dtrace_trap`
-so the architecture trap handler forwards DTrace-relevant traps to the
-framework, `dtrace_vtime_switch_func = dtrace_vtime_switch` so virtual time
-advances on thread switches, and `dtrace_invop_init()` so the invalid-opcode
-path (used by [FBT](#glossary)) is registered. It also registers `dtrace_kld_load` and
-`dtrace_kld_unload_try` as event handlers so that loading a [KLD](../../../kern/README_kld.md#glossary) (kernel
-loadable module) triggers FBT to instrument its functions and unloading one
-tears them down, and it discovers the *toxic ranges* — addresses that must
-never be patched — via `dtrace_toxic_ranges()`.
+```c
+typedef struct dtrace_pops {
+	void (*dtps_provide)(void *arg, dtrace_probedesc_t *spec);
+	void (*dtps_provide_module)(void *arg, modctl_t *mp);
+	void (*dtps_enable)(void *arg, dtrace_id_t id, void *parg);
+	void (*dtps_disable)(void *arg, dtrace_id_t id, void *parg);
+	void (*dtps_suspend)(void *arg, dtrace_id_t id, void *parg);
+	void (*dtps_resume)(void *arg, dtrace_id_t id, void *parg);
+	void (*dtps_getargdesc)(void *arg, dtrace_id_t id, void *parg,
+	    dtrace_argdesc_t *desc);
+	uint64_t (*dtps_getargval)(void *arg, dtrace_id_t id, void *parg,
+	    int argno, int aframes);
+	int (*dtps_usermode)(void *arg, dtrace_id_t id, void *parg);
+	void (*dtps_destroy)(void *arg, dtrace_id_t id, void *parg);
+} dtrace_pops_t;
+```
+
+Two entries carry most of the design weight. `dtps_provide_module()` is what
+lets a provider discover probes in code that was not present when the system
+booted: it is handed a `modctl_t` describing a module being loaded, and the
+provider walks that module's symbol table creating probes as it goes.
+`dtps_getargval()` is the other. The framework never learns where a probe's
+arguments live. When D code says `arg0`, the framework calls back into the
+provider with a probe identifier and an argument number, and the provider
+decides whether that means "the first saved register in a trapframe", "the
+first field of a [vnode](../../../kern/README_syscall.md#glossary) (the kernel's generic in-memory representation of a file or other filesystem object)", or "the byte at this offset in an emulated userspace
+register window". Argument semantics are entirely the provider's business,
+which is why one framework can serve a syscall provider and a userspace trap
+provider without knowing either.
+
+The provider's identity and its operation vector live together in
+`struct dtrace_provider` (`sys/cddl/contrib/opensolaris/uts/common/sys/dtrace_impl.h:1175`):
+
+```c
+struct dtrace_provider {
+	dtrace_pattr_t dtpv_attr;		/* provider attributes */
+	dtrace_ppriv_t dtpv_priv;		/* provider privileges */
+	dtrace_pops_t dtpv_pops;		/* provider operations */
+	char *dtpv_name;			/* provider name */
+	void *dtpv_arg;				/* provider argument */
+	hrtime_t dtpv_defunct;			/* when made defunct */
+	struct dtrace_provider *dtpv_next;	/* next provider */
+};
+```
+
+`dtpv_priv` exists because not every provider is equally dangerous: some expose
+only timing information, others can hand back arbitrary kernel words, and the
+framework is written so that it can refuse an enabling based on the provider's
+[privilege](../../../kern/README_cred.md#glossary) level without inspecting the D code at all. That machinery is
+inherited from OpenSolaris, where several privilege levels exist. FreeBSD
+populates it with one: the registration in `dtrace_load.c` quoted below passes
+`DTRACE_PRIV_NONE` for the framework's own provider, and every other provider
+on the platform is registered at the same single level. The refusal path is
+therefore present in the code but effectively inert here — there is no second
+level for it to refuse. The control that actually operates on FreeBSD is the
+`0600` mode on `/dev/dtrace/dtrace`, discussed under the load sequence. `dtpv_defunct` records when a provider
+was taken down, which is how the framework distinguishes "this provider has no
+probes" from "probes that used to exist here and must no longer be referenced".
+
+### Probe lookup: hashes plus an index array
+
+The framework must answer two very different questions fast. A provider that
+wants to fire a probe has a probe *identifier* and needs the probe. A [consumer](../../../geom/README.md#glossary)
+that wants to enable `fbt::vfs_read:entry` has a *name tuple* and needs the
+identifier. The architecture comment in `dtrace_impl.h` states the design
+directly: probes are hashed by provider, module, function, and name, *and*
+"each probe is additionally pointed to by a linear array indexed by its
+identifier". The firing path is therefore an array index — no hashing, no
+locking, no string comparison in the hot path. The naming path pays for the
+hash chains, which is the right trade because naming happens once per script
+while firing can happen millions of times per second.
+
+Regular-expression matching degrades to a linear search over all probes, which
+is why enumerating probes on a kernel with the `fbt` provider active is slow:
+it walks every function entry and return probe in the running kernel.
+
+### The FreeBSD glue layer
+
+The OpenSolaris core is platform-neutral; FreeBSD supplies the edges.
+
+- `sys/cddl/dev/dtrace/dtrace_load.c` — `dtrace_load()`, which pulls the
+  framework into the kernel; examined in detail below.
+- `sys/cddl/dev/dtrace/dtrace_modevent.c` — `dtrace_modevent()`, the module
+  event handler tying load and unload to `kldload` and `kldunload`. DTrace on
+  FreeBSD is a set of loadable modules rather than something built into the
+  base kernel; the handbook's instruction to `kldload dtraceall` reflects this.
+- `sys/cddl/dev/dtrace/dtrace_ioctl.c` — `dtrace_ioctl()` and
+  `dtrace_ioctl_helper()`, the control surface of the framework. Every control
+  interaction with it is an ioctl on the DTrace character device; the one
+  exception is read-only provider [enumeration](../../../dev/usb/README.md#glossary), exported through [sysctl](../../../kern/README_cred.md#glossary), and
+  anonymous tracing, which is triggered from an ELF section or configuration
+  file rather than from an ioctl.
+- `sys/cddl/dev/dtrace/dtrace_anon.c` — `dtrace_anon_init()`, supporting
+  anonymous tracing: a script embedded in an ELF file or configuration file
+  that fires whether or not anyone is watching, with results kept in a small
+  always-on buffer.
+- `sys/cddl/dev/dtrace/dtrace_vtime.c` — `dtrace_vtime_enable()`,
+  `dtrace_vtime_disable()`, and `dtrace_vtime_switch()`, which maintain the
+  virtual-time state that tick-based providers consume.
+- `sys/cddl/dev/dtrace/dtrace_sysctl.c` — `sysctl_dtrace_providers()`, which
+  exports the provider list through sysctl so tools can enumerate providers
+  without [opening](../../../cam/README.md#glossary) the device.
+- `sys/cddl/dev/dtrace/dtrace_debug.c` — the `dtrace_debug_init()`,
+  `dtrace_debug_printf()`, `dtrace_debug_vprintf()`, `dtrace_debug_puts()`,
+  `dtrace_debug_putc()`, `dtrace_debug__putc()`, `dtrace_debug_output()`,
+  `dtrace_debug_ksprintn()`, `dtrace_debug_lock()`, `dtrace_debug_unlock()`
+  family, used when the framework is built with its own internal debugging.
+- `sys/cddl/dev/dtrace/dtrace_test.c` — `dtrace_test_modevent()` and
+  `dtrace_test_argtest()`, a minimal provider used to exercise the framework.
+
+This split is worth internalizing before reading the code. If you want to know
+how an aggregation is *drained*, look in `dtrace_ioctl.c`. If you want to know
+how it is *computed*, look in `dtrace.c`. The FreeBSD layer never implements
+tracing policy.
+
+### What happens when the framework is loaded
+
+`sys/cddl/dev/dtrace/dtrace_load.c` is short — under 170 lines — and it is the
+best single place to see what "DTrace is present" actually means, because
+nothing in it traces anything. It is a list of registrations. The core of
+`dtrace_load()` hooks the framework into three places in the kernel it does not
+otherwise touch:
+
+```c
+	/* Hook into the trap handler. */
+	dtrace_trap_func = dtrace_trap;
+
+	/* Hang our hook for thread switches. */
+	dtrace_vtime_switch_func = dtrace_vtime_switch;
+
+	/* Hang our hook for exceptions. */
+	dtrace_invop_init();
+```
+
+These are function pointers, not calls. The framework does not install a trap
+handler or a scheduler [hook](../../../netgraph/README.md#glossary); it publishes `dtrace_trap` and
+`dtrace_vtime_switch` and the rest of the kernel calls through them when one is
+armed. That indirection is why a kernel built without DTrace pays nothing, and
+why the same pointers can be redirected at boot without the framework knowing.
+
+Next it allocates the state the framework will need before any provider can
+exist: a task queue for deferred work, and a unique-number allocator for the
+identifiers that get stamped into records.
+
+```c
+	dtrace_taskq = taskq_create("dtrace_taskq", 1, maxclsyspri, 0, 0, 0);
+
+	dtrace_arena = new_unrhdr(1, INT_MAX, &dtrace_unr_mtx);
+```
+
+The `dtrace_arena` handle is the `struct unrhdr` that `struct dtrace_state`
+draws its aggregation IDs from. Then the framework subscribes to module events,
+which is how it learns about providers and modules it did not exist when they
+were loaded:
+
+```c
+	/* Register callbacks for linker file load and unload events. */
+	dtrace_kld_load_tag = EVENTHANDLER_REGISTER(kld_load,
+	    dtrace_kld_load, NULL, EVENTHANDLER_PRI_ANY);
+	dtrace_kld_unload_try_tag = EVENTHANDLER_REGISTER(kld_unload_try,
+	    dtrace_kld_unload_try, NULL, EVENTHANDLER_PRI_ANY);
+```
+
+The three probe hash chains described in Key Data Structures are created here
+too, which is the only reason those chains exist at all — they are built once,
+at load, from `offsetof` expressions:
+
+```c
+	dtrace_bymod = dtrace_hash_create(offsetof(dtrace_probe_t, dtpr_mod),
+	    offsetof(dtrace_probe_t, dtpr_nextmod),
+	    offsetof(dtrace_probe_t, dtpr_prevmod));
+
+	dtrace_byfunc = dtrace_hash_create(offsetof(dtrace_probe_t, dtpr_func),
+	    offsetof(dtrace_probe_t, dtpr_nextfunc),
+	    offsetof(dtrace_probe_t, dtpr_prevfunc));
+
+	dtrace_byname = dtrace_hash_create(offsetof(dtrace_probe_t, dtpr_name),
+	    offsetof(dtrace_probe_t, dtpr_nextname),
+	    offsetof(dtrace_probe_t, dtpr_prevname));
+```
+
+The lock-initialization comment is worth reading in full, because it explains a
+choice that looks like an oversight. It refers to `witness` (FreeBSD's kernel lock-debugging facility, [WITNESS](../../../kern/README_intr.md#glossary)(4)), the kernel's
+lock-order validator (which checks that nested locks are always taken in the same order, since a reversed order deadlocks): when built in, witness records every lock acquisition
+and panics if two locks are ever taken in opposite orders, which is how lock
+order bugs are found before they deadlock a machine.
+
+```c
+	/*
+	 * Initialise the mutexes without 'witness' because the dtrace
+	 * code is mostly written to wait for memory. To have the
+	 * witness code change a malloc() from M_WAITOK to M_NOWAIT
+	 * because a lock is held would surely create a panic in a
+	 * low memory situation. And that low memory situation might be
+	 * the very problem we are trying to trace.
+	 */
+```
+
+The last moves are the most surprising. The framework registers *itself* as a
+provider of its own framework, and creates its own built-in probes:
+
+```c
+	(void) dtrace_register("dtrace", &dtrace_provider_attr,
+	    DTRACE_PRIV_NONE, 0, &dtrace_provider_ops, NULL, &id);
+
+	ASSERT(dtrace_provider != NULL);
+	ASSERT((dtrace_provider_id_t)dtrace_provider == id);
+
+	dtrace_probeid_begin = dtrace_probe_create((dtrace_provider_id_t)
+	    dtrace_provider, NULL, NULL, "BEGIN", 0, NULL);
+	dtrace_probeid_end = dtrace_probe_create((dtrace_provider_id_t)
+	    dtrace_provider, NULL, NULL, "END", 0, NULL);
+	dtrace_probeid_error = dtrace_probe_create((dtrace_provider_id_t)
+	    dtrace_provider, NULL, NULL, "ERROR", 1, NULL);
+```
+
+The `BEGIN`, `END` and `ERROR` probes are where [`dtrace(1)`](../../../../cddl/contrib/opensolaris/cmd/dtrace/dtrace.1)'s `BEGIN { }`,
+`END { }` and `ERROR { }` clauses attach, and they are created by the framework
+rather than by any provider — which is why a script can use them before any
+provider module is loaded. The comment above the registration explains that the
+framework cannot assert `dtrace_provider == NULL` first, "but that's not true if
+we were loaded as a dependency of a DTrace provider."
+
+Only then does the framework become reachable from userspace, with the two
+character devices whose ownership the Handbook's security note is about:
+
+```c
+	dtrace_dev = make_dev(&dtrace_cdevsw, 0, UID_ROOT, GID_WHEEL, 0600,
+	    "dtrace/dtrace");
+	helper_dev = make_dev(&helper_cdevsw, 0, UID_ROOT, GID_WHEEL, 0660,
+	    "dtrace/helper");
+```
+
+Note the modes: `0600` for the tracing device, root only, and `0660` for the
+helper device. Per-CPU state is set up just before this, via
+`dtrace_cpu_setup(CPU_CONFIG, i)` for each CPU — the `SYSINIT(dtrace_ap_start, ...)`
+at the top of the file does the same for the non-boot CPUs when the kernel is
+built without `EARLY_AP_STARTUP`.
+
+Teardown is the mirror image and lives in the OpenSolaris core rather than in
+this file: `dtrace_unload()`, declared in `dtrace.c`, releases the caches,
+hashes, arena and task queue, and destroys the built-in probes. What matters for
+a reader is the ordering constraint the load path implies in reverse — the
+devices are created last and the hashes are torn down only after every provider
+and ECB referencing them is gone, because `dtrace_unload()` has no way to reach
+into a probe that still holds a pointer into `dtrace_bymod`. This is also why
+`dtrace_modevent.c` exists as a separate file: it is the `kldload`/`kldunload`
+front end that calls these two functions, and keeping the event handler apart
+from the registration sequence is what lets the same load path be reused.
 
 ## Key Data Structures
 
-The adapter's job is to hang DTrace state off the GENERIC kernel's `struct
-proc` and `struct thread` without editing them. Both extensions are defined in
-`sys/cddl/dev/dtrace/dtrace_cddl.h`. The per-process block tracks whether the
-process has any probes and how many tracepoints it owns:
+### `struct dtrace_probe` — the unit of interest
+
+From `sys/cddl/contrib/opensolaris/uts/common/sys/dtrace_impl.h:107`:
 
 ```c
-/* From sys/cddl/dev/dtrace/dtrace_cddl.h */
-typedef struct kdtrace_proc {
-	int			p_dtrace_probes;	/* Are there probes for this proc? */
-	uint64_t	p_dtrace_count;		/* Number of DTrace tracepoints */
-	void		*p_dtrace_helpers;	/* DTrace helpers, if any */
-	int			p_dtrace_model;
-	uint64_t	p_fasttrap_tp_gen;	/* Tracepoint hash table gen */
-} kdtrace_proc_t;
-```
-
-The per-thread block is where the fast single-step state lives. The
-`_tdu`/`__tds` union is a deliberate bit-flag pack: the same bytes are read
-either as individual booleans (`_td_dtrace_on`, `_td_dtrace_step`,
-`_td_dtrace_ret`, `_td_dtrace_ast`) or as one `u_long` bitfield
-(`_td_dtrace_ft`), so the hot path can test several conditions with a single
-load:
-
-```c
-/* From sys/cddl/dev/dtrace/dtrace_cddl.h (abridged) */
-typedef struct kdtrace_thread {
-	uint8_t		td_dtrace_stop;	/* Indicates a DTrace-desired stop */
-	uint8_t		td_dtrace_sig;	/* Signal sent via DTrace's raise() */
-	uint8_t		td_dtrace_inprobe; /* Are we in a probe? */
-	u_int		td_predcache;	/* DTrace predicate cache */
-	uint64_t	td_dtrace_vtime; /* DTrace virtual time */
-	uint64_t	td_dtrace_start; /* DTrace slice start time */
-	/* ... _tdu/_tds flag union ... */
-	uintptr_t	td_dtrace_pc;	/* DTrace saved pc from fasttrap. */
-	uintptr_t	td_dtrace_npc;	/* DTrace next pc from fasttrap. */
-	uintptr_t	td_dtrace_scrpc;	/* DTrace per-thread scratch location. */
-	uintptr_t	td_dtrace_astpc;	/* DTrace return sequence location. */
-	uintptr_t	td_dtrace_sdt_arg[1];	/* Space for extra SDT args */
-	void		*td_dtrace_sscr; /* Saved scratch space location. */
-	void		*td_systrace_args; /* syscall probe arguments. */
-	struct trapframe *td_dtrace_trapframe; /* Trap frame from invop. */
-} kdtrace_thread_t;
-```
-
-The core probe structure ties an identifier to its list of enabling control
-blocks. `dtpr_ecb` and `dtpr_ecb_last` are a head-and-tail pair so that a new
-ECB can be appended in O(1) without walking the list:
-
-```c
-/* From sys/cddl/contrib/opensolaris/uts/common/sys/dtrace_impl.h */
 struct dtrace_probe {
 	dtrace_id_t dtpr_id;			/* probe identifier */
 	dtrace_ecb_t *dtpr_ecb;			/* ECB list; see below */
 	dtrace_ecb_t *dtpr_ecb_last;		/* last ECB in list */
-	/* ... module/function/name hash links and tuple fields ... */
+	void *dtpr_arg;				/* provider argument */
+	dtrace_cacheid_t dtpr_predcache;	/* predicate cache ID */
+	int dtpr_aframes;			/* artificial frames */
+	dtrace_provider_t *dtpr_provider;	/* pointer to provider */
+	char *dtpr_mod;				/* probe's module name */
+	char *dtpr_func;			/* probe's function name */
+	char *dtpr_name;			/* probe's name */
+	dtrace_probe_t *dtpr_nextmod;		/* next in module hash */
+	dtrace_probe_t *dtpr_prevmod;		/* previous in module hash */
+	dtrace_probe_t *dtpr_nextfunc;		/* next in function hash */
+	dtrace_probe_t *dtpr_prevfunc;		/* previous in function hash */
+	dtrace_probe_t *dtpr_nextname;		/* next in name hash */
+	dtrace_probe_t *dtpr_prevname;		/* previous in name hash */
+	dtrace_genid_t dtpr_gen;		/* probe generation ID */
 };
 ```
 
-FBT's per-tracepoint structure is the most instructive of the provider
-structures because it explains *why* three separate links are needed. One
-`fbt_probe_t` is created per tracepoint (a function with several `ret`
-instructions has several), and different probes can share a tracepoint (GNU
-ifuncs). `fbtp_hashnext` chains probes that hash to the same table bucket,
-`fbtp_tracenext` chains the *other probes attached to this same
-instruction*, and `fbtp_probenext` chains the *other tracepoints of this same
-probe*:
+`dtpr_ecb` is the load-bearing field. A probe with no ECBs costs one pointer
+dereference and nothing else, which is what makes it acceptable for the kernel
+to hold hundreds of thousands of probes that nobody has enabled. `dtpr_aframes`
+counts "artificial frames" — stack frames the provider pretends exist above the
+real one — so that D code can walk a caller's callers. `dtpr_predcache` is a
+cache identifier for compiled predicate evaluation, and `dtpr_gen` is a
+generation counter that lets the framework detect recycled probes — the same
+idea as a kernel-wide epoch counter (the numbered era used by epoch-based reclamation, in which memory is freed only once every reader has moved past it), a generation number that lets a reader
+tell whether the data it is still holding may already have been reclaimed.
+Advanced Notes returns to this when it covers stale references.
+
+The six `dtpr_next*` / `dtpr_prev*` fields are doubly-linked hash-chain links,
+and there are three of them because a probe is hashed three separate ways: by
+module (`dtpr_mod`), by function (`dtpr_func`), and by name (`dtpr_name`). Each
+chain is built at load time by handing `dtrace_hash_create()` the offsets of the
+key field and its two link fields, so the hash code never needs to know the
+struct layout:
 
 ```c
-/* From sys/cddl/dev/fbt/fbt.h */
+	dtrace_bymod = dtrace_hash_create(offsetof(dtrace_probe_t, dtpr_mod),
+	    offsetof(dtrace_probe_t, dtpr_nextmod),
+	    offsetof(dtrace_probe_t, dtpr_prevmod));
+```
+
+Three chains rather than one composite key is what lets a consumer enumerate
+"every probe in module X", "every probe in function Y", or "every probe named
+Z" independently, without a full scan.
+
+### `struct dtrace_ecb` — where a probe meets a consumer
+
+From `dtrace_impl.h:220`:
+
+```c
+struct dtrace_ecb {
+	dtrace_epid_t dte_epid;			/* enabled probe ID */
+	uint32_t dte_alignment;			/* required alignment */
+	size_t dte_needed;			/* space needed for execution */
+	size_t dte_size;			/* size of recorded payload */
+	dtrace_predicate_t *dte_predicate;	/* predicate, if any */
+	dtrace_action_t *dte_action;		/* actions, if any */
+	dtrace_ecb_t *dte_next;			/* next ECB on probe */
+	dtrace_state_t *dte_state;		/* pointer to state */
+	uint32_t dte_cond;			/* security condition */
+	dtrace_probe_t *dte_probe;		/* pointer to probe */
+	dtrace_action_t *dte_action_last;	/* last action on ECB */
+	uint64_t dte_uarg;			/* library argument */
+};
+```
+
+The problem the ECB solves is multiplexing. Two independent `dtrace` processes
+may both want `syscall::read:entry`, with different predicates and different
+output formats. If a probe stored one predicate and one action, the second
+consumer would overwrite the first. Making the enabling a separate object
+chained off the probe gives each consumer its own ECB and its own EPID, and the
+probe just walks a list.
+
+`dte_cond` is the security condition attached to the enabling, inherited from
+the same OpenSolaris machinery as `dtpv_priv`: it records the privilege the
+consumer must hold for this ECB to be allowed to run at all. It is settled
+once, when the enabling is registered, rather than tested on every firing, so
+the hot path pays nothing for it. FreeBSD supplies a single condition for
+everything, so the field is carried but does no discriminating work — the
+root-only device is what decides who gets an ECB at all. `dte_needed` and `dte_size` are
+the safety valves. `dte_needed` is the scratch
+space plus payload the ECB requires to run; `dte_size` is how much of that
+becomes a permanent record. Both are computed once, when the enabling is
+registered, by walking the DIFO (DTrace Instruction Format Object, the container that holds the compiled DIF code together with its integer, string and variable tables). The firing path then only compares `dte_needed`
+against the space left in the buffer.
+
+### `struct dtrace_action` and `struct dtrace_aggregation`
+
+From `dtrace_impl.h:241`:
+
+```c
+struct dtrace_action {
+	dtrace_actkind_t dta_kind;		/* kind of action */
+	uint16_t dta_intuple;			/* boolean:  in aggregation */
+	uint32_t dta_refcnt;			/* reference count */
+	dtrace_difo_t *dta_difo;		/* pointer to DIFO */
+	dtrace_recdesc_t dta_rec;		/* record description */
+	dtrace_action_t *dta_prev;		/* previous action */
+	dtrace_action_t *dta_next;		/* next action */
+};
+```
+
+An action is a linked list hanging off an ECB, and `dta_kind` is what says
+which kind it is: `DTRACE_ACT_TRACING`, `DTRACE_ACT_PRINTA`,
+`DTRACE_ACT_NOSPACE`, and so on. `dta_intuple` is not a second kind — it is a
+flag set on the embedded `dtag_action` of an aggregation object, and it is the
+field the firing path tests to decide whether an action needs the aggregation
+machinery rather than a plain record write. `dta_rec` is a `dtrace_recdesc_t` describing the record this action
+will emit, so the framework knows the record's size and field offsets without
+executing anything.
+
+Aggregations are an action subclass, from `dtrace_impl.h:251`:
+
+```c
+typedef struct dtrace_aggregation {
+	dtrace_action_t dtag_action;		/* action; must be first */
+	dtrace_aggid_t dtag_id;			/* identifier */
+	dtrace_ecb_t *dtag_ecb;			/* corresponding ECB */
+	dtrace_action_t *dtag_first;		/* first action in tuple */
+	uint32_t dtag_base;			/* base of aggregation */
+	uint8_t dtag_hasarg;			/* boolean:  has argument */
+	uint64_t dtag_initial;			/* initial value */
+	void (*dtag_aggregate)(uint64_t *, uint64_t, uint64_t);
+} dtrace_aggregation_t;
+```
+
+The comment "action; must be first" is a C idiom for a safe cast: an
+aggregation *is* an action, so the same `dta_kind`/`dta_intuple` test that
+identifies an ordinary action lets the firing path cast to
+`dtrace_aggregation_t *` and reach the accumulator fields that follow. `dtag_aggregate` is
+the per-aggregation-type update function — sum, count, min, max, average,
+standard deviation, quantize — stored as a function pointer so the hot path is
+one indirect call rather than a switch. `dtag_initial` supplies the identity
+element for that operation, which is why `@min[x]` starts at the largest
+representable value and `@max[x]` starts at zero.
+
+### `struct dtrace_buffer` — per-CPU and twin-buffered
+
+From `dtrace_impl.h:428`:
+
+```c
+typedef struct dtrace_buffer {
+	uint64_t dtb_offset;			/* current offset in buffer */
+	uint64_t dtb_size;			/* size of buffer */
+	uint32_t dtb_flags;			/* flags */
+	uint32_t dtb_drops;			/* number of drops */
+	caddr_t dtb_tomax;			/* active buffer */
+	caddr_t dtb_xamot;			/* inactive buffer */
+	uint32_t dtb_xamot_flags;		/* inactive flags */
+	uint32_t dtb_xamot_drops;		/* drops in inactive buffer */
+	uint64_t dtb_xamot_offset;		/* offset in inactive buffer */
+	uint32_t dtb_errors;			/* number of errors */
+	uint32_t dtb_xamot_errors;		/* errors in inactive buffer */
+#ifndef _LP64
+	uint64_t dtb_pad1;			/* pad out to 64 bytes */
+#endif
+	uint64_t dtb_switched;			/* time of last switch */
+	uint64_t dtb_interval;			/* observed switch interval */
+	uint64_t dtb_pad2[6];			/* pad to avoid false sharing */
+} dtrace_buffer_t;
+```
+
+`dtb_tomax` is the buffer currently being written and `dtb_xamot` is the one
+not being written; the two names are reversals of each other in the source. Two buffers exist
+because the consumer must be able to read results while probes keep firing.
+Rather than taking a lock on every record — which would serialize all CPUs —
+the framework swaps the two pointers atomically with interrupts disabled, and
+the consumer reads the buffer nobody is touching. The trailing `dtb_pad2[6]`
+exists because the structure must never be shared between CPUs: the comment in
+`dtrace_impl.h` says the structure "is always allocated on a per-CPU basis; a
+single dtrace_buffer structure is never shared among CPUs", and padding to the
+coherence granularity keeps one CPU's writes from invalidating another's cache
+line.
+
+### `struct dtrace_rechdr` — why the EPID is enough
+
+From `sys/cddl/contrib/opensolaris/uts/common/sys/dtrace.h:1108`:
+
+```c
+typedef struct dtrace_rechdr {
+	dtrace_epid_t dtrh_epid;		/* enabled probe id */
+	uint32_t dtrh_timestamp_hi;		/* high bits of hrtime_t */
+	uint32_t dtrh_timestamp_lo;		/* low bits of hrtime_t */
+} dtrace_rechdr_t;
+```
+
+The design note in `dtrace_impl.h` explains why this header is only twelve
+bytes: "One of the critical design decisions of DTrace is that a given ECB
+always stores the same quantity and type of data. This is done to assure that
+the only metadata required for an ECB's traced data is the EPID." The
+consequence is that the data stream needs no schema. The consumer already knows
+the layout of every EPID it was handed, so the kernel writes bare records and
+the userspace tool decodes them. It is also why an ECB cannot change what it
+records between firings — the layout is fixed at enable time.
+
+### `struct dtrace_difo` — the compiled snippet
+
+From `dtrace.h:880`:
+
+```c
+typedef struct dtrace_difo {
+	dif_instr_t *dtdo_buf;		/* instruction buffer */
+	uint64_t *dtdo_inttab;		/* integer table (optional) */
+	char *dtdo_strtab;		/* string table (optional) */
+	dtrace_difv_t *dtdo_vartab;	/* variable table (optional) */
+	uint_t dtdo_len;		/* length of instruction buffer */
+	uint_t dtdo_intlen;		/* length of integer table */
+	uint_t dtdo_strlen;		/* length of string table */
+	uint_t dtdo_varlen;		/* length of variable table */
+	dtrace_diftype_t dtdo_rtype;	/* return type */
+	uint_t dtdo_refcnt;		/* owner reference count */
+	uint_t dtdo_destructive;	/* invokes destructive subroutines */
+} dtrace_difo_t;
+```
+
+`dif_instr_t` is just `uint32_t` (`dtrace.h:330`). A DIFO is four parallel
+arrays — code, integers, strings, variables — plus an explicit length for each.
+The kernel-side interpreter never dereferences anything outside these arrays;
+there is no field in which a caller could stash a kernel pointer for the
+bytecode to follow. `dtdo_destructive` flags snippets that invoke subroutines with
+observable side effects — a copyin that can fault, a call that can block, a
+routine that mutates global state. That matters because of the rule stated in
+the Deep Dive: nothing in the firing loop can sleep, and providers fire from
+interrupt context. A snippet that can fault or block is precisely the thing
+that cannot run there, so the flag lets the framework reject such an enabling
+at registration time rather than discovering the problem the first time the
+probe fires with interrupts disabled.
+
+Variable accesses are size-checked. `dtrace_diftype_t` (`dtrace.h:378`) carries
+`dtdt_size`, commented "type size in bytes (unless string)", and
+`dtrace_difv_t` (`dtrace.h:398`) carries a `dtdv_type` of that structure. So
+when the interpreter evaluates `arg0` in a probe whose argument was declared a
+`char *`, it knows the access is eight bytes and not four, and how much to read.
+
+## Deep Dive
+
+### Firing a probe: event to record
+
+The whole framework hangs off one function, `dtrace_probe()`, in
+`sys/cddl/contrib/opensolaris/uts/common/dtrace/dtrace.c`. A provider calls it
+with a probe identifier and up to four argument values. The architecture
+comment in `dtrace_impl.h` describes the sequence: `dtrace_probe()` "maps the
+identifier into a pointer to a dtrace_probe structure", then "iterates over the
+ECB list. If the ECB needs less space than is available in the principal
+buffer, the ECB is processed: if the predicate is non-NULL, the DIF object is
+executed. If the result is non-zero, the action list is processed, with each
+action being executed accordingly. When the action list has been completely
+executed, processing advances to the next ECB."
+
+The shape of that walk, condensed to the part that carries the two
+properties below, is a loop over the ECB chain with the space check inside it
+and the offset bump after it:
+
+```c
+	for (; ecb != NULL; ecb = ecb->dte_next) {
+		/* the ECB's space requirement, computed once at enable time */
+		needed = ecb->dte_needed;
+		...
+		/* does the record fit in the principal buffer? */
+		if (buf->dtb_offset + needed > buf->dtb_size) {
+			if (dtrace_buffer_switch(buf) != 0) {
+				buf->dtb_drops++;
+				continue;
+			}
+			...
+		}
+		...
+		/* only reached if the ECB completed without error */
+		buf->dtb_offset += needed;
+	}
+```
+
+(Condensed from `dtrace_probe()` in `dtrace.c`; the `...` elide the predicate
+evaluation and the action loop. The `dtb_drops++` / `dtb_offset += needed`
+pair is the whole argument in three lines. The "principal buffer" the quoted
+comment refers to is `dts_buffer` — the per-consumer `dtrace_buffer` listed
+under `struct dtrace_state`, and the one this consumer's records are written
+into.)
+
+Three properties of that loop are worth naming.
+
+*The check happens before the work.* `dte_needed` is compared against the
+buffer's remaining space first, and there are exactly two outcomes. If the
+record does not fit but would fit in a fresh buffer, the framework switches the
+twin buffers and retries — the ECB is not lost. If it does not fit even in a
+fresh buffer, the record is too large for this consumer's buffer size, the ECB
+is skipped, `dtb_drops` is incremented, and the loop advances. Either way the
+interpreter is never entered partway through with insufficient room, and there
+is no alternative policy to choose: the only knob is the buffer size itself,
+set per script through the per-script option array `dts_options[]` in
+`struct dtrace_state`.
+
+*The buffer offset advances only on success.* The comment is explicit: "the
+offset in the principal buffer is only increased if the ECB completes processing
+without error." A partially written record cannot be observed by a consumer
+that reads the buffer after a switch.
+
+*Nothing in the loop can sleep.* There is no allocation, no contended lock, no
+copyin to userspace. Providers fire from interrupt context, from inside the
+scheduler, from inside the [page daemon](../../../vm/README.md#glossary).
+
+### Predicate evaluation and the DIF interpreter
+
+A predicate is a DIFO whose return type is a boolean. `struct dtrace_predicate`
+(`dtrace_impl.h:232`) holds the DIFO, a cache identifier, and a reference
+count:
+
+```c
+struct dtrace_predicate {
+	dtrace_difo_t *dtp_difo;		/* DIF object */
+	dtrace_cacheid_t dtp_cacheid;		/* cache identifier */
+	int dtp_refcnt;				/* reference count */
+};
+```
+
+The cache identifier matters: predicate DIF objects are shared between ECBs
+that came from the same script, so the framework can memoize evaluation per
+probe rather than re-running the same comparison for every ECB on that probe.
+
+The interpreter itself is a loop over `dtdo_buf`, dispatching on the opcode
+field of each 32-bit instruction. The opcode space is defined in `dtrace.h`;
+arithmetic is the ordinary kind, for example `#define DIF_OP_ADD 7` with the
+comment `/* add  r1, r2, rd */`. Operands are register indices and immediates,
+not addresses. Registers hold 64-bit values; the integer table supplies
+constants; the variable table supplies named values such as probe arguments and
+thread-local variables, each with a declared type and size.
+
+The safety argument is structural rather than a [filter](../../../kern/README_ipc.md#glossary). Compare this with
+loading a userspace binary into kernel address space, where the loader must
+check every pointer the program might use. Here the bytecode has no way to
+*express* a pointer: the instruction encoding has an immediate field and a
+register field, and the only memory it can name is a slot in one of the DIFO's
+own tables. Combined with the fixed instruction length (`dtdo_len`) and the
+absence of any instruction that transfers control to an arbitrary value, the
+interpreter's reachable state space is bounded by the object it was given. The
+one thing the operator's code can do with external effect is invoke an action —
+and an action is a fixed set of kinds chosen by the framework, not by the
+bytecode.
+
+Loops are the obvious objection, and the answer is narrower than "loops are
+bounded". Nothing in the instruction encoding transfers control to a
+computed address — there is no register holding a target, no indirect call —
+and the compiler emits no backward edge, so no sequence of transfers can form
+a cycle. What the encoding does support is a forward conditional transfer: a
+compare-and-branch pair whose target is an instruction offset within the same
+snippet. That is how short-circuit `&&` and `||`, `if`/`else`, and clause
+control inside a single predicate or action are represented — every branch
+target is a constant offset resolved by the compiler, never a value computed
+at run time. A loop written in D is unrolled by the userspace compiler into a
+straight-line block of repeated instructions, and the length of that block is
+part of the snippet, so it is already accounted for in `dtdo_len` before the
+kernel ever sees it. A loop the compiler cannot size statically is rejected at
+compile time, not at run time.
+So the bound is not a trip count carried in a register, and it is not the size
+of the buffer either: it is that the snippet is a finite array of `dtdo_len`
+instructions whose control flow has no cycle, so the interpreter executes at
+most `dtdo_len` instructions per firing. An unbounded loop in
+kernel context — a hang in the middle of a page fault, which is a dead machine
+— cannot be expressed in the bytecode at all.
+
+### ECBs: how one probe serves many consumers
+
+Consider two scripts running at once:
+
+```
+dtrace -n 'syscall::read:entry /pid == 1234/ { @[probefunc] = count(); }'
+dtrace -n 'syscall::read:entry { @ = lquantize(arg0, 0, 1024); }'
+```
+
+The `syscall` provider creates one `dtrace_probe` for `read:entry`. Each script
+creates its own `dtrace_state` (its own consumer), its own ECB, and its own
+EPID. The probe's `dtpr_ecb` list now holds two entries. When the probe fires,
+the framework runs ECB #1's predicate — which calls into the DIF interpreter
+and evaluates `pid == 1234` — and only if that returns non-zero runs its action
+list. Then it runs ECB #2, whose predicate is NULL and therefore always passes.
+
+The two consumers never see each other's data. Each writes into its own
+principal buffer, `dts_buffer`, and each has its own `dts_aggregations` array
+in `struct dtrace_state` (`dtrace_impl.h:1125`):
+
+```c
+struct dtrace_state {
+	struct cdev *dts_dev;			/* device */
+	int dts_necbs;				/* total number of ECBs */
+	dtrace_ecb_t **dts_ecbs;		/* array of ECBs */
+	dtrace_epid_t dts_epid;			/* next EPID to allocate */
+	size_t dts_needed;			/* greatest needed space */
+	dtrace_buffer_t *dts_buffer;		/* principal buffer */
+	dtrace_buffer_t *dts_aggbuffer;		/* aggregation buffer */
+	int dts_naggregations;			/* number of aggregations */
+	dtrace_aggregation_t **dts_aggregations; /* aggregation array */
+	uint64_t dts_errors;			/* total number of errors */
+	uint32_t dts_stkstroverflows;		/* stack string tab overflows */
+	uint32_t dts_dblerrors;			/* errors in ERROR probes */
+	dtrace_optval_t dts_options[DTRACEOPT_MAX]; /* options */
+	dtrace_cred_t dts_cred;			/* credentials */
+};
+```
+
+The `dte_state` back-pointer is what makes this work: an ECB knows which
+consumer it belongs to, so the framework finds the right buffer without any
+global state. Note the FreeBSD-specific `#else` branch — Solaris uses `dev_t`
+and a `vmem_t` arena for aggregation IDs, FreeBSD uses `struct cdev *` and a
+`struct unrhdr *` unique-number handle.
+
+### Aggregations: statistics without per-event traffic
+
+An aggregation is an in-kernel accumulator keyed by a tuple of values, which
+summarizes many events into one record that is read only when the consumer
+asks. The second script's action is an aggregation insertion. `dta_intuple` is set,
+`dta_rec` describes the record, and the containing object is a
+`dtrace_aggregation_t`. On firing, the framework computes the aggregation's key
+tuple from the DIFO, looks for a matching entry in the state's aggregation
+array, and — if found — calls `dtag_aggregate()` to fold the new value into the
+existing accumulator. If not found, it allocates one.
+
+A million `read()` calls therefore produce one record per distinct key, held in
+kernel memory, with no buffer traffic per event beyond the accumulator update.
+This is the single largest reason DTrace is affordable in production: tracing
+cost is proportional to the *number of distinct groups*, not the number of
+events. `dts_stkstroverflows` and `dts_errors` are the places where that bound
+can be exceeded, and both are reported rather than silently truncated.
+
+Draining happens only when the consumer asks.
+`sys/cddl/dev/dtrace/dtrace_ioctl.c` implements the ioctl switch in
+`dtrace_ioctl()`, with cases including `DTRACEIOC_AGGDESC` (describe an
+aggregation's type and key layout) and, at lines 216-217, the snapshot cases:
+
+```c
+	case DTRACEIOC_AGGSNAP:
+	case DTRACEIOC_BUFSNAP: {
+```
+
+Both paths must cope with the fact that the buffer they want to read may be the
+one currently being written. The resolution is a cross call: at line 313 of the
+same file the drain path issues a `dtrace_xcall_t` with
+`(dtrace_xcall_t)dtrace_buffer_switch, buf`, running the switch on the owning
+CPU with interrupts disabled. The consumer then reads a buffer no CPU is
+touching while the kernel resumes tracing into the other. This is the same
+twin-buffer mechanism described in `struct dtrace_buffer`, approached from the
+other direction.
+
+### fasttrap: the machinery behind the pid and USDT providers
+
+fasttrap is not a provider you can name in a probe list. It is the kernel
+machinery that instruments userspace processes by installing traps at chosen
+addresses and emulating the displaced instructions, and it exists to *create*
+providers: one `pid` provider per traced process, plus a provider for each
+USDT group the process's binary happens to carry. The probes it produces are
+named after the process and its own instrumentation points.
+`sys/cddl/contrib/opensolaris/uts/common/dtrace/fasttrap.c` and its private
+header `sys/cddl/contrib/opensolaris/uts/common/sys/fasttrap_impl.h` implement
+probes inside other processes' address spaces. The header's own comment lays
+out the object model: "Each Solaris process can have multiple providers -- the
+pid provider as well as any number of user-level statically defined tracing
+(USDT) providers. Those providers are each represented by a
+fasttrap_provider_t. All providers for a given process have a pointer to a
+shared fasttrap_proc_t."
+
+```c
+typedef struct fasttrap_proc {
+	pid_t ftpc_pid;				/* process ID for this proc */
+	uint64_t ftpc_acount;			/* count of active providers */
+	uint64_t ftpc_rcount;			/* count of extant providers */
+	kmutex_t ftpc_mtx;			/* lock on all but acount */
+	struct fasttrap_proc *ftpc_next;	/* next proc in hash chain */
+#ifndef illumos
+	LIST_HEAD(, fasttrap_scrblock) ftpc_scrblks; /* mapped scratch blocks */
+	LIST_HEAD(, fasttrap_scrspace) ftpc_fscr; /* free scratch space */
+	LIST_HEAD(, fasttrap_scrspace) ftpc_ascr; /* used scratch space */
+#endif
+} fasttrap_proc_t;
+```
+
+The two counters exist because a process's providers come and go independently
+of the process itself. `ftpc_rcount` counts providers that exist; `ftpc_acount`
+counts those that are *active*. The comment explains the transition: "When the
+count of active providers goes to zero it becomes defunct; a provider drops its
+active count when it is removed individually or as part of a mass removal when
+a process exits or performs an exec." The defunct state lets fasttrap clean up
+lazily instead of knowing about every exit path — `fasttrap_pid_cleanup()` and
+`fasttrap_pid_destroy()` do the teardown, and `fasttrap_fork()` and
+`fasttrap_exec_exit()` handle the two events that invalidate a process's
+instrumentation.
+
+The instrumentation itself is a chain of objects. A provider
+(`fasttrap_impl.h:109`) owns probes:
+
+```c
+typedef struct fasttrap_provider {
+	pid_t ftp_pid;				/* process ID for this prov */
+	char ftp_name[DTRACE_PROVNAMELEN];	/* prov name (w/o the pid) */
+	dtrace_provider_id_t ftp_provid;	/* DTrace provider handle */
+	uint_t ftp_marked;			/* mark for possible removal */
+	uint_t ftp_retired;			/* mark when retired */
+	kmutex_t ftp_mtx;			/* provider lock */
+	kmutex_t ftp_cmtx;			/* lock on creating probes */
+	uint64_t ftp_rcount;			/* enabled probes ref count */
+	uint64_t ftp_ccount;			/* consumers creating probes */
+	uint64_t ftp_mcount;			/* meta provider count */
+	fasttrap_proc_t *ftp_proc;		/* shared proc for all provs */
+	struct fasttrap_provider *ftp_next;	/* next prov in hash chain */
+} fasttrap_provider_t;
+```
+
+and a probe owns tracepoints:
+
+```c
+struct fasttrap_probe {
+	dtrace_id_t ftp_id;			/* DTrace probe identifier */
+	pid_t ftp_pid;				/* pid for this probe */
+	fasttrap_provider_t *ftp_prov;		/* this probe's provider */
+	uintptr_t ftp_faddr;			/* associated function's addr */
+	size_t ftp_fsize;			/* associated function's size */
+	uint64_t ftp_gen;			/* modification generation */
+	uint64_t ftp_ntps;			/* number of tracepoints */
+	uint8_t *ftp_argmap;			/* native to translated args */
+	uint8_t ftp_nargs;			/* translated argument count */
+	uint8_t ftp_enabled;			/* is this probe enabled */
+	char *ftp_xtypes;			/* translated types index */
+	char *ftp_ntypes;			/* native types index */
+	fasttrap_id_tp_t ftp_tps[1];		/* flexible array */
+};
+```
+
+```c
+struct fasttrap_tracepoint {
+	fasttrap_proc_t *ftt_proc;		/* associated process struct */
+	uintptr_t ftt_pc;			/* address of tracepoint */
+	pid_t ftt_pid;				/* pid of tracepoint */
+	fasttrap_machtp_t ftt_mtp;		/* ISA-specific portion */
+	fasttrap_id_t *ftt_ids;			/* NULL-terminated list */
+	fasttrap_id_t *ftt_retids;		/* NULL-terminated list */
+	fasttrap_tracepoint_t *ftt_next;	/* link in global hash */
+};
+```
+
+The distinction between a *probe* and a *tracepoint* is the interesting part,
+and the header spells out why: "probes are preallocated with the necessary
+number of tracepoints, but that tracepoints can be shared by probes and swapped
+between probes. If a probe's preallocated tracepoint is enabled (and, therefore,
+the associated probe is enabled), and that probe is then disabled, ownership of
+that tracepoint may be exchanged for an unused tracepoint belonging to another
+probe that was attached to the enabled tracepoint."
+
+The reason is that a tracepoint is an actual trap installed in the target
+process's text — a real, expensive, globally unique resource with one
+breakpoint instruction in it — while probes are cheap bookkeeping. Sharing
+tracepoints lets many D-level enablings ride on a single patched instruction.
+
+The two NULL-terminated lists, `ftt_ids` and `ftt_retids`, are the hooks for
+instruction emulation, described in the header as "two lists of
+fasttrap_id_t structures (to be fired pre- and post-instruction emulation) that
+identify the probes attached to the tracepoint". The reason the split exists is
+stated in `fasttrap.c` itself, in the file's own design comment:
+
+```c
+ *	and offset 0 probes, for example). To solve this muliplexing problem,
+ *	tracepoints contain lists of probes to activate and probes contain lists
+ *	of tracepoints to enable. If a probe is activated, it adds its ID to
+ *	existing tracepoints or creates new ones as necessary.
+ *
+ *	Most probes are activated _before_ the instruction is executed, but return
+ *	probes are activated _after_ the effects of the last instruction of the
+ *	function are visible. Return probes must be fired _after_ we have
+ *	single-stepped the instruction whereas all other probes are fired
+ *	prehand.
+```
+
+(The typo is in the source.) The ordering rule is the whole point: `ftt_ids` is
+walked and fired while the traced process still holds the register state the
+displaced instruction will consume, then the instruction is single-stepped, then
+`ftt_retids` is walked so a return probe sees the function's effects — its
+return value and its stack — rather than what was live on the way in. When a traced process hits the
+trap, the kernel must run the probes that want state *before* the displaced
+instruction executes, execute the displaced instruction itself, then run the
+probes that want state *after*. That is why the ISA-specific code — declared
+through `fasttrap_tracepoint_init()`, `fasttrap_tracepoint_install()`,
+`fasttrap_tracepoint_remove()`, `fasttrap_pid_probe()`, and
+`fasttrap_return_probe()` — exists: decoding "the instruction that was here" is
+per-architecture work.
+
+Fasttrap also needs somewhere to put emulated state, and on FreeBSD that is
+[scratch space](#glossary). The header describes it: "On FreeBSD, fasttrap providers also
+maintain per-thread scratch space for use by the ISA-specific fasttrap code.
+The fasttrap_scrblock_t type stores the virtual address of a page-sized memory
+block that is mapped into a process' address space. Each block is carved up
+into chunks (fasttrap_scrspace_t) for use by individual threads, which keep the
+address of their scratch space chunk in their struct kdtrace_thread. A thread's
+scratch space isn't released until it exits." `fasttrap_scraddr()` is the
+allocator entry point; `fasttrap_pid_cleanup_cb()` and `fasttrap_thread_dtor()`
+handle release. Scratch space is per-thread because two threads of the same
+traced process can be in the emulator at the same time and must not share one
+window.
+
+Lookup is hashed by `(pid, pc)`. The macro in `fasttrap_impl.h` is
+`FASTTRAP_TPOINTS_INDEX(pid, pc)`, computed as
+`(((pc) / sizeof (fasttrap_instr_t) + (pid)) & fasttrap_tpoints.fth_mask)` —
+note that the program counter is divided by instruction size first, so adjacent
+instructions do not all collide into one bucket. The table is a `fasttrap_hash_t`
+of `fasttrap_bucket_t`, each bucket carrying its own `kmutex_t` plus padding to
+64 bytes. On FreeBSD the tracepoint table is additionally guarded by
+`fasttrap_tp_lock`, an `rmlock` — a reader-writer lock that lets the many
+concurrent trap handlers take the read side while a rare install or removal
+takes the write side.
+
+### fbt: instrumenting the kernel's own functions
+
+`sys/cddl/dev/fbt/fbt.c` and `sys/cddl/dev/fbt/fbt.h` implement function
+boundary tracing. The structure holding one patched function, from
+`sys/cddl/dev/fbt/fbt.h:44`:
+
+```c
 typedef struct fbt_probe {
 	struct fbt_probe *fbtp_hashnext;	/* global hash table linkage */
 	struct fbt_probe *fbtp_tracenext;	/* next probe for tracepoint */
@@ -220,265 +1005,340 @@ typedef struct fbt_probe {
 } fbt_probe_t;
 ```
 
-[Fasttrap](#glossary) keeps per-thread scratch as page-sized blocks mapped into the traced
-process, carved into 64-byte chunks. The block stores its virtual address and
-a list link; the thread stores the address of its own chunk in
-`kdtrace_thread_t`:
+`fbtp_patchpoint` is the address of the instruction word to modify,
+`fbtp_patchval` the replacement, and `fbtp_savedval` the original — the three
+fields that make a probe runtime-patchable. The replacement is a one-byte
+breakpoint. On x86 the value is a compile-time constant in the ISA file:
 
 ```c
-/* From sys/cddl/contrib/opensolaris/uts/common/sys/fasttrap_impl.h */
-typedef struct fasttrap_scrblock {
-	vm_offset_t ftsb_addr;			/* address of a scratch block */
-	LIST_ENTRY(fasttrap_scrblock) ftsb_next;/* next block in list */
-} fasttrap_scrblock_t;
-#define	FASTTRAP_SCRBLOCK_SIZE	PAGE_SIZE
-
-typedef struct fasttrap_scrspace {
-	uintptr_t ftss_addr;			/* scratch space address */
-	LIST_ENTRY(fasttrap_scrspace) ftss_next;/* next in list */
-} fasttrap_scrspace_t;
-#define	FASTTRAP_SCRSPACE_SIZE	64
+#define	FBT_PATCHVAL		0xcc
 ```
 
-The `profile` provider is the canonical unanchored probe: each tick is a
-per-CPU `callout`, and the per-CPU sub-structure holds the next-fire time so
-that SMP systems fire the tick on every CPU:
+and installing or removing a probe is a single byte store through the patch
+point, from `fbt_patch_tracepoint()` in `sys/cddl/dev/fbt/x86/fbt_isa.c`:
 
 ```c
-/* From sys/cddl/dev/profile/profile.c (FreeBSD branch) */
-typedef struct profile_probe {
-	dtrace_id_t		prof_id;
-	int			prof_kind;
-	sbintime_t		prof_interval;
-	struct callout	prof_cyclic;
-	sbintime_t		prof_expected;
-	struct profile_probe_percpu **prof_pcpus;
-} profile_probe_t;
-
-typedef struct profile_probe_percpu {
-	hrtime_t		profc_expected;
-	hrtime_t		profc_interval;
-	profile_probe_t	*profc_probe;
-	struct callout	profc_cyclic;
-} profile_probe_percpu_t;
+	*fbt->fbtp_patchpoint = val;
 ```
 
-## Deep Dive
+Passing `FBT_PATCHVAL` traps; passing `fbtp_savedval` restores the original
+instruction word. Execution resumes at the patched boundary through the
+framework's trap hook: `dtrace_load()` published `dtrace_trap_func`, and the
+breakpoint lands in `fbt_invop()`, which first confirms it is looking at a
+patched boundary at all — `if ((uintptr_t)fbt->fbtp_patchpoint != addr)` —
+then fires the probe and returns the address of the instruction *after* the
+one-byte trap. That is the whole resume mechanism: the trap is one byte wide,
+the handler advances the saved program counter past it, and the function
+continues as if nothing had been patched in. Because the trap is a single byte
+and the instruction it replaced is restored by writing back `fbtp_savedval`,
+disabling a probe is the same store in the other direction, which is why
+`fbt_enable()` and `fbt_disable()` can both run at any time. `fbtp_tracenext` and
+`fbtp_probenext` form a two-way list between tracepoints and probes, the same
+sharing idea fasttrap uses: several D-level probes on one function boundary
+ride a single patch. `fbtp_loadcnt` and `fbtp_symindx` tie the probe back to
+the module's symbol table, and `fbtp_ctl` is the `modctl_t` for the module the
+function lives in.
 
-**How FBT instruments a kernel function.** FBT works by overwriting the first
-byte of a function with a trap opcode — `0xcc` (`int3`) on amd64, `0xf0` on
-i386 — defined as `FBT_PATCHVAL` in `sys/cddl/dev/fbt/x86/fbt_isa.c`. When a
-kernel module loads, the `dtrace_kld_load` event handler triggers
-`fbt_provide_module`, which walks the module's symbol table and, for each
-function not excluded by `fbt_excluded()`, allocates an `fbt_probe_t`, records
-the original byte in `fbtp_savedval`, and patches the site. `fbt_excluded()`
-skips anything beginning with `dtrace_` (unless it is `dtrace_safe_`), the
-[DDB](../../../kern/README_kdb.md#glossary) functions `db_*`/`kdb_*`, and the lock-owner methods `owner_mtx`/`owner_rm`
-— all of which could be called from probe context and would re-enter FBT.
+The functions in `fbt.c` — `fbt_provide_module()`, `fbt_enable()`,
+`fbt_disable()`, `fbt_destroy()`, `fbt_destroy_one()`, `fbt_excluded()`,
+`fbt_doubletrap()`, `fbttest()` — cover the lifecycle. `fbt_provide_module()`
+is the `dtps_provide_module` implementation, and it answers "how does fbt
+instrument every kernel function at runtime": it is handed a module as the
+module is loaded, walks its symbols, and creates a probe for each function
+boundary the architecture can patch. `fbt_excluded()` implements the exclusion
+list — functions that must not be traced because tracing them would recurse,
+with the framework's own `dtrace_probe()` the classic example — and
+`fbt_doubletrap()` is the safety net for a patched function entered while
+already being traced.
 
-When the patched instruction is executed, the CPU raises an invalid-opcode
-trap. The framework routes it to `fbt_invop()` in
-`sys/cddl/dev/fbt/x86/fbt_isa.c`, which recovers the arguments from the
-`trapframe` and calls the framework. On amd64 the entry arguments are the
-caller-saved registers at the call site:
-
-```c
-/* From sys/cddl/dev/fbt/x86/fbt_isa.c (amd64 entry path) */
-arg0 = frame->tf_rdi;
-arg1 = frame->tf_rsi;
-arg2 = frame->tf_rdx;
-arg3 = frame->tf_rcx;
-arg4 = frame->tf_r8;
-/* ... */
-dtrace_probe(fbt->fbtp_id, arg0, arg1,
-    arg2, arg3, arg4);
-```
-
-The lookup from address to probe is a hash, not a linear scan: `fbt_invop()`
-indexes `fbt_probetab` with `FBT_ADDR2NDX(addr)`, which is `((addr >> 4) &
-fbt_probetab_mask)` over a 32,768-entry table (`FBT_PROBETAB_SIZE 0x8000`),
-and follows the `fbtp_hashnext` chain until it finds the entry whose
-`fbtp_patchpoint` matches. The `fbtp_tracenext` chain is then walked so that
-every probe attached to that same instruction fires. For a return probe,
-`fbt_invop()` instead passes the return value in `rval` and the
-`fbtp_roffset` as the first argument.
-
-**How the DIF interpreter stays bounded.** When `dtrace_probe()` finds that a
-probe has at least one ECB, it sets up the per-CPU probe context — the register
-file, the argument array, and the DIF interpreter's own registers — and
-executes the compiled DIF for each ECB whose predicate matches. DIF is a
-RISC-like bytecode: fixed-width instructions over a small register set, no
-implicit unbounded control flow. The compiler emits a bounded instruction
-stream per action, and the interpreter walks it to completion and tears the
-context down. Memory reads go through guarded helpers that set
-`CPU_DTRACE_NOFAULT` around the access (as `fbt_invop()` does around
-`cpu->cpu_dtrace_caller = stack[0]`), so a bad address produced by a probe
-argument is reported as a DTrace error rather than faulting the kernel. This is
-what makes it safe to run arbitrary user-supplied logic in the kernel: the
-interpreter cannot loop forever, allocate unboundedly, or dereference a wild
-pointer.
-
-**How an ECB connects a probe to an action.** A probe does not know who is
-listening. The framework attaches one ECB per enabled consumer to the probe's
-`dtpr_ecb` list, and each ECB carries a compiled predicate and an ordered list
-of actions. When the probe fires, the framework evaluates each ECB's predicate;
-a per-thread *predicate cache* (`kdtrace_thread_t`'s `td_predcache`) records
-which ECBs have recently matched so that a probe whose consumers all filtered
-out can be skipped after the first check. This is why a single probe can serve
-several [`dtrace(1)`](../../../../cddl/contrib/opensolaris/cmd/dtrace/dtrace.1) instances at once, and why an enabled-but-unmatched probe
-is cheap: the work is bounded by the number of matching ECBs, not by the number
-of probes.
-
-**How fasttrap instruments user space.** Kernel code can be patched in place
-because it is trusted and resident; user code cannot. Fasttrap therefore
-replaces a user instruction with a trap, saves the original bytes in a hash
-table keyed by `(pid, pc)`, and — when the trap fires in `fasttrap_sigtrap()`
-— copies the original instruction into the thread's scratch chunk
-(`fasttrap_scraddr()` locates it in the `fasttrap_scrblock` mapped into the
-process), sets the PC to that scratch copy, and single-steps it so the
-overwritten instruction's effect appears to have happened. Branches and jumps
-are emulated by hand because they are a small fraction of any instruction set.
-`fasttrap_fork()`, `fasttrap_exec_exit()`, and `fasttrap_pid_cleanup()` keep
-the per-process state consistent across process lifecycle events, and the
-`fasttrap_pid_*` functions enable and disable probes for a specific pid.
-
-**How the userspace boundary works.** [`dtrace(1)`](../../../../cddl/contrib/opensolaris/cmd/dtrace/dtrace.1) talks to the kernel through
-`/dev/dtrace`. `dtrace_ioctl_helper()` in `sys/cddl/dev/dtrace/dtrace_ioctl.c`
-handles `DTRACEHIOC_ADDDOF`, which copies a DOF in (`dtrace_dof_copyin()`, or
-`dtrace_dof_copyin_proc()` when targeting a stopped child) and passes it to
-`dtrace_helper_slurp()` to create the enablings; `DTRACEHIOC_REMOVE` tears a
-generation down. The main `dtrace_ioctl()` handles the read-back path, e.g.
-`DTRACEIOC_AGGDESC`, which resolves an aggregation id with
-`dtrace_aggid2agg()` and copies the folded records out so the consumer can
-print a summary. The per-CPU debug ring in `dtrace_debug.c` exists for the one
-case where the framework must print from probe context: because it cannot call
-`printf()` (that would trip FBT and re-enter), it appends to a 32 KiB per-CPU
-ring guarded by a lock-free `atomic_cmpset` spinlock and flushes it with
-`dtrace_debug_output()` once the probe completes.
+The handbook notes this provider is conditional: building it in requires a
+kernel option, and "while DTrace will work without this option, there will be
+limited support for function boundary tracing." That option is set in the
+kernel configuration file and is documented in the Handbook's DTrace chapter,
+`books/handbook/dtrace/_index.adoc`, in its kernel-configuration section; see
+also [`dtrace_fbt(4)`](../../../../share/man/man4/dtrace_fbt.4).
 
 ## Flow / Diagram
 
 ```mermaid
 classDiagram
-  class dtrace_provider {
-    +dtpv_name char
-    +dtpv_next dtrace_provider
+  class DtraceProvider {
+    +dtrace_pattr_t dtpv_attr
+    +dtrace_ppriv_t dtpv_priv
+    +dtrace_pops dtpv_pops
+    +char *dtpv_name
+    +void dtpv_arg
+    +hrtime_t dtpv_defunct
+    +DtraceProvider *dtpv_next
   }
-  class dtrace_probe {
-    +dtpr_id dtrace_id_t
-    +dtpr_ecb dtrace_ecb
-    +dtpr_ecb_last dtrace_ecb
+  class DtraceProbe {
+    +dtrace_id_t dtpr_id
+    +DtraceEcb *dtpr_ecb
+    +DtraceEcb *dtpr_ecb_last
+    +void dtpr_arg
+    +int dtpr_aframes
+    +DtraceProvider *dtpr_provider
+    +char *dtpr_name
+    +dtrace_genid_t dtpr_gen
   }
-  class dtrace_ecb {
-    +dte_epid dtrace_epid_t
+  class DtraceEcb {
+    +dtrace_epid_t dte_epid
+    +size_t dte_needed
+    +size_t dte_size
+    +DtracePredicate *dte_predicate
+    +DtraceAction *dte_action
+    +DtraceEcb *dte_next
+    +DtraceState *dte_state
+    +DtraceProbe *dte_probe
   }
-  class fbt_probe {
-    +fbtp_id dtrace_id_t
-    +fbtp_enabled int
-    +fbtp_patchpoint fbt_patchval
-    +fbtp_hashnext fbt_probe
-    +fbtp_tracenext fbt_probe
+  class DtracePredicate {
+    +DtraceDifo *dtp_difo
+    +dtrace_cacheid_t dtp_cacheid
+    +int dtp_refcnt
   }
-  class profile_probe {
-    +prof_id dtrace_id_t
-    +prof_kind int
-    +prof_interval sbintime_t
+  class DtraceAction {
+    +dtrace_actkind_t dta_kind
+    +uint16_t dta_intuple
+    +uint32_t dta_refcnt
+    +DtraceDifo *dta_difo
+    +dtrace_recdesc_t dta_rec
+    +DtraceAction *dta_next
   }
-  class kdtrace_thread {
-    +td_predcache u_int
-    +td_dtrace_inprobe uint8_t
-    +td_dtrace_pc uintptr_t
-    +td_dtrace_npc uintptr_t
-    +td_dtrace_scrpc uintptr_t
+  class DtraceAggregation {
+    +dtrace_aggid_t dtag_id
+    +DtraceEcb *dtag_ecb
+    +DtraceAction *dtag_first
+    +uint64_t dtag_initial
+    +dtag_aggregate()
   }
-  class fasttrap_proc {
-    +ftpc_pid pid_t
+  class DtraceState {
+    +cdev *dts_dev
+    +int dts_necbs
+    +DtraceEcb **dts_ecbs
+    +dtrace_epid_t dts_epid
+    +DtraceBuffer *dts_buffer
+    +DtraceBuffer *dts_aggbuffer
+    +DtraceAggregation **dts_aggregations
+    +dtrace_cred_t dts_cred
   }
-  dtrace_provider --> dtrace_probe : dtpv_provides
-  dtrace_probe --> dtrace_ecb : dtpr_ecb
-  fbt_probe ..> dtrace_probe : fbtp_id
-  profile_probe ..> dtrace_probe : prof_id
-  kdtrace_thread --> fasttrap_proc : scratch
+  class DtraceBuffer {
+    +uint64_t dtb_offset
+    +uint64_t dtb_size
+    +uint32_t dtb_drops
+    +caddr_t dtb_tomax
+    +caddr_t dtb_xamot
+    +uint64_t dtb_switched
+  }
+  class DtraceDifo {
+    +dif_instr_t *dtdo_buf
+    +uint64_t *dtdo_inttab
+    +char *dtdo_strtab
+    +DtraceDifv *dtdo_vartab
+    +uint_t dtdo_len
+    +dtrace_diftype_t dtdo_rtype
+    +uint_t dtdo_destructive
+  }
+  class DtraceDifv {
+    +uint32_t dtdv_name
+    +uint32_t dtdv_id
+    +uint8_t dtdv_kind
+    +uint8_t dtdv_scope
+    +dtrace_diftype_t dtdv_type
+  }
+  class DtraceRechdr {
+    +dtrace_epid_t dtrh_epid
+    +uint32_t dtrh_timestamp_hi
+    +uint32_t dtrh_timestamp_lo
+  }
+  class FbtProbe {
+    +int fbtp_enabled
+    +fbt_patchval_t *fbtp_patchpoint
+    +fbt_patchval_t fbtp_patchval
+    +fbt_patchval_t fbtp_savedval
+    +uintptr_t fbtp_roffset
+    +dtrace_id_t fbtp_id
+    +modctl_t fbtp_ctl
+  }
+  class FasttrapProc {
+    +pid_t ftpc_pid
+    +uint64_t ftpc_acount
+    +uint64_t ftpc_rcount
+    +kmutex_t ftpc_mtx
+    +FasttrapProc *ftpc_next
+  }
+  class FasttrapProvider {
+    +pid_t ftp_pid
+    +char ftp_name
+    +dtrace_provider_id_t ftp_provid
+    +uint64_t ftp_rcount
+    +uint64_t ftp_mcount
+    +FasttrapProc *ftp_proc
+  }
+  class FasttrapProbe {
+    +dtrace_id_t ftp_id
+    +pid_t ftp_pid
+    +FasttrapProvider *ftp_prov
+    +uintptr_t ftp_faddr
+    +uint64_t ftp_ntps
+    +uint8_t ftp_enabled
+    +FasttrapIdTp *ftp_tps
+  }
+  class FasttrapTracepoint {
+    +FasttrapProc *ftt_proc
+    +uintptr_t ftt_pc
+    +pid_t ftt_pid
+    +FasttrapId *ftt_ids
+    +FasttrapId *ftt_retids
+    +FasttrapTracepoint *ftt_next
+  }
+  class FasttrapId {
+    +uintptr_t fttn_pc
+    +dtrace_id_t fttn_id
+  }
+  class FasttrapIdTp {
+    +FasttrapTracepoint *fttp_tp
+  }
+  DtraceProvider "1" --> "*" DtraceProbe : owns
+  DtraceProbe "1" --> "*" DtraceEcb : multiplexed by
+  DtraceEcb "1" --> "0..1" DtracePredicate
+  DtraceEcb "1" --> "*" DtraceAction
+  DtraceEcb "1" --> "1" DtraceState
+  DtraceEcb "1" --> "1" DtraceProbe
+  DtraceAggregation --|> DtraceAction : is a
+  DtraceState "1" --> "1" DtraceBuffer
+  DtraceState "1" --> "*" DtraceAggregation : aggregates for
+  DtracePredicate --> DtraceDifo
+  DtraceAction --> DtraceDifo
+  DtraceDifo --> DtraceDifv
+  DtraceBuffer --> DtraceRechdr : records carry
+  FbtProbe --> DtraceProbe : provides
+  FasttrapProvider --> FasttrapProc : shares
+  FasttrapProvider "1" --> "*" FasttrapProbe
+  FasttrapProbe "1" --> "*" FasttrapTracepoint
+  FasttrapTracepoint --> FasttrapProc : traces
 ```
 
 ## Advanced Notes
 
-**Enabling a probe is a patch, not a check.** On the kernel side, enabling an
-`fbt` probe physically rewrites a code byte to `0xcc`; disabling it restores
-`fbtp_savedval`. That is why the *toxic ranges* computed in `dtrace_load()`
-matter: patching an address inside [early boot](../../../README.md#glossary) or the double-fault handler
-would panic the machine, so those ranges are excluded up front. The
-`dtrace_doubletrap_func` [hook](../../../netgraph/README.md#glossary) in `sys/sys/dtrace_bsd.h` goes further and
-removes active FBT probes before the double-fault handler runs, so a broken
-probe cannot trigger a second trap and reset the box.
+### Read the drop counter before you believe the data
 
-**Why it is safe to leave in production.** Three properties do the work.
-First, an unenabled probe costs a single hash lookup and an empty ECB-list
-check in `dtrace_probe()` — no user code runs. Second, the DIF interpreter is
-bounded: fixed-width instructions, no unbounded loops, guarded memory reads,
-and a per-CPU context that is torn down on completion. Third, the destructive
-mode is gated behind `security.bsd.allow_destructive_dtrace` (default on) and
-translated in `dtrace_load()` to the framework's negative-logic
-`dtrace_destructive_disallow` flag, so scripts that modify state are an
-explicit opt-in. The tunables in `dtrace_sysctl.c` — `kern.dtrace.bufsize_max`,
-`kern.dtrace.dof_maxsize`, `kern.dtrace.memstr_max` — cap the memory a single
-consumer can consume, so a runaway script cannot exhaust the kernel.
+Every DTrace run should start with the drop and error counts, not the results.
+`dtb_drops` in `struct dtrace_buffer` counts records skipped because
+`dte_needed` exceeded available space; `dtb_errors` counts records that failed
+mid-execution. `struct dtrace_state` carries the per-consumer equivalents:
+`dts_errors` ("total number of errors"), `dts_dblerrors` ("errors in ERROR
+probes"), and `dts_stkstroverflows` ("stack string tab overflows"). A script
+that appears to report nothing may in fact be reporting a million drops.
+The per-script option array `dts_options[]` in
+`struct dtrace_state` holds the tunables for one script, including the buffer
+size, and raising the buffer is the usual fix before restructuring the script.
 
-**Debugging DTrace with DTrace.** The per-CPU debug ring (`dtrace_debug.c`) is
-the framework's own escape hatch: it can print from probe context without
-re-entering FBT, and `dtrace_debug_output()` flushes it after the probe. The
-`debug.dtrace.providers` sysctl (implemented by `sysctl_dtrace_providers()`)
-lists every registered provider at runtime, which is the fastest way to confirm
-that a module's probes actually loaded. `debug.dtrace.verbose_ioctl` logs every
-ioctl, useful when a [`dtrace(1)`](../../../../cddl/contrib/opensolaris/cmd/dtrace/dtrace.1) session fails to [attach](../../../kern/README_driver.md#glossary).
+### The cost of a probe is not zero
 
-**Pitfalls.** FBT excludes `dtrace_*` functions by default because they may be
-called from probe context; a custom kernel function that does so must be named
-`dtrace_safe_*` or it will be silently uninstrumented. The `profile` provider
-hard-codes `PROF_ARTIFICIAL_FRAMES` per architecture (10 on amd64, 12 on
-aarch64 and riscv) to walk its own stack correctly; if the interrupt path
-changes, stack traces from `profile` probes can be off by a frame. Fasttrap
-scratch is per-thread and is not released until the thread exits, so a process
-that spawns many threads while traced accumulates scratch chunks.
+The claim that DTrace probes are free when disabled is true only in a specific
+sense. A probe with no ECBs costs one pointer dereference. An *enabled* ECB
+costs a DIF interpretation, a buffer write, and — for an aggregation — a key
+comparison and an indirect call through `dtag_aggregate`. On `fbt` probes the
+cost is higher still, because enabling one means kernel text has been modified
+and the instruction cache is involved. Tracing every call to a hot function is
+a measurable perturbation of the system being measured, and the discipline that
+follows is to aggregate rather than print: `@[func] = count()` is affordable
+where `printf()` in the same probe is not, because the former's cost is per
+distinct key and the latter's is per event.
 
-**Connection to OS theory.** The provider/consumer/ECB split is the same
-publish–subscribe decoupling that operating-systems texts describe for
-debugging: a *provider* emits events, a *consumer* subscribes, and the kernel
-mediates so that producers do not need to know their consumers. `dtrace(7D)`
-documents the D language and the probe model; the FreeBSD Handbook's DTrace
-chapter covers the operators' view and the scripts under `/usr/share/dtrace`.
-The xoroshiro128+ PRNG in
-`sys/cddl/contrib/opensolaris/uts/common/dtrace/dtrace_xoroshiro128_plus.c`
-(`dtrace_xoroshiro128_plus_next`, `dtrace_xoroshiro128_plus_jump`, `rotl`)
-supplies the randomness for sampling-based scripts, which trade completeness
-for a fixed, low overhead — the same statistical-sampling idea used by
-profilers in the literature.
+### Recursion and re-entrancy are the real hazards
+
+The framework runs in whatever context the probe fired in. An enabled probe can
+therefore fire from interrupt context, from inside the scheduler, and from
+inside DTrace's own code. Every provider needs an exclusion strategy. `fbt.c`
+has `fbt_excluded()` for functions that must never be patched, and
+`fbt_doubletrap()` for a patched function entered while already being traced.
+fasttrap has the analogous problem in `fasttrap_pid_probe()` and
+`fasttrap_return_probe()`, which must not themselves trap. If you are adding a
+provider, the exclusion list is not optional.
+
+The buffer switch has its own re-entrancy story. `dtrace_buffer_switch` runs on
+a specific CPU with interrupts disabled, which is why the comment in
+`dtrace_impl.h` says the switch "is guaranteed to appear atomic to
+dtrace_probe()" — but it also means the switch's duration is bounded by
+interrupt latency on that CPU, and a long switch is a latency event for the
+whole system.
+
+### Generation counters and stale references
+
+`dtpr_gen` in `struct dtrace_probe` and `ftp_gen` in `struct fasttrap_probe`
+are generation counters, and they exist because identifiers get reused. When a
+module unloads, its probes are destroyed and their identifiers become available
+again; a consumer holding a stale identifier must not be able to fire a
+brand-new probe. The generation number is checked on the way in. This is the
+same problem the kernel solves elsewhere with epoch counters (a kernel-wide generation counter that lets a reader tell whether the data it is still holding may already have been reclaimed), and it is worth
+recognizing as a recurring pattern rather than a DTrace peculiarity.
+
+### Debugging DTrace itself
+
+`sys/cddl/dev/dtrace/dtrace_debug.c` provides the framework's own output path:
+`dtrace_debug_init()`, `dtrace_debug_printf()`, `dtrace_debug_vprintf()`,
+`dtrace_debug_puts()`, `dtrace_debug_putc()`, `dtrace_debug__putc()`,
+`dtrace_debug_output()`, `dtrace_debug_ksprintn()`, and the
+`dtrace_debug_lock()` / `dtrace_debug_unlock()` pair that serializes it. This
+is the one place in DTrace where kernel `printf`-style output is the right
+tool, because it exists for developers working on the framework rather than for
+operators tracing a system.
+
+### Where the theory and the code meet
+
+*Operating System Concepts* describes DTrace as "composed of a compiler, a
+framework, providers of probes written within that framework, and consumers of
+those probes", and notes that "kernel structures exist to keep track of all
+probes that the providers have created... stored in a hash-table data structure
+that is hashed by name". That is exactly the `dtrace_hash_t` /
+`dtpr_nextmod` / `dtpr_nextfunc` / `dtpr_nextname` arrangement in
+`dtrace_impl.h`, plus the identifier-indexed array the textbook does not
+mention. The same source describes ECBs this way: "Within the kernel, actions
+called enabling control blocks, or ECBs, are performed when probes fire. One
+probe can cause multiple ECBs." The `dte_next` chain and the per-consumer
+`dts_ecbs` array are that sentence turned into C.
+
+The FreeBSD Handbook contributes the operational framing: DTrace "was developed
+by Sun(TM) as a tool for locating performance bottlenecks in production and
+pre-production systems", and the D language it uses "is very similar to C++".
+It also records the security posture that differs from Solaris: "Solaris(TM)
+has a few low level security checks which do not yet exist in FreeBSD. As such,
+the /dev/dtrace/dtrace is strictly limited to root." That single line explains
+why `priv_policy_only()` appears in the FreeBSD DTrace code, and it is the
+reason the privilege machinery described under `dtpv_priv` is inert here: with
+the fine-grained provider privilege model of Solaris absent and every provider
+registered at one level, access control collapses to a root-only device.
 
 ## See Also
 - [Kernel Core — Structure and Entry Point](../../../README.md)
 - [Process Management — Scheduling and Lifecycle](../../../kern/README_process.md)
 - [Locking Primitives — Mutexes, sx, rmlocks, and Atomics](../../../kern/README_locking.md)
 
-
-
-- [`sys/cddl/contrib/opensolaris/uts/common/dtrace/dtrace.c`](../../contrib/opensolaris/uts/common/dtrace/dtrace.c) — the framework
-  core: probe tables, DIF interpreter, ECB and aggregation machinery.
-- [`sys/cddl/contrib/opensolaris/uts/common/dtrace/fasttrap.c`](../../contrib/opensolaris/uts/common/dtrace/fasttrap.c) — the userspace
-  trap-based provider and its scratch-space management.
-- [`sys/cddl/dev/fbt/`](../fbt) — Function Boundary Tracing, including the
-  architecture-specific patch code in `sys/cddl/dev/fbt/x86/fbt_isa.c`.
-- [`sys/cddl/dev/sdt/sdt.c`](../sdt/sdt.c) and [`sys/sys/sdt.h`](../../../sys/sdt.h) — statically defined tracing
-  and the `SDT_PROBE*` macros that append probes to linker sets.
-- [`sys/cddl/dev/profile/profile.c`](../profile/profile.c) and [`sys/cddl/dev/systrace/systrace.c`](../systrace/systrace.c) —
-  the unanchored tick provider and the `syscall` provider.
-- [`sys/cddl/dev/dtrace/dtrace_cddl.h`](dtrace_cddl.h) — the `kdtrace_proc_t` /
-  `kdtrace_thread_t` extensions that bridge the CDDL core to the GENERIC
-  kernel.
-  [Kernel Modules and the Linker](../../../kern/README_kld.md) — for the
-  `SYSINIT` (the kernel's ordered initialization macro that registers functions
-  to run at boot) ordering and the KLD event handlers that DTrace hooks into.
-- Man pages: [`dtrace(1)`](../../../../cddl/contrib/opensolaris/cmd/dtrace/dtrace.1), `dtrace(7D)`.
+- **Source directories to read next**
+  - [`sys/cddl/contrib/opensolaris/uts/common/sys/dtrace_impl.h`](../../contrib/opensolaris/uts/common/sys/dtrace_impl.h) — the
+    architecture block comments are the best entry point in the whole
+    subsystem; read them before `dtrace.c`.
+  - [`sys/cddl/contrib/opensolaris/uts/common/sys/dtrace.h`](../../contrib/opensolaris/uts/common/sys/dtrace.h) — the provider API,
+    DIF opcode definitions, DOF file format, and record layout.
+  - [`sys/cddl/contrib/opensolaris/uts/common/dtrace/dtrace.c`](../../contrib/opensolaris/uts/common/dtrace/dtrace.c) — the framework
+    core; the file header lists its own section order, which is worth using as
+    a table of contents.
+  - [`sys/cddl/contrib/opensolaris/uts/common/dtrace/fasttrap.c`](../../contrib/opensolaris/uts/common/dtrace/fasttrap.c) and
+    `sys/cddl/contrib/opensolaris/uts/common/sys/fasttrap_impl.h` —
+    userspace instrumentation.
+  - [`sys/cddl/dev/fbt/`](../fbt), [`sys/cddl/dev/sdt/`](../sdt), [`sys/cddl/dev/profile/`](../profile),
+    `sys/cddl/dev/systrace/` — the providers, each with per-architecture
+    subdirectories (`x86`, `aarch64`, `arm`, `riscv`, `powerpc`).
+  - [`sys/cddl/dev/dtrace/dtrace_ioctl.c`](dtrace_ioctl.c) — the control surface of the
+    framework: the ioctls that enable, disable and drain.
+- **Related chapters**: the module loader and `modctl_t` (which
+  `dtps_provide_module()` consumes), the trap and interrupt entry paths (where
+  fasttrap's trap handling attaches), and the syscall dispatch layer (which the
+  `syscall` provider hooks).
+- **Man pages**: [`dtrace(1)`](../../../../cddl/contrib/opensolaris/cmd/dtrace/dtrace.1), `dtrace(7)`, `dtrace(4)`, [`dtrace_fbt(4)`](../../../../share/man/man4/dtrace_fbt.4),
+  [`SDT(9)`](../../../../share/man/man9/SDT.9), [`kldload(8)`](../../../../sbin/kldload/kldload.8), [`sysctl(8)`](../../../../sbin/sysctl/sysctl.8).
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-09-01 02:32 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-08 18:00 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b13007-8f50b1db9`). AI-generated content — verify against source before relying on it._

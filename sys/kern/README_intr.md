@@ -4,66 +4,208 @@
 ---
 **Navigation:**
   **Up:** [Kernel Core — Structure and Entry Point](../README.md) ▸ [Source Tree — Layout and Conventions](../../README_internals.md)
-  **Related:** [Process Management — Scheduling and Lifecycle](README_process.md) | [Locking Primitives — Mutexes, sx, rmlocks, and Atomics](README_locking.md) | [Device Driver Framework — newbus and devclass](README_driver.md)
+  **Related:** [Process Management — Scheduling and Lifecycle](README_process.md) | [Locking Primitives — Mutexes, sx, rmlocks, and Atomics](README_locking.md) | [Device Driver Framework — newbus and devclass](README_driver.md) | [PCI and PCI Express — Enumeration, BARs, MSI, and Bridges](../dev/pci/README.md) | [ACPI — Namespace, Device Discovery, and Power States](../dev/acpica/README.md)
   **All chapters:** [Source Tree — Layout and Conventions](../../README_internals.md) | [Boot Process — UEFI Bootloader to Kernel Handoff](../../stand/efi/loader/README.md) | [Kernel Core — Structure and Entry Point](../README.md) | [Build System — buildworld and buildkernel](../../share/mk/README.md) | [System Calls and Image Activation — Entry, sysent, and exec](README_syscall.md) | [Kernel Modules and the Linker — KLD, SYSINIT, and linker sets](README_kld.md) | [Virtual Memory Subsystem — vm_page, UMA, and Pagers](../vm/README.md) | [Process Management — Scheduling and Lifecycle](README_process.md) ...
 ---
 
 
+> **Review note (2026-12-09).** The automated reviewer never approved this chapter. Over several runs its Accuracy objections moved from one internal contradiction to the next, each fixed in one place and then reported again elsewhere. The remaining contradictions were corrected by hand against the source: who sends the EOI (the filter clears the event in the device; the `pre_ithread` and `post_filter` hooks write the controller's End Of Interrupt register, `gic_icc_write(EOIR1, ...)` in `sys/arm64/arm64/gic_v3.c` and `GICC_EOIR` in `sys/arm/arm/gic.c`, while `GICC_IAR` is read only in the dispatch loop), the `struct pic` description (its `pics` member is a list link, not a function pointer), and the delivery-path summary. Two automated runs that started from the uncorrected text were approved while still saying the EOI is a read of `GICC_IAR`, so treat an approval of this subsystem's register-level claims as unverified, and check them against the source.
+
+
+
+
+
 ## Quick Summary
 
-An interrupt is the hardware's way of interrupting the CPU to say "something finished" or "something needs attention." Because a CPU is orders of magnitude faster than the devices it drives, the kernel cannot afford to sit in a loop polling each device. Instead, the device raises a signal, the interrupt controller routes it to a CPU, and that CPU jumps into a small piece of kernel code. The operating-system textbooks frame this around three hardware requirements: a way to defer handling during critical sections, a fast dispatch to the right handler without polling every device, and a priority mechanism so urgent work preempts non-urgent work. FreeBSD meets all three, but it adds a layer on top that the textbook diagram hides: the split between a *filter* that runs in raw interrupt context and an *action* (the "ithread") that runs in a normal kernel [thread](README_process.md#glossary).
+Every byte that arrives from a network card, every completed disk write, every
+key press eventually begins as a voltage on a wire. The CPU notices that wire
+between instructions, stops what it is doing, and jumps to a small piece of
+kernel code. That code runs under severe constraints: it cannot sleep, it
+cannot block, it cannot afford to spend microseconds doing work that could
+happen later, and on a multiprocessor it is racing against every other CPU
+doing the same thing. FreeBSD's interrupt subsystem exists to reconcile those
+constraints with the fact that device drivers want to write ordinary C code
+that reads registers, walks linked lists, and allocates memory. The reconciliation is the *interrupt thread*, or `ithread`. A driver registers
+a pair of functions with the kernel. The first, the **[filter](README_ipc.md#glossary)**, runs immediately
+in interrupt context and does the least possible work — typically reading a
+device register to find out *which* of several possible events occurred, and
+clearing that event in the device's own registers so the device can raise
+another one. Telling the interrupt *controller* that the CPU is done (the EOI,
+end of interrupt) is not the filter's job: the framework does it through a
+per-platform hook, described in Steps 5 and 6. The second,
+the **action** or threaded handler, runs later in a dedicated kernel thread
+that *can* sleep, *can* take ordinary locks, and *can* be scheduled away. The
+filter claims the interrupt; the thread does the real work. This split is why a
+FreeBSD driver can use a mutex on the deferred half of an interrupt at all —
+the filter still may not.
 
-The reason for that split is an engineering trade-off. Acknowledging an interrupt — reading a status register, clearing a bit, re-enabling the line — must happen quickly and cannot sleep, so it runs in a tight filter function. But the actual work, such as walking a network receive ring or copying a block of disk data, is slow and may need to sleep on memory or locks. If that slow work ran in interrupt context it would hold the interrupt line closed and starve every other device. FreeBSD therefore defers the slow part to a dedicated kernel thread, one per interrupt source, that sleeps until the filter wakes it. The filter does the few-microsecond critical part; the thread does everything else.
+The machine-independent layer that implements this is small and lives in
+`sys/kern/kern_intr.c`. It knows about *interrupt events* — one per hardware or
+software interrupt source — and about the list of handlers attached to each
+event. It does not know how any particular controller delivers an interrupt.
+A device signals an interrupt in one of two ways, by asserting a wired pin
+or by performing a message write, and the controllers that receive those
+signals differ by platform. The framework treats all of them identically:
 
-The glue is the `struct intr_event` framework in `sys/kern/kern_intr.c`. Each hardware or software interrupt source is represented by one `struct intr_event`, which owns an ordered list of `struct intr_handler` records (each pairing a filter and an action) plus a small set of machine-dependent hooks. Those hooks — `pre_ithread`, `post_ithread`, `post_filter`, and `assign_cpu` — let the same machine-independent dispatch code talk to a legacy 8259 PIC, an I/O APIC (Advanced Programmable Interrupt Controller, in its I/O form; each CPU also has a local APIC), an MSI (Message-Signaled Interrupt), or an ARM GIC without knowing the details of any of them. The controller-specific driver fills in the hooks; the framework calls them at the right moments.
+- an **APIC pin** — a wired level on a pin of the APIC, the Advanced
+  Programmable Interrupt Controller, x86's interrupt controller;
+- a **GIC** (Generic Interrupt Controller) — the interrupt controller used on
+  ARM (Advanced RISC Machine) systems — carrying a **SPI** (Shared Peripheral Interrupt: a wired device
+  interrupt fed into one of the GIC's inputs, shared across cores);
+- an **MSI** — a Message Signalled Interrupt, in which the device performs a
+  memory write to a platform-defined address instead of asserting a wire.
+  On x86 the message-write [path](../cam/README.md#glossary) is not really independent of the pin path:
+  that write is delivered by the same local APIC and raises the same kind of
+  vector, so it is best read as a variant of the APIC pin rather than a
+  parallel alternative — see below.
 
-On a multi-processor machine the framework also decides *which* CPU handles an interrupt. The `assign_cpu` [hook](../netgraph/README.md#glossary), combined with per-source CPU assignment and an optional auto-balancer, lets FreeBSD pin a device's interrupts to one core for cache locality, spread them across cores for throughput, or migrate them when load shifts. The result is a single, portable interrupt model: hardware raises a line, the controller delivers a vector or INTID, `intr_event_handle` runs the filters, and — only when the filter asks for it — a kernel thread picks up the heavy lifting.
+Vector dispatch is a separate concern from source delivery: once a source has
+delivered, the CPU still has to be told which handler to run, and that second
+question is not one of the sources above. On x86 the controller raises an
+**IDT vector** — the 8-bit index the CPU uses to look up a handler address in
+the Interrupt Descriptor Table — and since an MSI write to the local APIC also
+ends up raising a vector, MSI and IDT vector are two views of the same x86 path
+rather than parallel alternatives. arm64 has no IDT vector in this sense.
+
+None of those delivery mechanisms is the framework's concern, so those details
+are pushed down into machine-dependent code —
+`sys/x86/x86/intr_machdep.c` on x86 and `sys/arm64/arm64/gic_v3.c` on 64-bit
+ARM. The machine-independent side splits across three files, and they own
+different things. `sys/kern/kern_intr.c` owns the event and thread layer:
+`struct intr_event`, `struct intr_handler`, the [ithread](#glossary), and the storm
+bookkeeping. `sys/kern/subr_intr.c` owns the generic interrupt-source
+machinery: `struct intr_pic`, `intr_setup_irq()`, `intr_activate_irq()`,
+`intr_teardown_irq()`, `intr_map_irq()` and the MSI helpers.
+`sys/kern/subr_bus.c` owns `bus_setup_intr()`, the [newbus](README_driver.md#glossary) (the kernel's
+device-driver bus framework) entry point that a driver actually calls. Newbus is
+FreeBSD's device/driver model, in which devices are tree-structured objects that
+expose methods to the kernel, grouped per driver by a `devclass` (newbus's
+per-driver object that groups every device instance driven by the same driver,
+used for accounting and for bulk operations such as destroying every device a
+driver has attached).
+The MI and MD halves meet at a single function, `intr_event_handle()`, which the
+machine-dependent vector entry point calls with a pointer to the interrupted
+machine state. The result is a system where adding support for a new interrupt controller
+means implementing a handful of callbacks, not rewriting the interrupt
+framework. It is also a system with sharp edges: get the filter wrong and you
+get interrupt storms, stray-interrupt logs, or lost interrupts that manifest
+as a device that silently stops working. The later sections of this chapter
+walk the code that decides which of those fates your driver gets.
+
+## Glossary
+
+**filter/action pair** — The two functions a driver registers with
+`bus_setup_intr(9)`: the **filter** (`driver_filter_t`), which runs immediately
+in interrupt context and must not sleep, and the **action** or threaded handler
+(`driver_intr_t`), which runs later inside the interrupt thread and may block.
+*Return-value polarity, stated once here and used throughout this chapter:* a
+filter returns **0 to claim the interrupt**, or a **non-zero value to say "this
+one was not mine."**
+
+**ithread** — A kernel thread (a schedulable execution context with no user
+address space, created directly rather than via `fork()`) created by the
+interrupt framework, one per interrupt event that needs deferred work.
+
+**interrupt event** — The framework's abstraction for one interrupt source
+(`struct intr_event`), holding the list of handlers registered against that
+source plus the hooks the machine-dependent code needs to run around them.
+
+**stray interrupt** — An interrupt that arrives on a source for which no
+registered filter claimed it *and no filterless handler was scheduled*; the
+kernel counts these per source and logs them.
+
+**EOI** — End Of Interrupt, the write to the interrupt controller that says
+"this one is handled"; without it a level-triggered or APIC source will not
+fire again.
+
+**IPI** — Inter-Processor Interrupt: an interrupt one CPU sends to another
+rather than to itself, used for inter-core signalling such as TLB shootdowns
+(the broadcast that invalidates stale entries in the Translation Lookaside
+Buffer, the CPU's address-translation cache); `intr_ipi_send()` is the
+framework's entry point for them.
+
+**witness** — FreeBSD's lock-order validator: it records every lock a thread
+acquires and panics if it sees a cycle, or a lock taken from a context where it
+must not be taken. (The *lock order* is the sequence in which a thread takes
+nested locks; taking the same set of locks in different orders is the classic
+recipe for deadlock.)
 
 ## Architecture
 
-The machine-independent core lives in `sys/kern/kern_intr.c`, with the public API declared in `sys/sys/interrupt.h` and documented in [`intr_event(9)`](../../share/man/man9/intr_event.9). The machine-dependent half is split per architecture: `sys/x86/x86/intr_machdep.c` (with the `struct pic` and `struct intsrc` types in `sys/x86/include/intr_machdep.h`) for x86, and `sys/arm64/arm64/gic_v3.c` (with `sys/arm64/include/intr.h`) for ARM64. The two meet at exactly one boundary: a controller driver implements a small set of `pic_*` methods and the four `struct intr_event` hooks, and the framework in `kern_intr.c` drives them.
+FreeBSD's interrupt stack is layered, and the layer boundaries are worth
+naming before reading any code, because most driver bugs are mistakes about
+which layer a rule belongs to.
 
-**x86 path.** The CPU's IDT (Interrupt Descriptor Table) holds one entry per interrupt vector. The first 16 ISA IRQs get fixed vectors; every other device interrupt — I/O APIC pins, MSI, MSI-X — allocates an IDT vector on demand. The header comment in `sys/x86/include/intr_machdep.h` documents the layout:
+**Layer 1 — the interrupt controller and the CPU.** Something physical happens.
+On x86 this is an I/O-APIC pin or an MSI write to `MSI_INTEL_ADDR_BASE`
+(`0xfee00000`, defined in `sys/x86/include/intr_machdep.h`), which causes the
+local APIC to raise a vector. On arm64 it is a SPI — Shared Peripheral Interrupt, a
+wired device interrupt shared across the GIC's inputs — or an LPI, a
+Locality-specific Peripheral Interrupt, the MSI-style message-based GIC
+interrupt type, either routed by the GIC's Distributor and per-CPU
+Re-Distributor. Either way the CPU traps to a machine entry point. Whether that assertion is
+level-triggered or edge-triggered decides how much trouble a slow driver is in:
+a **level-triggered** line stays asserted for as long as the device has work
+pending, so the controller goes on signalling for as long as the condition
+stands and a source that is never unmasked, or never acknowledged, produces a
+storm; an **edge-triggered** source signals once per transition.
 
-```c
-/*
- * The first 16 IRQs (0 - 15) are reserved for ISA IRQs.  Interrupt
- * pins on I/O APICs for non-ISA interrupts use IRQ values starting at
- * IRQ 17.  This layout matches the GSI numbering used by ACPI so that
- * IRQ values returned by ACPI methods such as _CRS can be used
- * directly by the ACPI bus driver.
- *
- * MSI interrupts allocate a block of interrupts starting at the end
- * of the I/O APIC range.
- */
-```
+**Layer 2 — machine-dependent vector dispatch.** The CPU's trap lands in
+assembly, which builds a `struct trapframe` — the saved register state of
+whatever was running when the interrupt arrived, so the kernel can put it back
+exactly as it was — and calls into C. On most
+architectures the C entry point is `intr_irq_handler(struct [trapframe](README_syscall.md#glossary) *tf,
+uint32_t rootnum)`, declared in `sys/sys/intr.h` with the comment "Main
+interrupt handler called from asm on most archs except riscv." `rootnum` is the
+interrupt's number in the controller's own numbering space — the "root" number,
+before any platform code translates it — which the assembly entry read straight
+from the controller (on arm64, from the GIC's Interrupt Acknowledge Register).
+The trapframe cannot supply it: it holds the saved registers of the interrupted
+context, not an identifier for the interrupt that arrived, so the handler needs
+`rootnum` to know which source object to look up. This layer's job
+is to turn the hardware's identifier — a vector number on x86, an SPI number on
+arm64 — into a *software* object. On x86 that object is `struct intsrc`, found
+by `intr_lookup_source(int vector)` in `sys/x86/x86/intr_machdep.c`, which is
+just an array index into `interrupt_sources[]`.
 
-When a vector fires, the assembly entry builds a `struct trapframe`, looks up the `struct intsrc` for that vector via `intr_lookup_source()` (in `sys/x86/x86/intr_machdep.c`), and calls `intr_event_handle()` on the associated event. The `intsrc` knows which `struct pic` owns it, so the EOI (End of Interrupt) and enable/disable operations dispatch to the right controller — 8259, I/O APIC, or MSI.
+**Layer 3 — the PIC abstraction.** On x86 the handle for operations on
+interrupt *sources* is a vtable (`struct pic`) — a struct of function
+pointers, plus a `pics` list link that keeps every registered controller on
+one queue, so that code can call "the controller's enable routine" without
+knowing which controller it is. On newbus platforms that role is played
+by the `device_method_t` table, and `struct intr_pic`
+(machine-independent, `sys/kern/subr_intr.c`) is instead the controller's
+registration record, not an operation handle (Step 6 explains both halves).
+That indirection is the seam that lets the same
+framework serve a legacy 8259A (the original IBM (International Business Machines) PC interrupt controller, two
+cascaded chips still emulated by PC firmware and still wired to the ISA (the
+original IBM PC's 16-bit expansion bus, whose fixed IRQ assignments later
+platforms kept for compatibility) timer and keyboard), an I/O-APIC, an MSI controller, and a GICv3.
 
-**ARM64 path.** ARM64 uses the GIC (Generic Interrupt Controller). The vector handler `arm_gic_v3_intr()` (in `sys/arm64/arm64/gic_v3.c`) reads the GIC's IAR (interrupt acknowledge register) to learn the INTID (Interrupt ID), maps that INTID to a `struct gic_v3_irqsrc`, and calls `intr_event_handle()`. The GIC v3 driver registers the same four hooks as x86: `gic_v3_pre_ithread`, `gic_v3_post_ithread`, `gic_v3_post_filter`, and a CPU-assignment hook. `sys/arm64/include/intr.h` defines the interrupt space: `NIRQ` (16384) and the two root vectors `INTR_ROOT_IRQ` (0) and `INTR_ROOT_FIQ` (1). For newer GICv5 and for LPIs (locality-specific peripheral interrupts, the GIC's answer to MSI), the ITS (interrupt translation service) driver `sys/arm64/arm64/gicv3_its.c` builds command queues and translation tables so a device can target a specific CPU directly.
+**Layer 4 — machine-independent event dispatch.** `struct intr_event` and
+`struct intr_handler`, defined in `sys/sys/interrupt.h` and implemented in
+`sys/kern/kern_intr.c`. This layer owns the handler list, the filter/action
+split, the ithread, and the storm bookkeeping. It knows nothing about vectors.
 
-**The registration path.** A driver never touches the IDT or the GIC directly. It calls `bus_setup_intr()` (declared in `sys/sys/bus.h`, documented in `bus_setup_intr(9)`):
+**Layer 5 — newbus glue.** Drivers do not call `intr_event_add_handler()`
+directly. They call `bus_setup_intr()` (`sys/kern/subr_bus.c`), which walks the
+device tree to find the interrupt controller, takes an already-allocated
+interrupt resource, resolves it to an interrupt source, and registers the
+[filter/action pair](#glossary). `sys/kern/subr_intr.c` holds the
+machine-independent machinery underneath: `intr_setup_irq()`,
+`intr_activate_irq()`, `intr_teardown_irq()`, `intr_map_irq()`, and the MSI
+helpers `intr_alloc_msi()` / `intr_map_msi()`.
 
-```c
-int
-bus_setup_intr(device_t dev, struct resource *r, int flags,
-    driver_filter_t filter, driver_intr_t ithread, void *arg,
-    void **cookiep);
-```
-
-The bus method routes that to the controller's `pic_setup_intr`, which calls `intr_event_create()` to allocate the event (if not already present) and `intr_event_add_handler()` to append the filter/action pair. `bus_teardown_intr()` removes the handler and, when the last handler leaves, destroys the event.
+The design notes in `sys/kern/README_intr.md` describe this framework and are
+worth reading alongside the source.
 
 ## Key Data Structures
 
-The handler record is the unit a driver registers. It is defined in `sys/sys/interrupt.h`:
+### `struct intr_handler` — one registered callback pair
+
+From `sys/sys/interrupt.h:46`:
 
 ```c
-/*
- * Describe a hardware interrupt handler.
- *
- * Multiple interrupt handlers for a specific event can be chained
- * together.
- */
 struct intr_handler {
 	driver_filter_t	*ih_filter;	/* Filter handler function. */
 	driver_intr_t	*ih_handler;	/* Threaded handler function. */
@@ -77,9 +219,33 @@ struct intr_handler {
 };
 ```
 
-Both `ih_filter` and `ih_handler` are optional; a handler may supply either or both. The handler list is a `CK_SLIST` (a lock-free singly-linked list from `sys/ck.h`) ordered by `ih_pri`, so the highest-priority filter runs first. The flags are:
+`MAXCOMLEN` is the kernel's maximum length for a handler or command name, so
+the `ih_name` field is `MAXCOMLEN + 1` to leave room for the terminating NUL.
+
+`ih_filter` and `ih_handler` are *pointers to functions*, not functions, which
+is what lets the framework treat "no filter" and "no action" as distinct
+possibilities — a handler with only an action is legal (it is the common case
+for a device with a single interrupt cause), and a handler with only a filter
+is legal too. `ih_need` is the per-handler wakeup flag: the framework sets it
+when it wants this handler to run, and the ithread clears it after running it,
+which is how a handler that was asked to run twice while the thread was asleep
+still runs at least once. `ih_pri` is what orders the `CK_SLIST` — the kernel's
+compile-time-type-checked singly-linked list macros, which behave like a plain
+`LIST` but refuse to compile if you splice entries from two different struct
+types together. The man page [`intr_event(9)`](../../share/man/man9/intr_event.9) describes the list as "sorted by
+priority," and `intr_event_add_handler()` inserts in that order rather than
+appending. What a driver gains from it on a shared line is deterministic
+precedence: the order in which filters get to inspect a shared interrupt, and
+the order in which the actions run on the ithread, is fixed by `ih_pri` instead
+of by whichever driver happened to attach first. A driver that owns the common
+cause registers higher and is consulted first; a driver that rarely owns it can
+register low and pay the cost of being asked last only when it is not the
+source.
+
+The flags are defined immediately below the struct in the same header:
 
 ```c
+/* Interrupt handle flags kept in ih_flags */
 #define	IH_NET		0x00000001	/* Network. */
 #define	IH_EXCLUSIVE	0x00000002	/* Exclusive interrupt. */
 #define	IH_ENTROPY	0x00000004	/* Device is a good entropy source. */
@@ -89,14 +255,162 @@ Both `ih_filter` and `ih_handler` are optional; a handler may supply either or b
 #define	IH_MPSAFE	0x80000000	/* Handler does not need Giant. */
 ```
 
-`IH_MPSAFE` matters on SMP (Symmetric Multi-Processing): a handler that is not marked `IH_MPSAFE` runs with the [Giant](README_locking.md#glossary) lock held — Giant is FreeBSD's coarse kernel-wide lock, held to protect code not yet made SMP-safe — which serializes it against a large part of the kernel. Marking a handler `IH_MPSAFE` (the default for most new drivers) lets it run without Giant.
+Two terms in that last comment are worth expanding here, since both recur
+throughout the chapter. *Giant* is the kernel's historic global lock, the single
+mutex that serialised most of the kernel's internals; *MPSAFE* means
+multiprocessor-safe, safe to run concurrently on more than one CPU without the
+caller holding a global lock. So `IH_MPSAFE` says "this handler does not need
+Giant," and the Advanced Notes section "What `IH_MPSAFE` actually buys you"
+covers what that does and does not get you.
 
-The interrupt thread is the kernel thread that runs the slow action. There is one per event, defined at the top of `sys/kern/kern_intr.c`:
+The flags a driver controls originate in the `flags` argument to
+`bus_setup_intr()`, which Step 1 covers: `INTR_MPSAFE` becomes `IH_MPSAFE`, and
+`INTR_EXCL` becomes `IH_EXCLUSIVE`. The rest are maintained by the framework
+rather than passed in by the driver — `IH_DEAD` marks a handler awaiting removal,
+`IH_SUSP` records that the device is powered down, `IH_CHANGED` records that
+handler state has moved, and `IH_ENTROPY` marks a handler whose observed timing
+is good enough to seed the random number generator.
+
+The two function types are one line each, from `sys/sys/bus.h:250`:
 
 ```c
-/*
- * Describe an interrupt thread.  There is one of these per interrupt event.
- */
+typedef int driver_filter_t(void *);
+typedef void driver_intr_t(void *);
+```
+
+The asymmetry in return types is the whole design in miniature: the filter
+returns a verdict, the action does not.
+
+### `struct intr_event` — one interrupt source
+
+From `sys/sys/interrupt.h:107`. The comment block above it explains the hooks;
+the struct itself:
+
+```c
+struct intr_event {
+	TAILQ_ENTRY(intr_event) ie_list;
+	CK_SLIST_HEAD(, intr_handler) ie_handlers; /* Interrupt handlers. */
+	char		ie_name[MAXCOMLEN + 1]; /* Individual event name. */
+	char		ie_fullname[MAXCOMLEN + 1];
+	struct mtx	ie_lock;
+	void		*ie_source;	/* Cookie used by MD code. */
+	struct intr_thread *ie_thread;	/* Thread we are connected to. */
+	void		(*ie_pre_ithread)(void *);
+	void		(*ie_post_ithread)(void *);
+	void		(*ie_post_filter)(void *);
+	int		(*ie_assign_cpu)(void *, int);
+	int		ie_flags;
+	int		ie_hflags;	/* Cumulative flags of all handlers. */
+	int		ie_count;	/* Loop counter. */
+	int		ie_warncnt;	/* Rate-check interrupt storm warns. */
+	struct timeval	ie_warntm;
+	u_int		ie_irq;		/* Physical irq number if !SOFT. */
+	int		ie_cpu;		/* CPU this event is bound to. */
+	volatile int	ie_phase;	/* Switched to establish a barrier. */
+	volatile int	ie_active[2];	/* Filters in ISR context. */
+};
+```
+
+`ie_list` is a `TAILQ_ENTRY` — the link member a struct carries in order to
+sit in a `TAILQ`, the kernel's doubly-linked tail-queue macros, which keep both
+a head and a tail pointer so entries can be appended and removed at either end
+in constant time; the `TAILQ_HEAD` is the queue's own header struct, and the
+same pair appears again as `pics` in `struct pic` below.
+
+Four of the function pointers exist because the machine-independent code
+cannot know when it is safe to let the next interrupt from this source
+arrive. The header's comment is explicit about each:
+
+- `ie_pre_ithread` runs at the top of every run of the event's ithread, before
+  any handler is invoked, whenever the event has a thread and the [hook](../netgraph/README.md#glossary) is
+  non-`NULL` — this is the single rule used throughout this chapter, and it is
+  what Step 5 and the sequence diagram both show. It must ensure "the system
+  won't be swamped with an interrupt storm from the associated source while the
+  ithread runs" *and* that the CPU can still take other interrupts. Usually that
+  means masking a level-triggered source until the thread finishes, and on some
+  platforms sending an [EOI](#glossary) so the core is not blocked. The header comment words
+  the hook in terms of "an interrupt thread for handlers without filters"
+  because that is the case where it is load-bearing: a filterless handler has no
+  filter to claim the source in interrupt context, so this masking is the only
+  thing standing between the sleeping thread and a storm. Where a filter does
+  exist it has usually already claimed the interrupt and cleared it in the device before the
+  thread is woken, so the hook still runs on the same schedule but often has
+  less to do.
+- `ie_post_ithread` runs when the thread finishes and re-enables what
+  `pre_ithread` disabled.
+- `ie_post_filter` runs after a filter claims the interrupt and is "responsible
+  for ensuring that the current CPU is able to receive interrupts again."
+- `ie_assign_cpu` binds the source to a CPU and may fail.
+
+`ie_phase` and `ie_active[2]` are the synchronisation between the interrupt
+context and the thread, and they are the framework's one concurrency guarantee
+for a handler. It is stated here once and referred to elsewhere in this chapter
+rather than restated. The problem they solve: the ithread must not run a handler
+at the same instant a new interrupt is being filtered on another CPU, or a
+handler could observe a device that is half-way through being re-armed.
+`ie_phase` is flipped to establish a memory barrier (an ordering constraint that prevents loads and stores from being reordered across it) between the two contexts — a
+compiler/CPU ordering guarantee, meaning code on either side of it cannot be
+reordered across it, so the two contexts cannot observe each other's updates out
+of order; `ie_active[2]` counts filters currently executing in interrupt context.
+
+`ie_active` has two slots because it is indexed by *phase*, not by context. A
+filter increments `ie_active[ie_phase]` on entry and decrements the same slot on
+exit, so at any moment one of the two slots is the one arriving filters are
+bumping. The barrier reads the current phase, flips `ie_phase` so that any
+filter arriving from now on increments the *other* slot, and then waits for the
+old slot to drain to zero. A single counter could not do this: with one slot,
+the filters that were already running and the ones that arrived after the flip
+would be indistinguishable, and the waiter could not tell whether it was safe to
+proceed. Two slots let the old generation drain while the new one fills.
+
+What that buys a driver author is exactly one thing: the **action** of a given
+handler will not run at the same instant that handler's **filter** runs on
+another CPU. What it does not buy is serialisation within a context — two
+instances of the action do not exclude each other across CPUs, and neither do
+two filters. The barrier separates the interrupt context from the thread; it
+does not make repeats of either side safe against each other. Driver locks on
+the deferred half are still required. Because
+both are `volatile int` and are touched from interrupt context, they are
+updated with atomics rather than under `ie_lock` — taking a mutex in a filter
+would defeat the purpose of having a filter at all.
+
+Three more fields in the struct are easy to walk past. `ie_hflags` is the
+cumulative `IH_*` flags of every handler on the event, OR-ed together and kept
+current whenever the handler list changes, so the framework can ask "does this
+event have any exclusive or MPSAFE handler?" with one integer test instead of
+walking `ie_handlers`. `ie_count` is a loop counter used while walking the
+handler list — it is not a statistic, and in particular it has nothing to do
+with how often the interrupt fired. `ie_irq` is the physical hardware IRQ
+number for a non-`IE_SOFT` event; `intr_lookup()` matches it against an IRQ to
+find the event, which is how the affinity APIs resolve an IRQ number to an
+event.
+
+`ie_warncnt` and `ie_warntm` are the interrupt-storm rate limiter: the event
+counts how many times it has had to warn and remembers when, so a device
+running away does not fill the console log.
+
+Event-level flags, from the same header:
+
+```c
+/* Interrupt event flags kept in ie_flags. */
+#define	IE_SOFT		0x000001	/* Software interrupt. */
+#define	IE_SLEEPABLE	0x000002	/* Sleepable ithread */
+#define	IE_ADDING_THREAD 0x000004	/* Currently building an ithread. */
+```
+
+`IE_SOFT` marks events that are not tied to a hardware line — software
+interrupts created by `swi_add()`. `IE_ADDING_THREAD` is set only for the
+duration of creating an event's ithread: `intr_event_add_handler()` sleeps on
+the event while another thread holds this flag, so two concurrent registrations
+cannot each conclude there is no thread and create two. `IE_SLEEPABLE` is what allows an ithread to
+block, and it is only meaningful because that thread is a real `struct thread`
+rather than a continuation on an interrupt stack.
+
+### `struct intr_thread` — the deferred-work thread
+
+From `sys/kern/kern_intr.c:72`:
+
+```c
 struct intr_thread {
 	struct intr_event *it_event;
 	struct thread *it_thread;	/* Kernel thread. */
@@ -104,48 +418,46 @@ struct intr_thread {
 	int	it_need;		/* Needs service. */
 	int	it_waiting;		/* Waiting in the runq. */
 };
-
-/* Interrupt thread flags kept in it_flags */
-#define	IT_DEAD		0x000001	/* Thread is waiting to exit. */
-#define	IT_WAIT		0x000002	/* Thread is waiting for completion. */
 ```
 
-The `it_need` and `it_waiting` pair is the coalescing mechanism: when a filter finds work, it sets `it_need` and wakes the thread; if the thread is already running, a second interrupt just leaves `it_need` set, so the thread drains the backlog on its next pass rather than spawning a second thread.
+This is deliberately tiny. The reason an `ithread` is a `struct thread` and not
+just a work queue entry is that the whole point is the ability to sleep; making
+it a real kernel thread means it inherits priorities, CPU affinity, `cpuset`
+membership, and treatment by [DDB](../README.md#glossary) (the in-kernel debugger) and [witness](#glossary) for free. A
+`cpuset` is a named bitmask of CPUs that a thread is permitted to run on — the
+kernel's unit of thread placement, as distinct from the per-interrupt routing
+that decides which core the controller signals.
+`it_waiting` records that the thread is already queued, which is what collapses a
+hundred wakeups into one run.
 
-The event itself is the per-source container. Its full definition sits in `sys/sys/interrupt.h`, behind a long comment that documents the machine-dependent hooks. A level-triggered source stays asserted as long as the device's status bit is set, so it will re-fire until the filter clears that bit — unlike an edge-triggered source that fires once per transition. That comment is the contract the controller drivers implement:
+### `struct intsrc` and `struct pic` — the x86 view
+
+From `sys/x86/include/intr_machdep.h`:
 
 ```c
-/*
- * Describe an interrupt event.  An event holds a list of handlers.
- * The 'pre_ithread', 'post_ithread', 'post_filter', and 'assign_cpu'
- * hooks are used to invoke MD code for certain operations.
- *
- * The 'pre_ithread' hook is called when an interrupt thread for
- * handlers without filters is scheduled.  It is responsible for
- * ensuring that 1) the system won't be swamped with an interrupt
- * storm from the associated source while the ithread runs and 2) the
- * current CPU is able to receive interrupts from other interrupt
- * sources.  The first is usually accomplished by disabling
- * level-triggered interrupts until the ithread completes.  The second
- * is accomplished on some platforms by acknowledging the interrupt
- * via an EOI.
- *
- * The 'post_ithread' hook is invoked when an ithread finishes.  It is
- * responsible for ensuring that the associated interrupt source will
- * trigger an interrupt when it is asserted in the future.  Usually
- * this is implemented by enabling a level-triggered interrupt that
- * was previously disabled via the 'pre_ithread' hook.
- *
- * The 'post_filter' hook is invoked when a filter handles an
- * interrupt.  It is responsible for ensuring that the current CPU is
- * able to receive interrupts again.  On some platforms this is done
- * by acknowledging the interrupts via an EOI.
- */
+struct intsrc {
+	struct pic *is_pic;
+	struct intr_event *is_event;
+	u_long *is_count;
+	u_long *is_straycount;
+	u_int is_index;
+	u_int is_handlers;
+	u_int is_domain;
+	u_int is_cpu;
+};
 ```
 
-The event's fields (per the header and the `intr_event_create()` signature) include the handler list head `ie_list`, the event lock `ie_lock`, the machine-dependent source pointer, the IRQ number, a priority, the thread count, and the four hook function pointers. The four hooks are the entire surface the controller must implement: `pre_ithread` (disable level-triggered source / EOI before the thread runs), `post_ithread` (re-enable it after), `post_filter` (EOI after a filter-only interrupt), and `assign_cpu` (pick the CPU that will own the source).
+`is_event` is the bridge to the machine-independent world; `is_count` and
+`is_straycount` are the per-source counters that `vmstat -i` and `devintr.8`
+read. `is_domain` and `is_cpu` carry the routing decisions the balancer makes. An
+interrupt *[domain](README_socket.md#glossary)* is an x86 partitioning of the vector space by interrupt [class](../geom/README.md#glossary) —
+balanced, movable interrupts (typically network and storage) in one domain, and
+timer or legacy ISA-style interrupts in another — so that the balancer only
+relocates sources in domains whose vectors can actually be moved. The `domain`
+argument to `intr_add_handler()` in Step 1 is how a driver says which class its
+source belongs to.
 
-On x86 the controller side is described by `struct pic` in `sys/x86/include/intr_machdep.h`, a table of function pointers the framework calls:
+The PIC vtable, from the same file:
 
 ```c
 struct pic {
@@ -167,96 +479,830 @@ struct pic {
 };
 ```
 
-Each concrete controller — the 8259 (`atpic`), the I/O APIC (`io_apic.c`), and MSI (`msi.c`) — fills in one of these. The `pic_assign_cpu` method is what makes x86 SMP routing possible: it programs the I/O APIC redirection entry (or the MSI message) so the source targets a specific APIC ID.
+Note `pic_disable_source()` takes an `int`, and the header defines the two
+values it takes:
+
+```c
+/* Flags for pic_disable_source() */
+enum {
+	PIC_EOI,
+	PIC_NO_EOI,
+};
+```
+
+That parameter exists because there are two very different reasons to disable a
+source: "stop it and tell the controller we're done" versus "stop it because
+we're tearing it down and the controller should not be told anything." Getting
+this wrong on a level-triggered source produces an interrupt storm.
+
+### `struct intr_irqsrc` — the machine-independent source object
+
+Newbus platforms (arm64, riscv) use a different, more abstract source type.
+From `sys/sys/intr.h:83`:
+
+```c
+struct intr_irqsrc {
+	device_t		isrc_dev;	/* where isrc is mapped */
+	u_int			isrc_irq;	/* unique identificator */
+	u_int			isrc_flags;
+	char			isrc_name[INTR_ISRC_NAMELEN];
+	cpuset_t		isrc_cpu;	/* on which CPUs is enabled */
+	u_int			isrc_index;
+	u_long *		isrc_count;
+	u_int			isrc_handlers;
+	struct intr_event *	isrc_event;
+#ifdef INTR_SOLO
+	intr_irq_filter_t *	isrc_filter;
+	void *			isrc_arg;
+#endif
+	/* Used by MSI interrupts to store the iommu details */
+	void *			isrc_iommu;
+};
+```
+
+`isrc_cpu` being a `cpuset_t` rather than an `int` is the current routing model:
+a source is enabled on a *set* of CPUs rather than a single one. The helpers that
+pick among that set, and why the set is the right shape, are covered under
+"Per-CPU routing" in the SMP section below. `isrc_event` is again the bridge into
+`sys/kern/kern_intr.c`.
+
+### ARM64: the GIC's concrete source type
+
+`sys/arm64/arm64/gic_v3.c:178`:
+
+```c
+struct gic_v3_irqsrc {
+	struct intr_irqsrc	gi_isrc;
+	uint32_t		gi_irq;
+	enum intr_polarity	gi_pol;
+	enum intr_trigger	gi_trig;
+#define GI_FLAG_MSI		(1 << 1) /* This interrupt source should only */
+					 /* be used for MSI/MSI-X interrupts */
+#define GI_FLAG_MSI_USED	(1 << 2) /* This irq is already allocated */
+					 /* for a MSI/MSI-X interrupt */
+	u_int			gi_flags;
+};
+```
+
+Embedding `struct intr_irqsrc` as the first member is the standard C idiom for
+inheritance, and it is what lets the generic code in `sys/kern/subr_intr.c`
+treat a GIC source and any other source identically. `sys/arm64/arm64/gic_v3_var.h`
+provides the accessor:
+
+```c
+#define	GIC_INTR_ISRC(sc, irq)	(&sc->gic_irqs[irq].gi_isrc)
+```
+
+The GIC controller itself is described by `struct gic_v3_softc`, declared in
+`sys/arm64/arm64/gic_v3_var.h`. It holds the device handle, the child devices
+the GIC is the parent of, the `struct intr_pic` it registers with newbus, the
+array of `struct gic_v3_irqsrc` it allocates for its interrupt range, a mutex,
+and the Distributor and Re-Distributor state. The `gic_redists` member is a
+`struct gic_redists`, and the per-CPU portion of it is a `struct redist_pcpu`.
+
+The Distributor/Re-Distributor split is not an implementation detail — it is
+the GIC's answer to SMP routing. A single Distributor cannot efficiently
+deliver to hundreds of cores, so GICv3 gives each core its own Re-Distributor
+(`struct redist_pcpu`, holding `res` — the Re-Distributor's own
+interrupt-identifier state, `pend_base` — the base of the pending-bitmap page
+that records which interrupts are waiting for this core, `offset` — the
+alignment of that core's register region within the distributor frame, and
+`lpi_enabled` — whether message-signalled LPIs are enabled for this core) and
+the Distributor only decides *which* Re-Distributor sees an interrupt. That is
+why `struct gic_redists` carries an array of regions and a per-CPU array rather
+than a single base address.
 
 ## Deep Dive
 
-**Registration.** When a driver's `attach` routine calls `bus_setup_intr()`, the bus dispatches to the controller's `pic_setup_intr`. That function calls `intr_event_create()` to obtain the event for the IRQ (creating it the first time) and then `intr_event_add_handler()` to append the filter/action pair. The signatures, from [`intr_event(9)`](../../share/man/man9/intr_event.9), are:
+### Step 1: a driver registers a filter/action pair
+
+The driver's entry point is `bus_setup_intr()`. The man page `bus_setup_intr(9)`
+describes the contract: it "will create and attach an interrupt handler to an
+interrupt previously allocated by the resource manager's `BUS_ALLOC_RESOURCE(9)`
+method," and the flags "tell the interrupt handlers about certain device driver
+characteristics," with `INTR_EXCL` marking an exclusive handler and
+`INTR_MPSAFE` telling the scheduler the handler "is well behaved in a
+preemptive environment (``SMP safe'')". Preemption is the scheduler's ability to
+switch this thread out between two instructions, so a handler that is safe under
+preemption is one that will still be correct if it is interrupted mid-way by the
+scheduler.
+
+Under the hood this reaches `sys/kern/subr_intr.c`, which resolves the device's
+interrupt resource to an `intr_irqsrc` and calls `intr_setup_irq()`. On x86 the
+equivalent path lands in `intr_add_handler()`, `sys/x86/x86/intr_machdep.c`:
 
 ```c
 int
-intr_event_create(struct intr_event **event, void *source, int flags,
-    int irq, void (*pre_ithread)(void *), void (*post_ithread)(void *),
-    void (*post_filter)(void *), int (*assign_cpu)(void *, int),
-    const char *fmt, ...);
+intr_add_handler(struct intsrc *isrc, const char *name, driver_filter_t filter,
+    driver_intr_t handler, void *arg, enum intr_type flags, void **cookiep,
+    int domain)
+{
+	int error;
 
-int
-intr_event_add_handler(struct intr_event *ie, const char *name,
-    driver_filter_t filter, driver_intr_t handler, void *arg, u_char pri,
-    enum intr_type flags, void **cookiep);
+	error = intr_event_add_handler(isrc->is_event, name, filter, handler,
+	    arg, intr_priority(flags), flags, cookiep);
+	if (error == 0) {
+		sx_xlock(&intrsrc_lock);
+		intrcnt_updatename(isrc);
+		isrc->is_handlers++;
+		if (isrc->is_handlers == 1) {
+			isrc->is_domain = domain;
+			isrc->is_pic->pic_enable_intr(isrc);
+			isrc->is_pic->pic_enable_source(isrc);
+		}
+		sx_xunlock(&intrsrc_lock);
+	}
+	return (error);
+}
 ```
 
-`intr_event_create()` stores the source pointer, the IRQ, and the four hooks, and inserts the new event into a global `event_list` protected by `event_lock`. `intr_event_add_handler()` allocates a `struct intr_handler`, copies in the filter, action, argument, priority, and flags, and splices it into the event's `CK_SLIST` in priority order. If the handler supplies an action (and the event has no thread yet), a kernel thread is created and parked in `ithread_loop()`. The `cookiep` out-parameter returns an opaque handle the driver later passes to `intr_event_remove_handler()`.
+The `cookiep` argument is the **cookie**: an opaque handle the framework fills
+in and hands back to the driver. It is really the `struct intr_handler *` just
+allocated, but the driver is not allowed to know that — it stores the cookie and
+passes it back to `bus_teardown_intr()` or `intr_remove_handler()`. Those two
+calls take the same cookie and return different objects: `intr_handler_source(cookie)`
+resolves it to the interrupt source (`struct intsrc *`), which is what the teardown
+snippet below needs in order to reach `isrc->is_handlers`, while the handler record
+itself is what `intr_event_remove_handler(cookie)` consumes.
 
-**Dispatch.** When the hardware fires, the architecture entry (`arm_gic_v3_intr()` on ARM64, the IDT vector stub on x86) resolves the source to an event and calls:
+Three things here matter. First, the machine-independent registration happens
+*before* the hardware is touched — `intr_event_add_handler()` builds the
+handler record while the source is still masked. Second, the hardware is only
+enabled when `is_handlers` transitions from 0 to 1, which is reference counting
+across shared interrupt lines. Third, the whole hardware-enable step is
+serialized by `intrsrc_lock`, a sleepable lock (`struct sx`). "Sleepable" means a
+thread that blocks acquiring it is put to sleep and rescheduled later — as with a
+mutex. A spin lock is the opposite: the caller busy-waits and may not sleep at
+all, which is why it is the only option in interrupt context. Both snippets in this step take
+`intrsrc_lock` with `sx_xlock()`, which is exclusive, so the attach path
+is serialised globally: every attacher waits regardless of which source it
+touches. That is acceptable because attach and detach are rare and off the fast
+path — the per-interrupt path never takes this lock — so the coarse granularity
+costs nothing measurable.
+
+The matching teardown is symmetric, and note the `PIC_NO_EOI`:
 
 ```c
 int
-intr_event_handle(struct intr_event *ie, struct trapframe *frame);
+intr_remove_handler(void *cookie)
+{
+	struct intsrc *isrc;
+	int error;
+
+	isrc = intr_handler_source(cookie);
+	error = intr_event_remove_handler(cookie);
+	if (error == 0) {
+		sx_xlock(&intrsrc_lock);
+		isrc->is_handlers--;
+		if (isrc->is_handlers == 0) {
+			isrc->is_pic->pic_disable_source(isrc, PIC_NO_EOI);
+			isrc->is_pic->pic_disable_intr(isrc);
+		}
+		intrcnt_updatename(isrc);
+		sx_xunlock(&intrsrc_lock);
+	}
+	return (error);
+}
 ```
 
-`intr_event_handle()` walks the event's handler list. For each handler that has a filter, it calls the handler's filter (`ih->ih_filter(ih->ih_argument)`) in the current (interrupt) context. The filter's return value decides what happens next: a filter that fully handled the interrupt (returning `FILTER_HANDLED`, defined as `0x02` in `sys/sys/bus.h`) means no thread is needed for that handler; a filter that found work to defer wakes the event's ithread. Because the list is a `CK_SLIST`, the walk is lock-free and safe even while another CPU is adding or removing a handler — removal is done by marking the handler `IH_DEAD` and letting the next dispatch skip it.
+### Step 2: the interrupt arrives
 
-**The ithread.** The kernel thread created for an event spins in `ithread_loop()` (in `sys/kern/kern_intr.c`). It sleeps on the event until a filter sets `it_need` and calls `wakeup()`. When woken, it runs each handler's action (`ih->ih_handler(ih->ih_argument)`) in normal thread context — where it may take sleep mutexes, allocate memory, and block. A recent change (visible in the git history of `kern_intr.c`) allows some ithreads to be marked sleepable, which matters for handlers that must hold a sleep mutex, for example when calling ACPI methods. When the loop finds no more work, it clears `it_need` and sleeps again.
+The CPU traps. Assembly builds a `struct trapframe` and control reaches the
+machine-dependent C entry point. On x86, the vector is resolved by
+`intr_lookup_source()`:
 
-**The MD hooks in action.** Consider a level-triggered interrupt on x86. Before the ithread runs, `intr_event_handle()` invokes the `pre_ithread` hook, which masks the source in the I/O APIC so the level line cannot re-fire while the thread is busy (an interrupt storm would otherwise keep the line asserted). After the thread finishes, `post_ithread` re-enables the source. For a filter-only (fast) interrupt, `post_filter` issues the EOI so the CPU can accept the next interrupt. On ARM64 the GIC v3 driver implements the same three hooks with GIC register writes: `gic_v3_pre_ithread`, `gic_v3_post_ithread`, and `gic_v3_post_filter` program the GIC's priority and EOI registers for the current CPU's redistributor.
+```c
+struct intsrc *
+intr_lookup_source(int vector)
+{
 
-**SMP routing.** The `assign_cpu` hook is called when the framework needs to choose a CPU for a source. On x86, `intr_assign_cpu()` (in `sys/x86/x86/intr_machdep.c`) calls the controller's `pic_assign_cpu`, which programs the I/O APIC redirection entry or the MSI message to target the chosen APIC ID. The `hw.intrbalance` sysctl (default 0, disabled) controls an auto-balancer that periodically migrates sources across CPUs to even out load; when nonzero it is the reprogram interval in seconds. On ARM64 the GIC v3 driver exposes `gic_v3_ipi_send()` and `gic_v3_ipi_setup()` for inter-processor interrupts, mapping SGIs (software-generated interrupts) to IPIs so one CPU can signal another.
+	if (vector < 0 || vector >= num_io_irqs)
+		return (NULL);
+	return (interrupt_sources[vector]);
+}
+```
+
+An array index. There is no list walk, no search — the header comment in
+`sys/x86/include/intr_machdep.h` explains the allocation scheme that makes this
+possible: the first 16 IRQ values are reserved for ISA IRQs with fixed IDT
+vectors, I/O-APIC pins start at IRQ 17 to match ACPI (Advanced Configuration and Power Interface)'s GSI (Global System Interrupt,
+the platform-wide interrupt number space) numbering, and MSI
+interrupts allocate a block after the I/O-APIC range. The comment also notes
+the tension this creates: "On many systems with I/O APICs, a lot of the IRQs
+are not used, so the total number of IRQ values reserved can exceed the number
+of available IDT slots."
+
+On arm64 the equivalent lookup happens against the GIC's `gic_irqs` array, and
+the source's `isrc_event` is what carries control into the machine-independent
+code. `sys/sys/intr.h` declares `intr_isrc_dispatch(struct intr_irqsrc *,
+struct trapframe *)` for exactly this purpose.
+
+### Step 3: `intr_execute_handlers()` — counting and stray detection
+
+`sys/x86/x86/intr_machdep.c`:
+
+```c
+void
+intr_execute_handlers(struct intsrc *isrc, struct trapframe *frame)
+{
+	struct intr_event *ie;
+	int vector;
+
+	/*
+	 * We count software interrupts when we process them.  The
+	 * code here follows previous practice, but there's an
+	 * argument for counting hardware interrupts when they're
+	 * processed too.
+	 */
+	(*isrc->is_count)++;
+	VM_CNT_INC(v_intr);
+
+	ie = isrc->is_event;
+
+	/*
+	 * XXX: We assume that IRQ 0 is only used for the ISA timer
+	 * device (clk).
+	 */
+	vector = isrc->is_pic->pic_vector(isrc);
+	if (vector == 0)
+		clkintr_pending = 1;
+
+	/*
+	 * For stray interrupts, mask and EOI the source, bump the
+	 * stray count, and log the condition.
+	 */
+	if (intr_event_handle(ie, frame) != 0) {
+		isrc->is_pic->pic_disable_source(isrc, PIC_EOI);
+		(*isrc->is_straycount)++;
+		if (*isrc->is_straycount < INTR_STRAY_LOG_MAX)
+			log(LOG_ERR, "stray irq%d\n", vector);
+		else if (*isrc->is_straycount == INTR_STRAY_LOG_MAX)
+			log(LOG_CRIT,
+			    "too many stray irq %d's: not logging anymore\n",
+			    vector);
+	}
+}
+```
+
+This function is the clearest statement of the contract between layers. The
+machine-dependent code does three things and then gets out of the way: bump the
+counter, ask the PIC for the vector number (needed only for the log message and
+the legacy ISA-timer special case), and call `intr_event_handle()`. If that
+returns non-zero — meaning no handler claimed the interrupt, which per Step 4
+excludes any source with a filterless handler — the source is
+masked with `PIC_EOI` and counted as stray. `INTR_STRAY_LOG_MAX` is 5, defined
+in `sys/sys/interrupt.h`, and the code deliberately stops logging after the
+fifth occurrence so a runaway source cannot exhaust the kernel log buffer.
+
+Note that `VM_CNT_INC(v_intr)` is here, in the machine-dependent path, not in
+the framework. Interrupt counts are a machine-dependent fact.
+
+### Step 4: `intr_event_handle()` — the fork in the road
+
+Declared in `sys/sys/interrupt.h` and defined in `sys/kern/kern_intr.c`:
+
+```c
+int	intr_event_handle(struct intr_event *ie, struct trapframe *frame);
+```
+
+The man page [`intr_event(9)`](../../share/man/man9/intr_event.9) describes it as "the main entry point into the
+interrupt handling code," notes that "it must be called from an interrupt
+context," that "the function will execute all filter handlers associated with
+the [interrupt event](#glossary) `ie`, and schedule the associated interrupt thread to run,
+if applicable," and that "the main body of this function runs within a
+`critical(9)` section."
+
+That last detail is the reason the function is shaped the way it is. A
+`critical(9)` section disables preemption — nothing on this CPU can reschedule
+until the section ends — and forbids sleeping and allocation.
+Everything `intr_event_handle()` does must therefore be lock-free with respect
+to the scheduler: it walks `ie_handlers`, brackets each filter with a bump of
+`ie_active[ie_phase]`, and — if any handler has no filter or a filter did not claim the
+interrupt — marks `ih_need` and wakes the ithread. The `trapframe` is passed
+down so a filter can inspect the interrupted machine state, which is how a
+driver that shares one interrupt line among several devices can tell from the
+frame or from a register read which device actually fired.
+
+The return value is the aggregate verdict, and it uses the polarity stated once
+under the **filter/action pair** entry above: zero means at least one handler claimed
+the event, and non-zero means no handler claimed it. The important subtlety is
+what counts as a claim. A handler with no filter counts as a claim: the
+`ih_filter == NULL` branch sets `ih_need`, wakes the ithread, *and* marks the
+event claimed, because a filterless handler has by definition not excluded
+anyone. Only a source whose every handler has a filter and every one of those filters
+returned non-zero comes back unclaimed. That
+is what
+`intr_execute_handlers()` above turns into a stray count — it tests
+`intr_event_handle(ie, frame) != 0` precisely to detect the "nobody claimed
+this" case, and a filterless-only source can never reach that branch.
+
+### Step 5: the ithread runs the action
+
+The wakeable part is `ithread_loop()`, also in `sys/kern/kern_intr.c`, which
+calls `ithread_execute_handlers()`. The loop's structure follows from the
+fields: it waits while `it_need` is clear, sets `it_waiting` while queued so
+duplicate wakeups collapse, invokes `ie_pre_ithread` before touching handlers
+whenever the event has a thread and that hook is non-`NULL` — the same rule
+stated under `struct intr_event` above, and the same one the diagram shows
+(so the platform can unmask a level-triggered source or send an EOI), runs each
+handler whose `ih_need` is set via `ih_handler(ih_argument)`, and calls
+`ie_post_ithread` afterwards.
+
+The `pre`/`post` pairing is the part drivers most often get wrong, and it is
+worth being concrete about why it exists. Suppose a device raises a
+level-triggered interrupt. If the kernel enters the ithread without masking the
+source, the line stays asserted and the controller keeps signalling — an
+interrupt storm that has nothing to do with the device misbehaving. Conversely,
+if the source is masked and never unmasked, the device works exactly once. The
+`ie_pre_ithread` / `ie_post_ithread` pair brackets the sleeping region with
+exactly that masking, and the platform code decides what "mask" means for an
+APIC pin versus a GIC SPI.
+
+For handlers that *do* have filters, the corresponding hook is `ie_post_filter`,
+called after the filter claimed the interrupt. Its job per the header comment is
+"ensuring that the current CPU is able to receive interrupts again," which on
+APIC-based platforms means the EOI.
+
+### Step 6: the GIC's implementation of the hooks
+
+`sys/arm64/arm64/gic_v3.c` declares a full set of PIC operations as statics
+near the top of the file:
+
+```c
+static pic_disable_intr_t gic_v3_disable_intr;
+static pic_enable_intr_t gic_v3_enable_intr;
+static pic_map_intr_t gic_v3_map_intr;
+static pic_setup_intr_t gic_v3_setup_intr;
+static pic_teardown_intr_t gic_v3_teardown_intr;
+static pic_post_filter_t gic_v3_post_filter;
+static pic_post_ithread_t gic_v3_post_ithread;
+static pic_pre_ithread_t gic_v3_pre_ithread;
+static pic_bind_intr_t gic_v3_bind_intr;
+```
+
+Those statics are wired into newbus through the GIC's `device_method_t` table
+in the same file, which is how the generic newbus interrupt code in
+`sys/kern/subr_intr.c` reaches them instead of calling them directly.
+
+It is worth being explicit that the three mechanisms named in this chapter — the
+Layer-3 `pic_*` operations, the newbus `device_method_t` table, and the
+`ie_pre_ithread` / `ie_post_ithread` / `ie_post_filter` / `ie_assign_cpu`
+function pointers in `struct intr_event` — are not three competing dispatch
+paths. They are the same functions seen from three directions. A `device_method_t`
+table is just a newbus driver's method table, the same kind of struct of function
+pointers any driver uses to expose its lifecycle methods — `attach` (called when
+the driver's device is probed and made live), `shutdown` (called to quiesce the
+device at reboot or power-off), or `strategy` (the block-device entry point that
+queues an I/O request); the GIC
+puts its `pic_*` statics in it so that newbus can find them. The generic code in
+`sys/kern/subr_intr.c` calls through newbus to reach them during setup and
+teardown. The `ie_*` pointers are then the per-event copy of those addresses:
+when an `intr_event` is created for a source, the hooks are recorded on the event
+so that the interrupt path in `sys/kern/kern_intr.c` can call them directly
+through a plain function pointer, without walking the device tree or consulting
+newbus on the way in.
+
+Where does `struct intr_pic` fit on arm64, then? Both objects exist, and they do
+different jobs. The GIC's `struct intr_pic` is its newbus *registration* — an
+identity record holding `pic_xref` (the hardware identification string),
+`pic_dev` (the GIC's own `device_t`), and `pic_children`, the list of child
+interrupt controllers hanging off it — not a table of function pointers. The
+operations are never reached through `intr_pic`: they come from the
+`device_method_t` table and are copied into the `ie_*` pointers. So on newbus
+platforms `device_method_t` plus the `ie_*` copies fully replace the x86 `pic_*`
+vtable, and `struct intr_pic` survives as the bookkeeping object that ties a
+controller to its device and its children.
+
+Of those nine, `gic_v3_pre_ithread`, `gic_v3_post_ithread` and
+`gic_v3_post_filter` are the arm64 realisation of the `ie_pre_ithread` /
+`ie_post_ithread` / `ie_post_filter` callbacks described in the
+`struct intr_event` comment, and `gic_v3_bind_intr` backs the `ie_assign_cpu`
+hook. The remaining five — `gic_v3_map_intr`, `gic_v3_setup_intr`,
+`gic_v3_teardown_intr`, `gic_v3_enable_intr` and `gic_v3_disable_intr` — are not
+per-event hooks at all: they are the source lifecycle operations, reached from
+the generic newbus code in `sys/kern/subr_intr.c` during `intr_setup_irq()`,
+`intr_activate_irq()`, `intr_teardown_irq()` and `intr_map_irq()` (the same
+helpers Layer 5 of the Architecture section names), which is the arm64
+equivalent of the `pic_enable_source()` / `pic_disable_source()` calls you saw in
+`intr_add_handler()` and `intr_remove_handler()` on x86. The file also keeps SMP [IPI](#glossary) state (see the Glossary) in
+`static u_int sgi_to_ipi[GIC_LAST_SGI - GIC_FIRST_SGI + 1]` with
+`sgi_first_unused` tracking allocation of the GIC's Software Generated
+Interrupts — the mechanism the GIC uses to signal between cores, and the
+foundation for `intr_ipi_send()` declared in `sys/sys/intr.h`.
+
+Each of the three per-event hooks takes the event's `ie_source` cookie, which is
+the `struct intr_irqsrc *`, and recovers the GIC [softc](../ufs/README.md#glossary) from the device it
+belongs to, so that it can reach the register frames for that interrupt. What
+they do with it is worth spelling out, because "mask the source / EOI the core"
+is otherwise only a description.
+
+Taking a source out of the enable set is a write to the enable-clear register
+in whichever frame owns the interrupt: the Distributor's `GICD_ICENABLER` for an
+SPI, or the owning core's Re-Distributor `GICR_ICENABLER0` at
+`GICR_SGI_BASE_SIZE` for an SGI or a PPI (Private Peripheral Interrupt — a
+per-core wired interrupt, as opposed to an SPI shared across cores) — the same
+Distributor/Re-Distributor split described under `struct gic_redists` above.
+Putting it back is the corresponding write to the enable-set register,
+`GICD_ISENABLER` or `GICR_ISENABLER0`. Two separate register accesses then
+bracket each interrupt. The dispatch loop, not the hooks, *acknowledges* it by
+reading the Interrupt Acknowledge Register (`ICC_IAR1_EL1` on GICv3,
+`GICC_IAR` on GICv2), which returns the interrupt number and marks it active.
+The hooks *end* it by writing that number to the End Of Interrupt Register
+(`gic_icc_write(EOIR1, ...)` in `sys/arm64/arm64/gic_v3.c`, `GICC_EOIR` in
+`sys/arm/arm/gic.c`), which clears the active state. That write is the arm64
+equivalent of the x86 `pic_eoi_source()` call.
+
+So the pairing the `struct intr_event` comment demands is literal here:
+`pre_ithread` takes the source out of the enable set and sends the EOI so the
+core is not left holding an active priority, `post_ithread` puts it back, and
+`post_filter` only sends the EOI — the filter has already cleared the event in
+the device, and all that is left is to let the CPU take further interrupts.
+x86 is wired the same way: `intr_disable_src()` masks the source with
+`PIC_EOI`, `pic_enable_source` unmasks it, and `pic_eoi_source` is the
+`post_filter` hook (`sys/x86/x86/intr_machdep.c`). On GICv3 an edge-triggered
+source skips the `post_filter` EOI, because its EOI was written earlier.
+
+### Step 7: software interrupts
+
+Not every "interrupt" is hardware. A SWI — Software Interrupt, a kernel-raised
+interrupt event with no hardware line behind it — is how kernel code asks the
+interrupt framework to run something later. `swi_add()` creates an `intr_event`
+with `IE_SOFT` set and no hardware source behind it, and `swi_sched()` asks for
+it to run:
+
+```c
+int	swi_add(struct intr_event **eventp, const char *name,
+	    driver_intr_t handler, void *arg, int pri, enum intr_type flags,
+	    void **cookiep);
+void	swi_sched(void *cookie, int flags);
+int	swi_remove(void *cookie);
+```
+
+The historical SWI numbers are still in `sys/sys/interrupt.h`, with the comment
+that "historically this was used to determine the relative priority of SWI
+ithreads":
+
+```c
+#define	SWI_TTY		0
+#define	SWI_NET		1
+#define	SWI_CAMBIO	2
+#define	SWI_BUSDMA	3
+#define	SWI_CLOCK	4
+#define	SWI_TQ_FAST	5
+#define	SWI_TQ		6
+#define	SWI_TQ_GIANT	6
+```
+
+These are ordering hints, not scheduling classes. The same header also defines
+the flags `swi_sched()` accepts: `SWI_FROMNMI` and `SWI_DELAY`.
 
 ## Flow / Diagram
 
 ```mermaid
 sequenceDiagram
-    participant HW as Hardware Device
-    participant CTRL as GIC v3 / I/O APIC
-    participant VEC as Vector Handler<br/>(arm_gic_v3_intr / IDTVEC)
-    participant IEH as intr_event_handle()
-    participant FILT as Driver Filter (interrupt ctx)
-    participant IT as ithread / ithread_loop()
-    participant ACT as Driver Action (thread ctx)
+    participant DEV as Device
+    participant PIC as Interrupt Controller<br/>(I/O-APIC or GIC)
+    participant CTX as Interrupted context<br/>(user or kernel thread)
+    participant ASM as CPU trap / asm entry
+    participant ENT as MD entry<br/>intr_irq_handler()
+    participant MD as MD dispatch<br/>intr_execute_handlers()
+    participant EVT as intr_event_handle()<br/>sys/kern/kern_intr.c
+    participant FLT as Driver filter<br/>driver_filter_t
+    participant IT as ithread<br/>ithread_loop()
+    participant ACT as Driver action<br/>driver_intr_t
 
-    HW->>CTRL: assert IRQ / SPI / LPI
-    CTRL->>VEC: IAR returns INTID / vector
-    VEC->>IEH: intr_event_handle(ie, frame)
-    IEH->>CTRL: pre_ithread (mask level source / EOI)
-    IEH->>FILT: ih_filter(arg)
-    FILT-->>IEH: FILTER_HANDLED or NEEDITHREAD
-    alt filter defers work
-        IEH->>IT: set it_need, wakeup()
-        IT->>ACT: ih_handler(arg)
-        ACT-->>IT: done
+    Note over CTX: running when the line asserts
+    DEV->>PIC: assert IRQ line / MSI write
+    PIC->>ASM: raise vector (x86) or SPI/LPI (arm64)
+    ASM->>ASM: build struct trapframe
+    ASM->>ENT: intr_irq_handler(tf, rootnum)
+    ENT->>MD: resolve hardware id to source object<br/>(x86: intr_lookup_source(vector); arm64: gic_irqs / intr_isrc_dispatch())
+    MD->>MD: increment the source interrupt count; VM_CNT_INC(v_intr)
+    MD->>EVT: intr_event_handle(ie, frame)
+    Note over EVT: enters critical(9) section
+    loop over ie_handlers, in priority order
+        EVT->>EVT: ie_active[ie_phase]++ on entry
+        EVT->>FLT: ih_filter(ih_argument)
+        FLT-->>EVT: 0 = claimed, non-zero = not mine
+        EVT->>EVT: ie_active[ie_phase]-- on exit
     end
-    IEH->>CTRL: post_filter / post_ithread (EOI, re-enable)
-    CTRL-->>HW: line cleared, source re-armed
+    alt a filter claimed the interrupt
+        EVT->>EVT: ie_post_filter(ie_source) (EOI)
+        opt an action handler is registered
+            EVT->>EVT: ih_need = 1, wake ie_thread
+        end
+        EVT->>EVT: leave critical(9)
+        EVT-->>MD: 0 (handled)
+    else a handler with no filter is registered
+        EVT->>EVT: ih_need = 1, wake ie_thread
+        EVT->>EVT: leave critical(9)
+        EVT-->>MD: 0 (a filterless handler counts as a claim, so this is not stray)
+    else no handler claimed the interrupt
+        EVT-->>MD: non-zero (unclaimed)
+        MD->>PIC: pic_disable_source(isrc, PIC_EOI)
+        MD->>MD: increment the stray count, log "stray irq%d"
+    end
+    opt the ithread was woken (ih_need set on at least one handler)
+        Note over IT,ACT: later, on the ithread - a different context, may sleep
+        IT->>IT: ie_pre_ithread(ie_source)
+        IT->>ACT: ih_handler(ih_argument)
+        Note over ACT: may sleep, take mutexes, allocate
+        ACT-->>IT: returns
+        IT->>IT: ie_post_ithread(ie_source)
+    end
+    MD-->>ENT: return
+    ENT-->>ASM: return
+    ASM-->>CTX: resume the interrupted thread
 ```
 
 ## Advanced Notes
 
-**Debugging.** The kernel exposes two [DDB](README_kdb.md#glossary) (the kernel debugger) commands for live inspection: `db_dump_intr_event` and `db_dump_intrhand` (both in `sys/kern/kern_intr.c`). In DDB, dumping a `struct intr_event` shows its handler list, priorities, and which handlers are marked `IH_DEAD` or `IH_SUSP`; dumping a single `intr_handler` shows its filter and action function pointers and argument. This is the fastest way to confirm that a driver's handler is actually registered on the IRQ you expect. The `hw.intr_storm_threshold` sysctl (default 0, disabled) caps the number of consecutive interrupts from one source before the framework disables it and logs a warning — a useful tripwire when a misbehaving device is saturating a CPU. `hw.intr_epoch_batch` (default 1000) limits how many handler executions run before the code re-enters the [epoch(9)](../../share/man/man9/epoch.9) mechanism, which bounds how long a burst of interrupts can defer [epoch](../netinet/README_ip.md#glossary)-based reclamation.
+### Reading interrupt state at runtime
 
-**Performance and locking.** The filter runs in interrupt context, so it may only use spin mutexes and must not sleep; that is why filters are short and why the heavy work is pushed to the ithread. The `IH_MPSAFE` flag is the main lever: a handler that is not `IH_MPSAFE` runs under Giant, which serializes it against much of the kernel and is a common source of SMP contention. New drivers should mark their handlers `IH_MPSAFE` and avoid Giant. The `CK_SLIST` handler list is lock-free precisely so that a hot dispatch path never takes a lock while walking it; handler add/remove instead uses reference counting and the `IH_DEAD` flag, which is why a removed handler can briefly still appear in the list.
+`sys/kern/kern_intr.c` maintains `intrcnt[]` and `intrnames[]`, declared in
+`sys/sys/interrupt.h` as:
 
-**Pitfalls.** Three failure modes recur. First, a level-triggered source whose filter fails to clear the status bit will re-fire immediately after the EOI, producing an interrupt storm — the `pre_ithread` masking exists to contain exactly this, and `hw.intr_storm_threshold` will eventually disable the source. Second, sleeping in a filter (taking a sleep mutex, allocating with a flag that may sleep) is a lock-ordering and liveness bug; sleep belongs in the action. Third, on SMP, forgetting that an interrupt may land on a different CPU than the one that programmed it means per-CPU [state](../netpfil/pf/README.md#glossary) in a driver must be indexed by the running CPU, not assumed.
+```c
+/* Counts and names for statistics (defined in MD code). */
+extern u_long 	*intrcnt;	/* counts for each device and stray */
+extern char 	*intrnames;	/* string table containing device names */
+extern size_t	sintrcnt;	/* size of intrcnt table */
+extern size_t	sintrnames;	/* size of intrnames table */
+```
 
-**Connection to textbook theory.** Silberschatz and others describe the interrupt-driven I/O cycle: the device raises a line, the interrupt controller dispatches to the handler, the handler services the device, and the CPU resumes the interrupted task. FreeBSD's filter/action split is a direct answer to the "fast dispatch" and "priority" requirements: the filter is the fast dispatch (a few register reads, no sleep), and the per-source thread plus the priority-ordered `CK_SLIST` provide the priority and [preemption](README_process.md#glossary) behavior the hardware alone cannot give a slow driver. The `pre_ithread`/`post_ithread` hook pair is the software's version of the hardware's "defer handling during critical sections" requirement, letting the kernel mask a source around a long-running thread.
+The x86 implementation in `sys/x86/x86/intr_machdep.c` allocates them under
+`intrcnt_lock` and names entries via `intrcnt_setname()` /
+`intrcnt_updatename()`, which is why `intrcnt_updatename(isrc)` appears in both
+`intr_add_handler()` and `intr_remove_handler()` — the name shown for an IRQ
+changes as handlers attach and detach. The allocation tag is
+`MALLOC_DEFINE(M_INTR, "intr", "Interrupt Sources")`.
+
+Under DDB, `sys/x86/include/intr_machdep.h` declares, inside `#ifdef DDB`:
+
+```c
+void	db_dump_intr_event(struct intr_event *ie, int handlers);
+```
+
+and `sys/sys/interrupt.h` declares the same-named helper under `#ifdef DDB`.
+These dump an event's handler list, which is the fastest way to answer "who is
+actually registered on this IRQ" when a driver has been unloaded and you
+suspect a stale handler.
+
+For tracing, the useful probes are at the two boundaries this chapter describes:
+entry to `intr_event_handle()` (interrupt rate per source) and entry to the
+ithread body (deferred-work latency). Comparing the two tells you whether your
+problem is interrupt *rate* or handler *duration*.
+
+Both boundaries are reachable with `fbt` (function boundary tracing) probes,
+which DTrace generates from kernel symbol names, so no SDT probes have to be
+compiled into the kernel — SDT probes being statically defined tracing probes,
+tracepoints a developer writes explicitly into the source. For interrupt rate per source:
+
+```
+# dtrace -n 'fbt:kernel:intr_event_handle:entry { @[probefunc] = count(); }'
+```
+
+For deferred-work duration, bracket the call that runs the actions rather than
+the outer loop, which also blocks waiting for work:
+
+```
+# dtrace -n 'fbt:kernel:ithread_execute_handlers:entry
+    { @start[curlwpp_tid] = vtimestamp; }
+  fbt:kernel:ithread_execute_handlers:return
+    { @us = quantize(vtimestamp - @start[curlwpp_tid]); }'
+```
+
+`curlwpp_tid` is the DTrace variable holding the thread id of the thread the
+[probe](../cddl/dev/dtrace/README.md#glossary) fired on, which is what makes it usable as a per-thread key: it lets the
+entry and return probes of the same call be matched up on the same thread even
+when many ithreads are running concurrently.
+
+If a probe does not fire, the symbol is `static` or has been inlined and no
+`fbt` probe exists for it; `dtrace -l -f kernel | grep intr_event` lists what is
+actually available. Because `intr_event_handle()`
+runs in a `critical(9)` section, anything you add there must not block — a
+DTrace script that works fine probing the ithread will deadlock if it tries to
+probe the filter with anything that sleeps.
+
+### Interrupt balancing on x86
+
+`sys/x86/x86/intr_machdep.c` implements a balancer, gated by a tunable — a
+kernel setting that can be read and changed at runtime through [`sysctl(8)`](../../sbin/sysctl/sysctl.8)
+rather than being compiled in:
+
+```c
+static int intrbalance;
+SYSCTL_INT(_hw, OID_AUTO, intrbalance, CTLFLAG_RWTUN, &intrbalance, 0,
+    "Interrupt auto-balance interval (seconds).  Zero disables.");
+static struct timeout_task intrbalance_task;
+```
+
+`SYSCTL_INT` registers an `int` variable as a `sysctl` [node](../netgraph/README.md#glossary), so the value can be
+read and written with [`sysctl(8)`](../../sbin/sysctl/sysctl.8) while the kernel is running. The
+`CTLFLAG_RWTUN` flag is a combination of three: `CTLFLAG_RW` (writable, not
+read-only), `CTLFLAG_ANYBODY` (any user may write it), and `CTLFLAG_TUN` (the
+same variable is also read at boot from `/boot/loader.conf` or the kernel
+environment, so the setting can be made permanent without editing the source).
+`struct timeout_task` is the kernel's handle for a recurring callback: it names
+the function to call, the interval, and the argument to pass, and the kernel
+re-arms it automatically, which is what makes the balancing periodic rather than
+a one-shot.
+
+Setting `hw.intrbalance` to a non-zero value makes the kernel periodically
+re-run `intr_assign_cpu()`:
+
+```c
+static int
+intr_assign_cpu(void *arg, int cpu)
+{
+#ifdef SMP
+	struct intsrc *isrc;
+	int error;
+
+	MPASS(mp_ncpus == 1 || smp_started);
+
+	/* Nothing to do if there is only a single CPU. */
+	if (mp_ncpus > 1 && cpu != NOCPU) {
+		isrc = arg;
+		sx_xlock(&intrsrc_lock);
+		error = isrc->is_pic->pic_assign_cpu(isrc, cpu_apic_ids[cpu]);
+		if (error == 0)
+			isrc->is_cpu = cpu;
+		sx_xunlock(&intrsrc_lock);
+	} else
+		error = 0;
+	return (error);
+}
+```
+
+`NOCPU` is the sentinel CPU id meaning "no CPU at all"; passing it unbinds the
+event rather than binding it anywhere.
+
+`MPASS` is an assertion macro — it evaluates its condition and panics with the
+enclosing function name if the condition is false, and it is compiled out of
+non-debug kernels, so it documents an invariant without costing anything in a
+production build. The `MPASS(mp_ncpus == 1 || smp_started)` is a real
+constraint, not decoration:
+reassigning a source before the application processors are up would program an
+APIC that does not exist yet. The `isrc->is_cpu = cpu` assignment happens only
+on success, so a failed assignment leaves the source's recorded CPU honest.
+
+Note that this balancer moves *interrupts*, not threads. What that means in
+practice, and how to move the thread as well, is covered under "What the balancer
+does not do" in the SMP section below, which names the entry points to reach for:
+`intr_event_bind_ithread()` and `intr_event_bind_ithread_cpuset()` bind the thread,
+`intr_event_bind_irqonly()` binds only the hardware, and `cpuset_setithread()`
+places an ithread in a `cpuset`.
+
+### SMP in one place
+
+The three key questions this chapter answers are best kept apart in the source,
+so it is worth pulling the symmetric-multiprocessing answer together in one run.
+FreeBSD's interrupt subsystem is SMP-safe at three distinct levels, and each one
+answers a different question.
+
+**Per-CPU routing** answers "which core should take this interrupt?" The
+hardware decides, and the platform code programs it. On arm64 the GIC's
+Distributor picks which per-CPU Re-Distributor sees an interrupt, which is why
+`struct intr_irqsrc` carries `isrc_cpu` as a `cpuset_t` rather than an `int`:
+a source is enabled on a *set* of CPUs, and `intr_isrc_init_on_cpu()` /
+`intr_irq_next_cpu()` pick among them. On x86 the equivalent decision is made by
+programming the local APIC through `pic_assign_cpu()`, and the choice is recorded
+in `isrc->is_cpu` and `isrc->is_domain`. The balancer driven by `hw.intrbalance`
+re-runs that decision periodically; the affinity APIs
+(`intr_setaffinity()`, `intr_event_bind_ithread()`, `cpuset_setithread()`) let a
+driver or an administrator make it permanent instead.
+
+**What `IH_MPSAFE` actually buys you** answers "can this handler run concurrently
+with itself, or with the rest of the kernel?" It is the only flag drivers set
+deliberately, and it is narrow: it says the handler does not need Giant. Giant is
+the kernel's global lock — the single mutex that historically serialised most of
+the kernel's internals, which the framework holds across the call for any handler
+that does not set this flag. Not needing Giant is the whole content of the flag,
+and nothing else follows from it. Look at
+what `ithread_execute_handlers()` does with it — a handler without the flag is
+wrapped in `mtx_lock(&Giant)` / `mtx_unlock(&Giant)` around the call, and a
+handler with it is called bare. So `IH_MPSAFE` buys the removal of the Giant
+lock, and nothing else. It does not make your handler safe against a second
+interrupt from the same source on another CPU; that is still your problem,
+solved with your own driver locks on the deferred half. (The one thing the
+framework does guarantee — that a handler's action and its own filter do not
+overlap — is stated once, under `ie_phase` and `ie_active[2]` in the
+`struct intr_event` discussion, and is not a consequence of this flag.)
+
+**What the balancer does not do** is the part drivers most often get wrong, and
+it is the spine of this section: it moves *interrupts*, not threads. It changes
+which CPU the controller signals; it does not migrate the ithread. A source can
+therefore be routed to CPU 3 while its ithread still runs on CPU 1, and the two
+will meet in the middle at whatever cost in cache misses that implies. If you
+want the thread to move too, that is a separate mechanism —
+`intr_event_bind_ithread()` and `intr_event_bind_ithread_cpuset()` bind the
+thread, `intr_event_bind_irqonly()` binds only the hardware, and
+`cpuset_setithread()` places an ithread in a `cpuset`. Bind both halves, or
+accept the split deliberately.
+
+Between the hardware routing and the thread placement sits the one piece of
+synchronisation the framework does for you: `ie_phase` and `ie_active[2]`, which
+between them provide a memory barrier (see `ie_phase` under
+`struct intr_event`). Those
+are what stop the ithread from running a handler at the same instant a new
+interrupt is being filtered on another CPU, so a driver can assume that the
+filter and the action of one handler do not overlap. They do not serialise two
+actions against each other across CPUs — see the guarantee stated under
+`ie_phase` and `ie_active[2]` in the `struct intr_event` discussion.
+
+### Why the filter/action split is not just an optimization
+
+Textbooks describe interrupt handling as "the CPU senses the interrupt-request
+line after executing every instruction and transfers control to an interrupt
+handler" (Operating System Concepts, ch. 13), and describe interrupt chaining
+as the way to deal with more devices than vector slots. Both are true and
+neither explains FreeBSD's design. The interesting problem is not *finding* the
+handler — the IDT and the `interrupt_sources[]` array solve that in O(1) — it is
+that the handler needs services the interrupt context cannot provide.
+
+FreeBSD's answer is to make the deferred part a *thread*. That single decision
+propagates: it gives drivers the right to sleep, which means they can use
+mutexes instead of spinlocks, which means an interrupt storm on one device does
+not spin a CPU at priority `PINUser` — the scheduler priority of ordinary user
+processes, so a spinning handler would starve every user process on that core; it
+gives the scheduler a `struct thread`
+it can priority, migrate, and place in a `cpuset`; and it gives DDB and witness
+something coherent to report. The cost is latency — the action runs "later,"
+undefined when — which is why the split is opt-in per handler and why a driver
+with a genuinely time-critical path uses the filter to do the time-critical
+part.
+
+The same reasoning explains `IE_SLEEPABLE`. An event whose handlers cannot
+sleep does not need a thread at all, and creating one anyway would waste kernel
+thread resources on every software interrupt in the system.
+
+### Pitfalls
+
+**Masking without unmasking.** If you register a filterless handler and the
+source is level-triggered, `ie_pre_ithread` masks it and `ie_post_ithread`
+unmasks it. If your platform code does not implement those hooks correctly, the
+device fires once and goes quiet. The symptom is a device that works at boot
+and then stops.
+
+**Disabling with the wrong EOI flag.** `pic_disable_source()` takes `PIC_EOI` or
+`PIC_NO_EOI`. Use `PIC_NO_EOI` when tearing down (as `intr_remove_handler()`
+does) and `PIC_EOI` when the source is being handled or when suppressing a
+stray (as `intr_execute_handlers()` does). Using `PIC_NO_EOI` on a source that
+still has a pending assertion leaves the controller without an EOI for it, so
+it still treats the interrupt as in service and keeps signalling.
+
+**Sleeping in a filter.** The filter runs inside `intr_event_handle()`, which
+runs in a `critical(9)` section on the interrupt stack. Any allocation that can
+sleep, any `mtx_lock()`, any `malloc(..., M_WAITOK)` — `M_WAITOK` being the
+[`malloc(9)`](../../share/man/man9/malloc.9) flag that means "block and wait for memory if none is free" — is a
+bug that will show up as a panic under witness or as a hang under load, not as a
+compile error.
+
+**Assuming exclusivity.** `is_handlers` is a reference count precisely because
+interrupt lines are shared. `INTR_EXCL` exists for the case where the hardware
+cannot share, and the framework will refuse a second handler; without it, your
+filter *must* be able to determine that the interrupt was not for your device
+and return "not claimed," or you will steal other drivers' interrupts and see
+them logged as strays on your line.
+
+**Storm detection is rate-limited, so do not rely on the log.** `ie_warncnt`
+and `ie_warntm` exist to throttle *storm* warnings. Separately, *stray
+interrupt* logging stops entirely after `INTR_STRAY_LOG_MAX` (5) occurrences —
+a different counter, throttling a different message. A device in a storm after
+the sixth stray is silent in the log but still consuming CPU. `vmstat -i` and the
+per-source `is_count` are the reliable signals.
 
 ## See Also
 - [Device Driver Framework — newbus and devclass](README_driver.md)
 - [Process Management — Scheduling and Lifecycle](README_process.md)
 - [Locking Primitives — Mutexes, sx, rmlocks, and Atomics](README_locking.md)
+- [PCI and PCI Express — Enumeration, BARs, MSI, and Bridges](../dev/pci/README.md)
+- [ACPI — Namespace, Device Discovery, and Power States](../dev/acpica/README.md)
 
-
-
-- [`sys/kern/kern_intr.c`](kern_intr.c) — the machine-independent `struct intr_event` framework: `intr_event_create()`, `intr_event_add_handler()`, `intr_event_handle()`, `ithread_loop()`, and the DDB dump commands.
-- [`sys/sys/interrupt.h`](../sys/interrupt.h) — `struct intr_handler`, `struct intr_event`, and the `IH_*` flags.
-- [`sys/x86/x86/intr_machdep.c`](../x86/x86/intr_machdep.c) and [`sys/x86/include/intr_machdep.h`](../x86/include/intr_machdep.h) — x86 `struct pic`/`struct intsrc`, `intr_lookup_source()`, `intr_assign_cpu()`, and the IRQ/vector allocation scheme.
-- [`sys/x86/x86/io_apic.c`](../x86/x86/io_apic.c), [`sys/x86/x86/msi.c`](../x86/x86/msi.c), [`sys/x86/x86/local_apic.c`](../x86/x86/local_apic.c) — the concrete x86 controllers.
-- [`sys/arm64/arm64/gic_v3.c`](../arm64/arm64/gic_v3.c) — the GIC v3 driver: `arm_gic_v3_intr()`, `gic_v3_setup_intr()`, and the `gic_v3_pre_ithread`/`post_ithread`/`post_filter` hooks.
-- [`sys/arm64/arm64/gicv3_its.c`](../arm64/arm64/gicv3_its.c) and [`sys/arm64/arm64/gicv5.c`](../arm64/arm64/gicv5.c) — LPI/ITS translation and GICv5 routing.
-- [`sys/sys/bus.h`](../sys/bus.h) — `bus_setup_intr()` / `bus_teardown_intr()` and `FILTER_HANDLED`.
-- Man pages: [`intr_event(9)`](../../share/man/man9/intr_event.9), `bus_setup_intr(9)`, [`swi(9)`](../../share/man/man9/swi.9), [`epoch(9)`](../../share/man/man9/epoch.9), [`lock(9)`](../../share/man/man9/lock.9).
-- Related chapters: [Kernel Core — Structure and Entry Point](../README.md) (how `SI_SUB_INTR` orders interrupt-controller startup), [Process Management — Scheduling and Lifecycle](README_process.md) (the ithread is a kernel thread on the same run queues as user processes), [Locking Primitives — Mutexes, sx, rmlocks, and Atomics](README_locking.md) (spin vs. sleep mutexes, and why filters may only use the former).
+- [`sys/kern/kern_intr.c`](kern_intr.c) — the ithread framework; read [`sys/kern/README_intr.md`](README_intr.md)
+  first.
+- [`sys/sys/interrupt.h`](../sys/interrupt.h) — `struct intr_event`, `struct intr_handler`, all
+  `IE_*`/`IH_*`/`SWI_*` flags and the full framework API.
+- [`sys/sys/intr.h`](../sys/intr.h) — the machine-independent interrupt-controller interface:
+  `struct intr_irqsrc`, `intr_pic_*`, `intr_isrc_*`, MSI and IPI declarations.
+- [`sys/kern/subr_intr.c`](subr_intr.c) — `struct intr_pic` and the newbus-facing helpers
+  `intr_setup_irq()`, `intr_activate_irq()`, `intr_map_irq()`.
+- [`sys/kern/subr_bus.c`](subr_bus.c) — `bus_setup_intr()` and interrupt resource resolution.
+- [`sys/x86/x86/intr_machdep.c`](../x86/x86/intr_machdep.c) and [`sys/x86/include/intr_machdep.h`](../x86/include/intr_machdep.h) — the x86
+  `struct intsrc` / `struct pic` implementation, `intr_execute_handlers()`, and
+  the `hw.intrbalance` balancer.
+- [`sys/arm64/arm64/gic_v3.c`](../arm64/arm64/gic_v3.c), [`sys/arm64/arm64/gic_v3_var.h`](../arm64/arm64/gic_v3_var.h) — GICv3
+  Distributor/Re-Distributor support, `struct gic_v3_softc`,
+  `struct gic_v3_irqsrc`.
+- [`sys/dev/pci/`](../dev/pci) and [`sys/dev/usb/`](../dev/usb) — real drivers using `bus_setup_intr()`
+  with MSI-X (the PCI Express extension to MSI: it gives a device many independent
+  interrupt vectors rather than one shared, address-matched write).
+- Man pages: [`intr_event(9)`](../../share/man/man9/intr_event.9), `bus_setup_intr(9)`, `critical(9)`.
+- Related chapters: taskqueues and software interrupts (the `SWI_TQ` events
+  above are taskqueue backends), [`cpuset(9)`](../../share/man/man9/cpuset.9) scheduling, and the DDB/witness
+  debugging infrastructure.
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-08-27 19:17 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-09 11:47 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b1-8f50b1d`). AI-generated content — verify against source before relying on it._

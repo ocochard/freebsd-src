@@ -4,67 +4,228 @@
 ---
 **Navigation:**
   **Up:** [Source Tree — Layout and Conventions](../../../README_internals.md)
-  **Related:** [Kernel Core — Structure and Entry Point](../../../sys/README.md) | [Build System — buildworld and buildkernel](../../../share/mk/README.md)
+  **Related:** [Kernel Core — Structure and Entry Point](../../../sys/README.md) | [Build System — buildworld and buildkernel](../../../share/mk/README.md) | [ACPI — Namespace, Device Discovery, and Power States](../../../sys/dev/acpica/README.md)
   **All chapters:** [Source Tree — Layout and Conventions](../../../README_internals.md) | [Kernel Core — Structure and Entry Point](../../../sys/README.md) | [Build System — buildworld and buildkernel](../../../share/mk/README.md) | [System Calls and Image Activation — Entry, sysent, and exec](../../../sys/kern/README_syscall.md) | [Kernel Modules and the Linker — KLD, SYSINIT, and linker sets](../../../sys/kern/README_kld.md) | [Virtual Memory Subsystem — vm_page, UMA, and Pagers](../../../sys/vm/README.md) | [Process Management — Scheduling and Lifecycle](../../../sys/kern/README_process.md) | [Locking Primitives — Mutexes, sx, rmlocks, and Atomics](../../../sys/kern/README_locking.md) ...
 ---
 
 
+
+
 ## Quick Summary
 
-The FreeBSD EFI bootloader (`loader.efi`) is the last stage that runs under firmware control before the kernel takes over. It is a UEFI application: firmware calls its entry point with an image handle and a system table, and from that point the loader has full access to the UEFI Boot Services (`BS`) and Runtime Services (`RS`) pointers. Its job is to find the boot device, read [`loader.conf(5)`](../../defaults/loader.conf.5), load the kernel (and any kernel modules) into physical memory, gather the metadata the kernel needs at first boot — above all the [EFI memory map](#glossary) — and then transfer control to the kernel's entry point.
+When a UEFI machine powers on, the firmware does not know what a kernel is. It
+loads a program — `/boot/loader.efi` on both amd64 and arm64 — and jumps to its
+entry point, `efi_main()`, in `stand/efi/loader/efi_main.c`. From
+that moment the loader is an operating system in miniature: it has its own
+memory allocator (backed by EFI boot-service allocation calls), its own device
+drivers for disks and networks, its own filesystem readers, and its own shell.
+It parses `/boot/loader.conf`, finds the kernel and any modules the user asked
+for, loads each of them into memory, and then arranges for the kernel to start
+executing. Everything in between is bookkeeping that must survive the single
+most dangerous transition in the boot sequence: `ExitBootServices()`, after
+which no firmware code and no firmware data structures may be touched again.
 
-The single most important piece of data the loader hands to the kernel is the EFI memory map. UEFI firmware describes physical memory as an array of `EFI_MEMORY_DESCRIPTOR` structures returned by `BS->GetMemoryMap()`, each recording a region's type, physical start, virtual start, page count, and attributes. The loader copies this array, prefixed by a small `struct efi_map_header`, into the kernel's metadata area under the type tag `MODINFOMD_EFI_MAP`. This matters because the moment the loader calls `ExitBootServices()`, the Boot Services — including `GetMemoryMap()` — are gone forever. The map the loader captured is the only record of which physical pages are free, which are reserved by firmware, and where the ACPI tables live. The kernel's pmap and vm subsystems consume that map during early initialization to build the free-page list; without it the kernel would happily hand out pages that firmware still owns.
+The handoff itself is deliberately dumb. The loader does not start the kernel's
+memory allocator and does not run any kernel code; on arm64 it sets up no paging
+at all, and on amd64 it builds only a throwaway 1:1 [trampoline](#glossary) page table that
+the kernel replaces within its first few instructions. Instead it packs
+everything the kernel needs — the boot flags, the root device name, the loader
+environment, the addresses of preloaded modules, the EFI memory map, the
+framebuffer description, the device tree on arm64 — into a flat,
+position-independent list of tagged blobs, and then jumps to the kernel's ELF
+entry point with a single argument: the address of that list. On amd64 the
+jump goes through a small assembly trampoline (`stand/efi/loader/arch/amd64/
+amd64_tramp.S`) because the loader must first give the kernel a page table it
+can start from; on arm64 the loader jumps straight to the entry point after
+flushing caches, because arm64 firmware has already left the CPU in a state the
+kernel can use.
 
-On amd64 the handoff is the more intricate of the two architectures. The kernel is linked high (at `KERNBASE`) and runs on its own page table, but the loader is currently running on the page table firmware installed, which may differ in level (for example 5-level LA57 paging versus the kernel's 4-level tables) and in which regions are mapped. The loader therefore stages the kernel, builds the kernel's page tables, copies a small position-independent [trampoline](#glossary) to a page below 4 GiB, and from that trampoline loads the kernel page-table root into `CR3` and jumps to the kernel entry symbol `btext`, passing the metadata pointer in `edi` and the kernel end address in `esi`. On arm64 the handoff is simpler: the kernel's `_start` builds its own page tables from scratch, so the loader only flushes the data cache over the kernel image, invalidates the instruction cache, and calls `_start` directly with the metadata pointer in `x0`.
+The memory map is the part readers most often underestimate. UEFI hands the
+loader a list of descriptors describing every physical range in the machine and
+what firmware thinks it is used for: conventional memory the OS may have,
+runtime service code that must stay mapped, ACPI (Advanced Configuration and
+Power Interface, the firmware standard for enumerating devices, power buttons,
+and interrupt routing) tables to reclaim, memory-mapped I/O that must never be
+treated as RAM. The kernel's page-map bootstrap needs this list to build the
+very first mappings and to decide which physical pages it is allowed to hand to
+its own allocator. If the map is wrong, the kernel either
+fails immediately or silently corrupts firmware-owned memory. That is why the
+loader captures the map *before* leaving [boot services](#glossary) and ships it as metadata
+rather than expecting the kernel to reconstruct it.
 
-A third path exists on amd64 for booting FreeBSD as a Xen Dom0 guest. There the kernel is a multiboot2 image, so the EFI memory map is packaged not as a loader metadata entry but as a multiboot2 tag of type 17 (`MULTIBOOT_TAG_TYPE_EFI_MMAP`), because the Xen hypervisor consumes multiboot2 information structures rather than FreeBSD's metadata format.
+Finally, the loader and the kernel do not agree on a single "bootinfo" record.
+The 32-bit x86 [path](../../../sys/cam/README.md#glossary) still uses a fixed-layout `struct bootinfo`; the EFI paths
+on amd64 and arm64 use a tagged metadata list built by shared code in
+`stand/common/modinfo.c`. This chapter traces both, compares them, and shows
+where the two architectures diverge at the last instruction before the kernel
+takes over.
 
 ## Glossary
 
-**EFI memory map** — the array of `EFI_MEMORY_DESCRIPTOR` structures returned by `GetMemoryMap()`, describing every physical memory region's type, start, length, and attributes; it is the firmware's authoritative description of RAM.
+**boot services** — the UEFI APIs available only while the firmware is still in
+the boot environment, reached in the loader as `BS->`; all of them are withdrawn
+by `ExitBootServices()`, while the `RS->` runtime services survive.
 
-**Boot Services / Runtime Services** — the two halves of the UEFI `EFI_SYSTEM_TABLE`; Boot Services (including `GetMemoryMap` and `AllocatePages`) are only valid until `ExitBootServices()` is called, while Runtime Services (including `ResetSystem`) survive into the operating system.
+**ExitBootServices** — the UEFI call that permanently ends boot services, given a
+"map key" that must match the most recent `BS->GetMemoryMap` result.
 
-**`ExitBootServices()`** — the UEFI call that tears down the firmware's boot-time services; after it returns the loader can no longer allocate memory or query the memory map, so every piece of data the kernel needs must already be staged.
+**memory map / EFI_MEMORY_DESCRIPTOR** — the array of records describing every
+physical range in the machine and its intended owner, returned by
+`BS->GetMemoryMap`.
 
-**Metadata tag stream** — the self-describing byte stream the loader serializes behind the pointer passed to the kernel; each record is a 32-bit type identifier followed by a 32-bit length, terminated by `MODINFO_END`, which lets the kernel walk a variable set of boot records without a fixed struct.
+**SetVirtualAddressMap** — the UEFI call that switches runtime services from
+identity-mapped addresses to a new virtual mapping the OS chooses.
 
-**`MODINFOMD_EFI_MAP`** — the metadata type tag identifying the record that holds the EFI memory map; its numeric value differs per architecture (`0x1004` on amd64, `0x1001` on arm64).
+**metadata / MODINFOMD_\*** — a tagged blob attached to a loaded file by
+`file_addmetadata()`; each tag number comes from a per-architecture header such
+as `sys/x86/include/metadata.h`.
 
-**Staging** — the amd64 mechanism of copying the kernel and its metadata into a physical region that is mapped identically by both the loader's page table and the kernel's page table, so the final page-table switch is clean.
+**module list** — the flat, self-describing array of loaded objects that the
+loader serializes at the address passed to the kernel in the first register.
 
-**Trampoline** — a small block of position-independent assembly the amd64 loader copies to a page below 4 GiB to perform the `CR3` page-table switch and jump to the kernel, because that code must be reachable from both the old and the new page tables.
+**trampoline** — a small page of hand-written assembly that sets up the minimal
+machine state and jumps to the kernel entry.
 
-**LA57 / 5-level paging** — the amd64 paging mode that adds a fifth page-table level (PML5) to extend the virtual address space; a mismatch between the paging level firmware set up and the one the kernel expects is one reason the loader must install its own page tables before jumping.
+**Dom0** — the privileged first guest domain in a Xen host, which owns the device
+drivers and boots before the other guests.
 
 ## Architecture
 
-The UEFI boot path is a chain of small images: firmware loads the GPT boot code (`boot1`), which locates and loads `loader.efi` from the EFI system partition, which in turn loads the kernel and hands off. The `loader.efi` binary is built from `stand/efi/loader/` (see its `Makefile`: `SRCS= autoload.c bootinfo.c conf.c copy.c decompress.c efi_main.c framebuffer.c main.c memdisk.c self_reloc.c vers.c gfx_fb.c 8x16.c`, plus `acpi_detect.c`).
+The loader is split into three layers, and the split matters for understanding
+the handoff.
 
-Control enters through the architecture-specific startup assembly. On amd64, `stand/efi/loader/arch/amd64/start.S` defines `_start`, which pushes the UEFI-provided registers, calls `self_reloc` to relocate the PE image in place, and then calls `efi_main()`. On arm64, `stand/efi/loader/arch/arm64/start.S` is unusual: it hand-builds the PE32+ header (the `MZ` stub, the `PE` signature, the COFF header with `IMAGE_FILE_MACHINE_ARM64`, and the section table) inline in assembly because the toolchain cannot emit the required PE layout for arm64, and then falls into `_start` which calls `efi_main()`.
+The **architecture-independent layer** in `stand/efi/loader/` does all the work
+that does not depend on the CPU: `main.c` implements the interactive shell and
+the `exec` command, `conf.c` implements the loader configuration language
+(`parse_loader_efi_config()`), `memdisk.c` and `copy.c` handle memory disks and
+the copy-staging problem, `framebuffer.c` and the `command_gop()` /
+`command_uga()` helpers find a display, and `bootinfo.c` builds the handoff
+record. `efi_main.c` contains `efi_main()`, the UEFI entry point, which
+installs exception handlers via `efi_redirect_exceptions()`, initialises the
+console, and calls `main()`.
 
-`efi_main()` in `stand/efi/loader/efi_main.c` is the common C entry point. It captures the global `IH` (image handle), `ST` (system table), `BS`, and `RS` pointers, switches the console to text mode, allocates a 64 MiB heap via `BS->AllocatePages()`, calls `setheap()`, and then drives the shared loader `main()` loop in `stand/efi/loader/main.c`. That loop initializes consoles, probes for the boot device, processes [`loader.conf(5)`](../../defaults/loader.conf.5), and finally executes the kernel through the architecture-specific `elf64_exec()` function.
-
-Format dispatch is done through a per-architecture `file_formats[]` table. On amd64 (`stand/efi/loader/arch/amd64/elf64_freebsd.c`) the table lists four formats — multiboot2, multiboot2_obj, amd64_elf, and amd64_elf_obj — the first two existing to boot Xen and a FreeBSD Dom0. On arm64 (`stand/efi/loader/arch/arm64/exec.c`) only `arm64_elf` is present. Each `struct file_format` carries an `.l_load` function (how to read the image into memory) and an `.l_exec` function (how to transfer control).
-
-The central metadata function is `bi_load()`, declared in `stand/efi/loader/loader_efi.h` and implemented in `stand/efi/loader/bootinfo.c`. Its signature is:
+The **architecture layer** supplies exactly two things: a table of ELF file
+formats and an `exec` function. On amd64, `stand/efi/loader/arch/amd64/
+elf64_freebsd.c` registers:
 
 ```c
-int bi_load(char *args, vm_offset_t *modulep, vm_offset_t *kernendp,
-    bool exit_bs);
+static struct file_format amd64_elf = {
+	.l_load = elf64_loadfile,
+	.l_exec = elf64_exec,
+};
+static struct file_format amd64_elf_obj = {
+	.l_load = elf64_obj_loadfile,
+	.l_exec = elf64_obj_exec,
+};
+
+struct file_format *file_formats[] = {
+	&multiboot2,
+	&multiboot2_obj,
+	&amd64_elf,
+	&amd64_elf_obj,
+	NULL
+};
 ```
 
-`bi_load()` calls `bi_load_efi_data()` to capture the EFI memory map, framebuffer [state](../../../sys/netpfil/pf/README.md#glossary), and other EFI-specific records, and then calls `md_load()` from `stand/common/modinfo.c` to serialize the whole module list and metadata into the contiguous area pointed to by `*modulep`. The `exit_bs` argument tells `bi_load()` whether to call `ExitBootServices()` as part of the handoff (the arm64 path passes `true`; the amd64 path manages boot-services shutdown around its trampoline).
+The arm64 equivalent in `stand/efi/loader/arch/arm64/exec.c` is shorter, because
+arm64 has no multiboot path and no copy-staging problem:
 
-**amd64-specific.** The amd64 loader must reconcile two page tables. The `copy_staging` mechanism in `stand/efi/loader/copy.c` (see `efi_copy_init()`, `efi_copyin()`, `efi_copyout()`, `efi_copy_finish()`, and `efi_verify_staging_size()`) copies the kernel and metadata into a [staging](#glossary) region that both page tables map identically, and `efi_verify_staging_size()` walks `GetMemoryMap()` to confirm enough contiguous pages exist around `KERNLOAD` (`0x200000` on amd64, per `sys/amd64/include/vmparam.h`). The final switch is performed by the trampoline in `stand/efi/loader/arch/amd64/amd64_tramp.S`.
+```c
+static struct file_format arm64_elf = {
+	.l_load = elf64_loadfile,
+	.l_exec = elf64_exec
+};
 
-**arm64-specific.** The arm64 kernel's `_start` (in `sys/arm64/arm64/locore.S`) builds its own page tables (`create_pagetables`) and enables the [MMU](../../../sys/README.md#glossary) itself, so the loader does not install any page table. It only has to make the kernel image coherent for execution: flush the data cache over the loaded range and invalidate the instruction cache, then branch to `_start`.
+struct file_format *file_formats[] = {
+	&arm64_elf,
+	NULL
+};
+```
+
+The **shared metadata layer** in `stand/common/modinfo.c` is what turns the
+loader's in-memory file list into something a kernel can read. `md_copymodules()`
+walks every loaded file and serialises its name, type, arguments, load address,
+size, and metadata into a byte stream; `md_copyenv()` does the same for the
+environment; `md_align()` rounds an address up to `PAGE_SIZE`.
+
+The handoff record is assembled by `bi_load()` in
+`stand/efi/loader/bootinfo.c`. Its contract is stated in the comment above it:
+construct the boot flags, construct the boot device, copy the environment into
+the load area, format the module metadata, and return the address of the module
+list and the address just past the end of that list and its metadata — the
+same value the legacy `bi_kernend` field calls the end of kernel space.
 
 ## Key Data Structures
 
-The metadata type tags are defined per architecture in `machine/metadata.h`. On amd64 (`sys/x86/include/metadata.h`):
+### The handoff header: `struct efi_map_header`
+
+The EFI memory map is not shipped raw. The loader prepends a small header so the
+kernel can tell how big the array is and how wide each descriptor is — both of
+which vary between firmware implementations. From `sys/arm64/include/metadata.h`
+(the amd64 tree carries a parallel definition at `sys/x86/include/metadata.h`):
 
 ```c
+/*
+ * This is not the same as the UEFI standard EFI_MEMORY_ATTRIBUTES_TABLE, though
+ * memory_size / descritpr_size entries of EFI_MEMORY_DESCRIPTORS follow this table
+ * starting at a 16-byte alignment.
+ */
+struct efi_map_header {
+	size_t		memory_size;		/* Numnber of bytes that follow */
+	size_t		descriptor_size;	/* Size of each EFI_MEMORY_DESCRIPTOR */
+	uint32_t	descriptor_version;	/* Currently '1' */
+};
+```
+
+The comment is doing real work: `EFI_MEMORY_DESCRIPTOR` is defined by the UEFI
+specification, not by FreeBSD, and its size is not guaranteed to be constant
+across firmware versions, so the loader records the actual `descriptor_size` it
+was handed and the kernel must walk the array using that stride rather than
+assuming `sizeof(EFI_MEMORY_DESCRIPTOR)`.
+
+### The second EFI record: `struct efi_fb`
+
+The framebuffer is *not* part of this header. It is shipped as a separate
+metadata blob under its own tag — `MODINFOMD_EFI_FB`, `0x1005` on x86 and
+`0x1003` on arm64 — while Step 3 attaches only `efisz + sz` bytes of
+`efihdr` plus descriptors under `MODINFOMD_EFI_MAP`. `struct efi_fb` is
+documented here because it is the other EFI-derived handoff record, collected by
+the loader from GOP (Graphics Output Protocol, the UEFI service that reports and
+drives the display) or UGA (the older Universal Graphics Adapter protocol that
+GOP replaced):
+
+```c
+struct efi_fb {
+	uint64_t	fb_addr;
+	uint64_t	fb_size;
+	uint32_t	fb_height;
+	uint32_t	fb_width;
+	uint32_t	fb_stride;
+	uint32_t	fb_mask_red;
+	uint32_t	fb_mask_green;
+	uint32_t	fb_mask_blue;
+	uint32_t	fb_mask_reserved;
+};
+```
+
+Field by field: `fb_addr` and `fb_size` are the physical address and length of
+the framebuffer window the firmware is scanning out from; `fb_height` and
+`fb_width` are the display dimensions in pixels; `fb_stride` is the number of
+bytes per scanline, which commonly exceeds `fb_width` times bits-per-pixel
+because each row is padded to an alignment the firmware prefers; and the four
+`fb_mask_*` fields are bit masks selecting the red, green, blue, and
+reserved/padding channels within a pixel word. The kernel consumes them when it
+attaches a console framebuffer driver, which needs the window address, stride,
+and channel masks to write pixels without knowing which GOP mode the firmware
+happened to pick.
+
+### Tag numbers are per-architecture
+
+There is no single `MODINFOMD_EFI_MAP` value. Each architecture header assigns
+its own, and the kernel includes only its own:
+
+```c
+/* sys/x86/include/metadata.h */
 #define	MODINFOMD_SMAP		0x1001
 #define	MODINFOMD_SMAP_XATTR	0x1002
 #define	MODINFOMD_DTBP		0x1003
@@ -75,211 +236,341 @@ The metadata type tags are defined per architecture in `machine/metadata.h`. On 
 #define	MODINFOMD_EFI_ARCH	0x1008
 ```
 
-On arm64 (`sys/arm64/include/metadata.h`) the numbering is compact and uses a device-tree pointer in place of the framebuffer variants:
-
 ```c
+/* sys/arm64/include/metadata.h */
 #define	MODINFOMD_EFI_MAP	0x1001
 #define	MODINFOMD_DTBP		0x1002
 #define	MODINFOMD_EFI_FB	0x1003
 ```
 
-The difference in numbering is a concrete example of why these tags live in per-architecture headers: the two ports evolved independently and never needed to agree on the values, only on the meaning.
+The low-numbered tags are shared and defined in `sys/sys/linker.h`, including
+`#define MODINFOMD_KERNEND 0x0008` and the list terminator
+`#define MODINFO_END 0x0000`. This is why a kernel built for one architecture
+cannot be booted by a loader that assumed another architecture's numbering.
 
-The EFI memory map record is introduced by `struct efi_map_header`, immediately followed by the raw `EFI_MEMORY_DESCRIPTOR` array. The amd64 form (`sys/x86/include/metadata.h`):
+### The legacy fixed-layout record: `struct bootinfo`
+
+The question "what is `struct bootinfo`?" has an older answer and a newer one.
+The older answer is a fixed-layout block whose fields are at compile-time
+offsets, quoted here from `sys/i386/include/bootinfo.h`:
 
 ```c
-/*
- * This is not the same as the UEFI standard EFI_MEMORY_ATTRIBUTES_TABLE, though
- * memory_size / descritpr_size entries of EFI_MEMORY_DESCRIPTORS follow this table
- * starting at a 16-byte alignment.
- */
-struct efi_map_header {
-	uint64_t	memory_size;		/* Numnber of bytes that follow */
-	uint64_t	descriptor_size;	/* Size of each EFI_MEMORY_DESCRIPTOR */
-	uint32_t	descriptor_version;	/* Currently '1' */
+struct bootinfo {
+	u_int32_t	bi_version;		/* Must be 1 */
+	u_int32_t	bi_kernelname;		/* represents a char * */
+	u_int32_t	bi_nfs_diskless;	/* struct nfs_diskless * */
+	u_int32_t	_was_bi_n_bios_used;
+	u_int32_t	_was_bi_bios_geom[_WAS_N_BIOS_GEOM];
+	u_int32_t	bi_size;
+	u_int8_t	bi_memsizes_valid;
+	u_int8_t	bi_bios_dev;	/* bootdev BIOS unit number (bootX -> loader only) */
+	u_int8_t	bi_pad[2];
+	u_int32_t	bi_basemem;
+	u_int32_t	bi_extmem;
+	u_int32_t	bi_symtab;		/* ... */
+	u_int32_t	bi_esymtab;		/* ... */
+				/* Items below only from advanced bootloader */
+	u_int32_t	bi_kernend;		/* end of kernel space */
+	u_int32_t	bi_envp;		/* environment */
+	u_int32_t	bi_modulep;		/* preloaded modules */
 };
 ```
 
-The arm64 form (`sys/arm64/include/metadata.h`) is identical in shape but uses `size_t` for the two size fields:
+The excerpt is abridged: the two symbol-table pointers above are legacy fields
+whose type is not defined anywhere in the current tree, and they are irrelevant
+to the EFI handoff described in this chapter.
+
+Note `bi_modulep` — the address of the preloaded-[module list](#glossary) — and the
+comment marking the fields that only a loader supplying an environment and preloaded modules fills in — a split that records that the
+struct grew over time and old loaders could produce short instances. That
+growth problem is exactly what the tagged metadata list was designed to avoid:
+a new kind of information gets a new tag number, and a kernel that does not
+recognise the tag skips it. On the EFI paths in this chapter, `struct bootinfo`
+is *not* used; the information it would have carried is carried as
+`MODINFOMD_*` metadata instead.
+
+### The module list
+
+The module list is the same thing under three names: the field `bi_modulep` in
+the legacy record, the `*modulep` output of `bi_load()` on the EFI paths, and
+the `modulep` value handed to the kernel in the first register — all three name
+this same serialized array.
+
+On amd64 that address is also recorded as metadata under `MODINFOMD_MODULEP`
+(`0x1006` in `sys/x86/include/metadata.h`), so a [consumer](../../../sys/geom/README.md#glossary) that walks the metadata
+list can find the list there too; on the EFI path the value has already been
+delivered in the argument register, so the tag is a convenience for metadata
+walkers rather than the delivery mechanism itself.
+
+`md_copymodules()` in `stand/common/modinfo.c` is the serializer. Its loop is
+the clearest statement of what a kernel actually receives:
 
 ```c
-struct efi_map_header {
-	size_t		memory_size;		/* Numnber of bytes that follow */
-	size_t		descriptor_size;	/* Size of each EFI_MEMORY_DESCRIPTOR */
-	uint32_t	descriptor_version;	/* Currently '1' */
-};
+	align = kern64 ? sizeof(uint64_t) : sizeof(uint32_t);
+	c = addr != 0;
+	/* start with the first module on the list, should be the kernel */
+	for (fp = file_findfile(NULL, NULL); fp != NULL; fp = fp->f_next) {
+
+		MOD_NAME(addr, fp->f_name, c);	/* this field must come first */
+		MOD_TYPE(addr, fp->f_type, c);
+		if (fp->f_args)
+			MOD_ARGS(addr, fp->f_args, c);
+		if (kern64) {
+			scratch64 = fp->f_addr;
+			MOD_ADDR(addr, scratch64, c);
+			scratch64 = fp->f_size;
+			MOD_SIZE(addr, scratch64, c);
+		} else {
+			scratch32 = fp->f_addr;
+			MOD_ADDR(addr, scratch32, c);
+			MOD_SIZE(addr, fp->f_size, c);
+		}
+		for (md = fp->f_metadata; md != NULL; md = md->md_next) {
+			if (!(md->md_type & MODINFOMD_NOCOPY)) {
+				MOD_METADATA(addr, md, c);
+			}
+		}
+	}
+	MOD_END(addr, c);
 ```
 
-The `descriptor_size` and `descriptor_version` fields mirror the out-parameters of `GetMemoryMap()` so the kernel can step through the descriptor array exactly as firmware laid it out, without re-deriving the stride. The descriptor array elements themselves are `EFI_MEMORY_DESCRIPTOR`, the UEFI standard type defined in the EDK2 `Uefi.h` header (which the EFI loader pulls in via `stand/efi/include/efi.h`) rather than in any FreeBSD source-tree header. The framebuffer record, `struct efi_fb`, carries the physical framebuffer address, size, width, height, stride, and the red/green/blue/reserved channel masks so the kernel can drive the console without re-probing the GOP.
-
-The per-file metadata the loader attaches to each loaded image is `struct file_metadata` (in `stand/common/bootstrap.h`), whose fields are walked by the serializer: `md_type` (the `MODINFOMD_*` tag), `md_size`, `md_data` (a pointer to the payload, for example an `Elf_Ehdr` for `MODINFOMD_ELFHDR`), and `md_next`. Each loaded image is a `struct preloaded_file` (also in `bootstrap.h`) carrying `f_name`, `f_addr` (load address), `f_args` (the argument string), `f_metadata` (head of its `file_metadata` list), and, on amd64, `f_kernphys_relocatable` (whether the kernel can be loaded at an arbitrary physical address, which decides the staging mode).
-
-The metadata record types that the serializer emits are the `MODINFO_*` identifiers from `sys/sys/linker.h`:
-
-```c
-#define MODINFO_NAME 0x0001		/* Name of module (string) */
-#define MODINFO_TYPE 0x0002		/* Type of module (string) */
-#define MODINFO_ADDR 0x0003		/* Loaded address */
-#define MODINFO_SIZE 0x0004		/* Size of module */
-#define MODINFO_ARGS 0x0006		/* Parameters string */
-#define MODINFO_END 0x0000		/* End of list */
-#define MODINFO_METADATA 0x8000		/* Module-specfic */
-```
-
-For the Xen/multiboot2 path, `stand/efi/loader/arch/amd64/multiboot2.h` defines the tag type `MULTIBOOT_TAG_TYPE_EFI_MMAP` (value 17) and the packaging structs `struct multiboot_tag_efi_mmap` (fields `type`, `size`, `descr_size`, `descr_vers`, and a flexible `efi_mmap[]` array) and `struct multiboot_mmap_entry` (fields `addr`, `len`, `type`, and a `zero` padding field) that mirror the EFI descriptor layout for the hypervisor.
+Two details are worth pausing on. First, `c = addr != 0` means the function is
+called twice: once with `addr == 0` to measure the total size (the `MOD_*`
+macros then only advance a counter), and once with a real address to emit bytes.
+Second, `MODINFOMD_NOCOPY` metadata is filtered out — that is how the loader
+keeps loader-private bookkeeping from being shipped to the kernel.
 
 ## Deep Dive
 
-### Capturing the memory map (`bi_load_efi_data`)
+### Step 1 — `efi_main()` and the shell
 
-The memory map is captured in `bi_load_efi_data()` in `stand/efi/loader/bootinfo.c`. The UEFI `GetMemoryMap()` call has a retry contract: the first call is made with a zero size to learn how much memory is needed, and if the buffer is too small firmware returns `EFI_BUFFER_TOO_SMALL` and the caller must grow the buffer and retry. The same pattern is visible in `efi_verify_staging_size()` in `stand/efi/loader/copy.c`, which shows the loop explicitly:
+`efi_main()` in `stand/efi/loader/efi_main.c` is the UEFI entry point. It
+redirects CPU exceptions to the loader's own handlers (`efi_redirect_exceptions()`
+in `stand/efi/loader/arch/amd64/trap.c`), sets up the console, and calls
+`main()`. From there the loader is interactive: `exec` runs the boot sequence,
+and the user can intervene with commands such as `memmap` (`command_memmap()`),
+`lsefi` (`command_lsefi()`, which prints EFI handle information via
+`lsefi_print_handle_info()`), `mode`, `gop`, `fdt`, and `chain`.
+
+### Step 2 — building the handoff record in `bi_load()`
+
+`bi_load()` (in `stand/efi/loader/bootinfo.c`) takes the loader arguments plus
+two outputs, `*modulep` and `*kernendp`, and a `bool exit_bs` telling it whether
+it is allowed to leave boot services. It first resolves the root device, then
+computes a high-water mark over every loaded file:
 
 ```c
-	for (;;) {
-		status = BS->GetMemoryMap(&sz, map, &key, &dsz, &dver);
+	addr = 0;
+	for (xp = file_findfile(NULL, NULL); xp != NULL; xp = xp->f_next) {
+		if (addr < xp->f_addr + xp->f_size)
+			addr = xp->f_addr + xp->f_size;
+	}
+
+	/* Pad to a page boundary. */
+	addr = md_align(addr);
+```
+
+It then lays out the font module, the startup and shutdown splash images, the
+environment, and — on architectures with `LOADER_FDT_SUPPORT` — the flattened
+device tree, calling `md_align()` between each so that every [item](../../../sys/netgraph/README.md#glossary) starts on a
+page boundary. Page-aligning each blob lets the kernel locate and map any item
+without an item straddling a page boundary, at the cost of up to a page of
+unused memory per item. Only afterwards does it find the kernel file itself:
+
+```c
+	kfp = file_findfile(NULL, md_kerntype);
+	if (kfp == NULL)
+		panic("can't find kernel file");
+	kernend = 0;	/* fill it in later */
+
+	/* Figure out the size and location of the metadata. */
+	*modulep = addr;
+
+	file_addmetadata(kfp, MODINFOMD_HOWTO, sizeof(howto), &howto);
+	file_addmetadata(kfp, MODINFOMD_ENVP, sizeof(envp), &envp);
+	...
+	file_addmetadata(kfp, MODINFOMD_KERNEND, sizeof(kernend), &kernend);
+```
+
+`MODINFOMD_HOWTO` is the tag for the "howto" record — a small structure telling
+the kernel how it was booted (which device and file the loader found it on, and
+whether this is a first boot or a reboot), which is how the kernel and a later
+[`loader(8)`](../../man/loader.8) prompt agree on what was actually loaded.
+
+The `kernend = 0` placeholder is patched near the end of the function once the
+module list size is known:
+
+```c
+	size = md_copymodules(0, is64);	/* Find the size of the modules */
+	kernend = md_align(addr + size);
+	*kernendp = kernend;
+
+	/* patch MODINFOMD_KERNEND */
+	md = file_findmetadata(kfp, MODINFOMD_KERNEND);
+	bcopy(&kernend, md->md_data, sizeof kernend);
+```
+
+This two-pass sizing is the reason `md_copymodules()` exists in the measured
+form: the end address depends on the size of the module list and its metadata,
+and that size is not known until the list has been walked, so the size must be
+measured before the value can be written. `kernend` is therefore the address
+just past the module list, not past the kernel image itself.
+
+### Step 3 — capturing the memory map in `bi_load_efi_data()`
+
+`bi_load_efi_data()` in `stand/efi/loader/bootinfo.c` is called from
+`bi_load()`, and it is the function that answers "how does the memory map get to
+the kernel?". It first records the framebuffer if one was found, then allocates
+pages for the map and its header:
+
+```c
+	sz += (10 * dsz);
+	pages = EFI_SIZE_TO_PAGES(sz + efisz);
+	status = BS->AllocatePages(AllocateAnyPages, EfiLoaderData,
+	    pages, &addr);
+```
+
+The `10 * dsz` slack is a guess at how much the map will grow. The map is
+then read by calling the firmware's `GetMemoryMap` boot service — a member of
+the UEFI Boot Services table, reached in the loader as `BS->GetMemoryMap`, so
+the `BS->` prefix marks it as firmware rather than loader or kernel code. The
+retry loop around that call has the single most important comment in the file:
+
+```c
+	/*
+	 * Matthew Garrett has observed at least one system changing the
+	 * memory map when calling ExitBootServices, causing it to return
+	 * an error, probably because EBS event handlers allocate memory.
+	 *
+	 * The retry loop must not call any boot services between
+	 * GetMemoryMap and ExitBootServices.  Any boot service call
+	 * (including printf/OutputString) can invalidate the memory
+	 * map key, and the spec requires the key to be current.
+	 */
+	for (retry = 2; retry > 0; retry--) {
+		sz = (EFI_PAGE_SIZE * pages) - efisz;
+		status = BS->GetMemoryMap(&sz, mm, &efi_mapkey, &dsz, &mmver);
+		...
+		if (!exit_bs)
+			break;
+		status = efi_exit_boot_services(efi_mapkey);
 		if (!EFI_ERROR(status))
 			break;
-
-		if (status != EFI_BUFFER_TOO_SMALL) {
-			printf("Can't read memory map: %lu\n",
-			    DECODE_ERROR(status));
-			goto out;
-		}
-
-		free(map);
-
-		/* Allocate 10 descriptors more than the size reported,
-		 * to allow for any fragmentation caused by calling
-		 * malloc */
-		map = malloc(sz + (10 * dsz));
-		if (map == NULL) {
-			printf("Unable to allocate memory\n");
-			goto out;
-		}
 	}
 ```
 
-The `+ (10 * dsz)` slack is a deliberate guard: allocating the map can itself perturb the memory map (the new allocation becomes a new descriptor), so the loader reserves room for a handful of extra descriptors rather than risk a second `EFI_BUFFER_TOO_SMALL`. Once the map is in hand, `bi_load_efi_data()` records it as a `file_metadata` entry of type `MODINFOMD_EFI_MAP` whose payload is the `struct efi_map_header` followed by the raw descriptor array, and does the same for the framebuffer under `MODINFOMD_EFI_FB`.
+If the loader is being run in a mode where boot services stay alive (`exit_bs`
+false), it takes the map and stops. Otherwise it immediately tries to exit boot
+services, and retries once if the firmware complains.
 
-### Serializing the metadata (`md_copymodules`)
-
-`bi_load()` then hands control to `md_load()` in `stand/common/modinfo.c`, which copies the module list and the environment into the load area. The core is `md_copymodules()`, which walks every `preloaded_file` and, for each, emits a run of `MODINFO_*` records. The metadata record is emitted by the `MOD_METADATA` macro, which is the bridge between the loader's in-memory `file_metadata` list and the on-disk tag stream:
-
-```c
-#define MOD_METADATA(a, mm, c) {		\
-    COPY32(MODINFO_METADATA | mm->md_type, a, c);\
-    COPY32(mm->md_size, a, c);			\
-    if (c) {					\
-        archsw.arch_copyin(mm->md_data, a, mm->md_size);\
-	mm->md_addr = a;			\
-    }						\
-    a += MOD_ALIGN(mm->md_size);		\
-}
-```
-
-Note how the record type is `MODINFO_METADATA | mm->md_type`: the high bit `0x8000` marks "this is a metadata blob" and the low bits carry the specific `MODINFOMD_*` tag (for example `0x1004` on amd64). The kernel's metadata reader inverts this split to find, say, the `MODINFOMD_EFI_MAP` record. The `mm->md_addr = a` line records where each blob landed so later code can patch pointers. The stream is terminated by `MOD_END()`, which writes `MODINFO_END` (`0x0000`) followed by a zero length.
-
-This tag-stream design is the answer to the "what is `struct bootinfo`" question: the EFI path does **not** use the legacy `struct bootinfo` (which lives in `sys/i386/include/bootinfo.h` and carries BIOS-era fields like `bi_basemem`). Instead the kernel receives a single pointer (`modulep`) to a self-describing, extensible, architecture-neutral record stream. Adding a new kind of boot metadata requires a new `MODINFOMD_*` tag and a reader case — no fixed struct to keep in lockstep across every port.
-
-### amd64 handoff (`elf64_exec` + trampoline)
-
-The amd64 `elf64_exec()` in `stand/efi/loader/arch/amd64/elf64_freebsd.c` first decides the staging mode, then allocates and installs the trampoline:
+Optionally, the loader then asks firmware to re-map runtime services:
 
 ```c
-	copy_auto = copy_staging == COPY_STAGING_AUTO;
-	if (copy_auto)
-		copy_staging = fp->f_kernphys_relocatable ?
-		    COPY_STAGING_DISABLE : COPY_STAGING_ENABLE;
-
-	if ((md = file_findmetadata(fp, MODINFOMD_ELFHDR)) == NULL)
-		return (EFTYPE);
-	ehdr = (Elf_Ehdr *)&(md->md_data);
-
-	trampcode = copy_staging == COPY_STAGING_ENABLE ?
-	    (vm_offset_t)G(1) : (vm_offset_t)G(4);
-	err = BS->AllocatePages(AllocateMaxAddress, EfiLoaderCode, 1,
-	    (EFI_PHYSICAL_ADDRESS *)&trampcode);
-	...
-	bcopy((void *)&amd64_tramp, (void *)trampcode, amd64_tramp_size);
-	trampoline = (void *)trampcode;
+	if (do_vmap)
+		efi_do_vmap(mm, sz, dsz, mmver);
 ```
 
-The `COPY_STAGING_*` values come from `stand/efi/loader/loader_efi.h`:
+`efi_do_vmap()` copies out only the descriptors with `EFI_MEMORY_RUNTIME` set,
+sets each one's `VirtualStart` to its `PhysicalStart`, and hands the compacted
+array to `RS->SetVirtualAddressMap()`. Because FreeBSD chooses an identity
+mapping for runtime services, the "virtual" addresses are the physical ones —
+the call exists to satisfy firmware that insists on being told, not because
+FreeBSD wants a different mapping.
+
+Finally the map is attached as metadata:
 
 ```c
-enum {
-	COPY_STAGING_ENABLE,
-	COPY_STAGING_DISABLE,
-	COPY_STAGING_AUTO,
-};
-extern int copy_staging;
+	efihdr->memory_size = sz;
+	efihdr->descriptor_size = dsz;
+	efihdr->descriptor_version = mmver;
+	file_addmetadata(kfp, MODINFOMD_EFI_MAP, efisz + sz,
+	    efihdr);
 ```
 
-and `G(x)` is `((1ULL * (x)) * 1024 * 1024 * 1024)`. The trampoline is placed at `G(1)` (1 GiB) when staging is enabled and at `G(4)` (4 GiB) otherwise; `AllocateMaxAddress` keeps it below that ceiling. The reason for the low placement is that the trampoline is the one piece of code that must execute while `CR3` still points at the loader's page table and then again immediately after it points at the kernel's page table, so it must be mapped by both, and the 4 GiB boundary is the safe region where that is guaranteed.
+The header and the descriptor array are one contiguous blob. The kernel reads it
+as a single record: the `struct efi_map_header` sits at offset 0 of the
+`MODINFOMD_EFI_MAP` blob, and the descriptor array begins immediately after it at
+`efisz` bytes in, so the kernel needs only the header's own size to find the
+first descriptor. The 16-byte alignment requirement in the arm64 comment is not
+something the loader computes here — it is inherited from the UEFI
+`EFI_MEMORY_ATTRIBUTES_TABLE` format that the comment references, where the
+descriptor array is required to start on a 16-byte boundary.
 
-The trampoline itself (`stand/efi/loader/arch/amd64/amd64_tramp.S`) performs the switch. Its calling convention is `amd64_tramp(stack, copy_finish, kernend, modulep, pagetable, entry)` in `rdi, rsi, rdx, rcx, r8, r9`:
+### Step 4 — amd64: page tables and a trampoline
 
-```asm
-amd64_tramp:
-	cli			/* Make sure we don't get interrupted. */
-	movq	%rdi,%rsp	/* Switch to our temporary stack. */
+`elf64_exec()` in `stand/efi/loader/arch/amd64/elf64_freebsd.c` is where amd64
+diverges. The kernel expects to start with paging enabled and a page table it
+can take over, so the loader builds one. It allocates a trampoline page of EFI
+loader code and a trampoline stack, then builds a PML4 (Page Map Level 4, the
+top-level page-table structure in x86-64 paging, indexed by bits 48-39 of a
+virtual address). When copy staging is not in play it uses a deliberately crude
+mapping:
 
-	movq	%rdx,%r12	/* Stash the kernel values for later. */
-	movq	%rcx,%r13
-	movq	%r8,%r14
-	movq	%r9,%r15
-
-	callq	*%rsi		/* Call copy_finish so we're all ready to go. */
-
-	pushq	%r12		/* Push kernend. */
-	salq	$32,%r13	/* Shift modulep and push it. */
-	pushq	%r13
-	pushq	%r15		/* Push the entry address. */
-	movq	%r14,%cr3	/* Switch page tables. */
-	ret			/* "Return" to kernel entry. */
+```c
+		/*
+		 * This is kinda brutal, but every single 1GB VM
+		 * memory segment points to the same first 1GB of
+		 * physical memory.  But it is more than adequate.
+		 */
+		for (i = 0; i < NPTEPG; i++) {
+			PT4[i] = (pml4_entry_t)PT3;
+			PT4[i] |= PG_V | PG_RW;
+			PT3[i] = (pdp_entry_t)PT2;
+			PT3[i] |= PG_V | PG_RW;
+			PT2[i] = (pd_entry_t)i * M(2);
+			PT2[i] |= PG_V | PG_RW | PG_PS;
+		}
 ```
 
-It first calls `copy_finish` (the staging finalizer) so the kernel image and metadata are settled, then builds the stack the kernel expects, loads the kernel page-table root into `CR3`, and `ret`s to the entry address. The contract on the other side is in `btext` in `sys/amd64/amd64/locore.S`:
+Every PML4 entry points at the same PDP (Page Directory Pointer, the level
+below PML4) and the same PD (Page Directory, whose entries can map a 2 MiB page
+directly), giving a 1:1 map of the first gigabyte through 2 MiB pages. The kernel immediately replaces this with
+real page tables, so all the trampoline needs is *some* way to reach the kernel
+image and the module list.
 
-```asm
-/*
- * We are called with the stack looking like this:
- * 0(%rsp) = 32 bit return address (cannot be used)
- * 4(%rsp) = 32 bit modulep
- * 8(%rsp) = 32 bit kernend
- *
- * We are already in long mode, on a 64 bit %cs and running at KERNBASE.
- */
-ENTRY(btext)
-	/* Don't trust what the loader gives for rflags. */
-	pushq	$PSL_KERNEL
-	popfq
-
-	/* Get onto a stack that we can trust - there is no going back now. */
-	movq	%rsp, %rbp
-	movq	$bootstack,%rsp
-	...
-	/* Grab metadata pointers from the loader. */
-	movl	4(%rbp),%edi		/* modulep (arg 1) */
-	movl	8(%rbp),%esi		/* kernend (arg 2) */
-	xorq	%rbp, %rbp
-
-	call	hammer_time		/* set up cpu for unix operation */
-	movq	%rax,%rsp		/* set up kstack for mi_startup() */
-	call	mi_startup		/* autoconfiguration, mountroot etc */
-```
-
-The `salq $32, %r13` in the trampoline is the subtle part: it left-shifts the 32-bit `modulep` into the upper half of a 64-bit slot so that, after the `ret` consumes the entry word, `btext`'s `movl 4(%rbp), %edi` lands exactly on it, and `movl 8(%rbp), %esi` lands on `kernend`. From `btext`, the kernel calls `hammer_time()` to finish CPU bring-up and then `mi_startup()` to run the architecture-independent initialization, where the pmap reads the `MODINFOMD_EFI_MAP` record and builds the free-page list.
-
-### arm64 handoff (`elf64_exec`)
-
-The arm64 `elf64_exec()` in `stand/efi/loader/arch/arm64/exec.c` is much shorter because the kernel builds its own page tables:
+Before jumping, the loader must tear down anything that needs boot services:
 
 ```c
 	/*
 	 * we have to cleanup here because net_cleanup() doesn't work after
 	 * we call ExitBootServices
 	 */
+	dev_cleanup();
+
+	efi_time_fini();
+	err = bi_load(fp->f_args, &modulep, &kernend, true);
+```
+
+Note the `true` — this is the call that actually exits boot services. If it
+fails, the loader restarts the time service and returns the error rather than
+jumping into a kernel it cannot describe.
+
+The last act is the trampoline call, whose second argument selects the copy
+finisher:
+
+```c
+	trampoline(trampstack, copy_staging == COPY_STAGING_ENABLE ?
+	    efi_copy_finish : efi_copy_finish_nop, kernend, modulep,
+	    PT4, ehdr->e_entry);
+
+	panic("exec returned");
+```
+
+`efi_copy_finish()` and `efi_copy_finish_nop()` live in
+`stand/efi/loader/copy.c`. When staging is enabled, the kernel image was loaded
+into a low buffer because firmware could not allocate high memory; the finisher
+moves the image and its metadata to the final addresses recorded in the module
+list, fixing up every pointer as it goes. When staging is disabled the metadata
+addresses are already final and the `_nop` variant does nothing. The trampoline
+assembly then loads `PT4` into CR3 — the control register holding the physical
+address of the current page table, so writing it switches the entire address
+mapping — and jumps to `ehdr->e_entry`.
+
+### Step 5 — arm64: no trampoline, just caches
+
+`elf64_exec()` in `stand/efi/loader/arch/arm64/exec.c` is dramatically shorter:
+
+```c
 	dev_cleanup();
 
 	efi_time_fini();
@@ -302,67 +593,194 @@ The arm64 `elf64_exec()` in `stand/efi/loader/arch/arm64/exec.c` is much shorter
 	panic("exec returned");
 ```
 
-Three things stand out. First, `bi_load(..., true)` is called with `exit_bs` set, so `ExitBootServices()` happens inside the metadata preparation — the comment explains why the network and time providers are torn down beforehand: Boot Services are no longer usable afterward. Second, `efi_translate()` converts the loader's virtual addresses to physical ones, because the kernel's `_start` expects a physical load address (it computes the virtual-to-physical offset itself via `get_load_phys_addr`). Third, the cache maintenance is mandatory: the kernel image was written through the loader's caches, and on arm64 the data cache is not coherent with the instruction cache, so the loader must clean the data cache over the kernel range and invalidate the instruction cache before branching, or the kernel would execute stale, possibly non-instruction, cache lines. The call `(*entry)(modulep)` passes the metadata pointer in `x0`, matching the arm64 calling convention, and `panic("exec returned")` is a tripwire: the kernel never returns, so reaching it means the handoff failed.
+Two names in that snippet are worth pinning down first. `efi_translate()`
+converts a virtual address in the loader's own address space to the corresponding
+physical address, which is what the kernel — starting with no page tables of its
+own — can act on; it is called three times above purely to turn loader addresses
+into physical ones. `vm_offset_t` is the kernel's typedef for an unsigned address
+sized to the machine's word width, used here only as a neutral arithmetic type for
+the cache-flush range.
 
-On the kernel side, `_start` in `sys/arm64/arm64/locore.S` assumes "MMU on with an identity map, or off; D-Cache off; I-Cache on or off; loaded at a 2 MiB aligned address." It enters the kernel exception level, computes the physical load address, builds page tables with `create_pagetables`, enables the MMU with `start_mmu`, switches to the kernel's virtual address space, sets up the boot stack, zeroes BSS, and stores the module pointer (`x0`) into the boot-parameters block (`BP_MODULEP`) before calling into `mi_startup()`.
+Three differences from amd64 are visible. There is no page-table construction —
+arm64 firmware leaves MMU (Memory Management Unit, the hardware that walks page
+tables and translates virtual to physical addresses) state the kernel can
+inherit, and the kernel builds its own mappings from the memory map. There is no `efi_translate()` on the
+entry point's behalf beyond resolving it once to physical form, because there is
+no copy staging to relocate. And there is an explicit cache maintenance step: the loader wrote
+the kernel image with cached stores, so the data cache over the kernel's range
+must be cleaned to memory and the instruction cache invalidated before the CPU
+fetches kernel instructions. Miss that step on a write-back cache (one that
+holds dirty lines and defers writing them to RAM) and the kernel executes stale
+bytes; on a write-through cache — a policy in which every store reaches memory
+immediately, so no dirty lines can exist — the same step would be unnecessary.
+
+### The multiboot2 side path
+
+amd64 also registers `multiboot2` and `multiboot2_obj` in `file_formats[]`,
+implemented in `stand/efi/loader/arch/amd64/multiboot2.c`. That file states its
+scope plainly: "This multiboot2 implementation only implements a subset of the
+full multiboot2 specification in order to be able to boot Xen and a FreeBSD
+[Dom0](#glossary)" — Dom0 being the privileged first guest [domain](../../../sys/kern/README_socket.md#glossary) in a Xen host, which owns
+the device drivers and boots before the other guests. It carries a small private record between its load and exec phases:
+
+```c
+struct mb2hdr {
+	uint32_t efi64_entry;
+};
+```
+
+and emits the multiboot2 tag set declared in
+`stand/efi/loader/arch/amd64/multiboot2.h` — including
+`struct multiboot_tag_efi_mmap`, `struct multiboot_tag_efi32`,
+`struct multiboot_tag_efi64`, and the `multiboot_tag_efi32_ih` /
+`multiboot_tag_efi64_ih` interface-handle tags. This is a second, parallel way
+to convey the same EFI information: instead of FreeBSD metadata tags, the map is
+described by multiboot2 tags for a multiboot2-conformant kernel. It is a niche
+path, but it is the reason the amd64 loader carries both tag vocabularies.
 
 ## Flow / Diagram
 
 ```mermaid
 sequenceDiagram
-    participant FW as UEFI Firmware
-    participant LO as loader.efi
-    participant MB as GetMemoryMap()
-    participant TR as amd64 trampoline / arm64 _start
-    participant K as FreeBSD kernel
+  participant FW as UEFI Firmware
+  participant L as loader.efi (efi_main)
+  participant B as bi_load / bi_load_efi_data
+  participant M as modinfo.c (md_copymodules)
+  participant T as amd64 trampoline
+  participant K as Kernel
 
-    FW->>LO: _start(image_handle, system_table)
-    LO->>LO: self_reloc / efi_main()
-    LO->>LO: main(): probe boot device, loader.conf
-    LO->>LO: elf64_exec(): load kernel + modules
-    LO->>MB: GetMemoryMap() (retry until success)
-    MB-->>LO: EFI_MEMORY_DESCRIPTOR array
-    LO->>LO: bi_load() -> bi_load_efi_data()
-    LO->>LO: md_copymodules(): emit MODINFOMD_EFI_MAP + tags
-    Note over LO: amd64: stage kernel, build page tables, copy trampoline
-    LO->>TR: amd64: call trampoline(stack, copy_finish, kernend, modulep, pt, entry)
-    TR->>TR: copy_finish(); load CR3; ret to btext
-    TR->>K: btext: modulep in edi, kernend in esi
-    Note over LO: arm64: flush dcache, inval icache
-    LO->>TR: arm64: (*entry)(modulep)  [x0 = modulep]
-    TR->>K: _start: build page tables, enable MMU
-    K->>K: mi_startup(): pmap reads MODINFOMD_EFI_MAP, builds free list
+  FW->>L: EFI entry point, ImageHandle + SystemTable
+  L->>L: efi_redirect_exceptions(), console init
+  L->>L: load kernel + modules (elf64_loadfile)
+  L->>L: parse loader.conf, build environment
+  L->>L: dev_cleanup(), efi_time_fini() (must happen while boot services live)
+  L->>B: bi_load(args, &modulep, &kernend, exit_bs=true)
+  B->>B: md_align, md_copyenv, build_font/splash modules
+  B->>B: file_addmetadata(HOWTO, ENVP, KERNEND, FW_HANDLE)
+  B->>FW: BS->GetMemoryMap(&sz, mm, &mapkey, &dsz, &mmver)
+  B->>FW: efi_exit_boot_services(mapkey)
+  alt map key stale or EBS fails (for retry = 2; retry > 0; retry--)
+    B->>FW: BS->GetMemoryMap (re-read, no boot services in between)
+    B->>FW: efi_exit_boot_services(mapkey) (retry the pair together)
+  end
+  opt do_vmap
+    B->>FW: RS->SetVirtualAddressMap (EFI_MEMORY_RUNTIME descriptors)
+  end
+  B->>B: efihdr->memory_size/descriptor_size/descriptor_version
+  B->>B: file_addmetadata(MODINFOMD_EFI_MAP, efisz + sz, efihdr)
+  B->>M: md_copymodules(0, is64) to measure size
+  M-->>B: size
+  B->>B: kernend = md_align(addr + size); patch MODINFOMD_KERNEND
+  B-->>L: modulep, kernend
+  alt amd64
+    L->>T: build PT4 (1:1 low 1G, 2M pages), trampoline(stack, efi_copy_finish[_nop], kernend, modulep, PT4, entry)
+    T->>T: load CR3, copy staging fixups
+    T->>K: jump to ehdr->e_entry with modulep in the argument register
+  else arm64
+    L->>L: efi_translate(ehdr->e_entry), cpu_flush_dcache(kernel range), cpu_inval_icache()
+    L->>K: (*entry)(modulep) - direct call, no trampoline
+  end
+  K->>K: walk module list, read MODINFOMD_EFI_MAP, build pmap (kernel page-table layer)
 ```
 
 ## Advanced Notes
 
-**Why the EFI map is the load-bearing piece.** The whole handoff exists to get one thing to the kernel before `ExitBootServices()` makes it unrecoverable: the physical memory map. The kernel's pmap bootstrap (`pmap_init`/`pmap_bootstrap` in `sys/amd64/amd64/pmap.c` and `sys/arm64/arm64/pmap.c`) walks the `MODINFOMD_EFI_MAP` record, and for each `EFI_MEMORY_DESCRIPTOR` of type `EfiConventionalMemory` it seeds the free-page list, while `EfiReservedMemoryType`, `EfiACPIReclaimMemory`, and `EfiRuntimeServicesData` regions are kept out. A corrupted or truncated map here does not crash the loader — it silently produces a kernel that believes it owns memory firmware still uses, which surfaces later as random corruption or a panic deep in `pmap`. This is why the loader over-allocates the `GetMemoryMap()` buffer and why `efi_verify_staging_size()` re-reads the map independently.
+**The map key is a lock, not a checksum.** The firmware's `BS->GetMemoryMap`
+boot service returns a key that changes whenever the map changes, and
+`ExitBootServices()` refuses a stale key. Any boot-service call between the two
+— including a `printf()` that reaches the console output protocol — can
+invalidate it. The invariant is therefore: no boot service between a successful
+`BS->GetMemoryMap` and the `ExitBootServices` that immediately follows it. The
+retry loop in `bi_load_efi_data()` exists because of this, and the error paths
+inside the loop respect it by only reporting *after* the loop has already
+decided to give up and has freed its pages — that is, outside the window between
+a successful map read and the exit call that consumes the key. When debugging a
+machine that hangs at "ExitBootServices error", the first question is whether
+something in the loader is touching boot services late; `dev_cleanup()` and
+`efi_time_fini()` in the arch `exec` functions exist precisely to move that
+work earlier.
 
-**Debugging the handoff.** Because the loader runs before the kernel (and before DTrace is available), the practical tools are the loader console and the firmware. On amd64 the loader can print the staging decision and trampoline placement; a failure to allocate the trampoline prints `Unable to allocate trampoline` and returns `ENOMEM`. The `memmap` loader command (`command_memmap()` in `stand/efi/loader/main.c`) dumps the EFI memory map at the loader prompt, which is the fastest way to confirm the map was captured and to spot a firmware that reports a degenerate or fragmented layout. The `gop` and `uga` commands (`command_gop()`, `command_uga()`) exercise the framebuffer detection path. On the kernel side, the same map is re-exposed early in `mi_startup()` output, so a mismatch between the loader `memmap` dump and the kernel's view points at a staging or `efi_translate` bug.
+**Descriptor size is not a compile-time constant.** The kernel must walk the map
+using `efihdr->descriptor_size`, not `sizeof(EFI_MEMORY_DESCRIPTOR)`. Code that
+assumes the spec's layout will misread every descriptor after the first on
+firmware that pads the structure. This is also why the header is stored as the
+first thing in the metadata blob, at offset 0, with the descriptor array following
+it — and why the comment requires that array to begin on a 16-byte boundary, a
+requirement inherited from the UEFI `EFI_MEMORY_ATTRIBUTES_TABLE` format rather
+than something the header's own 20 bytes imply.
 
-**The staging decision is data-driven, not hardcoded.** `elf64_exec()` sets `copy_staging` from `fp->f_kernphys_relocatable`: a kernel built to load at an arbitrary physical address disables staging (the loader can place it wherever `AllocatePages` gives it), while a fixed-location kernel enables staging so the image is copied to the exact physical address the kernel's page tables assume. The `COPY_STAGING_AUTO` default resolves to one or the other at exec time, and on allocation failure it reverts to `COPY_STAGING_AUTO` so a later retry is not poisoned.
+**Copy staging is a firmware-addressing workaround, not a performance feature.**
+`copy_staging` can be `COPY_STAGING_ENABLE`, `COPY_STAGING_DISABLE`, or
+`COPY_STAGING_AUTO`; in auto mode amd64 picks disable when the kernel reports
+`f_kernphys_relocatable` and enable otherwise. The consequence for readers is
+that the addresses in the module list are only valid *after* the finisher runs,
+which is why `efi_copy_finish()` and `efi_copy_finish_nop()` are passed to the
+trampoline as data rather than being called by the loader. If you are tracing a
+"kernel panics immediately after loader says Start @ 0x..." failure, check
+whether staging was enabled and whether the fixups ran.
 
-**Pitfalls.** Three failure modes recur. (1) A paging-level mismatch: firmware running 5-level (LA57) paging while the kernel expects 4-level (or vice versa) is exactly the case the amd64 trampoline and its own page tables exist to absorb — jumping without installing the kernel's page table root in `CR3` faults immediately in `btext`. (2) Forgetting the arm64 cache maintenance: omitting `cpu_flush_dcache()`/`cpu_inval_icache()` lets the kernel execute stale cache lines; this is invisible on a cold board and only appears on warm reboots or with specific cache geometries. (3) Touching Boot Services after `ExitBootServices()`: the arm64 path calls `bi_load(..., true)` and then must not call any `BS->` function; the `dev_cleanup()` and `efi_time_fini()` calls exist precisely to retire those subsystems first.
+**Where the memory map becomes load-bearing.** The kernel's first job after
+entry is to build a page map, and it can only do that from the descriptors:
+`EfiConventionalMemory` is the pool it may allocate from; `EfiBootServicesCode`
+and `EfiBootServicesData` are memory that becomes garbage the instant boot
+services end and must not be reused as if it were free RAM before the kernel has
+decided what to do with it; `EfiRuntimeServicesCode`/`Data` must stay mapped
+because ACPI and variable services still live there; `EfiACPIReclaimMemory` can
+be reclaimed after the ACPI tables are parsed; and [MMIO](../../../sys/amd64/vmm/README.md#glossary) (memory-mapped I/O) ranges
+must never be treated as memory at all — they are a device's registers that happen
+to appear at an address, so reading or caching them as RAM would talk to the
+hardware behind the device's back. Getting this wrong produces failures that look
+unrelated to boot — a random triple fault hundreds of instructions in (x86's
+last-resort reset, reached when the CPU faults while already trying to handle a
+fault, so the machine reboots with no useful message), or ACPI calls that jump
+into unmapped pages.
 
-**Theory connection.** This chapter is a concrete instance of the general bootloader-to-kernel contract described in operating-systems texts: the bootloader is responsible for establishing a known CPU state, a usable address space, and a descriptor of physical memory, and the kernel is responsible for everything after. The amd64 path makes the address-space handoff explicit (an explicit `CR3` switch in the trampoline), while the arm64 path defers it to the kernel (`_start` builds the tables). Both still converge on the same invariant — a single, unambiguous, self-describing metadata pointer — which is what lets the architecture-independent `mi_startup()` code treat amd64 and arm64 identically once control has transferred.
+**Debugging without a kernel.** The loader is a good place to look before
+blaming the kernel. `memmap` prints the descriptors the firmware actually
+returned; `lsefi` prints EFI handle information, which is how you discover
+whether a device the kernel wants is even present; `mode`, `gop`, and `uga`
+report display state. On the kernel side, the same metadata is visible as the
+module list. The loader's own `panic_action()`, `stack_trace()`, and
+`report_exc()` handlers, installed by `efi_redirect_exceptions()` in
+`efi_main()`, are what you see when the failure happens *before* the jump: they
+print through the UEFI console output protocol, which stops existing at
+`ExitBootServices()`. Anything after the jump comes from the kernel's own
+handlers, so loader-side messages and early kernel messages are produced by
+different code paths and should not be read as one continuous log.
+
+**Theory connection.** Textbooks describe boot as "load the kernel and jump to
+it"; real firmware makes that a three-party negotiation. The loader is a
+temporary OS whose entire purpose is to end itself: it allocates memory through
+a service that is about to be withdrawn, describes that memory to its successor,
+and then removes the service. The tagged metadata list is the interface contract
+that survives the withdrawal — flat, position-independent, and extensible by
+adding tag numbers rather than by growing a struct, which is the same reasoning
+that later makes device trees and ACPI tables extensible inside the running
+kernel.
 
 ## See Also
 - [Kernel Core — Structure and Entry Point](../../../sys/README.md)
 - [Build System — buildworld and buildkernel](../../../share/mk/README.md)
+- [ACPI — Namespace, Device Discovery, and Power States](../../../sys/dev/acpica/README.md)
 
-
-
-- [`stand/efi/loader/`](.) — the EFI loader sources: `efi_main.c`, `bootinfo.c`, `copy.c`, `main.c`, `framebuffer.c`, `decompress.c`, and `memdisk.c`.
-- [`stand/efi/loader/arch/amd64/`](arch/amd64) — `elf64_freebsd.c`, `amd64_tramp.S`, `start.S`, `multiboot2.c`, `multiboot2.h`, `trap.c`.
-- [`stand/efi/loader/arch/arm64/`](arch/arm64) — `exec.c`, `start.S`.
-- [`stand/common/`](../../common) — `modinfo.c` (metadata serialization) and `bootstrap.h` (`file_metadata`, `preloaded_file`, `file_format`).
-- [`sys/x86/include/metadata.h`](../../../sys/x86/include/metadata.h) and [`sys/arm64/include/metadata.h`](../../../sys/arm64/include/metadata.h) — the per-architecture `MODINFOMD_*` tags and `struct efi_map_header`.
-- [`sys/sys/linker.h`](../../../sys/sys/linker.h) — the `MODINFO_*` tag identifiers.
-- [`sys/amd64/amd64/locore.S`](../../../sys/amd64/amd64/locore.S) (`btext`) and [`sys/arm64/arm64/locore.S`](../../../sys/arm64/arm64/locore.S) (`_start`) — the kernel entry points.
-- [`sys/amd64/amd64/pmap.c`](../../../sys/amd64/amd64/pmap.c) and [`sys/arm64/arm64/pmap.c`](../../../sys/arm64/arm64/pmap.c) — where the kernel consumes the EFI map during pmap initialization.
-- Related chapters: Kernel Core — Structure and Entry Point ([`sys/README.md`](../../../sys/README.md)), Virtual Memory Subsystem — vm_page, UMA, and Pagers ([`sys/vm/README.md`](../../../sys/vm/README.md)).
-- Man pages: [`loader.conf(5)`](../../defaults/loader.conf.5), [`pmap(9)`](../../../share/man/man9/pmap.9).
+- [`stand/efi/loader/main.c`](main.c), `conf.c`, `copy.c`, `memdisk.c` — the loader shell,
+  configuration language, copy staging, and memory disks.
+- [`stand/efi/loader/framebuffer.c`](framebuffer.c) — GOP and UGA framebuffer discovery, feeding
+  `struct efi_fb`.
+- [`stand/efi/loader/arch/amd64/amd64_tramp.S`](arch/amd64/amd64_tramp.S) and `start.S` — the trampoline and
+  the loader's own startup.
+- [`stand/efi/loader/arch/arm64/start.S`](arch/arm64/start.S) — arm64 loader entry.
+- [`stand/common/modinfo.c`](../../common/modinfo.c) and [`stand/common/modinfo.h`](../../common/modinfo.h) — the shared metadata
+  serializer used by every loader front end.
+- [`sys/x86/include/metadata.h`](../../../sys/x86/include/metadata.h), [`sys/arm64/include/metadata.h`](../../../sys/arm64/include/metadata.h),
+  `sys/arm/include/metadata.h`, `sys/riscv/include/metadata.h`,
+  `sys/sys/linker.h` — the tag namespaces and shared tag numbers.
+- [`sys/i386/include/bootinfo.h`](../../../sys/i386/include/bootinfo.h) — the legacy `struct bootinfo`.
+- [`stand/efi/loader/arch/amd64/multiboot2.c`](arch/amd64/multiboot2.c) and `multiboot2.h` — the multiboot2
+  side path for Xen and FreeBSD Dom0, the privileged first guest domain in a
+  Xen host.
+- Man pages: [`loader(8)`](../../man/loader.8), [`loader.conf(5)`](../../defaults/loader.conf.5), `boot(8)`.
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-08-31 17:49 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-08 20:42 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b1-8f50b1d`). AI-generated content — verify against source before relying on it._

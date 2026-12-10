@@ -11,49 +11,157 @@
 
 ## Quick Summary
 
-Every process in FreeBSD carries a credential — `struct ucred` — that answers the question "who is this process, and what may it do?" The credential bundles the real, effective, and saved user and group ids, the supplementary group list, the login class, the per-uid resource-accounting pointers, and (in a `MAC` build) a pointer to a [MAC label](#glossary). It is the single object the kernel consults to make protection decisions, and it is the object that [`setuid(2)`](../../lib/libsys/setuid.2), `fork(1)`, and [`execve(2)`](../../lib/libsys/execve.2) mutate. Because a credential is reference-counted, a `fork()` shares the parent's credential instead of copying it, and the first later mutation (a `setuid`, a `setgroups`) triggers a copy-on-write so siblings are left undisturbed.
+Every process in FreeBSD carries a small kernel object that answers the question "who is this, really?" It holds a set of numeric identifiers (real, effective and saved user and group IDs), a list of supplementary groups, a pointer to its [jail](../fs/README.md#glossary) (FreeBSD's OS-level virtualization container: a partition of the process tree that restricts what those processes can see, signal, mount or bind — see the Jails chapter), a pointer to its login [class](../geom/README.md#glossary), and a pointer to the Mandatory [Access](../fs/nfs/README.md#glossary) Control ([MAC](#glossary)) [label](#glossary). That object is `struct ucred`, defined in `sys/sys/ucred.h` and manipulated by `sys/kern/kern_prot.c`. It is reference-counted, mutex-protected, and shared: threads of a process point at the same credential, and a process that has not changed its identity keeps the very same structure its parent handed it. When a process calls [`setuid(2)`](../../lib/libsys/setuid.2) or [`setgroups(2)`](../../lib/libsys/setgroups.2), the kernel does not edit the old credential in place — it builds a new one, checks it against every policy that objects, and swaps it in atomically. This copy-then-swap discipline is what makes it safe for one CPU to be reading "am I root?" while another is trying to make it root.
 
-Discretionary privilege is funneled through one function, `priv_check(9)`. Rather than every caller testing `cr_uid == 0`, the kernel asks `priv_check` whether the calling credential holds a named privilege — `PRIV_REBOOT`, `PRIV_IO`, `PRIV_SETTIMEOFDAY`, and so on. That single choke point is what lets other layers interpose: the same call also consults the process's jail (its `prison`) and the loaded MAC policies, so a privilege can be granted by root, denied at a jail boundary, or denied by a mandatory policy, without the caller knowing which layer decided.
+Sitting on top of the credential is `priv_check(9)`, implemented in `sys/kern/kern_priv.c`. It is the single function every kernel subsystem calls to ask "may this thread do X?" — X being named by a `PRIV_*` constant such as `PRIV_REBOOT` or `PRIV_CRED_SETEUID`. Before this interface existed, kernel code tested `cred->cr_uid == 0` inline, which meant that adding a new restriction (a jail, a MAC policy, a [sysctl](#glossary) (the kernel's runtime tunable-parameter interface, readable and writable from userland) that turns off root) required finding and editing every such test in the tree. `priv_check_cred()` replaces those scattered tests with one ordered pipeline: ask the policies that may unilaterally deny, ask the jail, apply the system-wide sysctl overrides, apply the super-user rule, and only then fall through to the MAC framework's grant [path](../cam/README.md#glossary). Jail and MAC therefore get a say in every [privilege](#glossary) decision without any of them being special-cased at the call sites.
 
-The MAC framework turns the kernel's access-control decisions into a series of hooks. Kernel code calls a small, stable set of entry points declared in `mac_framework.h`; the framework walks the list of loaded policy modules and forwards the call to each policy's corresponding `mpo_*` operation, composing their verdicts. A policy module — registered with `MAC_POLICY_SET` against the `mac_policy.h` interface — labels subjects (processes, credentials) and objects (vnodes — the kernel's per-file abstraction — mounts, sockets) and votes on operations. The framework itself knows nothing about any policy's label type: it stores each policy's label in a numbered slot of a generic `struct label`, so policies can be loaded and unloaded independently and one label can serve many of them at once.
+The third piece is the MAC framework in `sys/security/mac/`. Where `priv_check` answers a question about a *named privilege*, MAC answers questions about *labeled objects*: this process may open that file, send a signal to that process, bind that socket, mount that filesystem. The framework exposes hooks (`mac_vnode_check_open`, `mac_proc_check_signal`, and hundreds more, declared in `mac_framework.h`) and lets independently loaded policy modules register a table of function pointers (`struct mac_policy_ops`) to vote on them. A policy module labels subjects and objects with per-policy state stored in a `struct label`, and the framework consults *every* loaded policy and folds their verdicts into a single allow/deny: all of them must approve (Deep Dive §5). `mac_bsdextended` (the `ugidfw` rules engine) and `mac_mls`/`mac_biba` (multilevel and Biba integrity labels) are two shipped policies that use this interface for very different purposes.
 
-Jails and Capsicum are not separate access-control systems; they stand on this substrate. A jail is a `struct prison` pointer field on the `ucred` (`cr_prison`) plus the allow-bits that `priv_check` consults; Capsicum [capability mode](#glossary) is a single flag on the `ucred` (`CRED_FLAG_CAPMODE`) plus per-fd rights. This chapter documents the substrate they build on, and links out to the jail and Capsicum chapters for the policies themselves.
+The reason this chapter exists is that jails and Capsicum are *consumers* of this substrate, not parallel access-control systems. A jail is the `cr_prison` field of a credential plus the `prison_priv_check()` stage inside `priv_check_cred()`. [Capability mode](README_capsicum.md#glossary) is one bit in `cr_flags` (`CRED_FLAG_CAPMODE`) plus per-file-descriptor rights checked elsewhere. File permissions are the classic discretionary check that `priv_check` sits alongside. Understanding `struct ucred`, `priv_check(9)`, and the MAC [hook](../netgraph/README.md#glossary) dispatch explains most of what those chapters will otherwise describe as separate machinery.
 
 ## Glossary
 
-**credential (ucred)** — the kernel object that records the identities a process acts under; the unit of protection the whole kernel consults.
+**subject** — the active entity in an access-control decision, usually a thread or process, identified in the MAC framework by the `struct ucred` passed to a hook.
 
-**real / effective / saved id** — three copies of a uid/gid: the real id is who logged in, the effective id is what the kernel checks, and the saved id is the value restored when the effective id drops (the `setuid` round-trip).
+**object, vnode and VFS** — an *object* is the passive entity a policy acts upon; a **vnode** (`struct vnode`, `sys/sys/vnode.h`) is the kernel's object for one open file, directory or device, and the **VFS** (Virtual File System) is the filesystem-independent layer presenting all filesystems through that vnode interface.
 
-**supplementary groups** — the extra group ids, beyond the primary gid, that a process belongs to; stored in the credential's `cr_groups` array.
+**MAC** — Mandatory Access Control: access control imposed by system policy rather than chosen by the file owner or the user. In FreeBSD it is the extensible framework in `sys/security/mac/`. The contrast is with *discretionary* access control, the classic uid-and-mode permission checks.
 
-**copy-on-write (credential)** — when a shared credential (more than one process using it) is about to be mutated, the kernel first makes a private copy so sibling processes are left undisturbed.
+**label** — a `struct label`, an opaque per-object bag of pointers with one slot per registered policy, holding whatever state a policy needs (a MLS (Multi-Level Security) classification, a Biba integrity level, a rule cache). Its slot *indices* are never reclaimed by the framework, though the label *storage* a policy owns can be recycled (see Key Data Structures).
 
-**privilege (PRIV_\*)** — a named, boolean capability the kernel checks through `priv_check(9)`; the unit of discretionary privilege.
+**entry point (hook)** — a `mac_*` function in the kernel that forwards a security question to every registered policy, named `<object>_<action>` such as `mac_vnode_check_open`. Each hook has a companion `bool mac_<hook>_fp_flag` that a policy sets when it loads, so the inline wrapper in `mac_framework.h` can skip the whole dispatch loop when no policy is interested.
 
-**MAC label** — the per-object and per-subject security tag the MAC framework attaches; internally a fixed array holding one slot per loaded policy.
+**privilege** — a numbered capability named by a `PRIV_*` constant in `sys/sys/priv.h`, checked through `priv_check(9)` rather than by comparing uids.
 
-**prison** — the kernel's name for a jail; a `ucred` field that bounds what its member processes may do.
+**sysctl** — the kernel's runtime tunable-parameter interface: a named node reachable through [`sysctl(8)`](../../sbin/sysctl/sysctl.8) or the `sysctl()` system call, through which an administrator reads and changes kernel settings while the system runs.
 
-**capability mode** — the Capsicum state, a single `ucred` flag that switches a process from path-based to per-fd rights.
+**SDT and DTrace** — SDT ("statically defined tracing") is the in-kernel mechanism for declaring named trace points that cost nothing until a consumer attaches; DTrace is FreeBSD's dynamic tracing framework, which attaches to those probes and runs small programs inside the running kernel.
 
 ## Architecture
 
-The substrate has three cooperating layers, each in its own file, and each one the place a later mechanism (jail, Capsicum, a MAC policy) plugs into.
+Three source trees cooperate here, and it is worth naming their boundaries before reading any code.
 
-**The credential — `sys/kern/kern_prot.c` and `sys/sys/ucred.h`.** `struct ucred` (defined in `sys/sys/ucred.h`) is the identity record every [thread](README_process.md#glossary) carries in `thread->td_ucred`. `kern_prot.c` owns its whole life cycle. Allocation is `crget()` (a fresh credential) and `crhold()` (take another reference to an existing one); `crfree()` drops a reference and, at zero, runs `crfree_final()`. The interesting work is in the mutation path: `crsetgroups()`, `crsetgroups_and_egid()`, and the `change_euid()` / `change_egid()` / `change_ruid()` / `change_rgid()` / `change_svuid()` / `change_svgid()` helpers all route through a copy-on-write gate. When a credential is shared (`cr_users > 1`), the kernel calls `crcowget()` to make a private copy before writing, and `crcopy()` / `crcopysafe()` perform the actual field copy. The `cr_startcopy` / `cr_endcopy` markers in the structure delimit the small id block that is copied by value; the large, shared payloads — the `cr_groups` array and the `cr_label` pointer — live outside that window and are shared by reference. That split is the whole reason the struct is shaped the way it is: `fork()` must be cheap, so the group array and MAC label are shared, while the few id fields that `setuid` actually changes are copied.
+**`sys/sys/ucred.h` + `sys/kern/kern_prot.c` — the credential.** The header declares `struct ucred` and the sentinel credentials `NOCRED` and `FSCRED`. The `.c` file implements allocation, reference counting, [copy-on-write](README_process.md#glossary) (sharing one object until some process writes to it, at which point a private copy is made for that process), and the `setuid`/`setgid`/`setgroups`/`setresuid`/`setcred` system calls. The file header of `sys/kern/kern_prot.c` says plainly what it is for:
 
-**The privilege funnel — `sys/kern/kern_priv.c` and `sys/sys/priv.h`.** `sys/sys/priv.h` is a flat, numbered list of `PRIV_*` macros (`PRIV_ACCT` is 2, `PRIV_REBOOT` is 8, `PRIV_IO` is 12, and so on). The header carries a maintenance warning: when adding a privilege you must decide whether it is meaningful inside a jail and update `prison_priv_check()` in `kern_jail.c`. `kern_priv.c` implements `priv_check()` and its variants (`priv_check_cred()`, `priv_check_cred_vfs_lookup()`, `priv_check_cred_vfs_generation()`). Each check runs a fixed pipeline: first a MAC pre-check (`mac_priv_check`), then the root/suser test gated by `suser_enabled()`, then the jail test via `prison_priv_check()`, and finally a MAC post-check. The `suser_enabled()` helper reduces "is uid 0 privileged" to a single jail allow-bit, `prison_allow(cred, PR_ALLOW_SUSER)`, which is what the `security.bsd.suser_enabled` sysctl writes.
+```c
+/*
+ * System calls related to processes and protection
+ */
+```
 
-**The MAC framework — `sys/security/mac/`.** `mac_framework.c` holds policy registration, the per-policy locking (`mac_policy_slock_*`, `mac_policy_xlock`), and the error-composition logic. `mac_internal.h` defines the generic `struct label` and the `MAC_POLICY_PERFORM` dispatch macro. `mac_label.c` allocates every label from one [UMA zone](../sys/README_mbuf.md#glossary) (`"MAC labels"`) and provides `mac_label_get()` / `mac_label_set()`, which index a label's per-policy slot array. The per-object-class files (`mac_cred.c`, `mac_process.c`, `mac_vfs.c`, `mac_mount`-related code in `mac_vfs.c`, `mac_socket.c`, ...) are the kernel-side entry points: each one is a thin wrapper that allocates or frees a label and calls `MAC_POLICY_PERFORM` to fan a check out to every loaded policy.
+and it declares its own allocation [domain](README_socket.md#glossary) near the top of the file:
 
-The relationship to the consumers is a pointer, not a mechanism. A jail is `ucred.cr_prison`; the jail chapter explains what a `prison` contains. Capsicum is `ucred.cr_flags & CRED_FLAG_CAPMODE` plus the per-fd rights table; the Capsicum chapter explains the rights. Both read and write only fields that already exist on this substrate.
+```c
+static MALLOC_DEFINE(M_CRED, "cred", "credentials");
+```
+
+**`sys/sys/priv.h` + `sys/kern/kern_priv.c` — the privilege funnel.** `priv.h` is a numbered [namespace](../dev/acpica/README.md#glossary) of operations (`PRIV_ACCT`, `PRIV_REBOOT`, `PRIV_CRED_SETUID`, `PRIV_DTRACE_KERNEL`, …) with a comment that doubles as policy for kernel developers:
+
+```c
+/*
+ * Privilege list, sorted loosely by kernel subsystem.
+ *
+ * Think carefully before adding or reusing one of these privileges -- are
+ * there existing instances referring to the same privilege?  Third party
+ * vendors may request the assignment of privileges to be used in loadable
+ * modules.  Particular numeric privilege assignments are part of the
+ * loadable kernel module ABI, and should not be changed across minor
+ * releases.
+ *
+ * When adding a new privilege, remember to determine if it's appropriate
+ * for use in jail, and update the privilege switch in prison_priv_check()
+ * in kern_jail.c as necessary.
+ */
+```
+
+Note the last sentence: the jail chapter's `prison_priv_check()` is a *stage inside* `priv_check_cred()`, not a separate access-control system. `kern_priv.c` is only 366 lines long — the whole funnel is small enough to read in one sitting.
+
+**`sys/security/mac/` — the policy framework.** `mac_framework.c` holds the core infrastructure; its own header comment enumerates the three interfaces it implements:
+
+```c
+/*-
+ * Framework for extensible kernel access control.  This file contains core
+ * kernel infrastructure for the TrustedBSD MAC Framework, including policy
+ * registration, versioning, locking, error composition operator, and system
+ * calls.
+ *
+ * The MAC Framework implements three programming interfaces:
+ *
+ * - The kernel MAC interface, defined in mac_framework.h, and invoked
+ *   throughout the kernel to request security decisions, notify of security
+ *   related events, etc.
+ *
+ * - The MAC policy module interface, defined in mac_policy.h, which is
+ *   implemented by MAC policy modules and invoked by the MAC Framework to
+ *   forward kernel security requests and notifications to policy modules.
+ *
+ * - The user MAC API, defined in mac.h, which allows user programs to query
+ *   and set label state on objects.
+ *
+ * The majority of the MAC Framework implementation may be found in
+ * src/sys/security/mac.  Sample policy modules may be found in
+ * src/sys/security/mac_*.
+ */
+```
+
+The layered picture is therefore:
+
+```
+   syscall / VFS op / signal delivery
+              |
+              v
+   struct ucred  (sys/sys/ucred.h)      "who am I?"
+              |
+              v
+   priv_check(9) (sys/kern/kern_priv.c) "may I do this named operation?"
+        |            |
+        |            +--> prison_priv_check()  (jail: sys/kern/kern_jail.c)
+        |            +--> mac_priv_check() / mac_priv_grant()
+        v
+   mac_<object>_<action> hooks (sys/security/mac/mac_framework.h)
+              |
+              v
+   struct mac_policy_ops table of each loaded module
+        (sys/security/mac/mac_policy.h; modules in sys/security/mac_*)
+```
+
+Two consequences of this ordering matter. First, a MAC policy can *grant* a privilege that the super-user rule denied, because `priv_check_cred_post()` consults `mac_priv_grant()` last. Second, a MAC policy can *deny* an operation that uid 0 is otherwise allowed, because the [vnode](../vm/README_bcache.md#glossary) hooks (`mac_vnode_check_open` and friends) run after the discretionary checks in the VFS layer. Neither direction is a special case; both fall out of where the calls are placed in the pipeline.
 
 ## Key Data Structures
 
-**`struct ucred`** — the credential, verbatim from `sys/sys/ucred.h`. Note the header comment: "Please do not inspect `cr_uid` directly to determine superuserness. The [`priv(9)`](../../share/man/man9/priv.9) interface should be used to check for privilege."
+### `struct ucred` — the credential
+
+Quoted verbatim from `sys/sys/ucred.h` (the flags and the struct itself):
 
 ```c
+/*
+ * Flags for cr_flags.
+ */
+#define	CRED_FLAG_CAPMODE	0x00000001	/* In capability mode. */
+#define	CRED_FLAG_GROUPSET	0x00000002	/* Groups have been set. */
+
+/*
+ * Number of groups inlined in 'struct ucred'.  It must stay reasonably low as
+ * it is also used by some functions to allocate an array of this size on the
+ * stack.
+ */
+#define	CRED_SMALLGROUPS_NB	16
+```
+
+```c
+/*
+ * Credentials.
+ *
+ * Please do not inspect cr_uid directly to determine superuserness.  The
+ * priv(9) interface should be used to check for privilege.
+ *
+ * Lock reference:
+ *      c - cr_mtx
+ *
+ * Unmarked fields are constant after creation.
+ *
+ * See "Credential management" comment in kern_prot.c for more information.
+ */
 struct ucred {
 	struct mtx cr_mtx;
 	long	cr_ref;			/* (c) reference count */
@@ -80,59 +188,329 @@ struct ucred {
 	/* storage for small groups */
 	gid_t   cr_smallgroups[CRED_SMALLGROUPS_NB];
 };
+#define	NOCRED	((struct ucred *)0)	/* no credential available */
+#define	FSCRED	((struct ucred *)-1)	/* filesystem credential */
 ```
 
-Field notes. `cr_ref` is the reference count; `cr_users` counts the processes and threads actually using this credential — it is the copy-on-write trigger. `cr_uid`/`cr_ruid`/`cr_svuid` and the matching gid triple are the three id sets; `cr_startcopy`/`cr_endcopy` mark the value-copy window. `cr_uidinfo`/`cr_ruidinfo` point at per-uid resource-consumption records (the basis for `rctl` limits). `cr_prison` is the jail; `cr_loginclass` is the login class; `cr_label` is the MAC label. `cr_groups` plus `cr_agroups` hold the [supplementary groups](#glossary), with `cr_smallgroups[CRED_SMALLGROUPS_NB]` (16) inlined so the common case needs no allocation. `cr_flags` carries `CRED_FLAG_CAPMODE` (0x1, "In capability mode") and `CRED_FLAG_GROUPSET` (0x2). Two sentinels are defined just below the struct: `NOCRED` (NULL, "no credential available") and `FSCRED` (`(struct ucred *)-1`, the filesystem credential used for operations with no user context).
+Field by field, grouped by what question each answers.
 
-**`struct xucred`** — the external, on-the-wire form of a credential (used by `getpeereid`, `sendfile`, and the `__mac_*` calls). It is a fixed-size structure headed by a `cr_version` field and carrying the uid/gid id set plus a fixed `cr_groups[XU_NGROUPS]` array (16), so it can cross the kernel/user boundary without a variable-length group list.
+**Identity.** `cr_uid` is the *effective* uid — the one used for file access decisions — while `cr_ruid` is the *real* uid, the identity the process actually started with. `cr_svuid`/`cr_svgid` are the *saved* set: they exist so that a setuid binary can drop effective privilege and later regain it without any policy check, because the saved value records where the process came from. The group side mirrors this with `cr_gid` (effective), `cr_rgid` (real), `cr_svgid` (saved). Note the comment above the struct: reading `cr_uid` to decide superuserness is explicitly discouraged, because that test bypasses the jail and MAC stages of `priv_check(9)`.
 
-**`struct setcred32`** — the argument block for the [`setcred(2)`](../../lib/libsys/setcred.2) system call, from `sys/sys/ucred.h`: `sc_uid`, `sc_ruid`, `sc_svuid`, `sc_gid`, `sc_rgid`, `sc_svgid`, `sc_pad`, and `sc_supp_groups_nb`. It is how userland sets the full id set and group list in one atomic operation.
+**Groups.** `cr_ngroups` counts the supplementary groups, `cr_groups` points at them, and `cr_agroups` records how much array space is actually allocated — which is why `crextend()` exists. `cr_smallgroups[]` is an inline array of `CRED_SMALLGROUPS_NB` (16) `gid_t`s. The reason it is inline is stated in the header comment: most processes have few groups, and avoiding a separate allocation for the common case keeps `crget()` cheap and avoids a second failure point during fork. The comment also warns that the count "must stay reasonably low as it is also used by some functions to allocate an array of this size on the stack" — an inline stack buffer is only safe if the bound is small.
 
-**The privilege list** — `sys/sys/priv.h` is a numbered enum of `PRIV_*` macros. A representative slice, verbatim:
+**Jail and resource pointers.** `cr_prison` is the jail — the kernel's `struct prison` in `sys/sys/jail.h`, and the field the Quick Summary means by "the jail the process lives in"; see the Jails chapter for the structure itself. `jailed(cred)` in `sys/kern/kern_priv.c` tests it. `cr_loginclass` points at a `struct loginclass` — the named bundle of resource limits and accounting state a credential inherits from [`login.conf(5)`](../../lib/libutil/login.conf.5) — which is deliberately tiny:
 
 ```c
-#define	_PRIV_LOWEST	1
-#define	PRIV_ACCT		2	/* Manage process accounting. */
-#define	PRIV_MAXFILES		3	/* Exceed system open files limit. */
-#define	PRIV_MAXPROC		4	/* Exceed system processes limit. */
-#define	PRIV_KTRACE		5	/* Set/clear KTRFAC_ROOT on ktrace. */
-#define	PRIV_SETDUMPER		6	/* Configure dump device. */
-#define	PRIV_REBOOT		8	/* Can reboot system. */
-#define	PRIV_SWAPON		9	/* Can swapon(). */
-#define	PRIV_SWAPOFF		10	/* Can swapoff(). */
-#define	PRIV_MSGBUF		11	/* Can read kernel message buffer. */
-#define	PRIV_IO			12	/* Can perform low-level I/O. */
-#define	PRIV_KEYBOARD		13	/* Reprogram keyboard. */
-#define	PRIV_DRIVER		14	/* Low-level driver privilege. */
-#define	PRIV_ADJTIME		15	/* Set time adjustment. */
-#define	PRIV_NTP_ADJTIME	16	/* Set NTP time adjustment. */
-#define	PRIV_CLOCK_SETTIME	17	/* Can call clock_settime. */
-#define	PRIV_SETTIMEOFDAY	18	/* Can call settimeofday. */
+struct loginclass {
+	LIST_ENTRY(loginclass)	lc_next;
+	char			lc_name[MAXLOGNAME];
+	u_int			lc_refcount;
+	struct racct		*lc_racct;
+};
 ```
 
-The header's comment explains why the numbers are stable: "Particular numeric privilege assignments are part of the loadable kernel module ABI, and should not be changed across minor releases."
+(`sys/sys/loginclass.h`). The login class is a *named handle* onto a `struct racct` — the resource-accounting object that holds the per-user limits — rather than a copy of the limits. That indirection is what lets [`login.conf(5)`](../../lib/libutil/login.conf.5) changes and [`rctl(8)`](../../usr.bin/rctl/rctl.8) rules take effect on live processes: everyone pointing at the class sees the same accounting object.
 
-**`struct label`** — the generic MAC label, from `sys/security/mac/mac_internal.h`. It has two members: `l_flags` and `l_perpolicy[MAC_MAX_SLOTS]`. Every loaded policy is assigned a slot; a policy stores its own opaque label pointer in `l_perpolicy[slot]`. Because the framework never dereferences that pointer, one `struct label` can carry the [state](../netpfil/pf/README.md#glossary) of every loaded policy at once, and a policy loaded after an object already has a label finds a NULL in its slot.
+**MAC label.** `cr_label` points at the framework's label:
 
-**`struct mac_policy_conf`** — the policy registration descriptor, from `sys/security/mac/mac_policy.h`. It records the policy's `mpc_name`, `mpc_version`, the `mpc_slot` it occupies, a pointer to its `mpc_ops` (a `struct mac_policy_ops`), and two flag words, `mpc_flags` and `mpc_loadtime_flags`. The `MAC_POLICY_SET()` macro fills this descriptor and registers the module.
+```c
+struct label {
+	int		l_flags;
+	intptr_t	l_perpolicy[MAC_MAX_SLOTS];
+};
+```
 
-**`struct mac_policy_ops`** — the table of entry points a policy may implement, from `sys/security/mac/mac_policy.h`. It begins with the lifecycle entries `mpo_destroy` and `mpo_init`, a general-purpose `mpo_syscall`, and then hundreds of `mpo_*` check and event operations grouped by object class (cred, process, thread, vnode, mount, socket, ...). A policy leaves any operation it does not care about NULL, and the framework skips it.
+(`sys/security/mac/mac_internal.h`). The design problem this solves: a credential must carry state for every loaded policy, but the framework cannot know at compile time which policies will ever be loaded. So the label is a fixed-size array of `intptr_t` slots, and each policy owns one slot index. The framework comment in `mac_framework.c` explains why slot indices are never reclaimed:
+
+> Slots cannot be reused, as the MAC Framework guarantees that newly allocated slots in labels will be NULL unless otherwise initialized, and because we do not have a mechanism to garbage collect slots on policy unload.
+
+Do not read that as contradicting the `mpo_*_recycle_label` entry points quoted below: the framework never reclaims a *slot index*, but a policy is free to recycle the label *storage* it allocated in that slot for a new label, without the init/destroy round trip.
+
+**Concurrency.** `cr_mtx` guards `cr_ref`, `cr_users`, and the mutable fields; the `(c)` annotations in the comments name which lock protects which field, and "Unmarked fields are constant after creation" is the invariant that makes the rest of the design work. `cr_ref` is the reference count; `cr_users` counts *consumers* (processes plus threads) and is what distinguishes "nobody can change this" from "nobody is looking at this".
+
+### `struct xucred` — the credential as seen from userland
+
+```c
+struct xucred {
+	u_int	cr_version;		/* structure layout version */
+	uid_t	cr_uid;			/* effective user id */
+	short	cr_ngroups;		/* number of groups (incl. cr_gid). */
+	union {
+		/*
+		 * The effective GID has been the first element of cr_groups[]
+		 * for historical reasons.  It should be accessed using the
+		 * 'cr_gid' identifier.  Supplementary groups should be accessed
+		 * using cr_sgroups[].  Note that 'cr_ngroups' currently
+		 * includes the effective GID.
+		 */
+		struct {
+			gid_t	cr_gid;		/* effective group id */
+			gid_t	cr_sgroups[XU_NGROUPS - 1];
+		};
+		gid_t	cr_groups[XU_NGROUPS];	/* groups */
+	};
+	union {
+		void	*_cr_unused1;	/* compatibility with old ucred */
+		pid_t	cr_pid;
+	};
+};
+```
+
+This is the ABI boundary — ABI meaning Application Binary Interface, the compiled-layout contract between the kernel and programs built against it. `struct ucred` contains a mutex, pointers to kernel objects, and a MAC label — none of which can cross to userland. `struct xucred` is the flattened, versioned, pointer-free projection of it, produced by `cru2x()` and consumed by `xucred32`/`mac32` for 32-bit compatibility. The `cr_version` field exists precisely so that this struct can grow without breaking binaries.
+
+### `struct mac_policy_conf` and `struct mac_policy_ops` — the policy interface
+
+```c
+struct mac_policy_conf {
+	const char			*mpc_name;	/* policy name */
+	const char			*mpc_fullname;	/* policy full name */
+	const struct mac_policy_ops	*mpc_ops;	/* policy operations */
+	int				 mpc_loadtime_flags;	/* flags */
+	int				*mpc_field_off; /* security field */
+	int				 mpc_runtime_flags; /* flags */
+	int				 _mpc_spare1;	/* Spare. */
+	uint64_t			 _mpc_spare2;	/* Spare. */
+	uint64_t			 _mpc_spare3;	/* Spare. */
+	void				*_mpc_spare4;	/* Spare. */
+	LIST_ENTRY(mac_policy_conf)	 mpc_list;	/* global list */
+};
+```
+
+(`sys/security/mac/mac_policy.h:1075`.) This is the policy's *identity card*: a name, a pointer to its function table, load-time flags (which the arch-handbook describes as controlling things like whether the policy may be loaded late and whether the framework should allocate label storage for it), a `mpc_field_off` telling the framework where in the relevant object the security field lives, and `mpc_list` linking it into the framework's global list of loaded policies. The spare fields are reserved padding so that the struct can be extended without changing its size — necessary because a module compiled against one header may load into a kernel built with another.
+
+`struct mac_policy_ops` (`sys/security/mac/mac_policy.h:742`) is the function table itself. Its [opening](../cam/README.md#glossary) comments classify the operations:
+
+```c
+struct mac_policy_ops {
+	/*
+	 * Policy module operations.
+	 */
+	mpo_destroy_t				mpo_destroy;
+	mpo_init_t				mpo_init;
+
+	/*
+	 * General policy-directed security system call so that policies may
+	 * implement new services without reserving explicit system call
+	 * numbers.
+	 */
+	mpo_syscall_t				mpo_syscall;
+
+	/*
+	 * Label operations.  Initialize label storage, destroy label
+	 * storage, recycle for re-use without init/destroy, copy a label to
+	 * initialized storage, and externalize/internalize from/to
+	 * initialized storage.
+	 */
+	...
+	mpo_cred_check_setuid_t			mpo_cred_check_setuid;
+	mpo_cred_check_seteuid_t		mpo_cred_check_seteuid;
+	mpo_cred_check_setgid_t			mpo_cred_check_setgid;
+	mpo_cred_check_setegid_t		mpo_cred_check_setegid;
+	...
+};
+```
+
+The naming convention is load-bearing: `mpo_<object>_check_<action>` entries are *veto* hooks (the policy may deny), `mpo_<object>_<action>` entries are *lifecycle* hooks (the policy is notified and cannot change the outcome), and `mpo_cred_check_set*` entries are the ones `sys/kern/kern_prot.c` calls before committing an identity change. A policy module fills in only the entries it cares about and leaves the rest NULL; the framework skips NULL entries, which is how one table can span hundreds of hooks.
+
+A policy declares itself with a macro whose first line is:
+
+```c
+#define MAC_POLICY_SET(mpops, mpname, mpfullname, mpflags, privdata_wanted) \
+```
+
+(`sys/security/mac/mac_policy.h`) — the arch-handbook describes it as naming the policy, providing the entry-point vector, supplying load-time flags, and optionally requesting that the framework allocate label state for it.
 
 ## Deep Dive
 
-### Credential life cycle: share, then copy-on-write
+### 1. `kern_setgroups()` — the copy-then-swap pattern in one function
 
-`fork()` does not copy the credential. The child inherits the parent's `struct ucred` by taking a reference — `crhold()` bumps `cr_ref`, and the shared credential's `cr_users` climbs. This is deliberate: the credential's biggest members are the supplementary group array and the MAC label, and neither changes on a plain `fork()`. Copying them would make every process creation pay for a group-array `bcopy` and a label operation it did not need.
+This is the clearest example of how identity changes are committed, quoted from `sys/kern/kern_prot.c` (the `kern_setgroups()` body, around line 1323):
 
-The cost is deferred to the first mutation. When a process calls [`setuid(2)`](../../lib/libsys/setuid.2), [`setgroups(2)`](../../lib/libsys/setgroups.2), or [`setcred(2)`](../../lib/libsys/setcred.2), the path runs through `kern_setcred()` in `kern_prot.c`, which calls the `change_*` helpers. Those helpers check `cr_users`; if the credential is still shared, they call `crcowget()` to make a private copy first, and only then write the new id. `crcopy()` is the underlying field copier; the `cr_startcopy`/`cr_endcopy` window tells it which scalar id fields to copy by value while `cr_groups` and `cr_label` are shared by reference (the group list is re-shared via `crsetgroups_internal()`, and the label is re-linked via the MAC credential entry points in `mac_cred.c`). Once `cr_users` is 1, later mutations write in place with no copy.
+```c
+int
+kern_setgroups(struct thread *td, int *ngrpp, gid_t *groups, bool includes_egid)
+{
+	struct proc *p = td->td_proc;
+	struct ucred *newcred, *oldcred;
+	gid_t egid;
+	int ngrp, error;
 
-On [`execve(2)`](../../lib/libsys/execve.2) the credential is normally carried across unchanged. The setuid/setgid bits on the executable are the one exception: `exec_check_permissions()` in the exec path may drop the effective id to the file's owner and set the saved id to the old effective id, which is exactly the round-trip the three-id design exists to support — a setuid binary can drop to its file owner, do the unprivileged work, and restore the effective id from the saved id without the caller having to remember it.
+	ngrp = *ngrpp;
+	/* Sanity check size. */
+	if (ngrp < 0 || ngrp > (includes_egid ? ngroups_max + 1 : ngroups_max))
+		return (EINVAL);
 
-The [`setcred(2)`](../../lib/libsys/setcred.2) system call is the atomic variant: `sys_setcred()` → `user_setcred()` → `kern_setcred()` sets the whole id set and group list in one step, again gated by the same copy-on-write logic.
+	if (includes_egid) {
+		if (ngrp > 0) {
+			egid = groups[0];
+			groups++;
+			ngrp--;
+		} else
+			includes_egid = false;
+	}
 
-### The privilege funnel
+	AUDIT_ARG_GROUPSET(groups, ngrp);
+	if (includes_egid)
+		AUDIT_ARG_EGID(egid);
 
-`priv_check()` is the single place the kernel asks "may this credential do X?" Its pipeline is short and fixed. The MAC pre-check runs first:
+	groups_normalize(&ngrp, groups);
+	*ngrpp = includes_egid ? ngrp + 1 : ngrp;
+
+	newcred = crget();
+	crextend(newcred, ngrp);
+	PROC_LOCK(p);
+	execve_block_pass(td);
+	oldcred = crcopysafe(p, newcred);
+
+#ifdef MAC
+	/*
+	 * We pass NULL here explicitly if we don't have any supplementary
+	 * groups mostly for the sake of normalization, but also to avoid/detect
+	 * a situation where a MAC module has some assumption about the layout
+	 * of `groups` matching historical behavior.
+	 */
+	error = mac_cred_check_setgroups(oldcred, ngrp,
+	    ngrp == 0 ? NULL : groups);
+	if (error != 0)
+		goto fail;
+
+	if (includes_egid) {
+		error = mac_cred_check_setegid(oldcred, egid);
+		if (error != 0)
+			goto fail;
+	}
+#endif
+
+	error = priv_check_cred(oldcred, PRIV_CRED_SETGROUPS);
+	if (error != 0)
+		goto fail;
+
+	if (includes_egid) {
+		error = priv_check_cred(oldcred, PRIV_CRED_SETEGID);
+		if (error != 0)
+			goto fail;
+	}
+
+	crsetgroups_internal(newcred, ngrp, groups);
+	if (includes_egid)
+		change_egid(newcred, egid);
+	setsugid(p);
+	proc_set_cred(p, newcred);
+	PROC_UNLOCK(p);
+	crfree(oldcred);
+	return (0);
+
+fail:
+	PROC_UNLOCK(p);
+	crfree(newcred);
+	return (error);
+}
+```
+
+Read the ordering as a checklist, because it is the same checklist every identity change in the file follows:
+
+1. **Build before you check.** `crget()` allocates a fresh credential from the `M_CRED` allocation domain declared at the top of `kern_prot.c`, and `crextend(newcred, ngrp)` grows the group array to the requested size (the `cr_agroups` field records what was actually allocated). Nothing has been published yet, so a failure here costs one `crfree(newcred)`.
+2. **Take the process lock.** `PROC_LOCK(p)` serialises against other threads of the same process racing to change identity.
+3. **Block exec.** `execve_block_pass(td)` prevents a [`execve(2)`](../../lib/libsys/execve.2) from running concurrently and computing its credential checks off a half-updated process. `execve_nosetid()`, `execve_unblock()` and `execve_block()` are the family declared in the same area of the tree.
+4. **Copy-on-write the old credential.** `oldcred = crcopysafe(p, newcred)` is the interesting one: if the process's current credential is shared (refcount or `cr_users` greater than one — other threads, or a parent still pointing at it), it is copied and the process is switched onto the copy *before* anyone looks at it. That is what makes it safe to pass `oldcred` to the checks below while another thread may still be using the original. The sibling functions in the same file are `crcopy()`, `crcowget()`, `crcowfree()`, `crcowsync()`, `crdup()`, `crhold()`, `crfree()`, and `_proc_set_cred()`.
+5. **Ask MAC first, then privilege.** `mac_cred_check_setgroups()` and `mac_cred_check_setegid()` run before `priv_check_cred(oldcred, PRIV_CRED_SETGROUPS)`. The reason is that MAC is being asked about the *proposed* value on the *old* credential — a policy that forbids a process from ever becoming a member of group X must get a veto before the privilege layer decides whether the caller is allowed to try.
+6. **Commit under the lock, then release.** `crsetgroups_internal()` fills the new credential, `setsugid(p)` marks the process as having had its identity changed (which is what makes [`issetugid(2)`](../../lib/libsys/issetugid.2) return true and suppresses setuid-binary behaviour), `proc_set_cred(p, newcred)` publishes it, and `crfree(oldcred)` drops the caller's reference. If the refcount hits zero the structure is freed by `crfree_final()`, declared static near the top of the file.
+
+The [`setuid(2)`](../../lib/libsys/setuid.2) path is the same shape: `change_euid()`, `change_ruid()`, `change_svuid()`, `change_egid()`, `change_rgid()`, `change_svgid()` are the single-field mutators, each of which also refreshes `cr_uidinfo`/`cr_ruidinfo` (the per-uid resource-accounting pointers) and calls `setsugid()`.
+
+### 2. Who shares a credential, and who gets a copy
+
+The `cr_users` field ("proc + thread using this cred") and the `cr_ref` count together answer this. Threads of a process point at the *same* `struct ucred` — there is no per-thread copy — so [`setuid(2)`](../../lib/libsys/setuid.2) in one thread appears to change the identity of all of them, mediated by the copy-on-write in step 4 above. A `fork()` that does not change identity does not need a new credential at all; the child process inherits a reference. `exec` is where a fresh credential is computed, because the image being loaded may be setuid/setgid and the file's ownership and mode must be re-evaluated; `exec_check_permissions()` in `sys/kern/kern_exec.c` is the VFS-side gate and the `execve_nosetid()` family above is the concurrency gate.
+
+The distinction that matters when reading code is between *holding* a credential (`crhold()`, which only bumps `cr_ref`) and *mutating* one (which requires that you own it exclusively, established by `crcowget()`/`crcowfree()`/`crcowsync()` or by `crcopysafe()`).
+
+### 3. `priv_check_cred()` — the funnel, line by line
+
+From `sys/kern/kern_priv.c`, the whole decision function:
+
+```c
+/*
+ * Check a credential for privilege.  Lots of good reasons to deny privilege;
+ * only a few to grant it.
+ */
+int
+priv_check_cred(struct ucred *cred, int priv)
+{
+	int error;
+
+	KASSERT(PRIV_VALID(priv), ("priv_check_cred: invalid privilege %d",
+	    priv));
+
+	switch (priv) {
+	case PRIV_VFS_LOOKUP:
+		return (priv_check_cred_vfs_lookup(cred));
+	case PRIV_VFS_GENERATION:
+		return (priv_check_cred_vfs_generation(cred));
+	}
+
+	/*
+	 * We first evaluate policies that may deny the granting of
+	 * privilege unilaterally.
+	 */
+	error = priv_check_cred_pre(cred, priv);
+	if (error)
+		goto out;
+
+	/*
+	 * Jail policy will restrict certain privileges that may otherwise be
+	 * be granted.
+	 */
+	error = prison_priv_check(cred, priv);
+	if (error)
+		goto out;
+	...
+	if (suser_enabled(cred)) {
+		switch (priv) {
+		case PRIV_MAXFILES:
+		case PRIV_MAXPROC:
+		case PRIV_PROC_LIMIT:
+			if (cred->cr_ruid == 0) {
+				error = 0;
+				goto out;
+			}
+			break;
+		case PRIV_VFS_READ_DIR:
+			/*
+			 * Allow PRIV_VFS_READ_DIR for root if we're not in a
+			 * jail, otherwise deny unless a MAC policy grants it.
+			 */
+			if (jailed(cred))
+				break;
+			/* FALLTHROUGH */
+		default:
+			if (cred->cr_uid == 0) {
+				error = 0;
+				goto out;
+			}
+			break;
+		}
+	}
+	...
+	return (priv_check_cred_post(cred, priv, error, false));
+out:
+	return (priv_check_cred_post(cred, priv, error, true));
+}
+
+int
+priv_check(struct thread *td, int priv)
+{
+
+	KASSERT(td == curthread, ("priv_check: td != curthread"));
+
+	return (priv_check_cred(td->td_ucred, priv));
+}
+```
+
+Six stages, in a fixed order:
+
+**Stage 0 — special cases.** `PRIV_VFS_LOOKUP` and `PRIV_VFS_GENERATION` are split out into their own functions because they are on the hottest paths in the VFS; the slow-path variant visible in the file is `priv_check_cred_vfs_lookup_slow()`, marked `__noinline`, which exists so the common case stays inline.
+
+**Stage 1 — `priv_check_cred_pre()`.** This is a thin wrapper:
 
 ```c
 static __always_inline int
@@ -149,7 +527,13 @@ priv_check_cred_pre(struct ucred *cred, int priv)
 }
 ```
 
-If a loaded policy vetoes the privilege, the check fails before any root or jail logic runs. The suser test is what most callers think of as "am I root," but in FreeBSD it is itself jail-aware:
+MAC gets a *unilateral veto* here, before the jail and before the super-user rule. This is the mechanism by which a MAC policy can make root powerless.
+
+**Stage 2 — `prison_priv_check(cred, priv)`.** The jail's say. This is the call that makes a jail a [consumer](../geom/README.md#glossary) of the privilege funnel rather than a parallel system: `sys/kern/kern_jail.c` contains a switch over `PRIV_*` values deciding which operations a jailed process may not perform, and the comment in `sys/sys/priv.h` quoted earlier instructs kernel developers to update that switch whenever they add a privilege.
+
+**Stage 3 — sysctl overrides.** `unprivileged_mlock` and `unprivileged_read_msgbuf` are plain `static int` globals with `SYSCTL_INT` bindings under `security.bsd`, letting an administrator widen what unprivileged processes may do without touching code.
+
+**Stage 4 — the super-user rule.** `suser_enabled(cred)` is not a global boolean but a per-jail allow flag:
 
 ```c
 static bool
@@ -160,98 +544,233 @@ suser_enabled(struct ucred *cred)
 }
 ```
 
-So "uid 0 has privilege" really means "uid 0 and its jail has the `PR_ALLOW_SUSER` bit," which is what the `security.bsd.suser_enabled` sysctl (`sysctl_kern_suser_enabled`) sets. After the suser test, `prison_priv_check()` in `kern_jail.c` applies the per-privilege jail policy, and the MAC post-check gives policies a final say. The VFS-specific variants (`priv_check_cred_vfs_lookup()`, `priv_check_cred_vfs_generation()`) exist so that path-lookup privilege can be checked against the right mount's generation without re-deriving it on every call.
+with a `SYSCTL_PROC` binding on `_security_bsd`/`suser_enabled` whose handler calls `prison_set_allow(cred, PR_ALLOW_SUSER, enabled)`. Because the sysctl is declared `CTLFLAG_PRISON`, the same knob can be turned per-jail. Note the `PRIV_VFS_READ_DIR` case: root outside a jail gets it, root inside one does not — unless a MAC policy grants it in stage 5.
 
-The engineering point is separation of mechanism from policy: `priv_check` is the mechanism (a named, numbered, checkable capability), and the meaning of each `PRIV_*` plus who may hold it is policy, spread across the root test, the jail, and the MAC layer. Adding a new privileged operation means adding one `PRIV_*` and one `priv_check` call — and, per the header comment, deciding its jail behavior in `prison_priv_check()`.
-
-### How a MAC policy interposes
-
-A policy module is a loadable kernel module that fills a `struct mac_policy_ops` table and registers it with `MAC_POLICY_SET`. The simplest possible module, `mac_none` (`sys/security/mac_none/mac_none.c`), shows the whole registration surface:
+**Stage 5 — `priv_check_cred_post()`.** The grant path:
 
 ```c
-static struct mac_policy_ops none_ops =
+static __always_inline int
+priv_check_cred_post(struct ucred *cred, int priv, int error, bool handled)
 {
-};
 
-MAC_POLICY_SET(&none_ops, mac_none, "TrustedBSD MAC/None",
-    MPC_LOADTIME_FLAG_UNLOADOK, NULL);
-```
+	if (__predict_true(handled))
+		goto out;
+	/*
+	 * Now check with MAC, if enabled, to see if a policy module grants
+	 * privilege.
+	 */
+#ifdef MAC
+	if (mac_priv_grant(cred, priv) == 0) {
+		error = 0;
+		goto out;
+	}
+#endif
 
-`mac_none` implements no entry points — it exists to measure the framework's overhead. A real policy fills the `mpo_*` slots it cares about and leaves the rest NULL. On registration the framework assigns the policy a slot number and records it in the loaded-policy list; on every subsequent check, `MAC_POLICY_PERFORM(operation, args...)` (in `mac_internal.h`) walks that list and invokes each policy's `operation`, OR-ing the returned errors so that any single denial vetoes the operation.
-
-Labels are the other half. Every label is allocated from one [UMA](../vm/README_bcache.md#glossary) [zone](../vm/README.md#glossary) (`mac_label.c`):
-
-```c
-static uma_zone_t	zone_label;
-
-void
-mac_labelzone_init(void)
-{
-	zone_label = uma_zcreate("MAC labels", sizeof(struct label),
-	    mac_labelzone_ctor, mac_labelzone_dtor, NULL, NULL,
-	    UMA_ALIGN_PTR, 0);
-}
-
-void
-mac_init_label(struct label *label)
-{
-	bzero(label, sizeof(*label));
-	label->l_flags = MAC_FLAG_INITIALIZED;
-}
-
-intptr_t
-mac_label_get(struct label *l, int slot)
-{
-	KASSERT(l != NULL, ("mac_label_get: NULL label"));
-	return (l->l_perpolicy[slot]);
+	/*
+	 * The default is deny, so if no policies have granted it, reject
+	 * with a privilege error here.
+	 */
+	error = EPERM;
+out:
+	if (SDT_PROBES_ENABLED()) {
+		if (error)
+			SDT_PROBE1(priv, kernel, priv_check, priv__err, priv);
+		else
+			SDT_PROBE1(priv, kernel, priv_check, priv__ok, priv);
+	}
+	return (error);
 }
 ```
 
-The zone constructor zeroes each label and sets `MAC_FLAG_INITIALIZED`, so a policy that loads late still sees a clean NULL in its slot. `mac_label_get`/`mac_label_set` are the only way a policy touches its slot, which is what keeps the framework generic.
+Two things to notice. The default is deny — if nothing granted the privilege, the result is `EPERM`, and the `handled` flag is what distinguishes "somebody already decided" from "nobody decided, ask MAC and then deny". And the two SDT probes — SDT being "statically defined tracing", the in-kernel static trace-point mechanism DTrace attaches to (`priv__ok` and `priv__err`, both declared in `kern_priv.c` with `SDT_PROBE_DEFINE1(priv, kernel, priv_check, ...)`) fire on *every* privilege decision, which is what makes it possible to audit an entire system's privilege usage with one DTrace script (DTrace is FreeBSD's dynamic tracing framework: it runs small programs inside the running kernel and reports what they observe).
 
-### Process and VFS hooks
+### 4. The MAC dispatch: fastpath flags and inline wrappers
 
-`mac_process.c` attaches a label to each process. `mac_proc_init()` allocates `p->p_label` from the label zone and runs `MAC_POLICY_PERFORM(proc_init_label, label)` so each policy can initialize its slot; `mac_proc_destroy()` frees it. `mac_thread_userret()` is the [hook](../netgraph/README.md#glossary) for policies with floating process labels — a label that changes at the process boundary (for example, dropping privilege on `exec`) — because that is the one point where the process lock can be taken safely on the way back to user space.
-
-`mac_vfs.c` interposes on the vnode operations. Its check entry points — `mac_vnode_check_read()`, `mac_vnode_check_readdir()`, and their write/stat/execute siblings — are called from the VFS layer at the same points the discretionary permission check runs. Each one forwards to the policies and composes the verdicts. The framework does not re-derive the vnode contract; it adds a mandatory vote at the existing decision points. (The full vnode locking and operation model belongs to the VFS chapter.)
-
-### Example 1: mac_mls — multilevel labels
-
-`mac_mls` (`sys/security/mac_mls/`) is a fixed-label confidentiality policy. Its label type, verbatim from `sys/security/mac_mls/mac_mls.h`:
+`sys/security/mac/mac_framework.c` declares one boolean per hook, with an apology in the comment:
 
 ```c
-struct mac_mls_element {
-	u_short	mme_type;
-	u_short	mme_level;
-	u_char	mme_compartments[MAC_MLS_MAX_COMPARTMENTS >> 3];
-};
+/*
+ * Flags for inlined checks. Note this would be best hotpatched at runtime.
+ * The following is a band-aid.
+ *
+ * Use FPFLAG for hooks running in commonly executed paths and FPFLAG_RARE
+ * for the rest.
+ */
+#define FPFLAG(f)	\
+bool __read_frequently mac_##f##_fp_flag
 
-struct mac_mls {
-	int			mm_flags;
-	struct mac_mls_element	mm_effective;
-	struct mac_mls_element	mm_rangelow, mm_rangehigh;
-};
+#define FPFLAG_RARE(f)	\
+bool __read_mostly mac_##f##_fp_flag
+
+FPFLAG(priv_check);
+FPFLAG(priv_grant);
+FPFLAG(vnode_check_lookup);
+FPFLAG(vnode_check_open);
+FPFLAG(vnode_check_stat);
+FPFLAG(vnode_check_read);
+FPFLAG(vnode_check_write);
+FPFLAG(vnode_check_mmap);
+FPFLAG_RARE(vnode_check_poll);
+FPFLAG_RARE(vnode_check_rename_from);
+FPFLAG_RARE(vnode_check_access);
+FPFLAG_RARE(vnode_check_readlink);
+FPFLAG_RARE(pipe_check_stat);
+FPFLAG_RARE(pipe_check_poll);
+FPFLAG_RARE(pipe_check_read);
+FPFLAG_RARE(ifnet_create_mbuf);
+FPFLAG_RARE(ifnet_check_transmit);
 ```
 
-An MLS (Multi-Level Security) label has an *effective* element plus a *range* (`mm_rangelow`..`mm_rangehigh`), each element a type, a sensitivity level, and a 256-bit compartment bitmap (`MAC_MLS_MAX_COMPARTMENTS` is 256). The types encode the dominance relations: `MAC_MLS_TYPE_LEVEL` (a hierarchical level), `MAC_MLS_TYPE_LOW` (dominated by any label), `MAC_MLS_TYPE_HIGH` (dominates any label), and `MAC_MLS_TYPE_EQUAL`. The policy's `mls_vnode_check_read()` and `mls_vnode_check_readdir()` compare the subject's effective label against the object's and deny reads that would move information the wrong way — the Bell-LaPadula "no read down" rule, expressed as a label comparison in a policy slot. Labels persist on files through the `mac_mls` system extended attribute (`MAC_MLS_EXTATTR_NAME`), so the label survives reboot.
-
-### Example 2: mac_bsdextended / ugidfw — rule-based file access
-
-`mac_bsdextended` (`sys/security/mac_bsdextended/`) is the "ugidfw" policy: firewall-like rules that grant or deny specific rights to specific users on specific objects, independent of file permissions. Its rule model, from `sys/security/mac_bsdextended/mac_bsdextended.h`:
+The engineering problem: a kernel with no MAC policy loaded must not pay for a loop over an empty policy list on every `open()`. The solution is a per-hook boolean that a policy sets when it registers, plus an inline wrapper that tests it. From `sys/security/mac/mac_framework.h`:
 
 ```c
-struct mac_bsdextended_subject {
-	int	mbs_flags;
-	int	mbs_neg;
-	uid_t	mbs_uid_min;
-	uid_t	mbs_uid_max;
-	gid_t	mbs_gid_min;
-	gid_t	mbs_gid_max;
-	int	mbs_prison;
-};
+#define mac_vnode_check_open_fp_flag false
+#endif
+#define mac_vnode_check_open_enabled() __predict_false(mac_vnode_check_open_fp_flag)
+static inline int
+mac_vnode_check_open(struct ucred *cred, struct vnode *vp,
+    accmode_t accmode)
+{
+
+	mac_vnode_assert_locked(vp, "mac_vnode_check_open");
+	if (mac_vnode_check_open_enabled())
+		return (mac_vnode_check_open_impl(cred, vp, accmode));
+	return (0);
+}
 ```
 
-A rule pairs a subject (a uid range, a gid range, a jail, optionally negated) with an object match and a rights mask. The rights are the `MBI_*` bits — `MBI_EXEC` (000100), `MBI_WRITE` (000200), `MBI_READ` (000400), `MBI_ADMIN` (010000), `MBI_STAT` (020000), `MBI_APPEND` (040000) — deliberately redefined here rather than reusing the vnode `V*` bits, so the user/kernel ABI is stable if the in-kernel values change. A rule is a `struct mac_bsdextended_rule` holding a `mbr_subject` and a `mbr_object`. The module keeps up to `MAC_BSDEXTENDED_MAXRULES` (250) rules behind `ugidfw_mtx`, with `security.mac.bsdextended.enabled` and `.logging` sysctls. On a vnode check it walks the rules, finds the first match, and returns the rights the match grants or denies — a concrete, administrator-writable policy that rides the same `mpo_vnode_check_*` hooks as MLS.
+So the public name `mac_vnode_check_open()` is a wrapper; the real dispatch lives in `mac_vnode_check_open_impl()`, which is where the [vnode](README_syscall.md#glossary) hooks actually live — `sys/security/mac/mac_vfs.c` owns the whole `vnode_*` namespace. The body is short enough to show in full, and it is the template every other hook in the file follows:
+
+```c
+MAC_CHECK_PROBE_DEFINE3(vnode_check_open, "struct ucred *", "struct vnode *",
+    "accmode_t");
+
+int
+mac_vnode_check_open_impl(struct ucred *cred, struct vnode *vp, accmode_t accmode)
+{
+	int error;
+
+	ASSERT_VOP_LOCKED(vp, "mac_vnode_check_open");
+
+	MAC_POLICY_CHECK(vnode_check_open, cred, vp, vp->v_label, accmode);
+	MAC_CHECK_PROBE3(vnode_check_open, error, cred, vp, accmode);
+
+	return (error);
+}
+```
+
+Three things to take from it. The `ASSERT_VOP_LOCKED()` at the top is the implementation-side half of the `mac_vnode_assert_locked()` the wrapper above performs — the vnode must be locked before a policy reads it. `MAC_POLICY_CHECK()` is the line that does all the work: it walks the list of loaded policies, calls each one's `mpo_vnode_check_open` entry point, and folds the results into `error`. And `MAC_CHECK_PROBE3()` fires the `mac__check__ok`/`mac__check__err` DTrace probes for this hook, declared by the `MAC_CHECK_PROBE_DEFINE3()` macro immediately above it. Note also that the call passes `vp->v_label` — the object's label — as an extra argument, so a policy sees both the [subject](#glossary)'s state and the object's. §5 unpacks `MAC_POLICY_CHECK()`. When MAC is not compiled in the compiler folds the whole thing to `return 0`, because the header defines `mac_vnode_check_open_fp_flag` as the literal `false`; when MAC is compiled in but no policy has registered, the cost is one predictable branch on `fp_flag` (`__predict_false` tells the branch predictor which way it usually goes). The same pattern covers `mac_vnode_check_stat`, `mac_vnode_check_read`, `mac_vnode_check_write`, `mac_vnode_check_poll`, `mac_vnode_check_readlink`, and so on. The wrappers also carry `mac_vnode_assert_locked(vp, "...")` — a locking assertion, because a policy evaluating a vnode needs that vnode to be stable while it reads it.
+
+Note the two-credential convention visible in the declarations:
+
+```c
+int	mac_vnode_check_poll(struct ucred *active_cred,
+	    struct ucred *file_cred, struct vnode *vp);
+int	mac_vnode_check_stat_impl(struct ucred *active_cred,
+	    struct ucred *file_cred, struct vnode *vp);
+```
+
+`active_cred` is who is doing the operation; `file_cred` is who opened the file. They differ when a process holds a file descriptor it inherited from a setuid program or from another process — a distinction that only exists because credentials are reference-counted objects that outlive the process that created them.
+
+The header also states the naming rule for all of these entry points:
+
+```c
+/*
+ * Entry points to the TrustedBSD MAC Framework from the remainder of the
+ * kernel: entry points are named based on a principle object type and an
+ * action relating to it.  They are sorted alphabetically first by object
+ * type and then action.  In some situations, the principle object type is
+ * obvious, and in other cases, less so as multiple objects may be inolved
+ * in the operation.
+ */
+```
+
+which is why `mac_vfs.c` (quoted above), `mac_process.c` (§5), `mac_socket.c`, `mac_pipe.c`, `mac_prison.c` and friends each own one namespace of hooks.
+
+### 5. How multiple policies compose their verdicts
+
+The Quick Summary promised that the framework "composes the verdicts of all loaded policies into a single allow/deny", and the `mac_framework.c` header comment quoted in Architecture names the "error composition operator" as one of the things the file implements. Here is what that means concretely.
+
+**The walk.** Every hook body in the tree funnels into one macro, `MAC_POLICY_CHECK()`, declared in `sys/security/mac/mac_internal.h`. It iterates the framework's list of loaded policies, skips any policy whose entry point is NULL, calls the rest, and folds each return value into an accumulator. The composition step is this line of the macro:
+
+```c
+				result = result composition		\
+				    mpc->mpc_ops->mpo_ ## operation	\
+				    (args);				\
+```
+
+The two lists it walks are `mac_static_policy_list` (policies compiled into the kernel) and `mac_policy_list` (loadable modules registered at runtime), both of which hold `struct mac_policy_conf` entries on their `mpc_list` links. The dynamic list is protected by a reader-preferring lock taken through `mac_policy_slock_nosleep()`/`mac_policy_slock_sleep()`, so a hook can run concurrently with other hooks while a policy is being registered or unregistered.
+
+**The operator.** "Composition" is not a metaphor and not something a policy chooses: it is a single hard-coded function, `mac_error_select()`, declared in `mac_internal.h` among the framework infrastructure functions and implemented in `mac_framework.c`:
+
+```c
+int	mac_error_select(int error1, int error2);
+```
+
+The arch-handbook states the rule plainly: the results of the policy modules "will be composed by the framework using a composition operator. This operator is currently hard-coded, and requires that all active policies must approve" the operation. So the semantics are **conjunctive, and every policy is consulted**:
+
+- A policy that does not implement the hook returns nothing and is skipped, so an uninterested policy is neutral.
+- A policy returning `0` (allow) leaves the accumulated result unchanged.
+- A policy returning a nonzero `errno` is a denial. Because the operator is conjunctive, **one denial is enough**: a deny from `mac_biba` cannot be outvoted by a grant from `mac_bsdextended`, no matter which policy is earlier on the list.
+- The error code handed back to the caller is whichever code the operator selects from the codes it combined. Since the operator is fixed and the policies are independent, a caller should treat any nonzero return as "denied" and must not assume the `errno` identifies which policy denied it.
+
+This is also why there is no "grant" path on a check hook. A policy may only veto. The one place the framework lets a policy *grant* something is the privilege funnel, where `mac_priv_grant()` is consulted in `priv_check_cred_post()` (Stage 5 of §3) — and even there it cannot rescue an operation that `priv_check_cred_pre()` already vetoed.
+
+**The process-side variant.** `sys/security/mac/mac_process.c` owns the `proc_*` namespace and shows the same shape with one extra argument — the target process — and one extra assertion, because a policy inspecting another process needs that process locked:
+
+```c
+MAC_CHECK_PROBE_DEFINE3(proc_check_signal, "struct ucred *", "struct proc *",
+    "int");
+
+int
+mac_proc_check_signal(struct ucred *cred, struct proc *p, int signum)
+{
+	int error;
+
+	PROC_LOCK_ASSERT(p, MA_OWNED);
+
+	MAC_POLICY_CHECK_NOSLEEP(proc_check_signal, cred, p, signum);
+	MAC_CHECK_PROBE3(proc_check_signal, error, cred, p, signum);
+
+	return (error);
+}
+```
+
+`cred` is the sender's credential and `p` is the *target* process, so a policy compares the sender's label against the target's rather than against its own. The `_NOSLEEP` variant of the macro takes the policy-list lock in a form that cannot block, which is what the caller wants when it already holds `PROC_LOCK` on the target; the vnode hooks use the sleeping variant instead, since they hold a vnode lock rather than a process lock. The same file also shows the label lifecycle side of the framework: `mac_proc_init()` allocates `p->p_label` only if `mac_labeled & MPC_OBJECT_PROC`, and `mac_proc_label_alloc()` runs `MAC_POLICY_PERFORM(proc_init_label, label)` so every loaded policy gets to initialise its slot.
+
+### 6. What a policy module registers
+
+A policy module in `sys/security/mac_*` builds a `struct mac_policy_ops` with only the entries it implements, wraps it in a `struct mac_policy_conf` via the `MAC_POLICY_SET()` macro, and registers. The framework keeps the registered policies on the `mpc_list` global list and version-checks against `MODULE_VERSION(kernel_mac_support, MAC_VERSION)`, which `mac_framework.c` declares as:
+
+```c
+MODULE_VERSION(kernel_mac_support, MAC_VERSION);
+```
+
+so a module built against a different framework version refuses to load rather than calling entry points that have moved. The framework exposes its own state through a sysctl [node](../netgraph/README.md#glossary) created in the same file:
+
+```c
+SYSCTL_NODE(_security, OID_AUTO, mac, CTLFLAG_RW | CTLFLAG_MPSAFE, 0,
+    "TrustedBSD MAC policy controls");
+```
+
+with `security.mac.version` bound to the running `mac_version`, and a `SYSCTL_JAIL_PARAM_NODE(mac, "Jail parameters for MAC policy controls")` so that per-jail policy settings can be set at [`jail(8)`](../../usr.sbin/jail/jail.8) creation time.
+
+**Example: `mac_bsdextended` / `ugidfw`.** This module (`sys/security/mac_bsdextended/`) implements rule-based file access control: an administrator writes rules of the form "uid A may not stat, read, write or execute objects owned by uid B in this directory", and the module evaluates them at the vnode entry points. It is the shipped policy that most closely resembles a traditional firewall — hence the [`ugidfw(8)`](../../usr.sbin/ugidfw/ugidfw.8) userland tool — and it demonstrates that a MAC policy need not use labels at all: it can key entirely off the discretionary identifiers already present in `struct ucred`, which is exactly the flexibility the arch-handbook describes when it says the framework "can also be used to implement purely discretionary policies".
+
+**Example: `mac_mls` and `mac_biba`.** These are multilevel-security and Biba integrity policies (`sys/security/mac_mls/`, `sys/security/mac_biba/`). Each subject and object carries a label made of a hierarchical grade plus non-hierarchical components; MLS enforces no-read-up / no-write-down (secrecy: you may not read a higher grade, nor write to a lower one), Biba enforces the reverse (integrity). The FreeBSD Handbook describes the predefined grades as `low`, `equal` and `high`, and the tunables as `security.mac.biba.enabled` and `security.mac.biba.ptys_equal` (the analogous `security.mac.mls.*` settings exist for MLS). These are the policies that actually use the per-policy slot in `struct label`: the framework allocates the slot at registration, the policy's label init/destroy/recycle entry points (`mpo_*_init_label`, `mpo_*_destroy_label`, `mpo_*_recycle_label`) manage the storage, and the `check` entry points compare subject and object labels to reach a verdict.
+
+### 7. How jails and Capsicum reduce to this substrate
+
+A jail is `cred->cr_prison`. Entering a jail is a credential change: the new `struct prison` reference is installed into a new credential by the same copy-then-swap machinery, and from then on `jailed(cred)` is true, `suser_enabled()` can be false for that credential, and `prison_priv_check()` restricts the privilege set. Nothing in `priv_check(9)` knows what a jail *is*; it only knows to call `prison_priv_check()` and `prison_allow()`.
+
+Capability mode is `CRED_FLAG_CAPMODE` in `cr_flags`, tested through `IN_CAPABILITY_MODE(td)` — visible in ordinary syscall code in `kern_prot.c`, where `sys_getpgid()` and `sys_getsid()` begin with:
+
+```c
+		if (IN_CAPABILITY_MODE(td) && uap->pid != td->td_proc->p_pid)
+			return (ECAPMODE);
+```
+
+[`cap_enter(2)`](../../lib/libsys/cap_enter.2) sets the flag on a new credential; the per-file-descriptor rights that Capsicum adds are stored on the file descriptor, not on the credential, so the credential only has to say "this process is in capability mode". Both features are therefore *consumers*: a field and a flag on `struct ucred`, plus extra checks at the call sites, rather than independent access-control systems.
 
 ## Flow / Diagram
 
@@ -260,79 +779,85 @@ classDiagram
   class ucred {
     +mtx cr_mtx
     +long cr_ref
-    +u_int cr_users
-    +u_int cr_flags
-    +uid_t cr_uid
-    +uid_t cr_ruid
-    +uid_t cr_svuid
-    +gid_t cr_gid
+    +uint cr_users
+    +uint cr_flags
+    +int cr_ngroups
+    +uid cr_uid
+    +uid cr_ruid
+    +uid cr_svuid
     +prison cr_prison
+    +loginclass cr_loginclass
     +label cr_label
     +gid_t cr_groups
-    +int cr_ngroups
-  }
-  class prison {
-    +int pr_id
   }
   class label {
     +int l_flags
     +intptr_t l_perpolicy
   }
+  class prison {
+    +int pr_id
+    +uint pr_flags
+    +uint pr_allow
+    +int pr_securelevel
+    +label pr_label
+    +prison pr_parent
+  }
+  class loginclass {
+    +char lc_name
+    +uint lc_refcount
+    +racct lc_racct
+  }
   class mac_policy_conf {
     +char mpc_name
-    +int mpc_version
-    +int mpc_slot
+    +char mpc_fullname
     +mac_policy_ops mpc_ops
-    +int mpc_flags
     +int mpc_loadtime_flags
+    +int mpc_field_off
+    +mac_policy_conf mpc_list
   }
   class mac_policy_ops {
     +mpo_init()
     +mpo_destroy()
     +mpo_syscall()
-    +mpo_cred_check_setcred()
-    +mpo_process_check_setcred()
-    +mpo_vnode_check_read()
+    +mpo_cred_check_setuid()
+    +mpo_cred_check_setegid()
+    +mpo_vnode_check_open()
+    +mpo_proc_check_signal()
+    +mpo_label_init()
   }
-  class mac_mls {
-    +int mm_flags
-    +mac_mls_element mm_effective
-    +mac_mls_element mm_rangelow
-    +mac_mls_element mm_rangehigh
+  class xucred {
+    +uint cr_version
+    +uid cr_uid
+    +short cr_ngroups
+    +gid_t cr_gid
+    +pid cr_pid
   }
-  class mac_mls_element {
-    +u_short mme_type
-    +u_short mme_level
-    +u_char mme_compartments
+  class thread {
+    +ucred td_ucred
   }
-  class mac_bsdextended_rule {
-    +mac_bsdextended_subject mbr_subject
-    +mac_bsdextended_object mbr_object
+  class proc {
+    +ucred p_ucred
+    +prison p_prison
   }
-  class mac_bsdextended_subject {
-    +int mbs_flags
-    +int mbs_neg
-    +uid_t mbs_uid_min
-    +uid_t mbs_uid_max
-    +gid_t mbs_gid_min
-    +gid_t mbs_gid_max
-    +int mbs_prison
-  }
-  ucred --> prison : cr_prison
-  ucred --> label : cr_label
-  label --> mac_policy_conf : l_perpolicy slot
+  ucred "1" *-- "1" label : cr_label
+  ucred "1" --> "0..1" prison : cr_prison
+  ucred "1" --> "0..1" loginclass : cr_loginclass
+  ucred ..> xucred : cru2x projects
+  thread --> ucred : td_ucred shared
+  proc --> ucred : p_ucred shared
+  proc --> prison : p_prison
   mac_policy_conf --> mac_policy_ops : mpc_ops
-  mac_policy_conf ..> mac_mls : policy module
-  mac_policy_conf ..> mac_bsdextended_rule : policy module
-  mac_mls --> mac_mls_element : mm_effective
-  mac_bsdextended_rule --> mac_bsdextended_subject : mbr_subject
+  mac_policy_ops ..> label : allocates slot
+  mac_policy_ops ..> ucred : checks and labels
 ```
 
-The solid arrows are the pointer fields on the substrate itself: a `ucred` points at its `prison` (the jail) and at its `label` (the MAC tag). The `label`'s per-policy slot array is what ties it to the loaded `mac_policy_conf` entries. The dotted arrows are the "is-a policy module" relationship: `mac_mls` and `mac_bsdextended_rule` are concrete label types that live in a slot of the generic `label`, registered through a `mac_policy_conf`.
+The reading of the diagram: one `struct ucred` is shared by every thread of a process and referenced by the process itself; it owns exactly one `struct label` and points at one `struct prison` and one `struct loginclass`. A policy module never owns a credential — it holds a `struct mac_policy_ops` table referenced by its `struct mac_policy_conf`, and the framework calls into that table with a credential (and often a second, labeled object) as arguments. `struct xucred` hangs off the side as the userland projection produced by `cru2x()`.
 
 ## Advanced Notes
 
-**Debugging with DTrace.** The privilege funnel has its own SDT provider. `kern_priv.c` defines:
+### Auditing every privilege decision with DTrace
+
+`sys/kern/kern_priv.c` defines a DTrace [provider](../geom/README.md#glossary) and two probes:
 
 ```c
 SDT_PROVIDER_DEFINE(priv);
@@ -340,28 +865,80 @@ SDT_PROBE_DEFINE1(priv, kernel, priv_check, priv__ok, "int");
 SDT_PROBE_DEFINE1(priv, kernel, priv_check, priv__err, "int");
 ```
 
-So `priv:kernel:priv_check:priv__err` fires on every *denied* privilege check and carries the `PRIV_*` number — a direct trace of "who was refused what." The MAC framework has two providers, `mac` and `mac_framework`, with `mac:policy:register` and `mac:policy:unregister` (each carrying the `mac_policy_conf *`) and a `mac:policy:modevent` [probe](README_driver.md#glossary). Every check entry point is wrapped in `MAC_CHECK_PROBE_*` macros that emit `mac__check__ok` / `mac__check__err` pairs, so you can trace exactly which policy hook vetoed a particular vnode or cred operation.
+Because both fire from `priv_check_cred_post()` on every call, a single script answers "which privileges does this system actually use, and who is being denied them?":
 
-**Performance.** The framework is built to be cheap when no policy is loaded. `mac_labeled` (a bitmask of object classes that have at least one interested policy) lets the per-class entry points skip label allocation entirely — `mac_proc_init()` only allocates `p->p_label` when `mac_labeled & MPC_OBJECT_PROC`. Within a class, `struct mac_policy_fastpath_elem` (in `mac_framework.c`) records, per operation, which policies actually implement it, so `MAC_POLICY_PERFORM` skips NULL slots instead of calling a stub. `mac_none` exists precisely to measure this baseline. The `priv_check` VFS variants exist to avoid re-deriving the mount generation on the hot path of every lookup.
+```
+dtrace -n 'priv$target:::priv__err /execname != "dtrace"/ {
+    @deny[execname, arg0] = count(); }'
+```
 
-**Pitfalls.** Do not test `cr_uid == 0` directly — the header says so, and it is wrong in a jail (where `PR_ALLOW_SUSER` may be off) and under MAC. Always go through `priv_check(9)`. When adding a `PRIV_*`, update `prison_priv_check()` in `kern_jail.c` or the privilege will silently mean something different inside a jail. Remember that the credential is shared: any code that mutates a `ucred` in place must go through the copy-on-write gate (`crcowget`), or it will corrupt every sibling process sharing that credential. And a policy's label slot is not reclaimed on unload if the policy is labeled — the Handbook notes this bounds the number of unload/reload cycles a labeled policy can go through.
+`arg0` is the numeric `PRIV_*` value; decode it against `sys/sys/priv.h` (the header's comment warns that the numeric assignments are part of the loadable kernel module ABI, so they are stable across minor releases). The MAC framework has its own provider, declared in `sys/security/mac/mac_framework.c`:
 
-**Theory connection.** The whole chapter is the textbook separation of *mechanism* from *policy* (Operating System Concepts, "Mechanisms and Policies") made concrete: `priv_check` and the MAC dispatch are the mechanism, and the `PRIV_*` meanings, the jail policy, and each `mac_*` module are the policies. The three-id credential is the standard Unix setuid design (real/effective/saved) that lets a privileged process drop and restore privilege safely. `mac_mls` is Bell-LaPadula confidentiality (no read down, no write up) plus compartments; `mac_biba` is its integrity dual (no read up, no write down). The MAC framework's slot-based label is a clean way to compose multiple, independently loadable policies without any one of them knowing about the others — the same "policy as a pluggable module" idea the kernel uses for [KLD](README_kld.md#glossary) (kernel loadable modules) and the linker sets.
+```c
+SDT_PROVIDER_DEFINE(mac);
+SDT_PROVIDER_DEFINE(mac_framework);
+
+SDT_PROBE_DEFINE2(mac, , policy, modevent, "int",
+    "struct mac_policy_conf *");
+SDT_PROBE_DEFINE1(mac, , policy, register,
+    "struct mac_policy_conf *");
+SDT_PROBE_DEFINE1(mac, , policy, unregister,
+    "struct mac_policy_conf *");
+```
+
+The `mac$target::policy:register` [probe](../cddl/dev/dtrace/README.md#glossary) is how you find out which policies are loaded and in what order. Registration order does not decide the verdict — the framework walks the whole `mpc_list` and every policy must approve (Deep Dive §5) — but it does decide the order in which policies are consulted, and therefore whose label transitions and audit records land first.
+
+### Performance
+
+Three costs are worth knowing about. First, `priv_check_cred()` is called on paths that are not rare — a `switch` on `priv` plus several branches — which is why `PRIV_VFS_LOOKUP` and `PRIV_VFS_GENERATION` are peeled off at the top of the function and why the slow half of the lookup check is a separate `__noinline` function (`priv_check_cred_vfs_lookup_slow()`). Second, the MAC hooks are gated by the `mac_*_fp_flag` booleans described above; the source comment says plainly that this "would be best hotpatched at runtime" (patching live code in place, without a reboot) and calls itself "a band-aid", so on a kernel with MAC compiled in but no policy loaded the cost is a single predictable branch. Third, `struct ucred` is allocated from the `M_CRED` malloc domain declared in `kern_prot.c`, and the inline `cr_smallgroups[]` array exists to keep the common case to one allocation.
+
+### Races and the `cr_users` invariant
+
+The subtle bug class in this area is mutating a credential that someone else is still reading. `crcopysafe()` is the guard: it copies the credential if it is shared, so the caller can proceed on a private copy. `crcowget()`/`crcowfree()`/`crcowsync()` are the lower-level primitives for the same discipline. If you are reading or modifying `kern_prot.c`, the invariant to hold in mind is the one in the `struct ucred` comment: fields marked `(c)` are protected by `cr_mtx` and everything else is constant after creation. Reading a constant field needs no lock at all — which is why `sys_getuid()` in `kern_prot.c` can return `td->td_ucred->cr_ruid` with no locking whatsoever.
+
+A second race window is `exec` racing an identity change. That is why `kern_setgroups()` calls `execve_block_pass(td)` before doing any checks: the `execve_nosetid()`, `execve_block()`, `execve_block_wait()` and `execve_unblock()` family exists to serialise the credential computation in the exec path against a concurrent `setuid`-style change in another thread.
+
+### Pitfalls
+
+- **Testing `cred->cr_uid == 0` yourself.** The `struct ucred` comment forbids it, and for good reason: it bypasses `prison_priv_check()`, the `security.bsd.suser_enabled` sysctl, and the MAC veto in `priv_check_cred_pre()`. Use `priv_check(9)`.
+- **Caching a credential across a lock.** `crhold()` then dereferencing later is safe; `crhold()` then assuming the credential is *still the process's* is not. Another thread may have replaced it via `crcopysafe()`.
+- **Assuming a MAC label slot is stable.** Slot indices are never reclaimed, so a slot index is valid for the life of the system once allocated — but a policy that loads *late* will find NULL in labels that existed before it, which is exactly why the framework guarantees NULL and why the arch-handbook warns that policies enabling [Mbuf](../fs/nfs/README.md#glossary) (the kernel's network buffer, `struct mbuf`, which carries packet data) labeling without `MPC_LOADTIME_FLAG_NOTLATE` (the load-time flag declaring that the policy is registered at boot rather than loaded late, once the network subsystem is already running) must tolerate NULL label pointers, since in-flight Mbufs with no label storage can outlive the policy that loaded after them.
+- **Forgetting the two-credential hooks.** `mac_vnode_check_poll()` and `mac_vnode_check_stat()` take `active_cred` *and* `file_cred`. Writing a policy that only inspects the first one will miss inherited-descriptor cases.
+
+### Connection to OS theory
+
+Textbooks present access control as a reference monitor: a tamper-proof component that mediates every access between a subject and an object. The three requirements usually stated are *complete mediation* (every access is checked), *isolated correctness* (the mechanism is small enough to verify), and *verifiability*. FreeBSD's answer to each is visible in this chapter. Complete mediation is `priv_check(9)` — one function, so there is one place a check can be missing and one place to audit. Isolated correctness is the smallness of `kern_priv.c` (366 lines) combined with the fact that policy content lives in separately loadable modules under `sys/security/mac_*`. Verifiability is the `struct mac_policy_ops` table: a policy is a list of function pointers with a naming convention (`_check_` for vetoes, bare for notifications) that tells a reader what each entry may and may not do.
+
+The Bell-LaPadula and Biba models are usually taught as abstract lattices over security levels. `mac_mls` and `mac_biba` are those lattices turned into comparison functions over `struct label` slots, with the grade ordering implemented as a numeric comparison and the non-hierarchical categories as a bitmask intersection test. The lattice is not a metaphor in the source; it is literally the ordering function the policy's `check` entry points evaluate.
 
 ## See Also
 - [Jails — OS-level Isolation](README_jail.md)
 - [Capsicum — Capability Mode and Sandboxing](README_capsicum.md)
 - [VFS — Virtual File System Layer](../fs/README.md)
 
+**Source to read next**
+- [`sys/sys/ucred.h`](../sys/ucred.h) — the whole credential, in one header, with the lock annotations and the `NOCRED`/`FSCRED` sentinels.
+- [`sys/kern/kern_prot.c`](kern_prot.c) — 3316 lines of identity system calls; the `change_*id()` mutators and the `crcopy`/`crcow*`/`crcopysafe` family.
+- [`sys/kern/kern_priv.c`](kern_priv.c) — 366 lines; read it end to end once.
+- [`sys/sys/priv.h`](../sys/priv.h) — the numbered privilege namespace and the rules for adding to it.
+- [`sys/security/mac/mac_framework.c`](../security/mac/mac_framework.c) and `mac_framework.h` — registration, versioning, locking, the error composition operator (`mac_error_select()`), and the hook wrappers.
+- [`sys/security/mac/mac_policy.h`](../security/mac/mac_policy.h) — `struct mac_policy_ops`, `struct mac_policy_conf`, `MAC_POLICY_SET()`.
+- [`sys/security/mac/mac_vfs.c`](../security/mac/mac_vfs.c) and `mac_process.c` — the `vnode_*` and `proc_*` hook bodies quoted in §4 and §5; `mac_socket.c` and `mac_prison.c` follow the same shape for their own object types.
+- [`sys/security/mac/mac_internal.h`](../security/mac/mac_internal.h) — `struct label`, the `MAC_POLICY_CHECK()` / `MAC_POLICY_PERFORM()` macros, and the `mac_error_select()` declaration: the composition machinery behind §5.
+- [`sys/security/mac_bsdextended/`](../security/mac_bsdextended) and [`sys/security/mac_mls/`](../security/mac_mls), [`sys/security/mac_biba/`](../security/mac_biba) — two shipped policies, one rule-based and one lattice-based.
 
+**Related chapters**
+- Jails — `struct prison`, `prison_priv_check()`, `prison_allow()`, and the `PR_ALLOW_*` flags this chapter has only referenced.
+- Capsicum — `CRED_FLAG_CAPMODE`, `IN_CAPABILITY_MODE()`, and the per-file descriptor rights model.
+- VFS and vnodes — the `struct vnode` that `mac_vnode_check_*` hooks receive, and the discretionary permission checks that run alongside them.
+- Processes and threads — `struct proc`'s `p_ucred`, `struct thread`'s `td_ucred`, and the fork/exec paths that install credentials.
+- Resource limits and accounting — `struct racct`, [`login.conf(5)`](../../lib/libutil/login.conf.5), and how `cr_loginclass` reaches them.
 
-- **Jails** — the `cr_prison` field and `prison_priv_check()` in `kern_jail.c`; see the jail chapter for what a `prison` contains. [`jail(2)`](../../lib/libsys/jail.2).
-- **Capsicum / capabilities** — `CRED_FLAG_CAPMODE` and the per-fd rights table; see the Capsicum chapter. `capabilities(4)`, [`cap_enter(2)`](../../lib/libsys/cap_enter.2).
-- **Process management** — `fork`/`exec` and where the credential is carried; [`sys/kern/kern_fork.c`](kern_fork.c), [`sys/kern/kern_exec.c`](kern_exec.c).
-- **VFS** — the vnode operations the MAC hooks interpose on; see the VFS chapter.
-- **Source directories** — [`sys/kern/kern_prot.c`](kern_prot.c), [`sys/kern/kern_priv.c`](kern_priv.c), [`sys/sys/ucred.h`](../sys/ucred.h), [`sys/sys/priv.h`](../sys/priv.h), [`sys/security/mac/`](../security/mac), [`sys/security/mac_mls/`](../security/mac_mls), [`sys/security/mac_bsdextended/`](../security/mac_bsdextended).
-- **Man pages** — [`priv(9)`](../../share/man/man9/priv.9), [`mac(4)`](../../share/man/man4/mac.4), [`setcred(2)`](../../lib/libsys/setcred.2), [`jail(2)`](../../lib/libsys/jail.2), `capabilities(4)`, [`setuid(2)`](../../lib/libsys/setuid.2), [`setgroups(2)`](../../lib/libsys/setgroups.2).
+**Man pages**
+- `priv_check(9)`, [`ucred(9)`](../../share/man/man9/ucred.9), `mac_policy_register(9)`, [`mac(9)`](../../share/man/man9/mac.9)
+- [`setuid(2)`](../../lib/libsys/setuid.2), [`setgroups(2)`](../../lib/libsys/setgroups.2), [`issetugid(2)`](../../lib/libsys/issetugid.2), [`cap_enter(2)`](../../lib/libsys/cap_enter.2)
+- [`jail(8)`](../../usr.sbin/jail/jail.8), [`ugidfw(8)`](../../usr.sbin/ugidfw/ugidfw.8), [`mac_biba(4)`](../../share/man/man4/mac_biba.4), [`mac_mls(4)`](../../share/man/man4/mac_mls.4), [`login.conf(5)`](../../lib/libutil/login.conf.5), [`rctl(8)`](../../usr.bin/rctl/rctl.8)
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-09-01 00:47 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-07 17:41 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b13007-8f50b1db9`). AI-generated content — verify against source before relying on it._

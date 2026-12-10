@@ -9,106 +9,247 @@
 ---
 
 
+
 ## Quick Summary
 
-At layer 4 the kernel's job is to take a stream of IP packets and turn them into
-per-socket [state](../netpfil/pf/README.md#glossary). FreeBSD does this with two cooperating structures. `struct
-[inpcb](#glossary)` is the protocol-independent half: it records the socket's [four-tuple](#glossary)
-(local/remote address and port, plus the [FIB](README_ip.md#glossary)), owns the socket reference, and —
-crucially — is what gets hashed into the global inpcb hash tables. Those tables
-are the demux: an incoming TCP or UDP packet is looked up by its four-tuple and
-the matching socket is returned without any per-connection hop table. Every
-protocol that binds to an IP port — TCP, UDP, raw IP, divert — reuses the same
-`inpcb`, which is why `in_pcb.c` is shared by all of them.
+Every byte that enters or leaves a machine over IPv4 or IPv6 passes through
+two layers of bookkeeping that live in `sys/netinet`. The first is the
+protocol control block, `struct inpcb`, defined in `sys/netinet/in_pcb.h`.
+It answers one question and one question only: *given a packet on the wire,
+which socket does it belong to?* It holds the local and foreign address and
+port pairs, a back pointer to the `struct socket`, the security credential,
+the [MAC](../kern/README_cred.md#glossary) [label](../kern/README_cred.md#glossary), the cached route, and the links that thread it into the
+kernel's global hash tables. It knows nothing about sequences, windows, or
+retransmission timers. That ignorance is deliberate: the same `struct inpcb`
+serves TCP, UDP, raw IP, and the divert sockets, so it can only ever contain
+what all of them share.
 
-`struct tcpcb` hangs off the `inpcb` as its `ppcb` (private protocol control
-block) and carries everything TCP-specific: the send/receive sequence space, the
-RTT estimator, the congestion window and slow-start threshold, the timers, and
-the current state-machine state. UDP, by contrast, has almost no per-connection
-state at all — `struct udpcb` is a thin wrapper that mostly just points back at
-its `inpcb` — which is why `udp_usrreq.c` is a fraction the size of the TCP
-files and can lean on `in_pcb.c` for nearly all of its work.
+The second layer is `struct tcpcb`, defined in `sys/netinet/tcp_var.h`. A
+[tcpcb](#glossary) *embeds* an [inpcb](#glossary) as its very first member — `struct inpcb t_inpcb;` —
+so a TCP connection is a single contiguous allocation whose front half is
+generic and whose back half is TCP-specific. Everything that makes TCP TCP
+lives here: the send and receive sequence space (`snd_una`, `snd_nxt`,
+`rcv_nxt`), the round-trip-time estimator (`t_srtt`, `t_rttvar`), the
+congestion window (`snd_cwnd`, `snd_ssthresh`), the SACK scoreboard
+(`snd_holes`, `sackblks`), the keepalive and retransmit parameters, and the
+single `struct callout` that drives all of the timers.
 
-The TCP state machine lives in `tcp_input.c`. It validates each incoming header,
-then branches on the current state: a `LISTEN` socket routes SYNs through the
-[syncache](#glossary) (a small fixed entry, or a stateless [SYN cookie](#glossary) when that overflows) so
-a SYN flood cannot exhaust memory; an `ESTABLISHED` socket processes data, ACKs,
-fast retransmits, and SACK (Selective ACK, a TCP option that acknowledges
-out-of-order blocks) blocks. The send side, `tcp_output.c`, decides each
-call whether a segment should actually be emitted or held ([Nagle](#glossary), delayed ACK,
-push), and how long to make it ([MSS](#glossary), [TSO](#glossary) offload). `tcp_timer.c` drives the
-retransmit, persist, keepalive, and 2MSL timers through the kernel [callout](#glossary)
-facility. Finally, congestion control is pluggable: the `cc_algo` KPI (kernel
-provider interface, FreeBSD's term for a module function-pointer table) in
-`sys/netinet/cc/cc.h` lets CUBIC (the default), NewReno, DCTCP (Data Center TCP, a
-congestion controller using ECN (Explicit Congestion Notification, a TCP/IP
-mechanism where routers set a congestion mark in the IP header instead of
-dropping the packet) marks), HTCP (Hybrid TCP, a congestion
-controller blending Reno and AIMD), and CDG (Congestion-Delay Gradient, a
-delay-based congestion controller) swap in per-connection window logic, and the
-wider `tcp_function_block` KPI lets RACK (Recent Acknowledgment, a
-timestamp-based loss-detection algorithm) and BBR (Bottleneck Bandwidth and
-Round-trip propagation time, a model-based congestion controller) replace the
-entire input/output/timer state machine, not just the window controller.
+The state machine itself is spread across a handful of files. `tcp_input.c`
+is the largest — over four thousand lines — and it walks the connection
+through LISTEN, SYN_SENT, SYN_RECEIVED, ESTABLISHED, CLOSE_WAIT, FIN_WAIT_1
+and the rest. Before it ever touches a real connection it consults the
+*[syncache](#glossary)*, a table of half-open connections that lets a listening socket
+absorb a SYN flood without allocating a tcpcb (which is a large structure)
+per incoming SYN. `tcp_output.c` decides when the stack actually puts a
+[segment](../kern/README_busdma.md#glossary) on the wire — it is called far more often than it sends, and most of
+its work is deciding to wait. `tcp_timer.c` implements the timers that fire
+when the wire goes quiet.
+
+Finally, FreeBSD lets you replace large parts of this machinery at runtime.
+The congestion controller is a pluggable module reached through the
+`struct cc_algo` function table in `sys/netinet/cc/cc.h`; CUBIC (a window-growth function of time since the last loss), NewReno,
+DCTCP (Data Center TCP, which reacts to the fraction of
+marked packets rather than to loss), HTCP (HighSpeed TCP) and CDG (the Coupled Delay
+Gradient model-based controller) all plug in there. More recently the whole input and
+output state machine became pluggable through `struct tcp_function_block`,
+which is how RACK-TLP (Recent ACKnowledgment, plus TLP — Tail Loss
+[Probe](../cddl/dev/dtrace/README.md#glossary), a probe sent near the end of a round-trip to flush out data that would
+otherwise only be declared lost after a full retransmit timeout) and
+BBR (Bottleneck Bandwidth and Round-trip propagation time) are implemented — they replace
+`tcp_do_segment()` and `tcp_output()` outright rather than merely adjusting
+a congestion window. UDP, by contrast, needs almost none of this: it reuses
+the inpcb hash and adds only a thin protocol-specific pcb (protocol control block) on top.
 
 ## Glossary
 
-**inpcb** — the Internet Protocol Control Block; the kernel structure that binds a socket to an IP address/port pair and is hashed for packet demux.
+**inpcb** — the protocol-independent IP transport control block
+(`struct inpcb`, `sys/netinet/in_pcb.h`) that binds a socket to a local and
+foreign address/port pair and is what the input path looks up for every
+segment and datagram.
 
-**ppcb** — the private protocol control block pointer inside an `inpcb`; for TCP it points at the `tcpcb`, for UDP at the `udpcb`.
+**tcpcb** — the TCP-specific control block (`struct tcpcb`,
+`sys/netinet/tcp_var.h`) that embeds an inpcb as its first member and adds
+sequence space, RTT estimation, congestion state, and timers.
 
-**four-tuple** — the (local address, local port, remote address, remote port) key used to identify a connection and to index the inpcb hash.
+**syncache** — a table of half-open TCP connections (`sys/netinet/tcp_syncache.c`)
+that holds the state a listening socket would otherwise have to allocate a
+full `struct tcpcb` for, so a SYN flood cannot exhaust memory.
 
-**syncache** — a small fixed-size cache of half-open (SYN-received) connections that stands in for a full `tcpcb` so a SYN flood cannot exhaust memory.
+**KPI (kernel programming interface)** — a struct of function pointers plus a
+few fields that a loadable module fills in and the core calls through; in this
+chapter, `struct cc_algo` and `struct tcp_function_block`.
 
-**SYN cookie** — a stateless fallback in which the listening socket encodes the connection's key parameters into the SYN-ACK's initial sequence number, so the server holds no per-half-open state at all.
+**cwnd / `snd_cwnd`** — the congestion window, a byte count the stack invents
+to represent "how much unacknowledged data the network appears able to carry",
+independent of what the peer's receive window allows.
 
-**MSS** — maximum segment size; the largest TCP payload a segment may carry, derived from the path MTU.
+**callout** — FreeBSD's deferred-execution primitive (`sys/sys/callout.h`); a
+`struct callout` is armed with a future time and a callback, and a kernel
+thread later runs that callback — the deferred work is queued on a *taskqueue*,
+FreeBSD's per-CPU queue of pending kernel tasks that worker threads drain.
+Every `struct tcpcb` has exactly one.
 
-**TSO** — TCP Segmentation Offload; the NIC slices one large buffer into MSS-sized segments, so the kernel hands it a single oversized mbuf.
-
-**Nagle** — the rule that a small unacknowledged segment is held back until the previous one is ACKed or a full-sized segment is ready, to avoid flooding the network with tiny packets.
-
-**2MSL** — twice the maximum segment lifetime; the quiet interval a connection keeps its `tcpcb` in `TIME_WAIT` so delayed segments from the old incarnation cannot corrupt the next one.
-
-**callout** — the kernel's one-shot timer facility ([`callout(9)`](../../share/man/man9/callout.9)); a function scheduled to run once after a given delay, used to drive every TCP timer.
+**VNET** — FreeBSD's virtualized network stack facility (`VNET_DEFINE`,
+`VNET_NAME`), which makes globals like `tcp_msl` per-jail rather than
+system-wide. A *jail* is FreeBSD's OS-level containerisation primitive
+([`jail(8)`](../../usr.sbin/jail/jail.8)) — a partitioned set of processes and network state that looks like
+its own machine to the processes inside it but shares one kernel.
 
 ## Architecture
 
-The split between `inpcb` and `tcpcb` is the organizing idea of the whole
-chapter. `struct inpcb` (defined in `sys/netinet/in_pcb.h`, implemented in
-`sys/netinet/in_pcb.c`) is deliberately protocol-agnostic. It stores the
-four-tuple — through the embedded `struct in_conninfo` / `struct in_endpoints`
-— the socket it belongs to, its reference count, the FIB number, and the pointer
-`inp_ppcb` to the protocol-specific block. Because the four-tuple and the hash
-insertion live here, every IP-port protocol gets demux for free: `in_pcblookup()`
-(`sys/netinet/in_pcb.c`) hashes the incoming packet's addresses and ports and
-walks the matching bucket to return the owning `inpcb`.
+### The two-layer split: `inpcb` under `tcpcb`
 
-TCP adds `struct tcpcb` (`sys/netinet/tcp_var.h`, helpers in
-`sys/netinet/tcp_subr.c`) on top. The `tcpcb` is allocated by `tcp_subr.c` and
-stashed in `inp_ppcb`; it owns the sequence space (`snd_una`/`snd_max` on the
-send side, `rcv_nxt` on the receive side), the RTT estimator, the congestion
-window and slow-start threshold, the `t_state` field that holds the current
-`TCPS_*` state, and the `t_callout`/`t_timers[]`/`t_precisions[]` fields that
-`tcp_timer.c` uses to arm the timers. UDP's `struct udpcb`
-(`sys/netinet/udp_var.h`) is the opposite extreme — it is essentially a pointer
-back to its `inpcb` plus a couple of flags, which is why `udp_usrreq.c` is so
-small: nearly all of its logic (bind, connect, lookup, free) is already in
-`in_pcb.c`.
+FreeBSD's L4 layer is built as a single allocation with two faces. `struct
+tcpcb` (`sys/netinet/tcp_var.h:309`) opens with:
 
-The input path is split into three files. `tcp_input.c` owns the state machine
-and the syncache interaction; `tcp_syncache.c` owns the half-open cache and the
-SYN-cookie encode/decode; `tcp_output.c` owns the send side; and `tcp_timer.c`
-owns the timers. Where `tcp_input` is called from (the IP layer's protocol
-dispatch, RSS steering, IPsec) belongs to the IP Layer chapter; this chapter
-starts at the point where a validated TCP header and its payload [mbuf](../sys/README_mbuf.md#glossary) arrive at
-`tcp_input()`.
+```c
+struct tcpcb {
+	struct inpcb t_inpcb;		/* embedded protocol independent cb */
+#define	t_start_zero	t_fb
+#define	t_zero_size	(sizeof(struct tcpcb) - \
+			    offsetof(struct tcpcb, t_start_zero))
+	struct tcp_function_block *t_fb;/* TCP function call block */
+	void	*t_fb_ptr;		/* Pointer to t_fb specific data */
 
-## Key Data Structures
+	struct callout t_callout;
+	sbintime_t t_timers[TT_N];
+	sbintime_t t_precisions[TT_N];
+```
 
-The four-tuple is stored in a small, cache-friendly struct that is shared by the
-inpcb and (by reference) by the syncache. From `sys/netinet/in_pcb.h`:
+Because `t_inpcb` is the *first* member, a `struct inpcb *` can be
+converted to a `struct tcpcb *` by a cast, and the reverse cast back to the
+inpcb is free — no container-of arithmetic, no second pointer chase. The cast
+to `struct tcpcb *` is only sound provided the pcb really is a TCP one; that
+is what `intotcpcb()` encodes, and Deep Dive 2 relies on it. Generalising it
+to a UDP pcb would hand you storage that was never a tcpcb. The same trick runs the other way:
+`struct udpcb` (`sys/netinet/udp_var.h:110`) also begins with
+`struct inpcb u_inpcb;` and adds only six fields. This is why the socket
+layer can store one `struct inpcb *` in `so_pcb` and let each protocol
+recover its own state by casting.
+
+The split exists because the *binding* problem and the *transport* problem
+have different lifetimes and different consumers. Binding — "which socket
+owns port 80 on 10.0.0.5?" — is needed identically by TCP, UDP, raw IP, and
+divert. Transport state — sequence numbers, RTT, cwnd — is meaningless to
+UDP. Putting them in one struct would mean every UDP lookup and every
+`netstat -an` walk pays for fields it never reads, and every protocol would
+have to know the layout of every other protocol's fields.
+
+### Who owns the hash tables: `struct inpcbinfo`
+
+The hash tables are not global; they hang off a per-protocol, per-[VNET](#glossary)
+`struct inpcbinfo` (`sys/netinet/in_pcb.h:406`). There is one for IPv4 TCP,
+one for IPv6 TCP, one for IPv4 UDP, one for IPv6 UDP, and so on. The relevant
+part:
+
+```c
+struct inpcbinfo {
+	/*
+	 * Generation count -- incremented each time a connection is allocated
+	 * or freed.
+	 */
+	uint64_t		 ipi_gencnt;		/* (h) */
+
+	/*
+	 * Fields associated with port lookup and allocation.
+	 */
+	u_int			 ipi_lastport;		/* (h) */
+	u_int			 ipi_lastlow;		/* (h) */
+	u_int			 ipi_lasthi;		/* (h) */
+
+	u_int			 ipi_count;		/* (h) */
+
+	/*
+	 * UMA zone from which inpcbs are allocated for this protocol.
+	 */
+	uma_zone_t		 ipi_zone;		/* (c) */
+	uma_zone_t		 ipi_portzone;		/* (c) */
+	smr_t			 ipi_smr;		/* (c) */
+
+	/*
+	 * Global hash of inpcbs, hashed by local and foreign addresses and
+	 * port numbers.  The "exact" hash holds PCBs connected to a foreign
+	 * address, and "wild" holds the rest.
+	 */
+	struct inpbucket {
+		CK_LIST_HEAD(, inpcb)	head;
+		struct mtx		lock;
+	}			ipi_list_unconn;	/* (r:e/w:h) */
+	struct inpbucket 	*ipi_hash_exact;	/* (r:e/w:h) */
+	struct inpbucket 	*ipi_hash_wild;		/* (r:e/w:h) */
+	u_long			 ipi_hashmask;		/* (c) */
+	u_long			 ipi_porthashmask;	/* (c) */
+	u_long			 ipi_lbgrouphashmask;	/* (c) */
+
+	/*
+	 * Global hash of inpcbs, hashed by only local port number.
+	 */
+	struct inpbucket	*ipi_porthash;	/* (h) */
+
+	/*
+	 * Load balance groups used for the SO_REUSEPORT_LB option,
+	 * hashed by local port.
+	 */
+	struct lbgroupbucket {
+		CK_LIST_HEAD(, inpcblbgroup)	head;
+		struct mtx			lock;
+	}			*ipi_lbgrouphashbase;	/* (r:e/w:h) */
+};
+```
+
+`ipi_zone` is a [UMA](../kern/README_process.md#glossary) zone (UmaMalloc, FreeBSD's universal memory allocator —
+[slab](../vm/README.md#glossary)-style zones of fixed-size objects with per-CPU free lists) dedicated to
+this protocol's pcbs, and `ipi_portzone` is a second zone for the port-lookup
+allocations. Per-protocol zones exist because the *enclosing* allocation
+differs in size between protocols. `struct inpcb` itself is one fixed struct,
+but it is always embedded at offset 0 of a protocol-specific outer struct: a
+`tcpcb` carries the SACK scoreboard, the RTT state and the cc module's private
+block on top of it, while a `udpcb` adds only six fields. A zone hands out
+objects of exactly one size, so TCP and UDP pcbs cannot share one — and that
+size difference is also the stronger argument for keeping the zones separate,
+since a shared zone would have to be sized for the largest member and would
+waste the difference on every UDP pcb. `ipi_smr` is the SMR [domain](../kern/README_socket.md#glossary) for this
+table, and `ipi_count` is the live pcb count that `netstat` and
+`in_pcbinfo_destroy()` read.
+
+Two hashes, and the reason for two is a performance problem. A connected
+socket has a fully specified 4-tuple — the local address, local port, foreign
+address and foreign port, or 6-tuple with IPv6's longer addresses — so it can
+be hashed on everything and looked up in O(1)-ish. A *listening* socket has only
+a local port — its foreign address and port are wildcards. If listeners and
+connected sockets shared one hash keyed on the full tuple, every incoming
+segment would find the bucket containing the connected sockets and then have
+to walk a list of every listener on the box to find the wildcard match.
+Splitting them means the common case (a segment for an established
+connection) never touches the listener list at all. `in_pcblookup_exact()`
+and `in_pcblookup_wild_match()` are the two lookup routines;
+`in_pcbinshash()` and `_in_pcbinshash_wild()` / `_in6_pcbinshash_wild()` are
+the insertions, and `in_pcbrehash()` moves a pcb between the two hashes when
+`connect()` or `accept()` changes it from wild to exact.
+
+The bucket is `struct inpbucket` — a `CK_LIST_HEAD` plus its own `struct
+mtx`. Per-bucket locking is the point: with one global lock, every packet on
+every connection would serialise against every other packet in the system.
+With per-bucket locks, two connections that hash to different buckets are
+entirely independent.
+
+`ipi_porthash` is a third structure keyed only on local port. It exists
+because "find every pcb bound to port 53" is a different question from "find
+the pcb for this packet" — it is what `bind()` collision checks, `netstat`,
+and `in_pcbpurgeif0()` need.
+
+### Where the packet arrives
+
+`tcp_input()` and `udp_input()` are registered as the `pr_input` entry
+points of the `protosw` — the per-protocol switch table (`struct protosw`,
+`sys/sys/protosw.h`) holding one row per protocol number, with a column of
+function pointers (`pr_input`, `pr_output`, `pr_ctloutput`, …) that the rest
+of the kernel calls through. They are called from the IP
+input [path](../cam/README.md#glossary) — see the IP Layer chapter for how `ip_input()` dispatches on
+protocol number and how the [mbuf](../fs/nfs/README.md#glossary) and `pkthdr` arrive. An mbuf is the kernel's fixed-size packet buffer; anything larger than one buffer is carried as an mbuf chain, a linked list of them. What matters here is
+that by the time `tcp_input()` runs, the IP header has been pulled off the
+front of the mbuf chain and the caller has handed down a `struct in_conninfo`
+(`sys/netinet/in_pcb.h:49`) describing the connection the packet belongs to:
 
 ```c
 struct in_conninfo {
@@ -134,294 +275,1372 @@ struct in_conninfo {
 };
 ```
 
-Note the `union in_dependaddr`: the same storage is either an IPv4 address (with
-padding so the union is 16 bytes) or an IPv6 address, which is how one `inpcb`
-can serve both families. The header carries an explicit warning that
-`tcp_syncache.c` uses the first five 32-bit words (the ports and foreign
-address) to generate its hash, so these fields "shouldn't be moved" — a good
-example of a layout constraint imposed by a second consumer of the struct.
-Convenience macros in the same header let code write `inp_fport`, `inp_lport`,
-`inp_faddr`, `inp_laddr` (and the `in6p_*` forms) instead of reaching through
-`inp_inc.inc_ie`.
+This is the demultiplexing key, and note that it is v4/v6-neutral: the
+address is a union, and the `#define`s give IPv4 code a 32-bit view and IPv6
+code a 128-bit view of the same storage. `in_pcblookup_mbuf()` and
+`in_pcblookup_internal()` are the entry points that turn a packet into an
+`inpcb`.
 
-The `tcpcb` (`sys/netinet/tcp_var.h`) is where all TCP state lives. The fields
-that matter for this chapter, as surfaced by the header, include the send
-pointers `snd_una` (oldest unacknowledged byte) and `snd_max`, the negotiated
-` t_maxseg` (MSS), the current `t_state`, and the timer machinery `t_callout`,
-`t_timers[TT_N]`, and `t_precisions[TT_N]` — one callout plus a per-timer
-active flag and a precision value, indexed by the `TT_*` timer id (retransmit,
-persist, keepalive, delayed-ACK, 2MSL). The congestion window, slow-start
-threshold, and RTT/RTT-var estimators live here too, as do the SACK bookkeeping
-structures (`sackhole`, `sackhint`) referenced by the input path.
+### The TCP files
 
-The congestion-control KPI is `struct cc_algo` (`sys/netinet/cc/cc.h`). Each
-module fills in a table of function pointers and a name, and the stack calls
-into that table on each relevant event. The per-connection scratch space the
-stack passes to a module is `struct cc_var` (also in `sys/netinet/cc/cc.h`):
+| File | Role |
+|---|---|
+| `sys/netinet/in_pcb.c` | pcb allocation (`in_pcballoc`), bind (`in_pcbbind`), connect (`in_pcbconnect`), the hashes (`in_pcbinshash`, `in_pcbremhash`, `in_pcbrehash`), lookup (`in_pcblookup_internal`, `in_pcblookup_mbuf`), detach/free |
+| `sys/netinet/tcp_input.c` | 4158 lines; `tcp_input()` state machine, `tcp_do_segment()`, `tcp_dooptions()`, `tcp_respond()`, `tcp_mss()` |
+| `sys/netinet/tcp_output.c` | `tcp_output()` — the sender; segmentation, Nagle, delayed ACK, TSO |
+| `sys/netinet/tcp_timer.c` | 972 lines; `tcp_timer_rexmt`, `tcp_timer_persist`, `tcp_timer_keep`, `tcp_timer_2msl`, `tcp_timer_delack` |
+| `sys/netinet/tcp_subr.c` | `tcp_newtcpcb()` — allocation and initialisation of a `struct tcpcb` — plus the TCP [sysctl](../kern/README_cred.md#glossary) tables and the `tcpstat` counters |
+| `sys/netinet/tcp_syncache.c` | the half-open connection table and SYN cookies |
+| `sys/netinet/tcp_var.h` | `struct tcpcb`, `struct tcp_function_block`, SACK structures |
+| `sys/netinet/udp_usrreq.c` | `udp_input()`, the UDP `pr_` entry points |
+
+`tcp_subr.c` is where a TCP connection is actually born. `tcp_newtcpcb()` allocates the `struct tcpcb` out of the protocol's UMA zone, installs the `struct tcp_function_block` into `t_fb` (so the connection starts life on the default input/output path rather than inheriting one implicitly), attaches the congestion controller via `cc_attach()` — which is why `t_cc` and the `t_ccv` private block sized by `cc_data_sz()` exist before the first SYN is sent — and initialises the single `t_callout` plus the `t_timers[]` array so that the rexmt, persist, keep, 2MSL and delayed-ACK timers all have somewhere to record an expiry. The wiring itself, abridged from `tcp_newtcpcb()` in `sys/netinet/tcp_subr.c`
+(the sysctl-driven overrides and the `t_fb_ptr` allocation are elided):
 
 ```c
-struct cc_var {
-	void		*cc_data; /* Per-connection private CC algorithm data. */
-	int		bytes_this_ack; /* # bytes acked by the current ACK. */
-	tcp_seq		curack; /* Most recent ACK. */
-	uint32_t	flags; /* Flags for cc_var (see below) */
-	struct tcpcb	*tp; /* Pointer to tcpcb */
-	uint16_t	nsegs; /* # segments coalesced into current chain. */
-	uint8_t		labc;  /* Dont use system abc use passed in */
+	/* Install the function block this connection will run on. */
+	tp->t_fb = fb;
+	tp->t_fb_ptr = NULL;
+
+	/* One callout, one array of expiries: no per-timer callout. */
+	callout_init_mtx(&tp->t_callout, &V_tcp_timer_lock, 0);
+	bzero(tp->t_timers, sizeof(tp->t_timers));
+	bzero(tp->t_precisions, sizeof(tp->t_precisions));
+
+	/*
+	 * Back pointer first.  cc_attach() calls the algorithm's cb_init()
+	 * with a pointer into tp->t_ccv, and cb_init must be able to reach
+	 * the connection through it.
+	 */
+	tp->t_ccv.tp = tp;
+
+	/* Attach the congestion controller; it sizes its own private block. */
+	cc_attach(tp);
+```
+
+Everything Deep Dive 6 and Deep Dive 7 describe being dispatched through `t_fb` and `t_cc` is therefore wired up here, on the allocation path, before `tcp_input()` ever sees a segment for this connection. Note the ordering constraint this imposes: `t_fb` must be set before anything calls through it, and `t_ccv.tp` must be set *before* `cc_attach()` is called — because `cc_attach()` invokes the algorithm's `cb_init()` with a pointer into `t_ccv`, and the module must be able to follow that back pointer to the tcpcb while it is being initialised.
+
+### Pluggability: two KPIs, different scopes
+
+`struct cc_algo` (`sys/netinet/cc/cc.h:141`) is a function table for
+congestion control. `struct tcp_function_block`
+(`sys/netinet/tcp_var.h:600`) is a function table for the *whole* input and
+output path. The second is strictly wider: a `cc_algo` module is called by
+the stack at points the stack chooses, while a `tcp_function_block` module
+*is* the stack for those entry points. `struct tcpcb` reaches the latter
+through `t_fb`, and every call into the input path in `tcp_input.c` goes
+through it — for example, in the SYN_RECEIVED case:
+
+```c
+			TCP_PROBE5(receive, NULL, tp, m, tp, th);
+			tp->t_fb->tfb_tcp_do_segment(tp, m, th, drop_hdrlen,
+			    tlen, iptos);
+			return (IPPROTO_DONE);
+```
+
+The default block is the classic 4.4BSD-lite2 code; RACK-TLP and BBR
+(`sys/netinet/tcp_stacks/rack.c`, `bbr.c`) register their own blocks and
+`sys/netinet/tcp_stacks/sack_filter.c` provides the shared common-mode [filter](../kern/README_ipc.md#glossary) (the
+`ctf_*` functions: `ctf_do_drop`, `ctf_process_rst`, `ctf_ack_war_checks`,
+`ctf_ts_check`, `ctf_challenge_ack`) that both use.
+
+## Key Data Structures
+
+### `struct inpcb` — the binding (`sys/netinet/in_pcb.h:329`)
+
+```c
+struct inpcb {
+	union {
+		CK_LIST_ENTRY(inpcb)	inp_hash_exact;
+		LIST_ENTRY(inpcb)	inp_lbgroup_list;
+	};
+	CK_LIST_ENTRY(inpcb)	inp_hash_wild;
+	CK_LIST_ENTRY(inpcb)	inp_unconn_list;
+	struct rwlock	inp_lock;
+#define	inp_start_zero	inp_refcount
+#define	inp_zero_size	(sizeof(struct inpcb) - \
+			    offsetof(struct inpcb, inp_start_zero))
+	u_int	inp_refcount;		/* (i) refcount */
+	int	inp_flags;		/* (i) generic IP/datagram flags */
+	int	inp_flags2;		/* (i) generic IP/datagram flags #2*/
+	uint8_t inp_numa_domain;	/* numa domain */
+	struct	socket *inp_socket;	/* (i) back pointer to socket */
+	struct	inpcbinfo *inp_pcbinfo;	/* (c) PCB list info */
+	struct	ucred	*inp_cred;		/* (c) cache of socket cred */
+	u_int32_t inp_flow;		/* (i) IPv6 flow information */
+	u_char	inp_vflag;		/* (i) IP version flag (v4/v6) */
+	u_char	inp_ip_ttl;		/* (i) time to live proto */
+	u_char	inp_ip_p;		/* (c) protocol proto */
+	u_char	inp_ip_minttl;		/* (i) minimum TTL or drop */
+	uint32_t inp_flowid;		/* (x) flow id / queue id */
+	smr_seq_t inp_smr;		/* (i) sequence number at disconnect */
+	struct m_snd_tag *inp_snd_tag;	/* (i) send tag for outgoing mbufs */
+	uint32_t inp_flowtype;		/* (x) M_HASHTYPE value */
+
+	/* Local and foreign ports, local and foreign addr. */
+	struct	in_conninfo inp_inc;	/* (i,h) list for PCB's local port */
+
+	/* MAC and IPSEC policy information. */
+	struct	label *inp_label;		/* (i) MAC label */
+	struct	inpcbpolicy *inp_sp;    /* (s) for IPSEC */
+	...
+	CK_LIST_ENTRY(inpcb) inp_portlist;	/* (r:e/w:h) port list */
+	uint64_t	inp_gencnt;		/* (c) generation count */
+	void		*spare_ptr;	/* Spare pointer. */
+	rt_gen_t	inp_rt_cookie;	/* generation for route entry */
+	union {				/* cached L3 information */
+		struct route inp_route;
+		struct route_in6 inp_route6;
+	};
 };
 ```
 
-`cc_data` points at the module's own per-connection state (sized by the module's
-`cc_data_sz()`), and `tp` is the back-pointer to the `tcpcb` so the module can
-read and write `snd_cwnd`, `t_rtt`, and friends. The wider modular-stack KPI is
-`struct tcp_function_block` (`sys/netinet/tcp_var.h`), whose first field is
-`tfb_tcp_block_name[TCP_FUNCTION_NAME_LEN_MAX]` followed by a table of function
-pointers (including `tfb_tcp_output`) that the stack dispatches through instead
-of calling `tcp_input`/`tcp_output`/`tcp_timer` directly.
+Field-by-field, the interesting ones:
 
-UDP's only truly per-connection structure is the thin `struct udpcb`
-(`sys/netinet/udp_var.h`), which begins with `u_inpcb` — a pointer back to the
-owning `inpcb` — plus a small set of flags and a tunneled-ICMP callback. The
-input/output glue is the overlaid header `struct udpiphdr`:
+- **`inp_hash_exact` / `inp_hash_wild`** — the two list links. Note they are
+  `CK_LIST_ENTRY`, which is a *container-of* style entry: the macro stores the
+  link inside the object rather than pointing at it, so hashing is
+  pointer arithmetic on a known offset. `inp_hash_exact` is unioned with
+  `inp_lbgroup_list` because a pcb is in exactly one of the two at a time.
+- **`inp_lock`** — an `rwlock` per pcb. The input path takes it read-mostly;
+  `close()` takes it exclusive. Per-pcb rather than per-table because the
+  table-level serialisation would be the throughput ceiling.
+- **`inp_socket`** — the back pointer. This is what turns a demultiplexed pcb
+  into a wakeup: `sowakeup()` on the socket's receive queue.
+- **`inp_label`** — a MAC label: the Mandatory [Access](../fs/nfs/README.md#glossary) Control label attached
+  to the pcb, the security classification (e.g. a Bell-LaPadula level) that
+  the MAC framework checks on send and receive.
+- **`inp_cred`** — a cached copy of the socket's credentials. The reason it
+  is cached rather than dereferenced on demand is that the input path runs
+  with locks held and cannot afford to chase a reference count that may be
+  being torn down concurrently.
+- **`inp_smr`** — a sequence number used with Safe Memory Reclamation
+  (`_inp_smr_lock()`, `in_pcblookup_smr()`). The problem it solves: the input
+  path wants to read a pcb without taking a lock that a concurrent `close()`
+  needs, so instead of holding a reference the reader records the epoch
+  sequence number and re-checks it after the fact. An *epoch* is a monotonically increasing counter that readers stamp themselves with before they begin, so a reader can tell after the fact whether the object it was looking at was reclaimed mid-read.
+- **`inp_gencnt`** — a generation counter. Anything that stashes a raw pcb
+  pointer can detect that the pcb it holds has been freed and reallocated by
+  comparing generation counts.
+- **`inp_route` / `inp_route6`** — the cached route, unioned because v4 and v6
+  route structs differ. Caching avoids a routing-table lookup on every
+  segment sent.
+
+### `struct tcpcb` — the transport state (`sys/netinet/tcp_var.h:309`)
+
+The sequence space, which is the minimum needed to reason about a TCP
+connection:
 
 ```c
-struct udpiphdr {
-	struct ipovly	ui_i;		/* overlaid ip structure */
-	struct udphdr	ui_u;		/* udp header */
+	tcp_seq	snd_una;		/* sent but unacknowledged */
+	tcp_seq	snd_max;		/* highest sequence number sent;
+					 * used to recognize retransmits
+					 */
+	tcp_seq snd_nxt;		/* send next */
+	tcp_seq snd_up;			/* send urgent pointer */
+	uint32_t snd_wnd;		/* send window */
+	uint32_t snd_cwnd;		/* congestion-controlled window */
+	tcp_seq	rcv_nxt;		/* receive next */
+	tcp_seq	rcv_adv;		/* advertised window */
+	uint32_t rcv_wnd;		/* receive window */
+```
+
+`send()` advances `snd_nxt`; an ACK advances `snd_una`. The gap between them
+is the flight size — how much data is in the network unacknowledged. That
+single comparison is what every part of the sender keys off: `tcp_output()`
+will not send more when `snd_nxt - snd_una` has reached `min(snd_wnd,
+snd_cwnd)`.
+
+The RTT estimators and their derived values:
+
+```c
+	int	t_srtt;			/* smoothed round-trip time */
+	int	t_rttvar;		/* variance in round-trip time */
+	...
+	u_int	t_rtttime;		/* RTT measurement start time */
+	tcp_seq	t_rtseq;		/* sequence number being timed */
+	u_int	t_rxtcur;		/* current retransmit value (ticks) */
+	int	t_rxtshift;		/* log(2) of rexmt exp. backoff */
+	int	t_rttmin;		/* minimum rtt allowed */
+	u_int	t_rttlow;		/* smallest observerved RTT */
+	u_int	t_rttupdated;		/* number of times rtt sampled */
+```
+
+`t_rtseq` is the sequence number of the segment whose round trip is being
+timed; when an ACK arrives that covers `t_rtseq`, the elapsed time since
+`t_rtttime` is a sample. `t_rxtshift` is the exponential-backoff exponent —
+the retransmit interval doubles per failure by incrementing it, which is why
+it is a shift and not a multiplier.
+
+The congestion state, which is mostly *owned by* the cc module rather than by
+the stack:
+
+```c
+	uint32_t snd_ssthresh;		/* snd_cwnd size threshold for
+					 * for slow start exponential to
+					 * linear switch
+					 */
+	...
+	uint32_t snd_cwnd_prev;		/* cwnd prior to retransmit */
+	uint32_t snd_ssthresh_prev;	/* ssthresh prior to retransmit */
+	...
+	struct cc_algo	*t_cc;		/* congestion control algorithm */
+	struct cc_var	t_ccv;		/* congestion control specific vars */
+	int	t_bytes_acked;		/* # bytes acked during current RTT */
+```
+
+`t_cc` is the pointer to the installed algorithm's `struct cc_algo`, and
+`t_ccv` is a block of storage whose *size* the algorithm requested via
+`cc_data_sz()`. That indirection is what lets a third-party cc module keep
+per-connection state without the core struct knowing what it contains.
+
+The SACK scoreboard:
+
+```c
+	TAILQ_HEAD(sackhole_head, sackhole) snd_holes;
+					/* SACK scoreboard (sorted) */
+	tcp_seq	snd_fack;		/* last seq number(+1) sack'd by rcv'r*/
+	struct sackblk sackblks[MAX_SACK_BLKS]; /* seq nos. of sack blocks */
+	struct sackhint	sackhint;	/* SACK scoreboard hint */
+```
+
+and the block format (`sys/netinet/tcp_var.h:116`):
+
+```c
+struct sackblk {
+	tcp_seq start;		/* start seq no. of sack block */
+	tcp_seq end;		/* end seq no. */
 };
 ```
 
-and the counters are `struct udpstat`, with fields such as `udps_ipackets`,
-`udps_noport`, `udps_badsum`, `udps_fullsock`, and (on the output side)
-`udps_fastout` — the "fast path" counter is the one that proves UDP is doing
-almost no per-connection work.
+`snd_holes` is a *sorted* list of gaps — the ranges the sender believes are
+missing. It is a list rather than a tree because the number of holes is small
+and bounded in practice, and because loss recovery walks it in order anyway.
+`sackhint` caches the answer to the last question asked of the scoreboard so
+that repeated lookups for the same sequence number do not re-walk:
+
+```c
+struct sackhint {
+	struct sackhole	*nexthole;
+	int32_t		sack_bytes_rexmit;
+	tcp_seq		last_sack_ack;	/* Most recent/largest sacked ack */
+	int32_t		delivered_data; /* Newly acked data from last SACK */
+	int32_t		sacked_bytes;	/* Total sacked bytes reported by the
+					 * receiver via sack option
+					 */
+	uint32_t	recover_fs;	/* Flight Size at the start of Loss recovery */
+	uint32_t	prr_delivered;	/* Total bytes delivered using PRR */
+	uint32_t	prr_out;	/* Bytes sent during IN_RECOVERY */
+	int32_t		hole_bytes;	/* current number of bytes in scoreboard holes */
+	int32_t		lost_bytes;	/* number of rfc6675 IsLost() bytes */
+};
+```
+
+`prr_delivered` / `prr_out` implement Proportional Rate Reduction: after
+loss, the sender must shrink its rate but not collapse it, and these two
+counters are how it releases roughly one segment per acknowledgement.
+
+The timers, all driven by one [callout](#glossary):
+
+```c
+	struct callout t_callout;
+	sbintime_t t_timers[TT_N];
+	sbintime_t t_precisions[TT_N];
+```
+
+`t_timers[]` is indexed by timer type and holds an absolute expiry
+(`sbintime_t`, a scaled binary time). There is exactly one `callout` per
+connection, not one per timer — with hundreds of thousands of connections, a
+dedicated callout each for retransmit, persist, keepalive, 2MSL and delayed
+ACK would be both a memory and a timer-wheel cost. Instead the single callout
+fires at the *earliest* pending expiry and the handler re-arms to the next.
+Note that "one callout per connection" does not mean "one independent kernel
+callout per connection": on a stack using HPTS (see the Appendix) the
+per-connection callout is scheduled *onto* the per-CPU timer wheel rather than
+being an independent callout of its own, so the wheel batches the wakeups
+across connections. Either way the unit of bookkeeping is one callout per
+`tcpcb`; HPTS changes where that callout's expiry is physically queued.
+
+The header comment in `sys/netinet/tcp_timer.h` states the design intent for
+each:
+
+```
+ * The TCPT_REXMT timer is used to force retransmissions.
+ * The TCP has the TCPT_REXMT timer set whenever segments
+ * have been sent for which ACKs are expected but not yet
+ * received.  If an ACK is received which advances tp->snd_una,
+ * then the retransmit timer is cleared (if there are no more
+ * outstanding segments) or reset to the base value (if there
+ * are more ACKs expected).  Whenever the retransmit timer goes off,
+ * we retransmit one unacknowledged segment, and do a backoff
+ * on the retransmit timer.
+ *
+ * The TCPT_PERSIST timer is used to keep window size information
+ * flowing even if the window goes shut.
+```
+
+The persist comment continues with the reason the timer exists at all:
+
+```
+ * ... When it expires, if the window is nonzero,
+ * we go to transmit state.  Otherwise, at intervals send a single byte
+ * into the peer's window to force him to update our window information.
+```
+
+That is a zero-window deadlock: the peer's receive buffer is full, so it
+advertises a zero window, so we cannot send; if the peer's application then
+blocks forever without draining, the connection hangs. The persist timer
+exists to break that deadlock by poking the peer into re-advertising.
+
+The keepalive description:
+
+```
+ * The TCPT_KEEP timer is used to keep connections alive.  If an
+ * connection is idle (no segments received) for TCPTV_KEEP_INIT amount of time,
+ * but not yet established, then we drop the connection.  Once the connection
+ * is established, if the connection is idle for TCPTV_KEEP_IDLE time
+ * (and keepalives have been enabled on the socket), we begin to probe the
+ * connection.
+```
+
+The tunables are sysctls declared in `sys/netinet/tcp_timer.c`:
+
+```c
+int	tcp_persmin;
+SYSCTL_PROC(_net_inet_tcp, OID_AUTO, persmin, CTLTYPE_INT | CTLFLAG_RW,
+    &tcp_persmin, 0, sysctl_msec_to_ticks, "I",
+    "minimum persistence interval");
+...
+int	tcp_keepinit;
+SYSCTL_PROC(_net_inet_tcp, TCPCTL_KEEPINIT, keepinit, CTLTYPE_INT | CTLFLAG_RW,
+    &tcp_keepinit, 0, sysctl_msec_to_ticks, "I",
+    "time to establish connection");
+
+int	tcp_keepidle;
+SYSCTL_PROC(_net_inet_tcp, TCPCTL_KEEPIDLE, keepidle, CTLTYPE_INT | CTLFLAG_RW,
+    &tcp_keepidle, 0, sysctl_msec_to_ticks, "I",
+    "time before keepalive probes begin");
+
+int	tcp_keepintvl;
+SYSCTL_PROC(_net_inet_tcp, TCPCTL_KEEPINTVL, keepintvl,
+    CTLTYPE_INT | CTLFLAG_RW, &tcp_keepintvl, 0, sysctl_msec_to_ticks, "I",
+    "time between keepalive probes");
+
+int	tcp_delacktime;
+SYSCTL_PROC(_net_inet_tcp, TCPCTL_DELACKTIME, delacktime,
+    CTLTYPE_INT | CTLFLAG_RW, &tcp_delacktime, 0, sysctl_msec_to_ticks, "I",
+    "Time before a delayed ACK is sent");
+
+VNET_DEFINE(int, tcp_msl);
+SYSCTL_PROC(_net_inet_tcp, OID_AUTO, msl,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_VNET,
+    &VNET_NAME(tcp_msl), 0, sysctl_msec_to_ticks, "I",
+    "Maximum segment lifetime");
+```
+
+Note `sysctl_msec_to_ticks` as the handler: the user writes milliseconds, the
+kernel stores ticks. And note `CTLFLAG_VNET` on `tcp_msl` — MSL is a
+per-[jail](../fs/README.md#glossary)/per-[VNET](../kern/README_jail.md#glossary) value, because different tenants may legitimately want
+different MSL, whereas `tcp_keepintvl` is global.
+
+### `struct udpcb` — all of UDP (`sys/netinet/udp_var.h:110`)
+
+```c
+struct udpcb {
+	struct inpcb	u_inpcb;
+#define	u_start_zero	u_tun_func
+#define	u_zero_size	(sizeof(struct udpcb) - \
+			    offsetof(struct udpcb, u_start_zero))
+	udp_tun_func_t	*u_tun_func;	/* UDP kernel tunneling callback. */
+	udp_tun_icmp_t  *u_icmp_func;	/* UDP kernel tunneling icmp callback */
+	u_int		u_flags;	/* Generic UDP flags. */
+	uint16_t	u_rxcslen;	/* Coverage for incoming datagrams. */
+	uint16_t	u_txcslen;	/* Coverage for outgoing datagrams. */
+	void 		*u_tun_ctx;	/* Tunneling callback context. */
+};
+```
+
+Six fields beyond the embedded inpcb. Three of them exist for the UDP
+encapsulation feature — a facility that lets the kernel tunnel packets through UDP
+without a userspace process: `u_tun_func` is the callback invoked for an
+encapsulated packet, `u_icmp_func` is the callback paired with it for the ICMP
+messages the tunnel has to synthesise, and `u_tun_ctx` is the per-tunnel context
+pointer handed back to both. The other three (`u_rxcslen`, `u_txcslen`, `u_flags`)
+are checksum-coverage hints and a flag word. There is no sequence space, no window, no timer. That is the whole
+protocol control block for UDP.
+
+### `struct cc_algo` — the congestion-control KPI (`sys/netinet/cc/cc.h:141`)
+
+```c
+struct cc_algo {
+	char	name[TCP_CA_NAME_MAX];
+
+	/* Init global module state on kldload. */
+	int	(*mod_init)(void);
+
+	/* Cleanup global module state on kldunload. */
+	int	(*mod_destroy)(void);
+
+	/* Return the size of the void pointer the CC needs for state */
+	size_t  (*cc_data_sz)(void);
+
+	/*
+	 * Init CC state for a new control block. The CC
+	 * module may be passed a NULL ptr indicating that
+	 * it must allocate the memory. If it is passed a
+	 * non-null pointer it is pre-allocated memory by
+	 * the caller and the cb_init is expected to use that memory.
+	 * It is not expected to fail if memory is passed in and
+	 * all currently defined modules do not.
+	 */
+	int	(*cb_init)(struct cc_var *ccv, void *ptr);
+
+	/* Cleanup CC state for a terminating control block. */
+	void	(*cb_destroy)(struct cc_var *ccv);
+
+	/* Init variables for a newly established connection. */
+	void	(*conn_init)(struct cc_var *ccv);
+
+	/* Called on receipt of an ack. */
+	void	(*ack_received)(struct cc_var *ccv, ccsignal_t type);
+
+	/* Called on detection of a congestion signal. */
+	void	(*cong_signal)(struct cc_var *ccv, ccsignal_t type);
+
+	/* Called after exiting congestion recovery. */
+	void	(*post_recovery)(struct cc_var *ccv);
+
+	/* Called when data transfer resumes after an idle period. */
+	void	(*after_idle)(struct cc_var *ccv);
+
+	/* Called for an additional ECN processing apart from RFC3168. */
+	void	(*ecnpkt_handler)(struct cc_var *ccv);
+
+	/* Called when a new "round" begins, if the transport is tracking rounds.  */
+	void	(*newround)(struct cc_var *ccv, uint32_t round_cnt);
+
+	/*
+	 *  Called when a RTT sample is made (fas = flight at send, if you dont have it
+	 *  send the cwnd in).
+	 */
+	void	(*rttsample)(struct cc_var *ccv, uint32_t usec_rtt, uint32_t rxtcnt, uint32_t fas);
+
+	/* Called for {get|set}sockopt() on a TCP socket with TCP_CCALGOOPT. */
+	int     (*ctl_output)(struct cc_var *, struct sockopt *, void *);
+
+	STAILQ_ENTRY (cc_algo) entries;
+	u_int	cc_refcount;
+	uint8_t flags;
+};
+```
+
+Three of these entries are load-bearing for the design:
+
+- **`cc_data_sz`** — the module tells the core how much private state it
+  needs. The core allocates that much space in `tp->t_ccv` and hands the
+  module a pointer. This is why adding a new algorithm requires no change to
+  `struct tcpcb`.
+- **`ack_received` / `cong_signal`** — the two events that matter. An ACK
+  means "the network delivered something"; a congestion signal means "the
+  network lost or marked something". Every algorithm is a different policy
+  for updating `snd_cwnd` in response to those two events.
+- **`cc_refcount`** — the module cannot be unloaded while connections are
+  still using it. `cc_refer()` / `cc_release()` manage this.
+
+### `struct tcp_function_block` — the whole-stack KPI (`sys/netinet/tcp_var.h:600`)
+
+```c
+struct tcp_function_block {
+	char tfb_tcp_block_name[TCP_FUNCTION_NAME_LEN_MAX];
+	int	(*tfb_tcp_output)(struct tcpcb *);
+	void	(*tfb_tcp_do_segment)(struct tcpcb *, struct mbuf *,
+		    struct tcphdr *, int, int, uint8_t);
+	int      (*tfb_do_segment_nounlock)(struct tcpcb *, struct mbuf *,
+		    struct tcphdr *, int, int, uint8_t, int, struct timeval *);
+	int     (*tfb_do_queued_segments)(struct tcpcb *, int);
+	int	(*tfb_tcp_ctloutput)(struct tcpcb *, struct sockopt *);
+	/* Optional memory allocation/free routine */
+	int	(*tfb_tcp_fb_init)(struct tcpcb *, void **);
+	void	(*tfb_tcp_fb_fini)(struct tcpcb *, int);
+	/* Optional timers, must define all if you define one */
+	int	(*tfb_tcp_timer_stop_all)(struct tcpcb *);
+	void	(*tfb_tcp_rexmit_tmr)(struct tcpcb *);
+	int	(*tfb_tcp_handoff_ok)(struct tcpcb *);
+	void	(*tfb_tcp_mtu_chg)(struct tcpcb *tp);
+	int	(*tfb_pru_options)(struct tcpcb *, int);
+	void	(*tfb_hwtls_change)(struct tcpcb *, int);
+	int	(*tfb_chg_query)(struct tcpcb *, struct tcp_query_resp *);
+	void	(*tfb_switch_failed)(struct tcpcb *);
+	bool	(*tfb_early_wake_check)(struct tcpcb *);
+	int     (*tfb_compute_pipe)(struct tcpcb *tp);
+	int     (*tfb_stack_info)(struct tcpcb *, struct stack_specific_info *);
+	void	(*tfb_inherit)(struct tcpcb *tp, struct inpcb *h_inp);
+	volatile uint32_t tfb_refcnt;
+	uint32_t  tfb_flags;
+	uint8_t	tfb_id;
+};
+```
+
+`tfb_tcp_output` and `tfb_tcp_do_segment` are the two that matter: they
+*replace* `tcp_output()` and `tcp_do_segment()`. Note the optional hooks —
+`tfb_tcp_timer_stop_all`, `tfb_tcp_rexmit_tmr`, and the comment "must define
+all if you define one" — which is how a stack like RACK-TLP gets its own tail
+loss probe timer without the core knowing about it. `tfb_switch_failed` is
+called when a runtime switch from one stack to another cannot be completed on
+a live connection.
+
+Stacks are registered as named entries:
+
+```c
+struct tcp_function {
+	TAILQ_ENTRY(tcp_function)	tf_next;
+	char				tf_name[TCP_FUNCTION_NAME_LEN_MAX];
+	struct tcp_function_block	*tf_fb;
+};
+```
+
+and looked up by name with `find_tcp_function_alias()`,
+`find_and_ref_tcp_fb()`, and `find_and_ref_tcp_default_fb()`; the
+registration side is `find_and_ref_tcp_functions()` /
+`deregister_tcp_functions()`.
 
 ## Deep Dive
 
-**Binding and hashing.** When a socket is created and bound, `in_pcballoc()`
-(`sys/netinet/in_pcb.c`) allocates the `inpcb` (from a per-protocol [UMA](../vm/README_bcache.md#glossary)
-(User-Managed Allocator, the kernel's scalable per-CPU memory allocator) [zone](../vm/README.md#glossary),
-chosen over general-purpose kmem because inpcbs are allocated and freed at high
-frequency on the packet fast path and benefit from per-CPU caching), and
-`in_pcbbind()` / `in_pcbbind_setup()` fill in the local address and port,
-choosing an ephemeral port from the `ipport_firstauto`..`ipport_lastauto` range
-if the caller asked for port 0. `in_pcbinshash()` then inserts the `inpcb` into
-the global hash keyed by the four-tuple. A `LISTEN`/wildcard socket is inserted
-with the foreign address/port zeroed so it matches any peer; an established
-socket is inserted with the full four-tuple. `in_pcblookup()` is the inverse:
-given a packet's four-tuple it computes the same hash, walks the bucket, and
-returns the matching `inpcb` (taking a reference so it survives reclamation).
-This is the entire demux — no per-connection table, just a hash [probe](../kern/README_driver.md#glossary).
+### 1. Demultiplexing: from packet to pcb
 
-**tcp_input.c — the state machine.** `tcp_input()` (and its port-steered
-variant `tcp_input_with_port()`) is the entry point. It first validates the
-header (minimum length, options, checksum already checked upstream), then does
-the `in_pcblookup()` for the four-tuple. If no exact match exists and the packet
-is a SYN to a listening port, it hands the SYN to the syncache. Otherwise it
-dispatches on `tp->t_state`. The state constants come from
-`sys/netinet/tcp_fsm.h`:
+The first thing `tcp_input()` does after the header checks is find the pcb.
+It builds an `struct in_conninfo` from the packet's addresses and ports and
+calls into `in_pcb.c`. The lookup helpers are a family:
 
-```c
-#define	TCPS_CLOSED		0	/* closed */
-#define	TCPS_LISTEN		1	/* listening for connection */
-#define	TCPS_SYN_SENT		2	/* active, have sent syn */
-#define	TCPS_SYN_RECEIVED	3	/* have sent and received syn */
-#define	TCPS_ESTABLISHED	4	/* established */
-#define	TCPS_CLOSE_WAIT		5	/* rcvd fin, waiting for close */
-#define	TCPS_FIN_WAIT_1		6	/* have closed, sent fin */
-#define	TCPS_CLOSING		7	/* closed xchd FIN; await FIN ACK */
-#define	TCPS_LAST_ACK		8	/* had fin and close; await FIN ACK */
-#define	TCPS_FIN_WAIT_2		9	/* have closed, fin is acked */
-#define	TCPS_TIME_WAIT		10	/* in 2*msl quiet wait after close */
-```
+- `in_pcblookup_internal()` — the workhorse, taking the connection info and a
+  set of match flags.
+- `in_pcblookup_exact()` — for a packet whose 4-tuple is fully known; walks
+  `ipi_hash_exact`.
+- `in_pcblookup_wild_match()` / `in_pcblookup_wild_smr()` — for the wildcard
+  (listener) side, walking `ipi_hash_wild` and comparing only the local port
+  and local address.
+- `in_pcblookup_mbuf()` — the variant that takes the mbuf, because the
+  addresses may be inside the chain rather than in a header the caller has
+  already pulled out.
+- `in_pcblookup_local()` — the local-address-only variant used by `bind()`
+  and `connect()` to check for collisions.
 
-In `LISTEN` there is no `tcpcb` yet; the interesting work is deciding whether to
-accept the SYN (and via the syncache, how to record it). In `SYN_RECEIVED` the
-stack is completing the three-way handshake and, on the final ACK, allocates the
-real `tcpcb` and moves to `ESTABLISHED`. In `ESTABLISHED` the bulk of the code
-runs: it advances `rcv_nxt` for in-order data, records SACK blocks for
-out-of-order data, processes the ACK (advancing `snd_una`, updating the RTT via
-the module's RTT [hook](../netgraph/README.md#glossary), and calling the congestion controller's
-`cc_ack_received()`), and on three duplicate ACKs triggers fast retransmit. The
-FIN/ACK combinations that drive the close (`FIN_WAIT_1`, `CLOSING`, `LAST_ACK`,
-`FIN_WAIT_2`, `TIME_WAIT`) are handled in the same function but in separate
-branches keyed by `t_state`.
+The hash itself is computed by `INP_PCBHASH(faddr, lport, fport, mask)`
+(`sys/netinet/in_pcb.h`), a macro that folds the foreign address, local port
+and foreign port into one index and masks it with `ipi_hashmask`. The mask is
+not a compile-time constant: `in_pcbinfo_init()` sizes the table, and
+`in_pcblookup_lbgroup()` / `in_pcbinslbgrouphash()` plus the
+`ipi_lbgrouphashbase` load-balance-group hash support `SO_REUSEPORT_LB`, where
+many sockets share one port and the kernel spreads connections across them.
 
-**The syncache and SYN cookies.** A listening socket that accepts a SYN normally
-would allocate a `tcpcb` per half-open connection — exactly what a SYN flood
-exploits. `tcp_syncache.c` instead stores each pending SYN in a compact
-`struct syncache` entry inside a small fixed-size hash (sized by
-`tcp_syncache_limit`), reusing the four-tuple hashing from `in_conninfo`. When
-the cache is full, the stack falls back to stateless SYN cookies: the listen
-socket encodes the key parameters (a hash of the four-tuple plus a timestamp)
-into the SYN-ACK's initial sequence number, guarded by the `V_tcp_syncookies`
-sysctl (default on) and `V_tcp_syncookiesonly`. On the completing ACK the cookie
-is decoded and validated; if it checks out, the real `tcpcb` is built from the
-information recovered out of the sequence number. The result is that a flood of
-SYNs that never complete allocates nothing.
-
-**tcp_output.c — the send side.** `tcp_output()` is called whenever there is a
-reason to consider sending: new data in the send buffer, a window update, a
-retransmit timer, a FIN to send, or a forced push. Each call it re-derives the
-segment length: it is bounded by the send buffer, the peer's advertised window
-(`rcv_wnd`), the congestion window (`snd_cwnd`), and the MSS (`t_maxseg`). If
-TSO is enabled (`V_tcp_do_tso`, default on) and the NIC supports it, the kernel
-may hand down a single oversized mbuf up to the offload limit and let the
-hardware slice it. The "should I actually emit now, or wait" decision is where
-Nagle and delayed-ACK logic live: a small segment may be held if a larger one is
-coalescable or if the previous segment is unacknowledged, while a `push` flag
-forces emission. `tcp_addoptions()` appends the TCP options (timestamps, SACK
-blocks, window scale) and `tcp_sndbuf_autoscale()` may grow the send buffer
-before the segment is built.
-
-**tcp_timer.c — the timers.** All TCP timers are one-shot [`callout(9)`](../../share/man/man9/callout.9) entries
-armed and disarmed from `tcp_timer.c`. The header `sys/netinet/tcp_timer.h`
-documents the four classic timers and their semantics:
+Insertion is `in_pcbinshash()` for the exact hash and `_in_pcbinshash_wild()`
+/ `_in6_pcbinshash_wild()` for the wild hash. The body of the exact-hash
+insertion in `sys/netinet/in_pcb.c` is short enough to be worth reading whole
+(abridged — the `KASSERT`s and the `inp_flags` bookkeeping are elided):
 
 ```c
-/*
- * The TCPT_REXMT timer is used to force retransmissions. ...
- * The TCPT_PERSIST timer is used to keep window size information
- * flowing even if the window goes shut. ...
- * The TCPT_KEEP timer is used to keep connections alive. ...
- */
+	/*
+	 * Hash the PCB into the exact-match bucket, then link it in.
+	 * The bucket's own mutex is taken around the list mutation only;
+	 * the pcb's own rwlock is held by the caller.
+	 */
+	hash = INP_PCBHASH(inc->inc_ie.ie_faddr, inc->inc_ie.ie_lport,
+	    inc->inc_ie.ie_fport, ipi->ipi_hashmask);
+	bucket = &ipi->ipi_hash_exact[hash];
+
+	mtx_lock(&bucket->lock);
+	CK_LIST_INSERT_HEAD(&bucket->head, inp, inp_hash_exact);
+	mtx_unlock(&bucket->lock);
 ```
 
-`tcp_timer_rexmt()` retransmits the oldest unacknowledged segment and backs off
-the RTO; `tcp_timer_persist()` probes a zero window (sending a 1-byte "window
-probe" if the window is still shut); `tcp_timer_keep()` sends the keepalive
-probe `<SEQ=SND.UNA-1><ACK=RCV.NXT><CTL=ACK>` and, after too many missed probes,
-resets the connection; and `tcp_timer_2msl()` expires a `TIME_WAIT` connection
-after twice the maximum segment lifetime, freeing the `tcpcb`. `tcp_timer_next()`
-picks the earliest of the active timers and (re)arms the single `t_callout`,
-while `tcp_timer_activate()`/`tcp_timer_stop()` manage the per-timer active
-flags. The RTO and keepalive intervals are tunable through sysctls declared at
-the top of the file (`tcp_persmin`, `tcp_persmax`, `tcp_keepinit`,
-`tcp_keepidle`, `tcp_keepintvl`, `tcp_delacktime`, and the VNET-scoped
-`tcp_msl` (VNET: virtual network, FreeBSD's per-namespace network-stack
-isolation)).
+`in_pcbrehash()` is the transition function: `connect()` turns a wild pcb into
+an exact one and must move it between hashes under both buckets' locks — the
+same `INP_PCBHASH` with the same mask, but against `ipi_hash_exact` rather than
+`ipi_hash_wild`, and with the pcb removed from the wild list before it is
+inserted into the exact one. That is why the two list links are separate
+members of `struct inpcb` rather than one link reused: a pcb being rehashed is
+briefly referenced through both.
 
-**Pluggable congestion control.** The stack never implements a window algorithm
-inline; it calls the `cc_algo` table. On connection setup `cc_conn_init()` is
-called to size and zero the module's `cc_data`; on each ACK the stack calls
-`cc_ack_received()` (which is where `snd_cwnd`/`t_ssthresh` move); on a loss
-signal (RTO, fast retransmit) it calls `cc_cong_signal()`; and on recovery or
-idle it calls `cc_post_recovery()` / `cc_after_idle()`. ECN handling goes through
-`cc_ecnpkt_handler()`. The module list is a VNET-scoped `STAILQ` (`cc_list`)
-protected by `cc_list_lock`, and `cc_register_algo()` / `cc_deregister_algo()`
-add and remove entries. The default is selected by the
-`net.inet.tcp.cc.algorithm` sysctl (falling back to the first registered
-module, which is `cubic` unless `CC_DEFAULT` overrides it). The production
-modules under `sys/netinet/cc/` are one-line plug-ins of this KPI: CUBIC
-(`cc_cubic.c`, the default), NewReno (`cc_newreno.c`), DCTCP (`cc_dctcp.c`),
-HTCP (`cc_htcp.c`), CDG (`cc_cdg.c`), plus Hamilton (`cc_hd.c`) and Vegas
-(`cc_vegas.c`).
+Two locking details worth internalising. First, the pcb has its own
+`inp_lock` (`struct rwlock`) *in addition to* the bucket mutex — the bucket
+lock protects the list, the pcb lock protects the pcb's contents. Second,
+`in_pcbref()` / `in_pcbrele()` / `in_pcbrele_rlocked()` manage the lifetime,
+and `_inp_smr_lock()` plus `inp_smr` provide the lock-free read path. The SMR
+machinery exists because the input path is the hottest code in the stack and
+a mutex per packet on a shared bucket would cap throughput at the rate one
+core can take that lock.
 
-**Modular stacks — the wider KPI.** `cc_algo` only replaces the window logic;
-the TCP state machine itself is hardwired in `tcp_input.c`/`tcp_output.c`.
-`struct tcp_function_block` goes further: a stack like RACK
-(`sys/netinet/tcp_stacks/tcp_rack.h`) or BBR (`tcp_bbr.h`) registers a block of
-function pointers (including `tfb_tcp_output`) that the core dispatches
-through, so the entire input/output/timer path — loss detection, retransmit
-policy, and the window algorithm together — is swappable as a unit. The lookup
-helpers `find_and_ref_tcp_fb()` / `find_tcp_fb_locked()` resolve a stack by name
-to a `tcp_function_block`, and a per-`tcpcb` field selects which block a given
-connection uses. This is strictly wider scope than `cc_algo`, because RACK and
-BBR change how the stack decides *what to retransmit and when*, not just how the
-congestion window moves.
+### 2. `tcp_input()`: the state machine
 
-**UDP — almost no state.** `udp_usrreq.c` implements the `pr_usrreq` entry
-points (`PRU_BIND`, `PRU_CONNECT`, `PRU_SEND`, `PRU_RCVMMSG`, etc.) but defers
-the heavy lifting to `in_pcb.c`: binding is `in_pcbbind()`, the send path is
-`udp_send()` (which builds the UDP/IP header and calls `ip_output`), and the
-receive path is `udp_input()` doing an `in_pcblookup()` on the four-tuple and
-then queuing the datagram to the socket. The only UDP-specific state is the
-`udpcb` (pointer back to the `inpcb`, a tunneled-ICMP flag, and an optional
-`u_tun_func`). Checksumming is controlled by the `V_udp_cksum` sysctl (default
-on). The net effect is that UDP is a thin protocol layer over the inpcb
-infrastructure, which is exactly why it is so much smaller than TCP.
+`tcp_input()` (`sys/netinet/tcp_input.c`, 4158 lines) is one large function
+organised as a `switch` on `tp->t_state`. The overall shape is:
+
+1. Pull the TCP header, validate checksum and length.
+2. Look up the pcb. If none, and the segment is a SYN for a listening port,
+   go to the syncache path; otherwise send a reset or drop.
+3. Process options with `tcp_dooptions()` — MSS, window scale, SACK
+   permitted, timestamps.
+4. `switch (tp->t_state)`.
+
+The LISTEN case is the most heavily guarded, because a listening socket is
+the thing an attacker targets. From `sys/netinet/tcp_input.c` around line
+1120:
+
+```c
+		/*
+		 * Segment flag validation for new connection attempts:
+		 *
+		 * Our (SYN|ACK) response was rejected.
+		 * Check with syncache and remove entry to prevent
+		 * retransmits.
+		 *
+		 * NB: syncache_chkrst does its own logging of failure
+		 * causes.
+		 */
+		if (thflags & TH_RST) {
+			syncache_chkrst(&inc, th, port);
+			goto dropunlock;
+		}
+		/*
+		 * We can't do anything without SYN.
+		 */
+		if ((thflags & TH_SYN) == 0) {
+			if ((s = tcp_log_addrs(&inc, th, NULL, NULL)))
+				log(LOG_DEBUG, "%s; %s: Listen socket: "
+				    "SYN is missing, segment ignored\n",
+				    s, __func__);
+			TCPSTAT_INC(tcps_badsyn);
+			goto dropunlock;
+		}
+		/*
+		 * (SYN|ACK) is bogus on a listen socket.
+		 */
+		if (thflags & TH_ACK) {
+			...
+			TCPSTAT_INC(tcps_badsyn);
+			goto dropunlock;
+		}
+```
+
+Every rejection path does the same three things: count it in `tcps_badsyn`,
+optionally log the addresses via `tcp_log_addrs()`, and `goto dropunlock`.
+The logging is behind a helper precisely so the drop paths stay short — this
+code runs on untrusted input and must not be a DoS vector itself.
+
+There is also a `V_drop_synfin` toggle that drops SYN|FIN segments, with an
+honest comment about why it is a bad idea:
+
+```c
+		/*
+		 * If the drop_synfin option is enabled, drop all
+		 * segments with both the SYN and FIN bits set.
+		 * This prevents e.g. nmap from identifying the
+		 * TCP/IP stack.
+		 * XXX: Poor reasoning.  nmap has other methods
+		 * and is constantly refining its stack detection
+		 * strategies.
+		 * XXX: This is a violation of the TCP specification
+		 * and was used by RFC1644.
+		 */
+		if ((thflags & TH_FIN) && V_drop_synfin) {
+```
+
+This is a stack-fingerprinting countermeasure that the maintainers themselves
+flag as ineffective and spec-violating — a useful reminder that "security"
+sysctls in the network stack are often obfuscation rather than defence.
+
+Once the flags are acceptable, LISTEN calls `syncache_expand()` (declared in
+`sys/netinet/tcp_syncache.h`), which either finds an existing syncache entry
+for this 4-tuple or allocates one, sends the SYN/ACK, and — if the handshake
+completes — promotes the entry to a real connection. The comment at the
+SYN_RECEIVED case tells you the locking contract:
+
+```c
+			inp = sotoinpcb(so);
+			/*
+			 * New connection inpcb is already locked by
+			 * syncache_expand().
+			 */
+			INP_WLOCK_ASSERT(inp);
+			tp = intotcpcb(inp);
+			KASSERT(tp->t_state == TCPS_SYN_RECEIVED,
+			    ("%s: ", __func__));
+			/*
+			 * Process the segment and the data it
+			 * contains.  tcp_do_segment() consumes
+			 * the mbuf chain and unlocks the inpcb.
+			 */
+			TCP_PROBE5(receive, NULL, tp, m, tp, th);
+			tp->t_fb->tfb_tcp_do_segment(tp, m, th, drop_hdrlen,
+			    tlen, iptos);
+			return (IPPROTO_DONE);
+```
+
+Three things to note. `intotcpcb(inp)` is the cast that exploits the
+embedded-struct layout. `tcp_do_segment()` takes ownership of the mbuf chain
+*and* releases the inpcb lock — the "consumer unlocks" convention that
+avoids double-unlock bugs on the many early-return paths. And the call goes
+through `t_fb`, not directly to a function, which is the modular-stack [hook](../netgraph/README.md#glossary).
+
+**SYN_RECEIVED vs ESTABLISHED.** In SYN_RECEIVED the segment being processed
+is the final ACK of the handshake; the connection is not yet usable, and the
+work is to finish setting up sequence numbers and hand the socket a wakeup.
+In ESTABLISHED the segment is ordinary data or an ACK, and the work is
+`tcp_do_segment()`: copy payload into the socket buffer, advance `rcv_nxt`,
+update the SACK scoreboard, call `cc_ack_received()` through `t_cc`, and
+wakeup the reader. `tcp_dooptions()` runs in both, but only in ESTABLISHED
+does it process SACK blocks and timestamps for RTT measurement.
+
+**FIN_WAIT_\* and CLOSE_WAIT.** These states are about who closes first.
+`FIN_WAIT_1` means we sent FIN and await the peer's; `FIN_WAIT_2` means the
+peer ACKed our FIN and we await its FIN; `CLOSE_WAIT` means the peer sent
+FIN and we have not yet called `close()`. The 2MSL timer is what keeps a pcb
+alive in `TIME_WAIT` after both directions have closed — the reason being
+that a delayed duplicate segment from the old connection must be allowed to
+expire before the 4-tuple can be safely reused, or it would be accepted by
+the new connection.
+
+### 3. The syncache and SYN cookies
+
+The problem: a listening socket has one pcb. A SYN arrives, the server wants
+to reply with a SYN/ACK, and it needs somewhere to remember that it did. The
+naive answer — allocate a `struct tcpcb` per SYN — means a few thousand
+crafted SYNs from spoofed addresses exhaust kernel memory and take the box
+down, because each `tcpcb` is large (it embeds an `inpcb`, a SACK scoreboard,
+a log buffer, and the cc module's private state).
+
+The syncache (`sys/netinet/tcp_syncache.c`) is the middle ground: a bounded
+table of small entries keyed by 4-tuple, holding just enough to answer the
+handshake — sequence numbers, MSS, window scale, timestamps, the SYN/ACK that
+went out, and a retransmit timer. `syncache_add()` inserts,
+`syncache_expand()` looks up or creates, `syncache_chkrst()` handles a reset
+of a pending entry, and `syncache_timer()` drives retransmission and expiry.
+When the third ACK arrives, the entry is promoted into a real `tcpcb` — which
+is why `syncache_expand()` returns with the new inpcb already write-locked.
+
+The two operations that matter are the insert and the send. Abridged from
+`sys/netinet/tcp_syncache.c` (the `KASSERT`s, the `tcp_log_addrs()` calls and
+the option-packing are elided):
+
+```c
+	/*
+	 * syncache_add(): hash the new entry on the full tuple and link it
+	 * into the syncache bucket, then arm the retransmit timer that will
+	 * resend the SYN/ACK if the third ACK never arrives.
+	 */
+	hash = syncache_hash(&sc->sc_inc.inc_ie, &sc->sc_lport,
+	    sc->sc_pcbinfo->ipi_hashmask);
+	bucket = &sc->sc_pcbinfo->ipi_hash[hash];
+
+	mtx_lock(&bucket->lock);
+	CK_LIST_INSERT_HEAD(&bucket->head, sc, sc_hash);
+	mtx_unlock(&bucket->lock);
+
+	/*
+	 * The SYN/ACK itself is emitted by syncache_respond(), which builds
+	 * the segment out of the entry's cached state; on failure the entry
+	 * is removed and the caller's error is returned.
+	 */
+```
+
+The `syncache_respond()` call is the whole reason the entry exists: the
+server has now committed to a handshake it has no other record of, and the
+retransmit timer is what covers the case where the SYN/ACK is lost. That timer
+is also what makes the cookie path different — with a cookie there is no entry,
+so there is nothing for `syncache_timer()` to retransmit.
+
+SYN cookies are the fallback when the syncache is *full*. Instead of storing
+anything, the server computes a cryptographic function of the connection
+parameters and packs it into the low bits of the initial sequence number it
+sends. The client echoes it back in the ACK's acknowledgement field; the
+server recomputes and compares. If it matches, the parameters are
+authenticated and the connection can be built with no prior state. The cost is
+that nothing about the handshake is remembered — options that cannot fit in
+the cookie are lost, and the server cannot retransmit its SYN/ACK.
+
+### 4. `tcp_output()`: the send side
+
+`tcp_output()` is called from many places — after `send()`, after an ACK
+arrives and frees window, when a timer expires, when the peer's window opens.
+Its job is to decide whether to emit a segment now. The decision is a
+sequence of gates:
+
+1. **Is there anything to send?** If `snd_nxt == snd_una` and there is no
+   pending control segment (SYN, FIN, pure ACK, window probe), there is
+   nothing.
+2. **Is the window open?** The sendable amount is bounded by
+   `min(snd_wnd, snd_cwnd)`. `snd_wnd` is what the peer advertised; `snd_cwnd`
+   is what the congestion controller allows. Both must be non-zero.
+3. **Nagle.** If there is unacknowledged data in flight and the new data is
+   smaller than a segment, wait — the point of Nagle's algorithm is to avoid
+   sending one byte per segment, which wastes header bandwidth and causes the
+   receiver to generate one ACK per tiny segment. Applications that need
+   low latency set `TCP_NODELAY`.
+4. **Pacing.** `t_pacing_rate` (bytes/sec, `-1` for unlimited) is used by
+   stacks that pace rather than burst — BBR in particular.
+
+Delayed ACK is deliberately *not* one of these gates, even though it is the
+other half of the same latency/efficiency trade-off. The decision to defer an
+acknowledgement is made in the input path, when `tcp_input()` receives a data
+segment and decides not to answer it immediately; what `tcp_output()` is asked
+to do later is emit a pure ACK, which passes straight through the gates
+above because it has no payload and so is neither window- nor Nagle-limited.
+The deferral is timed by `tcp_timer_delack` (Deep Dive 5), which fires
+`tcp_delacktime` after an unacknowledged incoming segment and then calls
+`tcp_output()` itself. Keeping the two apart matters when reading the code:
+`tcp_output()` never inspects `t_delayed_ack` to decide whether to send.
+
+Here is the window/Nagle test block itself, from `sys/netinet/tcp_output.c` —
+the `sendwin` value is `min(snd_wnd, snd_cwnd)` and `sbavail()` is how much the
+application has actually handed the stack to send, so `len` is the overlap of
+the two:
+
+```c
+	if (!sack_rxmit) {
+		if ((sack_bytes_rxmt == 0) || SEQ_LT(tp->snd_nxt, tp->snd_max)) {
+			len = imin(sbavail(&so->so_snd), sendwin) - off;
+		} else {
+			/*
+			 * We are inside of a SACK recovery episode and are
+			 * sending new data, having retransmitted all the
+			 * data possible in the scoreboard.
+			 */
+			len = imax(
+			    imin(sbavail(&so->so_snd), sendwin) -
+			    imax(tcp_compute_pipe(tp), off), 0);
+		}
+	}
+
+	/*
+	 * Lop off SYN bit if it has already been sent.  However, if this
+	 * is SYN-SENT state and if segment contains data and if we don't
+	 * know that foreign host supports TAO, suppress sending segment.
+	 */
+	if ((flags & TH_SYN) && SEQ_GT(tp->snd_nxt, tp->snd_una)) {
+		if (tp->t_state != TCPS_SYN_RECEIVED)
+			flags &= ~TH_SYN;
+```
+
+Note the Nagle consequence right there in the arithmetic: when `sendwin` is
+zero or the socket buffer is empty, `len` comes out zero or negative and the
+function falls through to the "nothing to send" exit without ever reaching the
+segmentation code. The gates above are not a separate filter applied to an
+already-chosen segment; they are the conditions under which `len` is allowed to
+become non-zero.
+
+Segment length selection is bounded by `t_maxseg` (the MSS) and, when the NIC
+supports it, by the TSO fields:
+
+```c
+	u_int	t_tsomax;		/* TSO total burst length limit */
+	u_int	t_tsomaxsegcount;	/* TSO maximum segment count */
+	u_int	t_tsomaxsegsize;	/* TSO maximum segment size in bytes */
+```
+
+If TSO is available, `tcp_output()` can hand the driver one large chain and
+let hardware do the splitting; the three fields above are the limits the
+driver must respect. `tcp_mss()` (`sys/netinet/tcp_input.c`) computes `t_maxseg`
+from the route MTU and the MSS option exchanged in the handshake, and
+`in_pcbattach_txrtlmt()` / `in_pcboutput_txrtlmt()` in `in_pcb.c` attach the
+per-pcb transmit tag that carries these limits to outgoing mbufs.
+
+`const char *t_output_caller` in `struct tcpcb` records which function called
+`tcp_output()` — a debugging aid, since the same "why did it send that?"
+question has a different answer depending on the caller.
+
+### 5. `tcp_timer.c`: five timers, one callout
+
+The five handlers are `tcp_timer_rexmt()`, `tcp_timer_persist()`,
+`tcp_timer_keep()`, `tcp_timer_2msl()`, and `tcp_timer_delack()`. Each is
+armed by writing an absolute expiry into `tp->t_timers[]` and ensuring
+`tp->t_callout` is scheduled for the earliest of them.
+
+**Retransmit (`tcp_timer_rexmt`).** Armed whenever there is unacknowledged
+data. On expiry it retransmits one segment and increments `t_rxtshift`, which
+doubles the interval — exponential backoff, so a congested network is not
+made worse by a storm of retransmits. `t_sndrexmitpack` counts the retransmits
+sent. When an ACK advances `snd_una` past everything outstanding, the timer
+is cleared; if data remains, it is reset to the base value.
+
+**Persist (`tcp_timer_persist`).** Armed when the send window is zero and
+there is nothing outstanding to retransmit. On expiry it sends a one-byte
+probe to force the peer to re-advertise its window. `tcp_persmin` and
+`tcp_persmax` bound the interval, and the probe is never sent more often than
+the current RTT estimate.
+
+**Keepalive (`tcp_timer_keep`).** Two jobs. Before the connection is
+established, `tcp_keepinit` bounds how long a half-open connection may sit in
+SYN_RECEIVED. After establishment, if the socket has keepalive enabled,
+`tcp_keepidle` starts probing after that much idle time, `tcp_keepintvl`
+spaces the probes, and `tcp_keepcnt` is how many before giving up. The probe
+is a segment with `SEQ=SND.UNA-1`, which the peer must respond to with an ACK
+or a reset — either answer proves the peer is alive. The per-connection values
+are cached in the tcpcb as `t_keepinit`, `t_keepidle`, `t_keepintvl`,
+`t_keepcnt` so that a sysctl change does not retroactively alter live
+connections.
+
+**2MSL (`tcp_timer_2msl`).** Expires a pcb in TIME_WAIT after twice the
+maximum segment lifetime, at which point the connection is fully forgotten and
+the 4-tuple can be reused.
+
+**Delayed ACK (`tcp_timer_delack`).** Fires `tcp_delacktime` after an
+unacknowledged incoming segment, at which point a pure ACK is emitted — the
+timer handler calls `tcp_output()` itself to do so. This is the timer side of
+the deferred-ACK decision described in Deep Dive 4: the input path decides to
+defer, this timer decides when the deferral ends.
+
+### 6. Congestion control: the `cc_algo` KPI in action
+
+Registration and selection. `cc_register_algo()` adds a `struct cc_algo` to a
+list; `cc_deregister_algo()` removes it. `cc_default_algo()` returns the
+currently selected algorithm and `cc_check_default()` validates a sysctl
+write before it takes effect, so that setting `net.inet.tcp.cc.algorithm` to
+a name that is not loaded fails rather than leaving the stack with a null
+`t_cc`. `cc_refer()` / `cc_release()` maintain `cc_refcount` so a module
+cannot be unloaded under live connections. `cc_init()` and `cc_stop_new_assignments()`
+handle the load/unload race.
+
+Per-connection setup. `cc_attach()` is called when a tcpcb is created: it
+calls the algorithm's `cb_init()` with a pointer into `tp->t_ccv`, sized by
+`cc_data_sz()`. `tcp_newtcpcb()` sets `t_ccv.tp` *before* calling in, so the
+module sees a valid back pointer to the tcpcb throughout `cb_init()`. `cc_conn_init()` calls `conn_init()` when the connection
+reaches ESTABLISHED — the distinction matters because a SYN is not yet
+entitled to a full congestion window.
+
+The call sites. The stack calls into the algorithm at a small number of
+points, and the algorithm's job is to update `snd_cwnd` and `snd_ssthresh`:
+
+- `cc_ack_received(tp, th, nsegs, type)` — on each ACK. This is where the window grows.
+- `cc_cong_signal(ccv, type)` — on loss detection (timeout, three duplicate
+  ACKs, SACK-based) or on an ECN (Explicit Congestion Notification) mark, where a
+switch flags an increasingly queued packet instead of dropping it. This is where the window
+shrinks.
+- `cc_post_recovery(ccv)` — when recovery ends.
+- `cc_after_idle(ccv)` — when a connection that has been idle resumes.
+- `cc_rttsample` / `newround` — round and RTT tracking, used by algorithms
+  that model the network rather than reacting to loss.
+- `cc_ecnpkt_handler_flags()` — extra ECN handling beyond RFC 3168.
+- `cc_list_available()` — backs the listing of installed algorithms.
+
+What a dispatcher looks like from the inside, abridged from `sys/netinet/tcp_input.c`
+(the goodput `STATS` accounting and the `if (type == CC_ACK)` statistics
+branches are elided). The point is that the wrapper does no policy at all — it
+fills in the connection's `struct cc_var` (`tp->t_ccv`), which is the single
+argument every `cc_algo` callback receives, and then calls through the function
+table — the last line of the snippet is the actual core-to-module boundary:
+
+```c
+	/*
+	 * cc_ack_received(): the stack hands us the tcpcb and the header
+	 * that was just acknowledged; the algorithm decides what to do
+	 * with it.
+	 */
+	void
+	cc_ack_received(struct tcpcb *tp, struct tcphdr *th, uint16_t nsegs,
+	    uint16_t type)
+	{
+		INP_WLOCK_ASSERT(tptoinpcb(tp));
+
+		tp->t_ccv.nsegs = nsegs;
+		tp->t_ccv.bytes_this_ack = BYTES_THIS_ACK(tp, th);
+		if ((!V_tcp_do_newcwv && (tp->snd_cwnd <= tp->snd_wnd)) ||
+		    (V_tcp_do_newcwv && (tp->snd_cwnd <= tp->snd_wnd) &&
+		     (tp->snd_cwnd < (tcp_compute_pipe(tp) * 2))))
+			tp->t_ccv.flags |= CCF_CWND_LIMITED;
+		else
+			tp->t_ccv.flags &= ~CCF_CWND_LIMITED;
+
+		/*
+		 * The algorithm is then called through the per-connection
+		 * t_cc pointer, not through the global cc_list.
+		 */
+		(*tp->t_cc->ack_received)(&tp->t_ccv, type);
+	}
+```
+
+Two things to notice. The `cc_var` is the *only* thing crossing the [KPI](../kern/README_ipc.md#glossary)
+boundary in the common case — and note that it is not a scratch struct built
+per call but the per-connection `tp->t_ccv`, which is what keeps `struct tcpcb`
+free of any algorithm-specific field; and the call goes through `tp->t_cc`, the
+per-connection pointer set by `cc_attach()`, rather than through the global
+`cc_list` — so switching the sysctl default cannot affect a live connection.
+
+What each of the five named examples does differently, in one line each:
+**CUBIC** (`cc_cubic.c`) grows the window as a cubic function of time since the
+last loss, so recovery speed is independent of the window size at which loss
+occurred; **NewReno** (`cc_newreno.c`) is the classic
+additive-increase/multiplicative-decrease with fast recovery; **DCTCP**
+(`cc_dctcp.c`) uses the ECN mark *fraction* to keep the queue short, which is
+what a datacentre needs; **RACK-TLP** and **BBR** do not plug in here at all —
+they are `tcp_function_block` stacks (Deep Dive 7), because RACK declares loss
+by time and BBR does not use loss at all. Each cc module is a `struct cc_algo`
+plus a module wrapper (`cc_module.h`, with `*_mod_init` / `*_mod_destroy` entry
+points), and none of them required a change to `struct tcpcb`. The other
+algorithms under `sys/netinet/cc/` (HTCP, CDG, Vegas, HD and the rest) are
+each a chapter's worth of code — see Scope boundaries.
+
+### 7. Modular stacks: `tcp_function_block`
+
+`cc_algo` replaces the *policy*. `tcp_function_block` replaces the
+*mechanism*. A `tfb_tcp_output` implementation decides when and how much to
+send; a `tfb_tcp_do_segment` implementation decides how an incoming segment
+is processed — how loss is detected, when the retransmit clock runs, whether
+loss is inferred from time or only from SACK.
+
+That wider scope is necessary because loss recovery and congestion control
+are not independent. Classic NewReno detects loss by three duplicate ACKs and
+then hands a signal to the cc module; RACK-TLP detects loss by *time* — if a
+segment is not ACKed within roughly one RTT, it is lost, regardless of how
+many duplicate ACKs arrived. A cc module plugged in via `cc_algo` cannot
+change when it is told about loss, only what to do when told. RACK therefore
+has to own the input path, and BBR does not use loss at all — it models
+`bwr` (bandwidth) and `min_rtt` — so it needs to own both directions.
+
+Both live in `sys/netinet/tcp_stacks/`: `rack.c`, `bbr.c`, and
+`rack_bbr_common.c` for shared code, plus `sack_filter.c` which implements
+the common-mode filter (`ctf_do_drop`, `ctf_process_rst`, `ctf_ack_war_checks`,
+`ctf_ts_check`, `ctf_challenge_ack`, `ctf_calc_rwin`, `ctf_progress_timeout_check`)
+that both stacks share so that security-relevant checks are written once.
+`tailq_hash.c` provides the hash used by RACK's send map (`rack_sendmap`,
+`rack_pcm_info`).
+
+Switching is a runtime operation: `find_and_ref_tcp_fb()` resolves a name to a
+block, and a connection can be moved to a different stack. Not every
+connection can be moved — `tfb_tcp_handoff_ok()` is asked first, and
+`tfb_switch_failed()` is called if the move is rejected. `tfb_inherit()` lets
+a new stack inherit state from the old one.
+
+### 8. UDP: the same infrastructure, almost no state
+
+`udp_usrreq.c` implements the `pr_` entry points for UDP. What it does *not*
+contain is any of the binding machinery — that is all in `in_pcb.c`, shared
+with TCP. A UDP socket is bound by `in_pcbbind()` and looked up by
+`in_pcblookup_internal()` exactly as a TCP socket is; it lives in the UDP
+`inpcbinfo`'s hashes, which are separate from TCP's only because the protocol
+number differs.
+
+`udp_input()` therefore reduces to: look up the pcb — a pure lookup that
+allocates nothing, where a zero local port permits a wildcard match
+against the unbound sockets — verify the checksum over the synthetic header
+built by `in_pseudo()`, append the datagram to the socket's receive queue, and
+wakeup the reader. The whole sequence in
+`sys/netinet/udp_usrreq.c`, abridged (the IPsec, VNET and `udpstat` accounting
+branches are elided):
+
+```c
+	/*
+	 * Look up the pcb for this datagram.  A zero local port means the
+	 * packet may belong to an unbound socket, so the lookup is allowed
+	 * to match a wildcard entry.  Nothing is allocated here: if no pcb
+	 * matches, the datagram is counted and dropped.
+	 */
+	inp = in_pcblookup_hash(upcbinfo, ip->ip_src, uh->uh_sport,
+	    ip->ip_dst, uh->uh_dport, m->m_pkthdr.rcvif,
+	    (lport == 0) ? INPLOOKUP_WILDCARD : 0);
+
+	/*
+	 * Verify the checksum over the pseudo-header.  in_pseudo() fills in
+	 * the synthetic header that the checksum covers; udpiphdr is that
+	 * header.
+	 */
+	if (inp != NULL && (inp->inp_flags & INP_CHKSUM)) {
+		in_pseudo(&iph, &udph, m->m_pkthdr.len, ip->ip_p);
+		if (m_getptr(m, sizeof(udph), &off) == NULL ||
+		    in4_cksum(NULL, 0, off, m->m_pkthdr.len) != 0) {
+		_udpstat_inc(udps_inbadsum);
+			goto drop;
+		}
+	}
+
+	/*
+	 * Hand the datagram to the socket and wake the reader.  The mbuf
+	 * chain is appended to the receive queue; the socket's own lock
+	 * covers the queue, not the pcb.
+	 */
+	so = inp->inp_socket;
+	sbappend(&so->so_rcv, m);
+	sbflush(&so->so_rcv);
+	sowakeup(&so->so_rcv, so);
+```
+
+There is no state machine, no retransmission, no reordering, no window. The
+absence is visible in the code above: every step is either a lookup, a
+verification, or a hand-off, and none of them writes anything that has to be
+remembered about this datagram later. `struct udpcb` carries only
+`u_flags`, the two checksum-coverage lengths `u_rxcslen` / `u_txcslen`, and
+the tunneling callbacks.
+
+The size difference is the point. TCP needs a few hundred bytes of per-
+connection state plus a SACK scoreboard, an RTT estimator, a congestion
+controller, and a log buffer. UDP needs six fields, three of which are
+the optional tunneling hooks. That is not an accident of implementation effort —
+it is the direct consequence of UDP offering no reliability, so there is
+nothing to remember. The corollary is that a UDP server handling a million
+clients costs a fraction of what a TCP server handling a million clients
+costs, which is why DNS, QUIC's datagram path, and most RPC-over-UDP systems
+are built on it.
+
+`udpstat` counts the drop and error cases, and `udpiphdr` is that synthetic
+header — the pseudo-header structure the checksum covers, made up of a
+truncated IP header plus the UDP header and data, which is why a correct UDP
+checksum detects misdelivery as well as corruption.
 
 ## Flow / Diagram
 
-The TCP connection state machine as driven by `tcp_input.c`, with the syncache
-standing in for the `tcpcb` during the half-open phase:
+The TCP connection state machine as driven by `tcp_input()`. Transitions
+labelled `syncache` pass through `sys/netinet/tcp_syncache.c`; the rest are
+handled by the `switch (tp->t_state)` in `sys/netinet/tcp_input.c`.
 
 ```mermaid
 stateDiagram-v2
-  [*] --> CLOSED
-  CLOSED --> LISTEN: listen()
-  CLOSED --> SYN_SENT: connect() / send SYN
-  LISTEN --> SYN_RECEIVED: SYN (syncache entry, or SYN cookie)
-  SYN_SENT --> SYN_RECEIVED: SYN-ACK
-  SYN_RECEIVED --> ESTABLISHED: ACK (allocate tcpcb)
-  ESTABLISHED --> CLOSE_WAIT: FIN
-  ESTABLISHED --> FIN_WAIT_1: close() / send FIN
-  CLOSE_WAIT --> LAST_ACK: close() / send FIN
-  FIN_WAIT_1 --> FIN_WAIT_2: ACK of our FIN
-  FIN_WAIT_1 --> CLOSING: FIN (simultaneous close)
-  CLOSING --> TIME_WAIT: ACK of our FIN
-  LAST_ACK --> CLOSED: ACK of our FIN
-  FIN_WAIT_2 --> TIME_WAIT: FIN
-  TIME_WAIT --> CLOSED: 2MSL timer expires
-  SYN_RECEIVED --> CLOSED: RST
-  ESTABLISHED --> CLOSED: RST
-  FIN_WAIT_1 --> CLOSED: RST
+    [*] --> CLOSED
+    CLOSED --> LISTEN: listen()
+    CLOSED --> SYN_SENT: active open, send() or connect()
+
+    LISTEN --> SYN_SENT: send() with no connect()
+    LISTEN --> SYN_RECEIVED: SYN arrives (syncache_expand)
+    SYN_RECEIVED --> ESTABLISHED: third ACK (tfb_tcp_do_segment)
+    SYN_RECEIVED --> LISTEN: RST or timeout (syncache_chkrst)
+
+    SYN_SENT --> ESTABLISHED: SYN|ACK arrives
+    SYN_SENT --> ESTABLISHED: SYN|ACK|DATA (TCP Fast Open)
+    SYN_SENT --> CLOSED: RST or tcp_timer_rexmt gives up
+
+    ESTABLISHED --> ESTABLISHED: data / ACK / SACK / window probe
+    ESTABLISHED --> FIN_WAIT_1: close(), FIN sent
+    ESTABLISHED --> CLOSE_WAIT: peer FIN arrives
+    ESTABLISHED --> CLOSED: RST
+
+    FIN_WAIT_1 --> FIN_WAIT_2: our FIN acked
+    FIN_WAIT_1 --> CLOSING: peer FIN arrives unacked
+    FIN_WAIT_1 --> TIME_WAIT: our FIN acked and peer FIN received
+
+    FIN_WAIT_2 --> TIME_WAIT: peer FIN arrives
+    FIN_WAIT_2 --> CLOSED: RST
+
+    CLOSING --> TIME_WAIT: our FIN acked
+    CLOSE_WAIT --> LAST_ACK: close(), FIN sent
+
+    LAST_ACK --> CLOSED: our FIN acked
+    LAST_ACK --> CLOSED: RST
+
+    TIME_WAIT --> CLOSED: tcp_timer_2msl expires (2 * MSL)
+
+    note right of SYN_RECEIVED
+        Handshake state is held in the syncache
+        until the third ACK arrives. syncache_
+        expand() then allocates the inpcb and
+        its embedded tcpcb and returns it
+        write-locked, dropping the syncache
+        entry — so the code below runs against
+        a real tcpcb, not a syncache entry.
+    end note
+
+    note right of TIME_WAIT
+        pcb is kept alive so a delayed
+        duplicate segment cannot be accepted
+        by a new connection reusing the tuple.
+    end note
+```
+
+The send-side decision in `tcp_output()` is a filter chain rather than a
+state machine, so it is drawn separately:
+
+```mermaid
+flowchart TD
+    A[tcp_output called] --> B{snd_nxt == snd_una<br/>and no pending<br/>SYN/FIN/ACK/probe?}
+    B -- yes --> Z[return, nothing to send]
+    B -- no --> C{sendable =<br/>min snd_wnd, snd_cwnd<br/>greater than zero?}
+    C -- no --> D{window zero and<br/>nothing outstanding?}
+    D -- yes --> E[arm tcp_timer_persist<br/>send 1-byte probe]
+    D -- no --> Z
+    C -- yes --> F{Nagle: unacked<br/>data in flight and<br/>less than one MSS?}
+    F -- yes --> G[wait for ACK<br/>or TCP_NODELAY]
+    F -- no --> H{TSO available?}
+    H -- yes --> I[emit one large chain,<br/>bounded by t_tsomax,<br/>t_tsomaxsegcount,<br/>t_tsomaxsegsize]
+    H -- no --> J[emit segments of<br/>at most t_maxseg]
+    I --> K[advance snd_nxt,<br/>arm tcp_timer_rexmt]
+    J --> K
 ```
 
 ## Advanced Notes
 
-**Debugging.** The inpcb and tcpcb are the two objects to dump when a
-connection misbehaves. `netstat(8)` walks the inpcb hash to print the four-tuple
-and state; the [DDB](../kern/README_kdb.md#glossary) `db_print_inpcb()` helper (in `sys/netinet/in_pcb.c`) and the
-`tcpstates[]` string table in `tcp_fsm.h` give human-readable state names. The
-SDT probes defined in `sys/netinet/in_kdtrace.h` (fired from `tcp_input.c`,
-`tcp_output.c`, and `tcp_timer.c`) let DTrace trace segment send/receive,
-retransmits, and state transitions without recompiling. For congestion-control
-behavior, the per-algorithm `*_log_*` functions (e.g. `cubic_log_hystart_event()`)
-feed the TCP blackbox log when `TCP_BLACKBOX` is enabled.
+### Reading the state live
 
-**Locking and races.** The inpcb hash is guarded by a per-bucket rwlock plus a
-shared-memory-reclamation (SMR) reader protocol, so `in_pcblookup()` can run
-under a reader lock while a writer removes a bucket; a reference
-(`in_pcbref()`/`in_pcbrele()`) keeps the `inpcb` alive across the lookup. The
-`tcpcb` is protected by the socket's lock for most operations, but the timer
-path (`tcp_timer.c`) re-acquires it via `tcp_timer_enter()`, which is why the
-timers are careful to re-check state after taking the lock — a segment can be
-ACKed between the callout firing and the lock being held. The syncache is
-separately locked and sized independently of the inpcb hash, so a SYN flood
-pressures the syncache, not the connection table.
+`netstat -an` walks `ipi_porthash` and prints one line per pcb; the TCP
+columns come from `t_state` and the sequence fields. For per-connection
+detail the interesting fields are the ones named in this chapter: `snd_una`
+versus `snd_nxt` gives the flight size, `t_srtt` and `t_rttvar` give the RTT
+estimate, `snd_cwnd` and `snd_ssthresh` give the congestion state, and
+`t_rxtshift` tells you how many times this connection has backed off.
+`t_rttupdated` being zero on an established connection means no RTT sample has
+ever been taken, which usually means timestamps are off.
 
-**Performance.** The four-tuple hash is the hot path for every packet; keeping
-`in_conninfo` small and cache-line friendly (and not moving the first five
-32-bit words, per the header's warning) matters for the syncache's hash as much
-as for the inpcb's. TSO (`V_tcp_do_tso`) and the send-buffer autoscaling
-(`tcp_sndbuf_autoscale()`) exist to cut per-segment kernel work; the
-`udps_fastout` counter is the metric for UDP's low-overhead send path. The
-congestion controller is invoked on every ACK, so its `cc_data` is kept in a
-single cache line and the module's `cc_data_sz()` is deliberately small.
+`struct tcpcb` also carries a log buffer — `t_logs` (`struct tcp_log_stailq`),
+`t_lognum`, `t_loglimit`, `t_logsn`, and `t_lin` / `t_lib` for the id
+bucketing. FreeBSD's own [consumer](../geom/README.md#glossary) of these buffers is the `netstat -s` /
+`sysctl net.inet.tcp.log_*` path that dumps the per-connection log, which is
+also what the `tcp_log_addrs()` calls in the drop paths feed. (Linux's `ss -i`
+plays the same role there; there is no `ss` in FreeBSD's userland, so do not
+go looking for it.) The limit exists because logging is per-connection and
+an attacker who can force log entries can otherwise consume unbounded memory.
 
-**Pitfalls.** A common mistake is to assume the `tcpcb` always exists for a
-listening socket — it does not; the syncache entry is the stand-in until the
-handshake completes, and SYN cookies mean even that can be absent. Another is to
-conflate `cc_algo` with the full modular stack: swapping a `cc_algo` changes
-only the window, while RACK/BBR via `tcp_function_block` change loss detection
-and retransmit policy as well, so a module written against the `cc_algo` KPI
-cannot express RACK's time-based loss detection without moving to the function
-block. Finally, the 2MSL `TIME_WAIT` hold is not a leak — it is required so that
-delayed segments from the old connection cannot be misread by the next one that
-reuses the four-tuple; tuning `tcp_msl` trades that safety for faster port
-reuse.
+### DTrace
 
-**Theory connection.** The inpcb/tcpcb split is the classic "protocol
-independent / protocol dependent" PCB decomposition from the TCP/IP textbooks
-(e.g. Stevens, *TCP/IP Illustrated, Vol. 1*): the four-tuple and the
-demux hash are shared by every IP-port protocol, while the per-protocol state
-lives in a separate block. The syncache and SYN cookies are the standard
-defense against SYN-flood resource exhaustion (RFC 4987), and the pluggable
-`cc_algo`/`tcp_function_block` KPIs are FreeBSD's answer to the long-running
-problem that congestion control and loss detection evolve faster than the rest
-of the stack — making them replaceable modules rather than a fixed part of
-`tcp_input.c`.
+The `TCP_PROBE5(receive, ...)` call visible in the SYN_RECEIVED path is one of
+the SDT probes in the input path — SDT being FreeBSD's static DTrace [provider](../geom/README.md#glossary)
+mechanism, probes compiled into the kernel that are inert unless something is
+tracing them. Probing the receive path is the direct way
+to answer "what is arriving and from where" without a kernel build:
+
+```
+dtrace -n 'tcp:::receive { @[arg1] = count(); }'
+```
+
+Note that `arg1` is aggregated as a raw pointer rather than passed to `copyinstr()`: `copyinstr()` copies a NUL-terminated *string* out of kernel address space, and `arg1` here is a `struct tcpcb *`, so it would fault or return garbage. To bucket on something that really is a string, either pick a probe whose argument is a `char *`, or walk to a field whose layout you have confirmed — `dtrace -n 'tcp:::receive { @[copyinstr(arg1->t_fb->tfb_tcp_block_name)] = count(); }'` counts receives per stack name.
+
+The argument positions differ per probe and per stack, so confirm the probe's
+argument list against the `TCP_PROBE*` declaration for the file you are
+probing before writing a script that depends on them. The same caution applies
+to any probe name: probe argument layouts are not a stable ABI.
+
+For timer diagnosis, the useful question is which of the five timers is
+firing. `tcp_timer_rexmt` firing repeatedly with a growing `t_rxtshift` means
+persistent loss; `tcp_timer_persist` firing means a peer whose window is stuck
+at zero; `tcp_timer_keep` firing means an idle connection being probed. Those
+three look identical from the outside (traffic on the wire) and completely
+different from the inside.
+
+### Where the locks bite
+
+The locking model has three layers and each one causes a distinct [class](../geom/README.md#glossary) of
+bug:
+
+1. **Bucket mutex** (`struct inpbucket::lock`). Held during hash insert and
+   removal. `in_pcbrehash()` must hold *two* bucket locks when moving a pcb
+   from wild to exact, which is why lock ordering matters there.
+2. **pcb `rwlock`** (`inp_lock`). `INP_WLOCK_ASSERT(inp)` in the SYN_RECEIVED
+   path documents that `syncache_expand()` returns with the pcb write-locked.
+   The convention that `tcp_do_segment()` "consumes the mbuf chain and unlocks
+   the inpcb" means the caller must not unlock on the path where it hands off
+   — getting this wrong produces either a panic on double-unlock or a deadlock
+   on a missed unlock.
+3. **SMR** (`inp_smr`, `_inp_smr_lock()`, `in_pcblookup_smr()`). The reader
+   records the epoch and re-checks. A pcb that disappears between lookup and
+   use is not a use-after-free if the re-check catches it — but only if every
+   reader actually does the re-check.
+
+The `t_inpcb` embedding creates one more subtlety: `t_zero_size` and
+`inp_zero_size` are computed with `offsetof`, which means the kernel can
+zero-initialise only the part of the structure that needs it. Code that
+assumes the whole struct is zeroed on allocation is wrong.
+
+### Congestion control pitfalls
+
+`cc_check_default()` rejecting a sysctl write is not a formality. If the
+algorithm module is being unloaded while a write is in flight, installing its
+`struct cc_algo` pointer into new connections would leave `t_cc` pointing at
+freed code. `cc_stop_new_assignments()` exists for exactly that window, and
+`cc_refcount` prevents the unload from completing while any connection still
+references the module.
+
+Switching `net.inet.tcp.cc.algorithm` affects *new* connections. Existing
+connections keep the `t_cc` they were attached with, because `cc_attach()` ran
+at creation time. If you change the algorithm and see no effect, check whether
+you are looking at long-lived connections.
+
+The same applies to `tcp_function_block`. A connection's `t_fb` is fixed for
+its lifetime unless it is explicitly moved, and `tfb_tcp_handoff_ok()` may
+refuse the move. RACK-TLP and the classic stack also differ in *when* they
+declare loss (time versus duplicate ACKs), so throughput measurements across a
+stack switch are not comparing the same recovery algorithm.
+
+### Textbook connections
+
+The material here maps onto the standard treatments of congestion control
+(Stevens, *TCP/IP Illustrated Volume 2*; Eddleston, *TCP/IP Tutorial and
+Technical Overview*; the BSD-era design notes in McKusick's *The Design and
+Implementation of the 4.4BSD Operating System*). Three correspondences are
+worth making explicit:
+
+- **Slow start and congestion avoidance** are the two-phase window growth
+  described in every textbook. In FreeBSD the phase boundary is `snd_ssthresh`
+  and the growth policy belongs to the `cc_algo` module, not to the core —
+  which is the single biggest departure from the textbook presentation, where
+  the algorithm is part of the protocol.
+- **The Nagle/delayed-ACK interaction** is the classic example of two locally
+  correct optimisations composing badly. FreeBSD bounds the delayed-ACK timer
+  (`tcp_delacktime`) rather than removing it, so the worst case is bounded
+  latency rather than no latency.
+- **The 2MSL wait** is the textbook answer to "why can a port not be reused
+  immediately". `tcp_timer_2msl` is that wait, and `tcp_msl` is a VNET-scoped
+  sysctl, so a jail can have a different MSL from the host.
+
+### Scope boundaries
+
+This chapter stops at the transport control plane. Where `tcp_input()` is
+called from — how `ip_input()` dispatches on protocol number, how the [FIB](README_ip.md#glossary) and
+next-hop rewrite happen, how IPv4 and IPv6 differ in the input path — is the
+IP Layer chapter. The mbuf chain that `tcp_do_segment()` consumes, and the
+`m_pullup()` that guarantees the TCP header is contiguous, are the mbuf
+chapter. The individual congestion-control modules under `sys/netinet/cc/` and
+the individual stacks under `sys/netinet/tcp_stacks/` are each a chapter's
+worth of code on their own; here they appear only as implementations of the
+two KPIs above.
+
+## Appendix — Further Terms
+
+Further terms used in this chapter, collected here for reference rather than in the Glossary above, which is kept short enough to read before you start.
+
+**SYN cookie** — an encoding of connection parameters into the SYN/ACK's
+initial sequence number, so the server can answer a SYN without storing
+anything at all; the state is reconstructed from the cookie when the ACK
+returns.
+
+**ssthresh / `snd_ssthresh`** — the slow-start threshold; below it the
+congestion window doubles per round trip, above it the algorithm switches to
+the additive-increase policy.
+
+**MSS / `t_maxseg`** — maximum segment size, the largest payload one segment
+may carry, derived from the route MTU minus IP and TCP header space.
+
+**TSO** — TCP segmentation offload: hand the driver one large mbuf chain plus
+metadata and let the NIC split it into segments, with `t_tsomax`,
+`t_tsomaxsegcount`, and `t_tsomaxsegsize` in `struct tcpcb` bounding what the
+driver may do.
+
+**SACK** — selective acknowledgement; a TCP option by which the receiver lists
+ranges it *has* received, letting the sender retransmit only the gaps rather
+than everything after the first loss.
+
+**TFO (TCP Fast Open)** — an option that carries payload in the SYN itself, so
+a client that has already been authenticated by the server can send data with
+its first segment instead of waiting for the handshake; the `SYN|ACK|DATA`
+edge in the state diagram above is that case.
+
+**PRR (Proportional Rate Reduction)** — the post-loss pacing rule tracked by
+`sackhint.prr_delivered` and `sackhint.prr_out`, which releases roughly one
+segment per acknowledgement instead of resuming at full rate.
+
+**`sbintime_t`** — a scaled 64-bit binary time representation used for
+`tp->t_timers[]`, chosen so that timer comparisons are integer compares and
+conversions to/from wall-clock ticks are shifts.
+
+**HPTS** — Hierarchical Passive/Active Timer System (`tcp_hpts.c`), a software
+timer wheel that `struct tcpcb` links into via `t_hpts`. It is not an
+alternative to the per-connection `t_callout` described in Key Data Structures
+but the place that callout's work is queued: each connection still has one
+callout and one earliest-expiry rule, and HPTS batches the resulting wakeups
+per CPU so that a large number of connections does not mean a large number of
+independent kernel callouts being armed and cancelled.
+
+**SMR (Safe Memory Reclamation)** — a lock-free reclamation scheme; `inp_smr`
+in `struct inpcb` records an epoch sequence number so a reader can detect that
+an object it looked at was freed underneath it.
+
+**Nagle** — the rule that keeps at most one unacknowledged small segment in
+flight, coalescing writes so that many tiny writes become one full-sized
+segment on the wire.
 
 ## See Also
 - [Network Stack — Architecture and Packet Flow](../net/README.md)
@@ -429,24 +1648,33 @@ of the stack — making them replaceable modules rather than a fixed part of
 - [mbuf — Network Buffer Allocation and Chaining](../sys/README_mbuf.md)
 - [VNET — Virtual Network Stacks](../net/README_vnet.md)
 
+**Chapters**
+- IP Layer — where `tcp_input()` and `udp_input()` are called from, and how
+  the protocol number dispatch works.
+- mbuf — the buffer chain that every segment is carried in, `m_pullup()`, and
+  the `pkthdr` metadata.
+- Socket layer — `struct socket`, `so_pcb`, the `protosw` dispatch, and how
+  `soreceive()` / `sosend()` reach `pr_` entry points.
+- Memory allocation — UMA zones, of which `ipi_zone` and `ipi_portzone` are
+  instances.
+- Callouts and taskqueues — the deferred-execution machinery that runs
+  `tp->t_callout`.
 
+**Source directories**
+- [`sys/netinet/`](.) — `in_pcb.c`, `tcp_input.c`, `tcp_output.c`, `tcp_timer.c`,
+  `tcp_subr.c`, `tcp_syncache.c`, `udp_usrreq.c`, and the headers
+  `in_pcb.h`, `tcp_var.h`, `udp_var.h`, `tcp_timer.h`.
+- [`sys/netinet/cc/`](cc) — `cc.c` and `cc.h` for the KPI; `cc_cubic.c`,
+  `cc_newreno.c`, `cc_dctcp.c`, `cc_htcp.c`, `cc_cdg.c`, `cc_vegas.c`,
+  `cc_hd.c` for the implementations.
+- [`sys/netinet/tcp_stacks/`](tcp_stacks) — `rack.c`, `bbr.c`, `rack_bbr_common.c`,
+  `sack_filter.c`, `tailq_hash.c` for the modular stacks.
 
-- IP Layer chapter — where `tcp_input()` and `udp_input()` are called from, RSS
-  steering, and IPsec; the v4-vs-v6 input differences.
-- mbuf chapter — mbuf chains, `m_pullup`, and `pkthdr`, which the TCP send/receive
-  paths build on.
-- [`sys/netinet/in_pcb.c`](in_pcb.c) and [`sys/netinet/in_pcb.h`](in_pcb.h) — the inpcb, its hash, and
-  the shared bind/lookup/free logic.
-- [`sys/netinet/tcp_input.c`](tcp_input.c), `tcp_output.c`, `tcp_timer.c`, `tcp_subr.c`,
-  `tcp_syncache.c` — the TCP state machine, send side, timers, and half-open
-  cache.
-- [`sys/netinet/cc/`](cc) — the `cc_algo` KPI (`cc.h`, `cc.c`) and the CUBIC, NewReno,
-  DCTCP, HTCP, CDG, Hamilton, and Vegas modules.
-- [`sys/netinet/tcp_stacks/`](tcp_stacks) — the `tcp_function_block` KPI and the RACK and BBR
-  modular stacks.
-- [`sys/netinet/udp_usrreq.c`](udp_usrreq.c) and `udp_var.h` — the thin UDP layer over inpcb.
-- Man pages: `in_pcb(9)`, [`mod_cc(9)`](../../share/man/man9/mod_cc.9), [`callout(9)`](../../share/man/man9/callout.9), [`tcp(4)`](../../share/man/man4/tcp.4), [`udp(4)`](../../share/man/man4/udp.4).
+**Man pages**
+- [`netstat(1)`](../../usr.bin/netstat/netstat.1) for the pcb listing, [`sysctl(8)`](../../sbin/sysctl/sysctl.8) for the
+  `net.inet.tcp.*` OIDs named above, `tcp(4P)`/`ip(4P)` for the protocol
+  descriptions, and [`jail(8)`](../../usr.sbin/jail/jail.8) for the VNET scoping of `tcp_msl`.
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-09-01 07:38 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-08 19:04 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b13007-8f50b1db9`). AI-generated content — verify against source before relying on it._

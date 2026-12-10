@@ -8,205 +8,384 @@
 ---
 
 
+
 ## Quick Summary
 
-The FreeBSD source tree is a single directory, conventionally checked out at `/usr/src`, that contains every program, library, kernel object, boot loader, and configuration template needed to produce a complete operating system. The tree is organized so that the path of a file inside the source tree directly predicts where that file will appear on an installed system: `bin/ls/` becomes `/bin/ls`, `lib/libc/` becomes `/usr/lib/libc`, and `share/man/man1/` becomes `/usr/share/man/man1/`. This one-to-one mapping means a developer can locate the source for any installed binary by removing the leading `/` from its path and prepending `/usr/src/`. The top-level `Makefile` and its companion `Makefile.inc1` drive the recursive build; each subdirectory contains its own `Makefile` that names its inputs and pulls in a shared rule file from `share/mk/` (see the Build System chapter for details).
+FreeBSD is unusual among operating systems in that the entire system — kernel, C library, commands, boot loader, manual pages, and test suite — is developed as one source tree under a single umbrella. That tree is not arranged by whim. It has a taxonomy: directories are named for the thing they produce, and the name of the directory is, with very few exceptions, also the name of the place the thing gets installed. If you find a program in `usr.sbin/`, it will land in `/usr/sbin` on a running system. If you find a header in `include/`, it will land in `/usr/include`. This is the single most useful fact in this chapter, because it turns the source tree into a map: once you know where something is installed, you know roughly where to look for its source, and once you know where the source is, you know which layer of the system it belongs to.
 
-The tree is not a monolith of a single license. It is a collection of licensing groups, each with its own top-level directory. The bulk of the code — the kernel in `sys/`, the userland in `bin/`, `sbin/`, `usr.bin/`, `usr.sbin/`, `lib/`, and the shared data in `share/` — is under the two-clause or four-clause BSD license, as stated in the top-level `COPYRIGHT` file. Third-party code that is not BSD-licensed lives in `contrib/` (general third-party software), `cddl/` (Common Development and Distribution License code, primarily the ZFS filesystem and DTrace), and `crypto/` (OpenSSL, OpenSSH, and Kerberos). This separation is not merely bureaucratic: it lets the build system, the package system, and downstream distributors treat each group under its own license terms without ambiguity.
+The taxonomy also encodes a second distinction, one that is about law rather than function. Some directories hold code written for and by the FreeBSD Project, released under the FreeBSD (BSD-2-Clause or BSD-3-Clause) licence. Others hold code that came from outside — the GNU project, the OpenSolaris project, OpenSSL, LLVM, NetBSD, and dozens of smaller projects — and those files carry their own upstream licences. The tree keeps these apart physically, not just on paper. Third-party code lives under `contrib/`, `cddl/`, `crypto/`, and `sys/gnu/`, and the FreeBSD-specific code that glues it to the rest of the system lives elsewhere. `cddl/` is the Common Development and Distribution License area — the licence OpenSolaris code such as ZFS (the combined filesystem and volume manager) and DTrace arrived under, which is not a BSD licence and is not compatible with the GPL — and it is kept apart for exactly that reason. DTrace is the dynamic tracing framework: it lets you attach named probes to a running kernel and collect data from them without rebuilding it. The reason is practical: a file under `contrib/` is a vendor import that FreeBSD patches carry, and rewriting it in place makes the next upstream import a nightmare. Keeping the boundary visible in the directory names lets a reviewer see at a glance whether a change is "ours" or "theirs."
 
-The kernel sources in `sys/` and the boot loader sources in `stand/` are further subdivided by CPU architecture. On an amd64 machine, the architecture-specific code lives in `sys/amd64/` and `stand/i386/` (for the legacy BIOS path) or `stand/efi/` (for UEFI). The architecture-independent kernel code lives in `sys/kern/`, `sys/vm/`, `sys/net/`, and their siblings. A per-architecture `files` table in `sys/conf/` (for example, `sys/conf/files.amd64`) enumerates exactly which source files are compiled into a given kernel configuration, and it uses an `include` directive to pull in shared entries from `sys/conf/files.x86` or the machine-independent `sys/conf/files`.
+The third thing the layout encodes is the split between the kernel and everything else. `sys/` is the kernel; it is not installed as a set of files, it is linked into one executable. `stand/` is the boot loader family, a separate small program set that does not link against the system libc at all: it compiles against its own minimal C library under `stand/libsa/`, because it has to run before there is an operating system to provide one. `lib/` is the C library and the system's shared libraries. `bin/`, `sbin/`, `usr.bin/`, and `usr.sbin/` are the commands. `share/` holds data rather than code — manual pages, zoneinfo time-zone data, and DTrace scripts — plus `share/mk/`, the build machinery that is used to build the system but is never installed by it. `etc/` holds templates for the files that end up in `/etc`. `tests/` is the in-tree half of the test suite: the installed test programs mirror `/usr/src` under `/usr/tests`, while the `tests/` directory itself carries only the `Kyuafile` glue that makes that installed tree discoverable. Kyua is FreeBSD's test harness, which walks the installed test tree looking for `Kyuafile` index files such as `tests/Kyuafile`, runs the test programs it finds, and records pass/fail results. Each of these is a chapter in its own right; this chapter is about how they fit together and how to navigate them.
 
-Finally, the tree contains a parallel test hierarchy under `tests/` that mirrors the source layout: the tests for `bin/cp/` live in `bin/cp/tests/`, and the installed test programs appear at `/usr/tests/bin/cp/`. The top-level `tests/` directory provides the Kyua test-runner glue and cross-functional tests that do not belong to a single component. The `rescue/` directory builds a small, statically linked set of utilities installed to `/rescue/`, designed to remain functional even when the dynamic linker and `/bin` are damaged.
+Read this chapter as a map, not a manual. The purpose is to make you fluent enough in the geography that you can answer "where do I start looking?" about any file, binary, or header on a running FreeBSD system. The mechanics of how the tree is actually turned into a system — the phases of `make buildworld`, the rule library in `share/mk/`, kernel configuration — belong to the Build System chapter, which is linked from the See Also section below.
 
 ## Architecture
 
-### Top-Level Directory Taxonomy
+### The mirror principle
 
-The top-level `README.md` at the root of the tree provides a "Source Roadmap" table that lists every top-level directory with a one-line description. That table is the authoritative index; this section expands on it.
+The organising rule of the source tree is that a source [path](sys/cam/README.md#glossary) mirrors the install path it produces. The mapping is direct enough to memorise:
 
-**Userland command directories.** The four directories `bin/`, `sbin/`, `usr.bin/`, and `usr.sbin/` hold the source for userland executables. The naming convention follows the historical Unix split: `bin/` contains essential user commands (`ls`, `cp`, `mv`, `sh`, `echo`, `test`, `kill`, `ps`, `pax`, `stty`), and `sbin/` contains system administration commands (`mount`, `ifconfig`, `init`, `dmesg`, `fsck`, `newfs`, `route`, `devfs`). The `usr.bin/` and `usr.sbin/` directories hold, respectively, non-essential user commands (`grep`, `find`, `awk`, `diff`, `file`, `fetch`, `gzip`) and non-essential system administration commands (`cron`, `iostat`, `newsyslog`, `adduser`, `bsdconfig`, `devinfo`, `diskinfo`, `memcontrol`). The split between `bin/` and `usr.bin/` (and similarly `sbin/` and `usr.sbin/`) is not purely historical: the `rescue/` build system and the `packages/` system use the `bin/` + `sbin/` + `lib/` set as the minimal "runtime" package, so the boundary determines what is available on a system with only the base runtime installed. Each of these directories has a `Makefile` that defines a `SUBDIR` list naming every program subdirectory, and a `Makefile.inc` (or `Makefile.inc` equivalent) that sets the install destination variable — for example, `bin/Makefile.inc` sets `BINDIR?= /bin` (line 3 of `bin/Makefile.inc`).
+| Source directory | Installed as | What it is |
+| --- | --- | --- |
+| `bin/` | `/bin` | Commands needed very early in boot and by the shell |
+| `sbin/` | `/sbin` | System commands, historically root-oriented |
+| `usr.bin/` | `/usr/bin` | Ordinary user commands |
+| `usr.sbin/` | `/usr/sbin` | System administration commands and daemons |
+| `lib/` | `/lib`, `/usr/lib` | C library and system libraries |
+| `libexec/` | `/usr/libexec` | Helpers run by daemons rather than by users |
+| `share/` | `/usr/share` | Data: man pages, zoneinfo, DTrace scripts (`share/mk/` also lives here, but it is build machinery and is not installed) |
+| `include/` | `/usr/include` | Public C headers |
+| `etc/` | `/etc` | Templates and startup scripts |
+| `rescue/` | `/rescue` | Statically linked copies of the core commands |
+| `stand/` | `/boot` | Boot loaders and their support libraries |
+| `tests/` | `/usr/tests` | `Kyuafile` glue for the installed test tree, whose hierarchy mirrors `/usr/src` |
+| `sys/` | *(nothing)* | The kernel — linked into one executable |
 
-**Library directory.** `lib/` contains the source for all system libraries. Its `Makefile` defines a `SUBDIR_BOOTSTRAP` list (line 8 of `lib/Makefile`) that names the small set of libraries — `csu`, `libc`, `libc_nonshared`, `libcompiler_rt`, `libc++`, `libelf`, `libssp`, `libsys`, `msun` — that must be built before the rest, separated by a `.WAIT` barrier. The remaining libraries are listed in the main `SUBDIR` variable, kept in alphabetical order with the noted exception of `libsqlite3` being placed first to improve parallelism. The install destination is `/usr/lib`.
+`sys/` is the one directory that breaks the rule, and it breaks it because a kernel is not a set of installable files. Everything under `sys/` is compiled and linked into a single image; there is no `/sys` on a running system. The reader who wants to know what is inside `sys/kern/` or `sys/vm/` should go to the Kernel Core, System Calls, and Virtual Memory chapters respectively; this chapter stops at the directory boundary.
 
-**System include files.** `include/` holds the C header files installed to `/usr/include/`. Its `Makefile` (line 1 comment: "Doing a 'make install' builds /usr/include.") lists every header in an `INCS` variable and defines `SUBDIR` for the subdirectories `arpa`, `protocols`, `rpcsvc`, `rpc`, `ssp`, `xlocale`, plus an architecture-specific subdirectory (`i386` on amd64, `arm` on aarch64).
+The exceptions to the mirror rule are directories that exist only to *build* the system and are never installed. `tools/` holds development helpers and one-off scripts that are deliberately not part of the build. `release/` holds the makefiles and image scripts used to produce release media. `packages/` builds the base-system packages. `targets/` supports the experimental `DIRDEPS_BUILD` path, a build mode that constructs each install target from its dependencies rather than building the whole tree in fixed phases. `secure/` holds the build machinery — the makefiles and compile rules — that turns the sources in `crypto/` into the system's cryptographic libraries; it installs nothing itself.
 
-**Shared resources.** `share/` holds data files that are not code: manual pages (`share/man/`), locale definitions (`share/i18n/`, `share/colldef/`, `share/monetdef/`, etc.), the build rule library (`share/mk/`), terminal capability databases (`share/termcap/`, `share/tabset/`), DTrace provider definitions (`share/dtrace/`), and skeleton files for new user accounts (`share/skel/`). The `share/Makefile` conditionally adds subdirectories based on `MK_*` knobs — for example, `MK_LOCALES` controls whether the `colldef`, `monetdef`, `msgdef`, `numericdef`, and `timedef` directories are built, and `MK_MAN` controls `man`.
+### The top of the tree: `README.md` and `Makefile`
 
-**Configuration templates.** `etc/` contains the template files installed to `/etc/`. It is not a source directory in the sense of containing C code; rather, it holds static configuration files (`group`, `master.passwd`, `shells`, `termcap/`), the `mtree/` directory that defines the directory skeleton of the installed system, and subdirectories for `sendmail/`, `gss/`, and `gss-krb5/`. The `etc/Makefile` uses the `FILESGROUPS= FILES` mechanism to install these files and runs `mtree` to create the directory structure.
-
-**Kernel sources.** `sys/` contains the entire kernel. Its `README.md` (the Kernel Core chapter) describes the internal structure in detail; from the tree-layout perspective, what matters is the two-level split. The first level separates architecture-independent subsystems (`sys/kern/` for process management and system calls, `sys/vm/` for virtual memory, `sys/net/` for the network stack, `sys/fs/` for filesystems, `sys/dev/` for device drivers, `sys/geom/` for the [GEOM](sys/vm/README_bcache.md#glossary) disk layer, `sys/ufs/` for the UFS filesystem, `sys/nfs/` for NFS, `sys/bsm/` for security auditing, `sys/ddb/` for the kernel debugger, `sys/conf/` for the kernel build configuration tables) from architecture-specific code (`sys/amd64/`, `sys/arm/`, `sys/arm64/`, `sys/i386/`, `sys/powerpc/`, `sys/riscv/`). The second level, visible in `sys/amd64/`, further splits into `amd64/` (the actual amd64-specific C and assembly), `conf/` (per-architecture kernel configuration files), `include/` (architecture-specific headers), `ia32/` (32-bit compatibility), `linux/` and `linux32/` (Linux compatibility), `pci/`, `pt/` (processor trace), `sgx/`, and `vmm/` (the bhyve hypervisor). The `sys/conf/` directory holds the `files` and `files.<arch>` tables that enumerate which source files are compiled into a kernel, the `options` and `options.<arch>` tables that define the kernel configuration options, and the `Makefile.<arch>` files that drive the kernel build.
-
-**Boot loader sources.** `stand/` contains the source for all boot loaders. Its `Makefile` assembles the `S` variable (the list of subdirectories to build) conditionally: `S.yes+= libsa` is always included, while `S.${MK_EFI}+= efi`, `S.${MK_FORTH}+= ficl forth`, `S.${MK_LOADER_LUA}+= liblua lua`, and `S.${MK_LOADER_KBOOT}+= kboot` are added based on `MK_*` knobs. Architecture-specific directories are included when they exist: `if exists(${.CURDIR}/${MACHINE}/.) S.yes+= ${MACHINE}`. On amd64, this pulls in `stand/i386/` (the legacy BIOS boot path with `boot0`, `boot2`, `btx`, `mbr`, `gptboot`, `isoboot`, `pxeldr`, and the `loader` itself) and `stand/efi/` (the UEFI boot path with `loader`, `gptboot`, `boot1`, `libefi`, and `libsa`). The `stand/common/` directory holds code shared across architectures, and `stand/libsa/` is the standalone library that the loader links against.
-
-**GNU code.** Earlier FreeBSD releases had a top-level `gnu/` directory holding GNU tools (binutils, GCC, etc.). In the current tree, that code has been absorbed into `contrib/` (for example, `contrib/elftoolchain/` for the binutils equivalent, and `contrib/llvm-project/` for the compiler). The only remaining `gnu/` subdirectory is `sys/gnu/`, which holds a small amount of GNU-licensed kernel code (`sys/gnu/dev/` and `sys/gnu/gcov/`).
-
-**Third-party and licensed code.** `contrib/` holds third-party software that is incorporated into FreeBSD but is not part of the original BSD codebase. Examples visible in the directory listing include `contrib/bmake/` (the `make` implementation), `contrib/llvm-project/` (the Clang/LLVM compiler), `contrib/jemalloc/` (the memory allocator), `contrib/ncurses/`, `contrib/sqlite3/`, `contrib/tcpdump/`, `contrib/sendmail/`, `contrib/ntp/`, `contrib/pf/` (the packet filter), `contrib/elftoolchain/`, `contrib/kyua/` (the test framework), and `contrib/libpcap/`. The `cddl/` directory holds code under the Common Development and Distribution License, primarily the OpenSolaris-derived ZFS filesystem (`cddl/contrib/opensolaris/`) and its associated userland tools (`cddl/usr.sbin/zfsd`, `cddl/usr.sbin/zdb`, `cddl/usr.sbin/zhack`, `cddl/usr.sbin/dtrace`, `cddl/usr.sbin/dwatch`, `cddl/usr.sbin/lockstat`). The `cddl/lib/` directory holds the ZFS libraries (`libzfs`, `libzpool`, `libzutil`, `libnvpair`, `libzfsbootenv`, `libumem`, `libavl`, `libctf`, `libdtrace`, `libspl`, `libicp`). The `crypto/` directory holds `crypto/openssl/`, `crypto/openssh/`, `crypto/heimdal/`, `crypto/krb5/`, and `crypto/libecc/`. The `secure/` directory is a build-system overlay for the cryptographic tools, with subdirectories `lib/`, `libexec/`, `usr.bin/`, and `usr.sbin/` that mirror the main tree's layout.
-
-**Testing infrastructure.** `tests/` provides the Kyua test-runner framework and cross-functional tests. Its `README` (in `tests/README`) states the design principle: "The goal for /usr/tests/ (the installed test programs) is to follow the same hierarchy as /usr/src/ wherever possible." Per-component tests live next to the source they test (for example, `bin/cp/tests/`, `lib/libc/tests/`), and the top-level `tests/` directory holds the Kyuafile that auto-discovers all per-component Kyuafiles at runtime. The `tests/Kyuafile` is the entry point for `kyua test -k /usr/tests/Kyuafile`.
-
-**Rescue tools.** `rescue/` builds a statically linked set of utilities installed to `/rescue/`. Its `README` states three goals: (1) produce a reliable standalone set of tools that do not depend on anything in `/bin` or `/sbin`, (2) demonstrate use of `crunchgen` (the tool that merges multiple executables into a single binary with a dispatch table), and (3) produce a toolkit suitable for small distributions. The `rescue/` directory contains `rescue/librescue/` (the library sources) and `rescue/rescue/` (the crunchgen-based program wrappers).
-
-**Support directories.** `packages/` defines the base system packages (the `pkgbase` system), with per-architecture `Makefile.<arch>` files and a subdirectory for each package (e.g., `packages/clibs/`, `packages/dtrace/`, `packages/bootloader/`). `release/` contains the scripts and Makefiles for building release ISO images, VM images, and cloud images (`release/Makefile.vm`, `release/Makefile.ec2`, `release/Makefile.gce`, `release/Makefile.firecracker`, `release/Makefile.oci`, `release/Makefile.vagrant`). `targets/` provides support for the experimental `DIRDEPS` (Directory Dependencies) build system, invoked via `DIRDEPS_BUILD`, which replaces the recursive `make` with a graph-based scheduler. `tools/` contains ancillary utilities and scripts that are not part of the build (`tools/build/`, `tools/qemu/`, `tools/coccinelle/`, `tools/kerneldoc/`, `tools/tinder.sh`).
-
-**Top-level files.** Besides `README.md` and `Makefile`, the tree root contains `UPDATING`, which documents user-visible changes between releases. Developers must read it before upgrading their source tree, as it records breaking changes, new dependencies, and required configuration updates.
-
-### The Source-Location-Mirrors-Install-Path Principle
-
-The most important convention in the tree is that the source path of a file, relative to the tree root, is the install path of that file, relative to the root of the installed system. This is not a coincidence or a loose guideline; it is enforced by the build system. The `bsd.prog.mk` rule file (included by every program's `Makefile`) uses the `BINDIR` variable to determine where the binary is installed, and each top-level directory sets `BINDIR` in its `Makefile.inc`: `bin/Makefile.inc` sets `BINDIR?= /bin`, `sbin/Makefile.inc` sets `BINDIR?= /sbin`, `usr.bin/Makefile.inc` sets `BINDIR?= /usr/bin`, and `usr.sbin/Makefile.inc` sets `BINDIR?= /usr/sbin`. Similarly, the library install destination resolves to `/usr/lib` (via the `LIBDIR_BASE` variable defined in `share/mk/src.libnames.mk`), and `include/Makefile` sets `INCLUDEDIR?= /usr/include`.
-
-This convention has a practical consequence for developers: to find the source for `/usr/bin/grep`, you look in `usr.bin/grep/`; to find the source for `/sbin/mount`, you look in `sbin/mount/`; to find the source for the header `/usr/include/elf.h`, you look in `include/elf.h`. The `mtree` files in `etc/mtree/` (for example, `etc/mtree/BSD.root.dist` and `etc/mtree/BSD.usr.dist`) define the complete directory skeleton of the installed system and use `tags=package=<name>` annotations to assign each directory to a base package, which the `packages/` system uses to build individual `.txz` files.
-
-### Architecture-Specific Organization
-
-Under `sys/`, the architecture split is clean: machine-independent code lives in `sys/kern/`, `sys/vm/`, `sys/net/`, `sys/fs/`, `sys/dev/`, `sys/geom/`, `sys/ufs/`, `sys/nfs/`, `sys/bsm/`, `sys/ddb/`, `sys/netinet/`, `sys/netinet6/`, `sys/netgraph/`, `sys/net80211/`, `sys/netipsec/`, `sys/netpfil/`, `sys/netlink/`, `sys/nfsclient/`, `sys/nfsserver/`, `sys/nlm/`, `sys/opencrypto/`, `sys/rpc/`, `sys/security/`, `sys/teken/`, `sys/xdr/`, `sys/xen/`, `sys/cam/`, `sys/compat/`, `sys/crypto/`, `sys/gnu/`, `sys/libkern/`, `sys/modules/`, `sys/ofed/`, and `sys/tests/`. Architecture-specific code lives in `sys/<arch>/` where `<arch>` is one of `amd64`, `arm`, `arm64`, `i386`, `powerpc`, or `riscv`. Within `sys/amd64/`, the subdirectory `amd64/` holds the amd64-specific C and assembly files, `include/` holds amd64-specific headers, `conf/` holds amd64-specific kernel configuration files, `ia32/` holds the 32-bit compatibility code, `linux/` and `linux32/` hold the Linux compatibility layers, `pci/` holds PCI-related code, `pt/` holds processor trace support, `sgx/` holds SGX support, and `vmm/` holds the bhyve hypervisor code.
-
-The `sys/conf/files.<arch>` mechanism is the bridge between the architecture-specific and machine-independent code. The file `sys/conf/files.amd64` begins with `include "conf/files.x86"` to pull in the x86-shared entries, and then adds amd64-specific entries. Each entry in a `files` table has the form:
+Two files sit at the root of the tree and answer the first-time reader's question, "where am I?" The top-level `README.md` opens by saying exactly that — *"This is the top level of the FreeBSD source directory."* — and then spends most of its length on a "Source Roadmap": a table whose left column is one directory name and whose right column is a one-line description of what that directory is for. It is the authoritative statement of the taxonomy this chapter describes, and it is worth reading before any subdirectory README, because it tells you which of the three groups a directory belongs to (functional, third-party, or build-only) before you open it. A few rows, verbatim, show the taxonomy in the Project's own words:
 
 ```
-<output-file>	<standard|optional>	<option-name>		dependency	"<source-files>"		compile-with	"<command>"		no-obj no-implicit-rule
+| Directory | Description |
+| --------- | ----------- |
+| bin | System/user commands. |
+| contrib | Source code for third-party software. |
+| crypto | Source code for cryptographic libraries and commands (see [crypto/README](crypto/README)). |
+| secure | Build system for cryptographic libraries and commands (excluding Kerberos). |
+| sys | Kernel sources (see [sys/README.md](sys/README.md)). |
+| targets | Support for experimental `DIRDEPS_BUILD` |
+| tools | Ancillary utilities and tests (not included in the build). |
+``` It also points outward: for copyright, to `COPYRIGHT`; for build targets, to [`build(7)`](share/man/man7/build.7), [`config(8)`](usr.sbin/config/config.8) and the Handbook's chapters on building userland and on kernels; for supported CPUs, to the Platforms page; and for release media, to the download page. Its relationship to the Handbook is deliberate division of labour — the README tells you what the tree *is*, the Handbook tells you what to *do* with it.
+
+The other file is the top-level `Makefile`, which is the entry point `make` uses when you run it at the root of the tree. It is the file behind `make buildworld` and `make buildkernel`, and its job is to dispatch to the right build phase rather than to compile anything itself. This chapter deliberately does not show it: what the root `Makefile` does and how the phases are sequenced is the Build System chapter's [subject](sys/kern/README_cred.md#glossary), linked from See Also below.
+
+### `bin/` versus `usr.bin/`, and `sbin/` versus `usr.sbin/`
+
+The four-way split of commands is inherited from the Filesystem Hierarchy Standard's distinction between a filesystem that can be mounted on its own and one that cannot. Historically `/bin` and `/sbin` had to be present before `/usr` could be mounted, so anything needed to mount `/usr`, run a shell, or repair the system went in the top-level directories. `bin/Makefile` is short enough to summarise, and the list of subdirectories it names is a good summary of what FreeBSD still considers "fundamental": `cat`, `chflags`, `chio`, `chmod`, `cp`, `cpuset`, `date`, `dd`, `df`, `domainname`, `echo`, `ed`, `expr`, `freebsd-version`, `getfacl`, `hostname`, `kenv`, `kill`, `ln`, `ls`, `mkdir`, `mv`, `nproc`, `pax`, `pkill`, `ps`, `pwait`, `pwd`, `realpath`, `rm`, `rmdir`, `setfacl`, `sh`, `sleep`, `stty`, `sync`, `test`, `timeout`, and `uuidgen`.
+
+Note `sh` in that list. The shell is in `bin/` because you need a shell before `/usr` exists. Contrast `usr.bin/`, which holds the long tail of commands — `cut`, `sort`, `awk`, `find`, `vi` — that are only useful once the system is fully up.
+
+A per-command directory is small and self-describing. A command's `Makefile` — `usr.bin/cut/Makefile` is a typical one — says essentially three things: which shared option defaults to pull in, what kind of object is being built — a program or a library — and which optional subdirectories to build under one of the tree's `MK_*` switches. The syntax for all three is the Build System chapter's subject. Everything else comes from the shared rule library in `share/mk/`, which infers the install directory from where the Makefile lives. That inference is the mirror principle expressed in build machinery, and it is why a new command directory in the right place is installed in the right place with no path written down anywhere. The inference is a default, not a decree: a directory may override it with `BINDIR=` or `INCDIR=`, which is exactly why those variables are the first thing to check when a file lands somewhere unexpected. How those rules work is the Build System chapter's subject.
+
+### `lib/`, `libexec/`, and `share/`
+
+`lib/` contains the C library (`lib/libc`) and the shared and static libraries the system links against. Its `Makefile` is a long `SUBDIR` list — the variable naming the subdirectories a directory's build descends into — with `MK_*` conditionals, in the same shape as the command directories. `libexec/` is the place for programs that are run *by* programs — `libexec/flua` is the installed system Lua interpreter, used by install-time and configuration tooling rather than by the boot loader — the loader's own Lua is a separate build under `stand/liblua`, because the loader cannot execute a binary installed under `/usr/libexec`, and `libexec/tftpd` and friends are daemon implementations invoked by super-server or by `inetd`-style dispatch — a super-server (`inetd`, `launchd`'s socket activation, `systemd`'s equivalent elsewhere) is a single process that listens on many sockets and starts the right daemon only when a connection arrives, instead of running one always-resident process per service. Putting them in `libexec/` rather than `sbin/` says "you are not meant to type this."
+
+`share/` is the data half of the tree. It contains the time-zone database, and `share/mk/`, the shared makefile rule library that every other directory's Makefiles `.include`. It also holds manual page sources, and here the mirror principle needs one qualification: a command's man page source sits next to the command, in the command's own directory (a `cut` man page is `usr.bin/cut/cut.1`, a `pfctl` one is `sbin/pfctl/pfctl.8`), and both install into `/usr/share/man`. `share/man/man1` through `share/man/man9` holds the sources for entries that have no owning command directory — library calls, file-format descriptions, overview pages such as [`hier(7)`](share/man/man7/hier.7). So all manual pages end up in the same installed directory, but their sources are in two places, and which one you want depends on whether the page documents a command. It also contains `share/dtrace/`, whose `share/dtrace/README` is blunt about what it is:
+
+```
+This directory contains scripts for use with the DTrace system.
+These files and directories contain code generated by the FreeBSD
+Project for use with DTrace on FreeBSD.
 ```
 
-The `standard` keyword means the file is always compiled into the kernel; `optional <option-name>` means it is compiled only when the corresponding kernel option is enabled. The `dependency` field lists the source files, and `compile-with` specifies a custom compile command (used for generated files, assembly files, and special cases). The machine-independent `sys/conf/files` table holds entries that apply to all architectures.
+That last sentence matters for licensing: the scripts in `share/dtrace/` are FreeBSD Project work, not upstream imports, which is why they live in `share/` and not `contrib/`.
 
-Under `stand/`, the architecture split follows the same pattern. `stand/libsa/` is the architecture-independent standalone library. `stand/i386/` holds the legacy BIOS boot path (used on both i386 and amd64 for BIOS/MBR boot), with subdirectories for each boot stage: `boot0/` (the 446-byte MBR bootloader), `boot2/` (the second-stage BIOS bootloader), `btx/` (the BIOS-to-X86 transition code), `mbr/`, `gptboot/`, `isoboot/`, `pxeldr/` (PXE network boot), and `loader/` (the interactive loader). `stand/efi/` holds the UEFI boot path, with `loader/`, `gptboot/`, `boot1/`, `libefi/`, and `libsa/` (the 64-bit standalone library). `stand/arm64/` holds the ARM64-specific boot code. `stand/common/` holds code shared across all boot paths.
+### `sys/` and `stand/`: kernel and boot loader
 
-### Licensing Groups
+`sys/` is the kernel. Its layout is itself a taxonomy: `sys/kern/` is machine-independent kernel code, `sys/vm/` is the virtual memory system, `sys/dev/` is the device drivers, `sys/net/` and `sys/netinet/` are the network stack, `sys/fs/` is the filesystems, and `sys/conf/` holds the `files` tables that tell the build which source file belongs to which kernel option. There is also no single central startup sequence: each subsystem registers its own boot-time initialisation functions in a `SYSINIT` table — the table of functions the kernel runs at boot, ordered by dependency — so that a new subsystem can initialise itself without anyone having to edit a central list. Architecture-specific code lives in a sibling directory named for the architecture — `sys/amd64/`, `sys/arm64/`, `sys/riscv/` — each with its own `include/` subdirectory of headers. `sys/README.md` is the entry point to the Kernel Core chapter.
 
-The top-level `COPYRIGHT` file states that "The compilation of software known as FreeBSD is distributed under the following terms" and then lists the FreeBSD Project's two-clause BSD license (Copyright 1992-2026 The FreeBSD Project), followed by the four-clause BSD license for the 4.4BSD and 4.4BSD-Lite code (Copyright 1979-1994 The Regents of the University of California). The four-clause license includes the advertising clause ("All advertising materials mentioning features or use of this software must display the following acknowledgement: This product includes software developed by the University of California, Berkeley and its contributors."), which the two-clause license does not.
+`stand/` is not part of the kernel and is not built with the kernel's rules. It is a family of boot loaders — `stand/efi/loader` for UEFI (the firmware interface that replaces the legacy BIOS, the older PC firmware scheme), `stand/i386/loader` for legacy BIOS, `stand/ficl` for the Forth-like command interpreter the loader offers at its prompt, `stand/libsa/` for the standalone C library they all link against — and it deliberately turns off most of the compiler's and libc's assumptions, because the code has to run on bare firmware with no operating system underneath. `stand/defs.mk`, the shared definitions every loader directory includes, is where that shows up: it sets the install directory to `/boot`, which is the mirror principle again, and it compiles with `-nostdinc` (do not search the system header directories) and `-D_STANDALONE` (compile the subset of the C library that knows how to talk to firmware rather than to a kernel). Those two flags are the reason `stand/` cannot share `sys/`'s headers wholesale: it recompiles the subset it needs against `stand/libsa/` instead of linking libc. The same file spikes the floating-point interfaces with deliberately nonsense identifiers, so that any loader code which accidentally tried to use `float` or `double` would fail to compile rather than silently corrupt the firmware state.
 
-The `contrib/` directory is the home for third-party software that is not under the BSD license. Each subdirectory in `contrib/` typically has its own `LICENSE` or `COPYRIGHT` file. The `cddl/` directory is specifically for code under the Common Development and Distribution License (CDDL), which is an open-source license but is not compatible with the BSD license. The `cddl/contrib/opensolaris/` subdirectory holds the OpenSolaris-derived code, and `cddl/lib/`, `cddl/sbin/`, `cddl/share/`, `cddl/usr.bin/`, `cddl/usr.libexec/`, and `cddl/usr.sbin/` mirror the main tree's layout for the CDDL-licensed userland components. The `crypto/` directory holds OpenSSL, OpenSSH, Heimdal Kerberos, and MIT Kerberos, each under its own license.
+### Architecture-specific files
 
-The `sys/` directory also contains subdirectories for third-party code: `sys/cddl/` (CDDL-licensed kernel code, primarily the ZFS kernel module), `sys/contrib/` (other third-party kernel code), and `sys/gnu/` (GNU-licensed kernel code, currently `sys/gnu/dev/` and `sys/gnu/gcov/`). This mirrors the top-level licensing separation within the kernel.
+Two mechanisms keep architecture-specific code out of the way of machine-independent code, and both are visible in the tree layout.
 
-### The Build System Boundary
+The first is the header indirection. Kernel and library code writes `#include <machine/foo.h>`, and it is the build, not the compiler, that decides which architecture's `foo.h` that resolves to. `include/Makefile` does it by copying the headers out of `sys/${MACHINE}/include/` into the installed directory `/usr/include/machine`, where `${MACHINE}` is the architecture the build was configured for. So `/usr/include/machine/param.h` on a running amd64 system came from `sys/amd64/include/param.h`, and on a riscv system from `sys/riscv/include/param.h`. The same rule is applied to the other `sys/` subdirectories that `include/Makefile` walks — the ones named in its `LDIRS` variable, which lists whole subdirectories to harvest headers from, and `LSUBDIRS`, which lists individual subdirectories one level down — so the indirection covers more than just the top-level architecture headers. This is why a header can be included without any path prefix and still be architecture-specific.
 
-The top-level `Makefile` is described in its own comments as "simple by design." It lists the user-driven targets (`buildworld`, `installworld`, `buildkernel`, `installkernel`, `world`, `kernel`, `universe`, `tinderbox`, `checkworld`, `xdev`, `native-xtools`, `makeman`, `sysent`, `doxygen`, `delete-old`, etc.) and then includes `Makefile.inc1`, which contains the actual target implementations. The per-directory `Makefile` files are thin: they name their inputs (`SRCS`, `LIBADD`, `MAN`, `INCS`, `DIRS`) and then include the appropriate rule file from `share/mk/`. The Build System chapter (`share/mk/README.md`) covers the full rule library and the details of the recursive build mechanism.
+The second is the `files` table. A kernel is not "everything in `sys/`"; it is a chosen subset. `sys/conf/files` is the master list, and per-architecture files pull in their own additions. The head of `sys/conf/files.amd64` shows the composition mechanism:
+
+```
+# common files stuff between i386 and amd64
+include 	"conf/files.x86"
+```
+
+An `include` directive in a `files` table pulls in another table, so `files.amd64` inherits `files.x86` and then adds amd64-only entries. Each entry names a source path relative to `sys/`, an option name, and optional build instructions. The consequence for navigation is that finding "where does driver X get built?" means grepping the `files` tables, not just looking at the directory.
+
+The same question — how does the tree keep one architecture's code from contaminating another's? — has a different answer in `stand/`, because the boot loader is not one program with one configuration. It is a set of separately built programs, and the split is by directory rather than by `files` table.
+
+Machine-independent loader code lives in `stand/common/`: the command table and prompt handling (`commands.c`, `interp*.c`), the ELF loading and relocation code (`load_elf.c`, `load_elf64.c`, `reloc_elf*.c`) — ELF, the Executable and Linkable Format, is the file format of FreeBSD binaries and shared libraries, and the disk, partition, and block-cache logic (`disk.c`, `part.c`, `bcache.c`). Machine-independent support code lives in `stand/libsa/`, the standalone C library and its filesystem and network implementations (`ext2fs.c`, `cd9660.c`, `tftp.c`, `bootp.c`). Architecture-specific code lives in directories named for the architecture — `stand/i386/` (whose boot blocks and loader are shared with amd64), `stand/arm64/`, `stand/powerpc/` — and, following the same convention as `sys/`, a library that needs both can carry per-architecture subdirectories of its own: `stand/libsa/` has `amd64/`, `i386/`, and `powerpc/` inside it for the parts that cannot be written portably. Firmware-environment code that is architecture-neutral in spirit but not in practice is factored out into its own directory rather than duplicated: `stand/libofw/` for Open Firmware — the older PowerPC firmware environment that UEFI largely replaced, which describes the machine's hardware to the boot loader as a device tree, a description of the devices present and how they are wired together — and `stand/fdt/` for flattened device trees, the same description serialised into a single flat block of data that firmware can hand to the loader.
+
+Which architecture gets built is decided by the same `MACHINE` variable the rest of the tree uses, and `stand/Makefile` is where the decision is turned into a list of directories to descend into. It includes the shared `bsd.arch.inc.mk`, then adds the `${MACHINE}` subdirectory to its list of directories to descend into only if one exists for that architecture — so on arm64 you get `stand/arm64` and on powerpc you get `stand/powerpc`, and the machine-independent directories in `stand/common/` and `stand/libsa/` are built on every architecture regardless. It is also where the loader's own option switches are applied: `MK_EFI` decides whether `stand/efi/` is built, `MK_LOADER_KBOOT` and `MK_LOADER_UBOOT` decide whether the kboot loader (the kernel-boot protocol used on PowerPC Open Firmware machines, where firmware hands the loader a boot request rather than reading a disk itself) and the U-Boot loader (for boards whose primary firmware is U-Boot, the open-source boot loader common on embedded ARM and PowerPC hardware) are built, `MK_FORTH` decides whether `stand/ficl/` and `stand/forth` are built, and `MK_LOADER_LUA` does the same for the Lua interpreter. On amd64 specifically, a list of libraries is built twice — once 64-bit and once 32-bit — because the loader has to be able to hand off to either a 64-bit or a 32-bit kernel; that is what the `libsa32`, `ficl32`, and `liblua32` directories are for.
+
+So the organizing principle is: shared logic in `stand/common/` and `stand/libsa/`, per-architecture logic in `stand/${MACHINE}/` and in per-architecture subdirectories of the libraries, and the architecture selected by `MACHINE` with the loader variants selected by `MK_*` options. A reader looking for "where is the amd64 boot1 code?" — `boot1` being the first-stage boot block, the small piece of code firmware loads first and whose only job is to find and load the next stage — looks under `stand/i386/`, whose legacy boot blocks are shared with amd64 — which is why that directory is named for i386 and not for amd64; a reader looking for "why does my loader not understand my disk layout?" is more likely to be in `stand/common/part.c` or `stand/libsa/gpt.c`, which are shared by every architecture.
+### The licensing groups
+
+The tree divides into FreeBSD-Project code and imported third-party code, and the boundary is drawn by directory.
+
+**Base BSD code** — `bin/`, `sbin/`, `usr.bin/`, `usr.sbin/`, `lib/`, `libexec/`, `sys/`, `stand/`, `share/`, `etc/`, `include/`, `tests/` — is FreeBSD Project work under the BSD licences, with `sys/gnu/` the exception carved out of `sys/` for GPL/LGPL kernel-side code. This is code the Project can change without asking anyone.
+
+**`contrib/`** holds raw upstream sources with FreeBSD patches applied. It is the largest such directory in the tree; in this tree it has 91 subdirectories, from `bzip2` and `bmake` to `openssl`, `llvm`, `zstd`, and `lua`. The convention is that `contrib/` is a mirror of upstream: you apply local changes as separate patches so the next import is a clean overwrite.
+
+**`crypto/`** is `contrib/` for cryptography, and its `README` explains why it is separate rather than just another subdirectory of `contrib/`:
+
+```
+This directory is for the EXACT same use as src/contrib, except it
+holds crypto sources.  In other words, this holds raw sources obtained
+from various third party vendors, with FreeBSD patches applied.  No
+compilation is done from this directory, it is all done from the
+src/secure directory.  The separation between src/contrib and src/crypto
+is the result of an old USA law, which made these sources export
+controlled, so they had to be kept separate.
+```
+
+The export-control history is still visible in the layout: `crypto/` is a third-party group in its own right — it carries the raw upstream crypto sources, and the build that compiles them lives in `secure/` rather than in the directory itself — and `kerberos5/` (Heimdal) and `krb5/` (MIT) are the same pattern applied to Kerberos: directories that carry their own upstream sources and are compiled from their own build directories rather than installed directly.
+
+**`cddl/`** holds code under the Common Development and Distribution License, which is not a BSD licence and is not compatible with the GPL. Most of it is OpenSolaris code — ZFS, DTrace, and the FBT and OFET providers (the two mechanisms by which kernel code registers [probe](sys/cddl/dev/dtrace/README.md#glossary) definitions with DTrace: FBT, short for function boundary tracing, for fixed probes at named source locations, and OFET, short for object file entry table, for probes placed in object files by the compiler). The split between userland and kernel CDDL (Common Development and Distribution License, the license under which OpenSolaris-derived code is distributed) code is explicit in `cddl/Makefile.inc`, which sets two variables pointing at two trees:
+
+| Variable | Path it names | Used for |
+| --- | --- | --- |
+| `OPENSOLARIS_USR_DISTDIR` | `cddl/contrib/opensolaris` | userland CDDL sources |
+| `OPENSOLARIS_SYS_DISTDIR` | `sys/cddl/contrib/opensolaris` | kernel CDDL sources |
+
+Two variables, two trees: `cddl/contrib/opensolaris` for userland, `sys/cddl/contrib/opensolaris` for kernel. They are shown here only because they are the licensing boundary made concrete; they are ordinary `make` variables that tell the build where to find the sources, and how they are consumed is the Build System chapter's subject. The same mirroring appears in `cddl/`'s own subdirectories — `cddl/usr.bin`, `cddl/usr.sbin`, `cddl/sbin`, `cddl/lib` — which exist so that CDDL-licensed commands can be kept out of the BSD-licensed `usr.bin/` and `usr.sbin/`.
+
+**`gnu/`** deserves a note because its role in the tree has moved. In this tree there is no top-level `gnu/` directory. The function a top-level `gnu/` once served — holding GNU-derived code that was neither plain `contrib/` imports nor FreeBSD work — is now covered by `contrib/` for userland GNU-derived programs and by `sys/gnu/` for the kernel-side pieces, which in this tree contains `sys/gnu/dev/` and `sys/gnu/gcov/`. When you read older FreeBSD documentation or commit history that mentions a top-level `gnu/` area, read it as "code that would today be under `contrib/`." The licensing point is unchanged either way: GNU-licensed files are GPL or LGPL — the GNU General Public License and the less restrictive GNU Lesser General Public License, both of which impose conditions the BSD licences do not — and they are quarantined in their own directory so that the boundary between BSD-licensed and GPL-licensed code stays auditable, and they are never mixed into the base BSD directories.
 
 ## Flow / Diagram
 
+The diagram below shows how a source path becomes an installed path, and how the licensing groups sit alongside the functional ones. Within the main flow, the left column is where you look and the right column is where it ends up on a running system. The four edges that are not install paths — the two CDDL source trees, `crypto/` being compiled by `secure/`, and `share/mk/` supplying the rule library — are collected in a separate build-time lane at the bottom, so they are not mistaken for destinations. The "Never installed" lane is not an exhaustive list of build-only directories, only the ones this chapter names.
+
 ```mermaid
 flowchart TD
-    ROOT["/usr/src (tree root)"]
+  SRC["/usr/src"]
 
-    subgraph UserlandGroup_grp ["Userland"]
-        BIN["bin/ → /bin"]
-        SBIN["sbin/ → /sbin"]
-        USRBIN["usr.bin/ → /usr/bin"]
-        USRSBIN["usr.sbin/ → /usr/sbin"]
-        LIB["lib/ → /usr/lib"]
-        INC["include/ → /usr/include"]
-        LIBEXEC["libexec/ → /usr/libexec"]
-    end
+  subgraph BaseGroup ["Base BSD code (BSD-2-Clause / BSD-3-Clause)"]
+    FUNG["Functional directories"]
+    FUNG --> BIN["bin/"]
+    FUNG --> SBIN["sbin/"]
+    FUNG --> UBIN["usr.bin/"]
+    FUNG --> USBIN["usr.sbin/"]
+    FUNG --> LIB["lib/"]
+    FUNG --> LIBEXEC["libexec/"]
+    FUNG --> SHARE["share/"]
+    FUNG --> ETC["etc/"]
+    FUNG --> INCDIR["include/"]
+    FUNG --> TESTS["tests/"]
+    FUNG --> SYS["sys/"]
+    FUNG --> STAND["stand/"]
+  end
 
-    subgraph SharedGroup_grp ["Shared Data"]
-        SHARE["share/ → /usr/share"]
-        ETC["etc/ → /etc"]
-        SHAREMK["share/mk/ (build rules)"]
-        SHAREMAN["share/man/ (manual pages)"]
-        SHAREI18N["share/i18n/ (locales)"]
-    end
+  subgraph ThirdParty ["Third-party imports (upstream licences)"]
+    LIC["Licensing groups"]
+    LIC --> CONTRIB["contrib/"]
+    LIC --> CRYPTO["crypto/"]
+    LIC --> CDDL["cddl/"]
+    LIC --> SYSGNU["sys/gnu/"]
+  end
 
-    subgraph KernelGroup_grp ["Kernel"]
-        SYS["sys/"]
-        SYSCONF["sys/conf/ (files, options tables)"]
-        SYSARCH["sys/ARCH/ (amd64, arm64, i386, ...)"]
-        SYSKERN["sys/kern/ (process, syscalls)"]
-        SYSVM["sys/vm/ (virtual memory)"]
-        SYSNET["sys/net/ (network stack)"]
-        SYSFS["sys/fs/ (filesystems)"]
-        SYSDEV["sys/dev/ (device drivers)"]
-    end
+  subgraph BuildOnly ["Never installed"]
+    BUILD["Build-only directories"]
+    BUILD --> TOOLS["tools/"]
+    BUILD --> RELEASE["release/"]
+    BUILD --> PKGS["packages/"]
+    BUILD --> TARGETS["targets/"]
+    BUILD --> SECURE["secure/"]
+    BUILD --> MK["share/mk/"]
+  end
 
-    subgraph BootGroup_grp ["Boot Loaders"]
-        STAND["stand/"]
-        STANDEFI["stand/efi/ (UEFI)"]
-        STANDI386["stand/i386/ (BIOS)"]
-        STANDBOOT["stand/libsa/ (standalone lib)"]
-    end
+  SRC --> FUNG
+  SRC --> LIC
+  SRC --> BUILD
 
-    subgraph ThirdPartyGroup_grp ["Third-Party / Licensed"]
-        CONTRIB["contrib/ (BSD + other)"]
-        CDDL["cddl/ (CDDL: ZFS, DTrace)"]
-        CRYPTO["crypto/ (OpenSSL, OpenSSH, Kerberos)"]
-        SECURE["secure/ (crypto build overlay)"]
-    end
+  BIN --> I_BIN["/bin"]
+  SBIN --> I_SBIN["/sbin"]
+  UBIN --> I_UBIN["/usr/bin"]
+  USBIN --> I_USBIN["/usr/sbin"]
+  LIB --> I_LIB["/lib, /usr/lib"]
+  LIBEXEC --> I_LIBEXEC["/usr/libexec"]
+  SHARE --> I_SHARE["/usr/share"]
+  ETC --> I_ETC["/etc"]
+  INCDIR --> I_INC["/usr/include"]
+  TESTS --> I_TESTS["/usr/tests"]
+  STAND --> I_BOOT["/boot"]
+  SYS --> KERNEL["one kernel executable"]
 
-    subgraph SupportGroup_grp ["Support"]
-        TESTS["tests/ (Kyua framework)"]
-        RESCUE["rescue/ (static /rescue tools)"]
-        PACKAGES["packages/ (pkgbase definitions)"]
-        RELEASE["release/ (ISO, VM, cloud images)"]
-        TARGETS["targets/ (DIRDEPS_BUILD)"]
-        TOOLS["tools/ (dev utilities)"]
-    end
-
-    ROOT --> UserlandGroup
-    ROOT --> SharedGroup
-    ROOT --> KernelGroup
-    ROOT --> BootGroup
-    ROOT --> ThirdPartyGroup
-    ROOT --> SupportGroup
-
-    SHARE --> SHAREMK
-    SHARE --> SHAREMAN
-    SHARE --> SHAREI18N
-    SYS --> SYSCONF
-    SYS --> SYSARCH
-    SYS --> SYSKERN
-    SYS --> SYSVM
-    SYS --> SYSNET
-    SYS --> SYSFS
-    SYS --> SYSDEV
-    STAND --> STANDEFI
-    STAND --> STANDI386
-    STAND --> STANDBOOT
+  subgraph BuildTime ["Build-time relationships (not install paths)"]
+    CDDL --> CDDL_USR_SRC["cddl/contrib/opensolaris (userland sources)"]
+    CDDL --> CDDL_KERNEL_SRC["sys/cddl/contrib/opensolaris (kernel sources)"]
+    CRYPTO --> SECURE
+    MK --> RULES["bsd.*.mk rule library"]
+  end
 ```
 
-The diagram shows the top-level directory groups and their primary subdirectories. The arrows from `ROOT` to each subgraph indicate that all top-level directories are siblings under the tree root. The internal arrows show the key subdirectory relationships within each group. The "→" notation in the userland node labels indicates the source-to-install path mapping.
+One overlap in the diagram is deliberate rather than an error: `sys/` appears in the Base BSD box and `sys/gnu/` in the third-party box, because `sys/gnu/` is a carve-out *inside* `sys/` — kernel-side code under the GPL or LGPL, kept in its own directory so the licence boundary stays auditable. Read the boxes as licensing groups, and the deepest match wins.
+
+Reading the diagram top to bottom gives you the navigation procedure. Pick the installed path you care about — say `/sbin/pfctl` — strip the leading `/sbin` and you are in `sbin/`, which is exactly what the mirror table says. Conversely, if you have a source file and want to know where it lands, read its directory's `Makefile` for `PROG=`, `LIB=`, `BINDIR=`, or `INCDIR=` and the rule library does the rest.
+
+The one wrinkle, and it is a wrinkle in the table rather than a contradiction of it, is that a directory's `Makefile` does not necessarily build everything in it. Many subdirectories are listed conditionally on an `MK_*` option, so a program whose source is present may be absent from a given system. `pfctl` is a clean example: `sbin/Makefile` adds it to its list of subdirectories only when the `MK_PF` option is enabled, so it is built only when that option is on — and the same option also gates `pflogd` and `pflowctl` there, while a related program, `ftp-proxy`, sits in `usr.sbin/` and is gated by the same option. So the table tells you where to look, and the directory's `Makefile` tells you whether it was actually built.
 
 ## Advanced Notes
 
-**Finding the source for an installed file.** The source-location-mirrors-install-path convention means that the source for any installed file can be found by a simple path transformation. For a binary at `/usr/bin/grep`, the source is in `usr.bin/grep/`. For a library at `/usr/lib/libc.so.7`, the source is in `lib/libc/`. For a header at `/usr/include/elf.h`, the source is `include/elf.h`. For a manual page at `/usr/share/man/man1/ls.1`, the source is `bin/ls/ls.1`. For a configuration file at `/etc/shells`, the template is in `etc/shells`. The `mtree` files in `etc/mtree/` (`BSD.root.dist`, `BSD.usr.dist`, `BSD.include.dist`, `BSD.lib32.dist`, `BSD.tests.dist`, `BSD.var.dist`, `BSD.debug.dist`, `BSD.release.dist`, `BSD.sendmail.dist`) define the complete directory skeleton and assign each directory to a package via `tags=package=<name>` annotations. The `packages/` directory uses these annotations to build individual `.txz` package files.
+### Reading the tree as an auditor
 
-**The `files` table and kernel composition.** The `sys/conf/files` and `sys/conf/files.<arch>` tables are the single source of truth for which source files are compiled into a kernel. When [`config(8)`](usr.sbin/config/config.8) processes a kernel configuration file (such as `GENERIC`), it reads the `files` table to determine the list of object files, the `options` table to determine which `#ifdef` guards are active, and the `Makefile.<arch>` to determine the compile and link commands. The `files` table format uses a tab-separated layout with continuation lines (backslash-newline). The `standard` keyword means unconditional inclusion; `optional <option>` means inclusion only when the kernel option is set. The `compile-with` field allows custom compile commands for generated files (e.g., `acpi_quirks.h` is generated by an AWK script from `sys/dev/acpica/acpi_quirks`), assembly files, and special cases. The `no-obj` and `no-implicit-rule` keywords control whether the build system creates a `.o` file and whether it applies the default C compile rule.
+The licensing boundary is a legal boundary, and it is worth checking with your eyes rather than trusting the directory name. Two conventions make the check mechanical.
 
-**SDT probes and DTrace.** The kernel and userland code contain Statically Defined Tracing (SDT) [probe](sys/kern/README_driver.md#glossary) points, defined by the macros in `sys/sys/sdt.h`. The userland macros (`DTRACE_PROBE`, `DTRACE_PROBE1`, `DTRACE_PROBE2`, etc.) emit calls to `__dtrace_<prov>___<name>` functions that are resolved at link time by the DTrace linker. The kernel macros (`DTRACE_PROBE` in kernel context) use a different mechanism based on the `SDT_PROBE` macro and the `dtrace` provider. The `share/dtrace/` directory holds the DTrace provider definition files (`.d` files) that describe the probe points for the DTrace scripting language. The `cddl/usr.sbin/dtrace/` directory contains the DTrace userland tool itself. SDT probes are a key debugging mechanism: they allow a DTrace script to observe kernel and userland events without modifying the source code, and they are compiled into the binary as no-op calls when DTrace is not active.
+First, `contrib/` subdirectories carry provenance files that record where the import came from. `contrib/bzip2/FREEBSD-upgrade` is a complete example:
 
-**The rescue system and crunchgen.** The `rescue/` directory uses `crunchgen` (the source is in `tools/` or is built as part of the bootstrap tools) to merge multiple statically linked executables into a single binary. The `crunchgen` tool generates a C source file containing a dispatch table that maps command names to entry points in the merged binary. The result is a single `/rescue` binary that can act as `mount`, `fsck`, `vi`, `gzip`, `bzip2`, or any other tool in the rescue set. This is important for system recovery: if `/bin` and `/sbin` are damaged (for example, by a failed `installworld`), the `/rescue` tools remain functional because they are statically linked and do not depend on the dynamic linker (`/libexec/rtld-elf`) or any shared library. The `rescue/README` notes the trade-off: statically linked tools cannot use `nsswitch`, locales, or PAM, all of which rely on dynamic linking.
+```
+Julian Seward's bzip2
+	originals can be found at: 	http://www.bzip.org/downloads.html
 
-**Parallel build and `.WAIT` barriers.** `.WAIT` tokens in `SUBDIR` lists control build ordering in parallel builds; the full semantics are covered in the Build System chapter (`share/mk/README.md`).
+Imported by:
 
-**The `targets/` directory and DIRDEPS_BUILD.** The `targets/` directory provides support for the experimental `DIRDEPS_BUILD` system, which replaces the recursive `make` with a graph-based parallel build scheduler. In a traditional `make buildworld`, the build system descends into subdirectories recursively, and parallelism is limited by the depth of the directory tree and the `.WAIT` barriers. In a `DIRDEPS_BUILD`, the build system first analyzes the dependency graph of all directories and files, and then schedules the build tasks in topological order, maximizing parallelism. The `targets/` directory contains the `pseudo/` subdirectory, which holds the pseudo-target definitions that the [DIRDEPS](share/mk/README.md#glossary) build system uses. The implementation details of the DIRDEPS machinery are covered in the Build System chapter (`share/mk/README.md`).
+	cvs import -m "Virgin import (trimmed) of Bzip2 version 1.0.5." \
+		src/contrib/bzip2 BZIP2 v1_0_5
+```
 
-**Common pitfalls.** (1) Adding a new program to `usr.bin/` requires not only creating the `usr.bin/<prog>/` directory with its `Makefile` but also adding `<prog>` to the `SUBDIR` list in `usr.bin/Makefile`. Forgetting to update the `SUBDIR` list means the program will not be built. (2) Adding a new kernel source file requires adding an entry to the appropriate `sys/conf/files` or `sys/conf/files.<arch>` table. The [`config(8)`](usr.sbin/config/config.8) tool will not compile a file that is not listed in the `files` table, even if it exists in the directory. (3) The `contrib/` directory is not a place to put FreeBSD code. If you are writing new code for FreeBSD, it belongs in the appropriate top-level directory (`bin/`, `sbin/`, `lib/`, `sys/`, etc.), not in `contrib/`. The `contrib/` directory is for code that originated outside the FreeBSD project. (4) The `etc/` directory contains templates, not live configuration. Changes to `etc/` files in the source tree do not affect the running system; they only affect what is installed by `make installworld` or `etcupdate`. (5) The `include/` directory contains the public headers installed to `/usr/include/`. Private headers that are used only within the kernel or within a specific library should not be placed in `include/`; they belong in the library's own source directory or in `sys/sys/` for kernel-internal headers.
+The `cvs import` line records the vendor tag and release tag, which is what makes `cvs diff -r BZIP2` (or the git equivalent) able to separate upstream changes from local ones. `contrib/bzip2/FREEBSD-Xlist` is the companion file: it is the list of upstream files that were *not* imported, and the trimming commands in the same `FREEBSD-upgrade` show `tar xvfz bzip2-1.0.4.tar.gz -X FREEBSD-Xlist` being used to apply it. Note the version numbers do not match, and they are not a typo: the trimming log is the one recorded at the original import, dated 15 May 2005, of upstream bzip2 1.0.4, while the `cvs import` line above records the later trimmed re-import of 1.0.5. The file accumulates one block per import, so when you audit a vendor directory expect several version numbers in it and read them in date order. If you are auditing what FreeBSD actually ships from a vendor, read `FREEBSD-Xlist` before you read the code.
 
-**Connection to OS theory.** The directory layout of the FreeBSD source tree is a concrete instantiation of the Unix philosophy of "one program, one job" and the principle of composability. The separation of `bin/` (essential user commands) from `usr.bin/` (non-essential user commands) reflects the Unix convention of separating the "essential" commands (those needed to boot and maintain the system) from the "convenience" commands. The separation of `sbin/` (system administration) from `usr.sbin/` (non-essential system administration) reflects the same principle at the system level. The `lib/` directory reflects the Unix convention of separating the C library (`libc`) from the system call interface (`libsys`), which in turn reflects the kernel's separation of the system call entry point (in `sys/kern/syscalls.c`) from the system call implementations (in `sys/kern/` and the various subsystem directories). The `share/` directory reflects the Unix convention of separating architecture-independent data (manual pages, locale definitions, terminal capabilities) from architecture-specific code. The `sys/` directory's split into machine-independent and architecture-specific subdirectories reflects the kernel's layered architecture: the machine-independent layer (process management, virtual memory, networking, filesystems) sits on top of the machine-specific layer (CPU initialization, interrupt handling, memory management unit setup), and the `files` table in `sys/conf/` is the mechanism that composes these layers into a single kernel image for a specific architecture and configuration.
+Second, CDDL code carries its own licence file at the root of the import. `cddl/contrib/opensolaris/` contains `OPENSOLARIS.LICENSE`, and `contrib/bzip2/LICENSE` is the equivalent file for bzip2. When a file's own header disagrees with its directory's implied licence, the file's header wins — which is exactly why the directories are separated in the first place: the separation is a hint, not a guarantee.
+
+### `rescue/`: why a second copy of every command exists
+
+`rescue/` looks like duplication and is worth understanding, because it is the one place where the mirror principle holds at the directory level but not at the file level. Its `rescue/README` states the goals plainly:
+
+```
+The contents of /rescue are all statically linked and do not depend on
+anything in /bin or /sbin.  In particular, they'll continue to
+function even if you've hosed your dynamic /bin and /sbin.  For
+example, note that /rescue/mount runs /rescue/mount_nfs and not
+/sbin/mount_nfs.  This is more subtle than it looks.
+```
+
+The problem being solved: `/bin/mount` is dynamically linked against `libc.so`. If the shared library is damaged, `/bin/mount` cannot run, and you cannot mount the filesystem you would need to repair the library. `/rescue/` breaks that dependency by linking every command statically against `librescue`, a stripped-down C library under `rescue/librescue/`. The `crunchgen` tool referenced in the README — a generator that merges many small programs into one binary that dispatches on `argv[0]`, the way BusyBox does, and it is what keeps `/rescue` small. What `/rescue` and the boot loader in `stand/` do share is the constraint that forces it: neither can rely on a dynamic libc, the loader because it runs before there is one and `/rescue` because it has to work when the dynamic one is broken. So `rescue/` does mirror `/rescue`; what it does not mirror is the one-source-file-per-command convention, because `crunchgen` collapses those separate command directories into a single multi-call binary.
+
+The README is honest about the cost:
+
+```
+These tools have one big disadvantage: being statically linked, they
+cannot use some advanced library functions that rely on dynamic
+linking.  In particular, nsswitch, locales, and pam all
+rely on dynamic linking.
+```
+
+That is the general trade-off for static linking, and it is the reason `/rescue` contains `mount` but not a full name-service stack. The three things named are the usual suspects: `nsswitch` (the name-service switch framework that lets name lookups be served by files, DNS, or LDAP according to `/etc/nsswitch.conf`), locale support (character-set and formatting tables loaded at run time), and `pam` (the pluggable authentication module framework, which dlopens a [provider](sys/geom/README.md#glossary) per service). All three work by loading code at run time, which a statically linked binary cannot do.
+
+### `tests/`: the mirror principle applied to the test suite
+
+`tests/` is the clearest statement of the mirror principle in the whole tree, and `tests/README` explains the reasoning:
+
+```
+* The goal for /usr/tests/ (the installed test programs) is to follow
+  the same hierarchy as /usr/src/ wherever possible, which in turn drives
+  several of the design decisions described below.  This simplifies the
+  discoverability of tests.  We want a mapping such as:
+
+    /usr/src/bin/cp/      -> /usr/tests/bin/cp/
+    /usr/src/lib/libc/    -> /usr/tests/lib/libc/
+    /usr/src/usr.bin/cut/ -> /usr/tests/usr.bin/cut/
+```
+
+So the mirror is precise about which hierarchy mirrors what: the hierarchy that mirrors `/usr/src` is the *installed* `/usr/tests`, while the in-tree `tests/` directory carries only the Kyuafile glue that makes that installed tree discoverable. Per-command tests live next to the command (`usr.bin/cut/tests/`), and `tests/` itself holds only the glue. The glue is one recursive Kyuafile, `tests/Kyuafile`, which walks its own directory and includes every subdirectory's `Kyuafile` it finds:
+
+```lua
+for file in fs.files(directory) do
+    if file == "." or file == ".." then
+        -- Skip these special entries.
+    else
+        local kyuafile_relative = fs.join(file, "Kyuafile")
+        local kyuafile_absolute = fs.join(directory, kyuafile_relative)
+        if fs.exists(kyuafile_absolute) then
+            include(kyuafile_relative)
+        end
+    end
+end
+```
+
+The reason for runtime discovery rather than a static list is stated in the README: it keeps `tests/` decoupled from the test programs, so adding a test does not require editing a central file. This is the same design idea as the `files` tables in `sys/conf/` — a central index that does not have to know about every entry — applied to a test suite instead of a kernel.
+
+### `ObsoleteFiles.inc` and `UPDATING`: the tree remembers its own history
+
+Two files at the top level are not directories but are part of the layout's contract, and both are easy to miss when navigating.
+
+`ObsoleteFiles.inc` is a 12,400-line list of files that used to be installed and are not any more. Its header explains the bookkeeping:
+
+```
+# This file lists old files (OLD_FILES), libraries (OLD_LIBS, MOVED_LIBS)
+# and directories (OLD_DIRS) which should get removed after an update.
+# Recently removed entries should be listed first (with the date as a
+# comment).
+```
+
+and the reason for the three separate lists:
+
+```
+# OLD_LIBS and MOVED_LIBS are removed by the delete-old-libs target, whereas
+# OLD_FILES and OLD_DIRS are removed by the delete-old target. This separation
+# allows users to avoid deleting old dynamic libraries still required by
+# existing binaries.
+```
+
+The pitfall this addresses: a program linked against an old `libfoo.so.1` breaks the moment the library is deleted. Keeping dynamic libraries in a separate list, removed only by an explicit `delete-old-libs`, lets an administrator upgrade the tree without breaking binaries that were built against the previous version.
+
+`UPDATING` is the other half. It is a chronological, reverse-ordered log of changes that require action from someone updating the tree, and its [opening](sys/cam/README.md#glossary) note is a warning about performance that catches people out:
+
+```
+NOTE TO PEOPLE WHO THINK THAT FreeBSD 16.x IS SLOW:
+	FreeBSD 16.x has many debugging features turned on, in both the kernel
+	and userland.  These features attempt to detect incorrect use of
+	system primitives, and encourage loud failure through extra sanity
+	checking and fail stop semantics.  They also substantially impact
+	system performance.
+```
+
+If you build `-CURRENT` and it is slow, the first place to look is not the code — it is this note, which points at the debugging options the kernel is built with.
+
+### Performance and debugging implications of the layout
+
+The layout affects observability in two concrete ways.
+
+For DTrace, the split between `share/dtrace/` and `cddl/` matters. The scripts in `share/dtrace/` — `tcpstate` is a good example — are FreeBSD Project work, and they are installed and run against the kernel's DTrace provider. The providers themselves, and the probe definitions they are built from, come from the OpenSolaris import under `cddl/`. If a probe you expect does not exist, the question "is it in the BSD tree or the CDDL tree?" determines which source you read and which licence any fix falls under.
+
+For kernel debugging, the architecture split determines what a stack trace means. A frame in `sys/amd64/amd64/` is machine-specific; the same logical function in `sys/kern/` is not. Because the headers under `sys/${MACHINE}/include/` are installed as `/usr/include/machine/` (see the `include/Makefile` discussion above), a debug build's headers and the running kernel's may not line up if you switch `MACHINE` without rebuilding — a common source of confusing crashes when building for one architecture and running on another.
+
+### Connection to OS theory
+
+The standard operating-systems textbooks — Tanenbaum and Woodhull's, and Love's *Linux Kernel Development* — describe an operating system as a layered stack: hardware abstraction at the bottom, kernel services in the middle, userland commands at the top. FreeBSD's source tree is a physical encoding of that stack, and the layering is visible in the directory names rather than asserted in a diagram:
+
+- `sys/` is the kernel layer. Nothing in it is installed; it is linked into one image, which is the property that makes it a kernel rather than a collection of programs.
+- `stand/libsa/` is a *pre-kernel* layer — a standalone C library that runs on firmware. Textbooks rarely cover this layer because most systems hide it, but FreeBSD exposes it, and `stand/defs.mk`'s `-nostdinc` and `-D_STANDALONE` flags are the visible evidence that it cannot use the ordinary libc.
+- `lib/` is the system-call and library interface layer. `lib/libc` is where the userland half of the kernel's API lives.
+- `bin/`, `sbin/`, `usr.bin/`, `usr.sbin/` are the command layer.
+- `tests/` is the layer that verifies the others, and it mirrors them exactly so that a failure's location names its cause.
+
+The `bin/` versus `usr.bin/` split is the tree's version of the bootstrap problem every OS has: something must run before the rest of the system is available. `bin/sh` and `sbin/init` are the answer, and the build order in `sbin/` reflects that dependency — `init` is deliberately built after everything it may need. How that ordering is expressed in the Makefile is build mechanics, and belongs to the Build System chapter.
 
 ## See Also
 - [Kernel Core — Structure and Entry Point](sys/README.md)
 - [Build System — buildworld and buildkernel](share/mk/README.md)
 
+**Chapters in this guide**
 
+- **Build System — buildworld and buildkernel** ([`share/mk/README.md`](share/mk/README.md)) — how the tree is actually turned into a system: the `bsd.*.mk` rule library, the build phases, [`src.conf(5)`](share/man/man5/src.conf.5) options, and kernel configuration. Every Makefile this chapter refers to `.include`s something from there.
+- **Kernel Core — Structure and Entry Point** ([`sys/README.md`](sys/README.md)) — what is inside [`sys/`](sys), from the bootloader handoff through `mi_startup` (the machine-independent kernel entry point: the one C function every architecture's assembly stub jumps to once firmware has loaded the kernel) and the `SYSINIT` framework (the table of functions the kernel runs at boot, ordered by dependency, so that each subsystem can initialise itself without anyone having to edit a central startup sequence).
+- **Boot Process — UEFI Bootloader to Kernel Handoff** ([`stand/efi/loader/README.md`](stand/efi/loader/README.md)) — the [`stand/`](stand) tree in operation.
+- **System Calls and Image Activation** ([`sys/kern/README_syscall.md`](sys/kern/README_syscall.md)) — the interface between [`lib/`](lib) and [`sys/`](sys).
+- **Virtual Memory Subsystem** ([`sys/vm/README.md`](sys/vm/README.md)) — [`sys/vm/`](sys/vm) in detail.
+- **Process Management** ([`sys/kern/README_process.md`](sys/kern/README_process.md)) and **Locking Primitives** ([`sys/kern/README_locking.md`](sys/kern/README_locking.md)).
 
-- **Build System chapter** ([`share/mk/README.md`](share/mk/README.md)): covers `make buildworld`, `make buildkernel`, the [`share/mk/`](share/mk) rule library, [`src.conf(5)`](share/man/man5/src.conf.5), out-of-tree builds, and cross-compilation.
-- **Kernel Core chapter** ([`sys/README.md`](sys/README.md)): covers the kernel entry point, `SYSINIT` (the kernel's static initialization macro that orders boot-time setup functions) ordering, and the boot sequence from `_start` to `init`.
-- **Boot Process chapter** ([`stand/efi/loader/README.md`](stand/efi/loader/README.md)): covers the UEFI boot loader from firmware handoff to kernel entry.
-- **System Calls chapter** ([`sys/kern/README_syscall.md`](sys/kern/README_syscall.md)): covers the system call entry point, the `sysent` table, and `execve`.
-- **Virtual Memory chapter** ([`sys/vm/README.md`](sys/vm/README.md)): covers `vm_page`, `vm_map`, UMA (User-Managed Allocation, the kernel's small-object allocator), and the pagers.
-- **Process Management chapter** ([`sys/kern/README_process.md`](sys/kern/README_process.md)): covers process creation, scheduling, and lifecycle.
-- **Locking Primitives chapter** ([`sys/kern/README_locking.md`](sys/kern/README_locking.md)): covers mutexes, sx locks, rmlocks, and atomics.
-- **Kernel Modules chapter** ([`sys/kern/README_kld.md`](sys/kern/README_kld.md)): covers the KLD (Kernel Loadable Driver) loader, `SYSINIT`, and linker sets.
-- [`build(7)`](share/man/man7/build.7): the man page for the build system targets.
-- [`config(8)`](usr.sbin/config/config.8): the man page for the kernel configuration tool.
-- [`make(1)`](contrib/bmake/make.1): the man page for the build tool.
-- [`src.conf(5)`](share/man/man5/src.conf.5): the man page for the build configuration file.
-- [`tests(7)`](share/man/man7/tests.7): the man page for the test suite.
-- [`mtree(8)`](contrib/mtree/mtree.8): the man page for the directory skeleton tool.
-- [`crunchgen(1)`](usr.sbin/crunch/crunchgen/crunchgen.1): the man page for the binary merging tool.
-- `kyua(1)`: the man page for the test runner.
-- [`dtrace(1)`](cddl/contrib/opensolaris/cmd/dtrace/dtrace.1): the man page for the dynamic tracing tool.
-- `sdt(3)`: the man page for the SDT probe macros.
+**Directories worth opening next**
+
+- [`sys/conf/files`](sys/conf/files) and [`sys/conf/files.amd64`](sys/conf/files.amd64) — the kernel's build index; the place to answer "is this driver in my kernel?"
+- [`include/Makefile`](include/Makefile) — the `machine/` header indirection, described above.
+- [`etc/mtree/`](etc/mtree) — the `BSD.*.dist` files that define the installed directory hierarchy. [`etc/mtree/README`](etc/mtree/README) opens with a warning worth remembering: *"If you modify these files, please keep [hier(7)](share/man/man7/hier.7) updated!"*
+- [`share/man/man7/hier.7`](share/man/man7/hier.7) — the installed hierarchy, described entry by entry.
+- [`contrib/`](contrib) — pick any subdirectory and read its `FREEBSD-upgrade` to see how a vendor import is recorded.
+- [`rescue/README`](rescue/README) — the static-linking trade-off, stated by the people who maintain it.
+
+**Man pages**
+
+- [`hier(7)`](share/man/man7/hier.7) — the file system hierarchy
+- [`tests(7)`](share/man/man7/tests.7) — the test suite
+- [`build(7)`](share/man/man7/build.7) — building the source tree
+- [`src.conf(5)`](share/man/man5/src.conf.5) — build-time options
+- [`mtree(8)`](contrib/mtree/mtree.8) — the tool that consumes `etc/mtree/BSD.*.dist`
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-09-01 16:01 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-08 10:24 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b13007-8f50b1db9`). AI-generated content — verify against source before relying on it._

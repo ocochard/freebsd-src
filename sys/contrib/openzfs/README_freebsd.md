@@ -9,280 +9,623 @@
 ---
 
 
+
 ## Quick Summary
 
-ZFS is a filesystem and volume manager combined into a single layer. Unlike a
-traditional stack where a block device (or RAID controller) sits under a
-filesystem, ZFS owns the raw disks itself: it groups them into *pools*,
-manages redundancy, allocates space, and then presents POSIX files on top. In
-FreeBSD this arrives as the OpenZFS tree under
-`sys/contrib/openzfs/`, built as kernel modules. The design goal, stated in the
-project's own history, is to solve the problems of older storage software —
-data corruption from silent bit rot, the inability to safely grow volumes, and
-the fragility of separate volume-management and filesystem layers.
+ZFS is a filesystem *and* a volume manager that ships inside FreeBSD as the OpenZFS tree under `sys/contrib/openzfs/`. It replaces the usual chain of "partition → filesystem → block device" with a different arrangement: physical devices are grouped into **vdevs** (mirrors, RAID-Z groups, or single disks), vdevs are pooled into one **storage pool** (`zpool`), and datasets live inside that pool rather than owning it. RAID-Z is *redundant array of independent disks* with **distributed** parity, in the Z1/Z2/Z3 single-, double- and triple-parity variants; the parity is spread across every disk in the group rather than written to one dedicated parity disk, so no single disk is the write bottleneck for the whole group, and a failed member can be rebuilt using every remaining disk in parallel. Because datasets draw space from a shared pool on demand, you do not partition disk space up front, and you can add a disk to grow every dataset at once. The FreeBSD Handbook makes the same point from the user's side: space in ZFS is not preallocated, and the pool is the thing you manage with [`zpool(8)`](man/man8/zpool.8) while datasets are managed with [`zfs(8)`](man/man8/zfs.8).
 
-The code is organized as a set of named layers, each of which is a directory of
-`.c` files in `sys/contrib/openzfs/module/zfs/`. From the top: the **ZPL**
-(POSIX layer, `zfs_vnops.c`) translates vnode operations into **DMU** calls.
-The **DMU** (Data Management Unit, `dmu.c`, `dmu_objset.c`) is a transactional
-object store that hands out fixed-size blocks. Below it the **[ARC](#glossary)**
-(Adaptive Replacement Cache, `arc.c`) caches those blocks in memory, and the
-**ZIO** (ZFS Input/Output) pipeline (`zio.c`) moves data between the ARC and
-the **[vdev](#glossary)** layer (`vdev.c`), which implements RAID (Redundant Array of
-Independent Disks) variants such as RAID-Z, as well as mirroring and striping.
-The **SPA** (`spa.c`) ties it together: it allocates space, owns the
-uberblock, and drives the periodic *transaction group* (`txg`) sync that makes
-all pending writes durable at once.
+The second defining property is **[copy-on-write](#glossary)**. ZFS never overwrites a block in place. When you change a file, ZFS writes the new data to a free block, then writes new indirection blocks pointing at it, and finally publishes a new record of where the pool's root is. If power fails halfway through, the pool is still consistent at the last published record — you lose the in-flight change, not the filesystem. This is why ZFS can offer snapshots, `zfs send`/`receive`, checksums with self-healing on redundant vdevs, and `zpool` scrubbing, all from one underlying discipline.
 
-Two ideas make ZFS different from a classical filesystem, and both are visible
-in the source. First, **copy-on-write**: nothing is ever modified in place. A
-write allocates a new block, writes the data there, and only then — atomically,
-at the end of a transaction group — points the metadata at the new block. The
-old block becomes garbage. This is what makes snapshots, cloning, and
-self-healing possible, and it is why the allocator (SPA) and the transaction
-mechanism (DMU + [txg](#glossary)) are inseparable. Second, **the ARC instead of the buffer
-cache**: ZFS does not use FreeBSD's [`buf(9)`](../../../share/man/man9/buf.9) [buffer cache](../../vm/README_bcache.md#glossary) for its data. It
-keeps its own cache, the ARC, because a copy-on-write filesystem needs to
-cache by *block pointer* (which includes a checksum and a birth transaction),
-not by the (device, block-number) pair that the buffer cache is keyed on.
+The third property is that ZFS brings its own cache. It does not use FreeBSD's buffer cache. Every block ZFS reads is verified against a checksum stored in the block's indirection entry, and the verified result is cached in the **[ARC](#glossary)** (adaptive replacement cache), an in-kernel cache with its own admission, eviction, and accounting rules. The ARC on FreeBSD negotiates its size with the pagedaemon rather than fighting it: `arc_available_memory()` in `sys/contrib/openzfs/module/os/freebsd/zfs/arc_os.c` literally subtracts a target free-page count from the system-wide `freemem` counter to decide how much memory it may use. Because the ARC holds the bytes itself, a read makes no second copy in FreeBSD's page cache: the data goes from the ARC straight into the caller's buffer, so the same bytes are not cached twice and the ARC's accounting is not quietly doubled by `vm_page` pages.
 
-This chapter walks those layers from a [`read(2)`](../../../lib/libsys/read.2) down to the disk, explains how
-a transaction group batches and commits writes, why the ARC bypasses the buffer
-cache, and when the [ZIL](#glossary) (ZFS Intent Log, `zil.c`) actually touches the disk.
+Finally, ZFS batches metadata changes into **transaction groups** (txgs). Rather than writing each modified indirect block as it changes, ZFS accumulates changes into an open txg, quiesces it, then writes it out and publishes a new pool record. Small synchronous writes that cannot wait for the next txg are diverted to the **ZIL** (intent log), a separate log region that lets `fsync()` return before the main pool is updated. Together these mechanisms turn a filesystem that would otherwise do a great deal of small random I/O into one that mostly does large, sequential, group-at-a-time writes.
 
 ## Glossary
 
-**vdev** — a "virtual device": the unit of storage virtualization. A vdev can
-be a single disk, a mirror of several disks, a RAID-Z group, or a nested
-combination; the SPA is a tree of vdevs.
+**copy-on-write** — a discipline where modified data is written to a new location and the pointer is updated afterwards, so the old copy remains intact and readable until the new version is fully committed.
 
-**DVA** — Data Virtual Address. A `dva_t` is a (vdev, offset, size) triple that
-locates one physical copy of a block; a block can have up to three DVAs for
-replication.
+**transaction group (txg)** — a batch of metadata and data changes accumulated over a short interval and written out together, giving the pool a consistent on-disk state at each txg boundary.
 
-**DSL** — Data Structure Layer; the on-disk and in-memory layer that manages
-the pool's metadata objects, free-space maps, and the scan that reclaims freed
-blocks.
+**uberblock** — the small on-disk record, replicated across pool labels, that says which txg is current and where the pool's metadata tree root lives; it is the single point that makes copy-on-write atomic.
 
-**blkptr** — a `blkptr_t` is the on-disk pointer to a block: its DVAs, size,
-checksum, compression, and the transaction group in which it was born.
+**vdev** — a virtual device: one disk, a mirror, or a RAID-Z group (redundant array of independent disks with distributed parity, where Z1/Z2/Z3 are the single-, double- and triple-parity variants), treated by the pool as a single unit with its own read/write and allocation behaviour.
 
-**objset** — the in-memory and on-disk container of one dataset's objects; it
-is the DMU's unit of address space and the anchor for a dataset's ZIL.
+**ARC** — ZFS's in-kernel block cache, which holds checksum-verified blocks and manages its own admission and eviction instead of using the FreeBSD buffer cache; it is the **L1** (in-RAM) tier, with an optional **L2ARC** device (a level-2 cache on fast SSD media) as a slower second tier — the two-tier model behind the `b_l1hdr` and `b_l2hdr` field prefixes in `arc_buf_hdr`.
 
-**dnode** — the per-object metadata (a 512-byte to 16-KB structure) holding an
-object's block pointers, its size, and a "bonus" area for filesystem
-attributes.
+**ZIL (intent log)** — a separate log region where small synchronous writes are recorded so they can be acknowledged to the application before the next transaction group is written to the main pool.
 
-**txg** — transaction group. A numbered, time- or space-bounded batch of
-changes; all writes in a txg become durable together when it syncs.
+**ABD (adaptive block descriptor)** — an abstraction over a buffer of data that may live in kernel memory, in pages, or in several scattered pieces, so that callers do not need to know where the bytes actually are.
 
-**ARC** — Adaptive Replacement Cache. ZFS's in-memory block cache, keyed by
-DVA, that replaces the buffer cache for ZFS data.
-
-**ZIL** — ZFS Intent Log. A per-dataset, write-ahead log of transaction
-records, written to disk only for synchronous operations so they survive a
-crash.
-
-**slog** — a dedicated, fast "log device" (a vdev) from which ZIL blocks are
-preferentially allocated; without one, ZIL blocks come from a reserved
-metaslab in the data vdevs.
-
-**itx** — an "intent transaction": the in-memory record of one change, the
-thing the ZIL serializes and the DMU transaction applies.
+**dbuf** — a cached DMU buffer; ZFS caches metadata blocks (indirection entries and dnodes) in a dedicated cache so that metadata is not evicted by ordinary file-data pressure.
 
 ## Architecture
 
-The on-disk and in-memory structure is a strict stack. The top of the stack is
-the **ZPL**, the POSIX layer. On FreeBSD it is wired into the VFS through the
-vnode operations in `sys/contrib/openzfs/module/zfs/zfs_vnops.c`; the
-FreeBSD-specific glue (how a `znode` maps onto a `vnode`, and how pages are
-shuttled to and from the VM) lives in
-`sys/contrib/openzfs/include/os/freebsd/zfs/sys/zfs_znode_impl.h` and
-`.../zfs_vnops_os.h`. The ZPL turns a [`read(2)`](../../../lib/libsys/read.2)/[`write(2)`](../../../lib/libsys/write.2) into DMU calls on a
-specific *object* and *offset*.
+ZFS in FreeBSD is split across three areas of the tree, and knowing which is which saves a lot of time when reading:
 
-The **DMU** is the object layer. `sys/contrib/openzfs/module/zfs/dmu.c`
-implements `dmu_read`/`dmu_write`; `dmu_objset.c` implements the [objset](#glossary);
-`dmu_tx.c` implements the transaction object (`dmu_tx_t`) that every mutation
-flows through. The DMU never touches a disk; it reads and writes *blocks*
-through the ARC, and it records every change as a `dmu_tx_hold_t` that is
-applied when the transaction commits. The DMU sits on top of the **ARC**,
-`arc.c`, which is the cache: `arc_read()`/`arc_write()` are the two entry
-points the DMU uses. The ARC in turn issues **ZIO**s (`zio.c`) to move blocks
-to and from the **vdev** layer (`vdev.c`). The **SPA** (`spa.c`) is the
-allocator and the sync engine: it owns the uberblock, allocates space from the
-vdev space maps, and runs `spa_sync()` which is what actually flushes a
-transaction group to stable storage.
+- `sys/contrib/openzfs/module/zfs/` — the platform-independent core. `spa.c`, `vdev.c`, `metaslab.c`, `dmu.c`, `dbuf.c`, `dnode.c`, `dsl_dataset.c`, `dsl_dir.c`, `zil.c`, `zio.c`, `arc.c`, `abd.c`, `ddt.c`, and `zfs_vnops.c` all live here.
+- `sys/contrib/openzfs/module/os/freebsd/zfs/` — the FreeBSD porting layer. `arc_os.c` implements the memory-accounting hooks the generic ARC calls, `vdev_geom.c` binds vdevs to [GEOM](../../geom/README.md#glossary) providers, `zfs_vfsops.c` and `zfs_vnops_os.c` bind the ZPL to FreeBSD's VFS, and `zfs_znode_os.c` supplies the platform-specific znode fields.
+- `sys/contrib/openzfs/include/sys/` — the headers. Types are not split the same way throughout: some are opaque in the plain header with the body in a `*_impl.h` (`arc_impl.h`, `zio_impl.h`, `txg_impl.h`, `zil_impl.h`, `spa_impl.h`, `vdev_impl.h`), while others are defined outright in the plain header (`arc.h`, `zio.h`, `dnode.h`, `abd.h`, `zfs_znode.h`, `dmu_objset.h`, `dbuf.h`). A separate `sys/contrib/openzfs/include/os/freebsd/` tree holds FreeBSD-specific structure extensions.
 
-The reason for this particular split is to separate *what* changes (the DMU,
-which knows about objects, attributes, and POSIX semantics) from *where* data
-lives (the SPA/vdev, which knows about disks, parity, and space). The ZIO
-pipeline is the seam between them: a `zio_t` carries a `blkptr_t`, a data
-pointer, and a callback, and it is the object that gets compressed,
-checksummed, encrypted, and finally written — or read back, checksummed, and
-handed to the ARC.
+The layering, from the top down:
 
-The FreeBSD-specific bridge is worth calling out because it is where "ZFS
-bypasses the buffer cache" becomes concrete. FreeBSD's VFS normally moves data
-through `vm_page`s and the [`buf(9)`](../../../share/man/man9/buf.9) cache. OpenZFS on FreeBSD instead provides
-`dmu_read_pages()` and `dmu_write_pages()` (declared in
-`.../os/freebsd/zfs/sys/zfs_vnops_os.h`), which pull and push `vm_page`s
-directly into the ARC. The pages are mapped into the user's address space via
-the normal `vm_object` for a mounted file, but the *persistent* copy is owned
-by the ARC, not the buffer cache. The `zfs_znode_impl.h` header documents the
-range-locking contract (`RL_WRITER` for writes and truncation, `RL_READER` for
-reads) that makes this safe against concurrent [`write(2)`](../../../lib/libsys/write.2)s.
+**ZPL (ZFS POSIX layer)** — `sys/contrib/openzfs/module/zfs/zfs_vnops.c` plus `sys/contrib/openzfs/module/os/freebsd/zfs/zfs_vfsops.c`. This is the only layer that knows about `vnode_t`, `struct vfsops`, credentials, and POSIX semantics. It translates VFS operations into DMU object operations and manages `znode_t`, the in-core per-file structure. The per-mount state is `struct zfsvfs`, defined for FreeBSD in `sys/contrib/openzfs/include/os/freebsd/zfs/sys/zfs_vfsops_os.h:40`.
+
+**DSL (dataset layer)** — `dsl_dataset.c`, `dsl_dir.c`, `dsl_prop.c`, `dsl_scan.c`, `dsl_crypt.c`. The DSL owns the [namespace](../../dev/acpica/README.md#glossary): which datasets exist, their properties, their snapshots, their clones, and their ancestry. It is the layer that turns "the thing the user mounted at /tank/data" into a `struct objset`.
+
+**DMU (data management unit)** — `dmu.c`, `dbuf.c`, `dnode.c`, `dbuf_impl.h`. The DMU is a transactional object store: a flat array of numbered objects, each object a byte array, each byte array addressed by 64-bit block numbers. There are no directories or inodes at this layer — only objects, dnodes, and block pointers (a **blkptr**, the on-disk entry that says which device and offset a block lives at, together with its checksum, compression, and encryption attributes). Everything above (ZPL files, ZAPs — ZFS's own on-disk key-value stores, used for directory contents, ACLs, and extended attributes — ddt, metaslab accounting) and everything below (dedup, send/receive) is built on this.
+
+**SPA (storage pool allocator)** — `spa.c`, `metaslab.c`, `space_realloc.c`. The SPA owns the pool, allocates and frees space, classifies allocations by kind (normal data, special small blocks, log), and writes the pool configuration. Space is handed out through **metaslabs** (contiguous regions of a [vdev](#glossary) that the allocator tracks the free space inside, so that a small allocation does not need a lock on the whole device); each [class](../../geom/README.md#glossary) of allocation is served by its own set of metaslabs, which is what makes that classification enforceable rather than advisory.
+
+**ZIO (I/O pipeline)** — `zio.c`. A `zio_t` is a unit of work that walks a fixed sequence of stages, each of which may transform the data (compress, encrypt, checksum), split it into children, or dispatch it downward. `zio_execute()` and `__zio_execute()` drive the state machine.
+
+**vdev** — `vdev.c` plus `sys/contrib/openzfs/module/os/freebsd/zfs/vdev_geom.c`. The vdev layer is where redundancy lives: a RAID-Z zio is split into data and parity children, a mirror zio is duplicated, and a leaf vdev becomes a GEOM [bio](../../vm/README_bcache.md#glossary) (FreeBSD's block-I/O request descriptor — the structure the block layer passes between the filesystem and the device driver).
+
+**ARC and ABD** — `arc.c` and `abd.c`. The ARC caches verified blocks; the ABD describes the memory holding them.
+
+**ZIL** — `zil.c`, `zfs_log.c`. Sits between the DMU and the ZIO layer for synchronous writes, using the pool's `spa_log_class` metaslab class so log blocks can live on their own fast device.
 
 ## Key Data Structures
 
-The transaction object is the heart of the DMU. It is defined in
-`sys/contrib/openzfs/include/sys/dmu_tx.h`:
+### The pool and its devices
+
+`struct spa` at `sys/contrib/openzfs/include/sys/spa_impl.h:232` is the pool. The fields visible near the top are all protected by the namespace lock and describe configuration and lifecycle:
 
 ```c
-struct dmu_tx {
-	list_t tx_holds; /* list of dmu_tx_hold_t */
-	objset_t *tx_objset;
-	struct dsl_dir *tx_dir;
-	struct dsl_pool *tx_pool;
-	uint64_t tx_txg;
-	uint64_t tx_lastsnap_txg;
-	uint64_t tx_lasttried_txg;
-	txg_handle_t tx_txgh;
-	void *tx_tempreserve_cookie;
-	struct dmu_tx_hold *tx_needassign_txh;
+struct spa {
+	/*
+	 * Fields protected by spa_namespace_lock.
+	 */
+	char		spa_name[ZFS_MAX_DATASET_NAME_LEN];	/* pool name */
+	char		*spa_load_name;		/* unmodified pool name */
+	char		*spa_comment;		/* comment */
+	avl_node_t	spa_avl;		/* node in spa_namespace_avl */
+	nvlist_t	*spa_config;		/* last synced config */
+	nvlist_t	*spa_config_syncing;	/* currently syncing config */
+	...
+	uint64_t	spa_config_txg;		/* txg of last config change */
+	uint32_t	spa_sync_pass;		/* iterate-to-convergence */
+	pool_state_t	spa_state;		/* pool state */
+	...
+	spa_taskqs_t	spa_zio_taskq[ZIO_TYPES][ZIO_TASKQ_TYPES];
+	dsl_pool_t	*spa_dsl_pool;
+	...
+	metaslab_class_t *spa_normal_class;	/* normal data class */
+	metaslab_class_t *spa_log_class;	/* intent log data class */
+```
 
-	/* list of dmu_tx_callback_t on this dmu_tx */
-	list_t tx_callbacks;
+Two things here are worth pausing on. First, `spa_zio_taskq[ZIO_TYPES][ZIO_TASKQ_TYPES]`: ZFS does not have one global I/O thread pool. It has a separate queue per I/O *type* (read, write, free, etc.) and per *scheduling class* (system, metadata, user data), because a flood of user reads must not starve the metadata writes that a `fsync()` depends on. Second, the two metaslab classes: `spa_log_class` is what lets you put the ZIL on an SSD while ordinary data stays on spinning disks.
 
-	/* placeholder for syncing context, doesn't need specific holds */
-	boolean_t tx_anyobj;
+`spa.c` is the file that acts on those fields, and it does two distinct jobs per txg. The I/O half is dispatch: every write zio the pool produces is queued on one of the `spa_zio_taskq` entries selected by its type and priority, which is the mechanism behind the claim above — a flood of user reads sits in a different queue from the metadata writes a `fsync()` depends on. The configuration half is bookkeeping: `spa_config_txg` records the txg at which the pool configuration last changed, `spa_config` and `spa_config_syncing` hold the last synced and the in-flight `nvlist`s, and `spa_sync_pass` counts the iterate-to-convergence passes the config has needed. A config change that cannot be applied in the txg that noticed it bumps that pass counter and is re-applied on a later one, which is how the pool's vdev list can grow without racing the writers that are already using the old one.
 
-	/* transaction is marked as being a "net free" of space */
-	boolean_t tx_netfree;
+`struct vdev` at `sys/contrib/openzfs/include/sys/vdev_impl.h:196` starts with the fields common to every vdev type:
 
-	/* time this transaction was created */
-	hrtime_t tx_start;
+```c
+struct vdev {
+	/*
+	 * Common to all vdev types.
+	 */
+	uint64_t	vdev_id;	/* child number in vdev parent	*/
+	uint64_t	vdev_guid;	/* unique ID for this vdev	*/
+	uint64_t	vdev_guid_sum;	/* self guid + all child guids	*/
+	uint64_t	vdev_orig_guid;	/* orig. guid prior to remove	*/
+	uint64_t	vdev_asize;	/* allocatable device capacity	*/
+	uint64_t	vdev_min_asize;	/* min acceptable asize		*/
+	uint64_t	vdev_max_asize;	/* max acceptable asize		*/
+	uint64_t	vdev_ashift;	/* block alignment shift	*/
+```
 
-	/* need to wait for sufficient dirty space */
-	boolean_t tx_wait_dirty;
+`vdev_ashift` is the sector-alignment shift, and `vdev_asize` is the *allocatable* capacity, which for a RAID-Z group is not the sum of its members. The vdev tree is where physical geometry stops being the caller's problem: everything above sees a single device with a size and an alignment.
 
-	/* has this transaction already been delayed? */
-	boolean_t tx_dirty_delayed;
+`vdev.c` owns the geometry contract and the split, not the redundancy arithmetic. `vdev_ashift` is fixed when the vdev is created and never changes afterwards, so a pool cannot end up with 4K-sector disks under a 512-byte alignment; `vdev_asize` is the number the allocator is told the device is worth, and for a RAID-Z group that is the usable capacity after parity rather than the sum of the members, which is the difference between a pool that fills up and one that reports `ENOSPC` early. Splitting a zio is delegated: the mirror and RAID-Z implementations hang their own child-generation routines off the type's ops table, so `vdev.c` never has to know the parity layout, and by the time a zio reaches a leaf vdev it is a single piece of I/O. On FreeBSD that last step is `sys/contrib/openzfs/module/os/freebsd/zfs/vdev_geom.c`, which turns the leaf zio into a GEOM bio and arranges for the completion to come back up through the ZIO layer.
 
-	/* whether dmu_tx_wait() should return on suspend */
-	boolean_t tx_break_on_suspend;
+### The transaction group machinery
 
-	int tx_err;
+The txg design is documented in the source itself, at `sys/contrib/openzfs/include/sys/txg_impl.h`. The comment above `struct tx_cpu` explains the problem it solves:
+
+```c
+/*
+ * The tx_cpu structure is a per-cpu structure that is used to track
+ * the number of active transaction holds (tc_count). As transactions
+ * are assigned into a transaction group the appropriate tc_count is
+ * incremented to indicate that there are pending changes that have yet
+ * to quiesce. Consumers eventually call txg_rele_to_sync() to decrement
+ * the tc_count. A transaction group is not considered quiesced until all
+ * tx_cpu structures have reached a tc_count of zero.
+ *
+ * This structure is a per-cpu structure by design. Updates to this structure
+ * are frequent and concurrent. Having a single structure would result in
+ * heavy lock contention so a per-cpu design was implemented. With the fanned
+ * out mutex design, consumers only need to lock the mutex associated with
+ * thread's cpu.
+ */
+struct tx_cpu {
+	kmutex_t	tc_open_lock;	/* protects tx_open_txg */
+	kmutex_t	tc_lock;	/* protects the rest of this struct */
+	kcondvar_t	tc_cv[TXG_SIZE];
+	uint64_t	tc_count[TXG_SIZE];	/* tx hold count on each txg */
+	list_t		tc_callbacks[TXG_SIZE]; /* commit cb list */
+} ____cacheline_aligned;
+```
+
+The engineering reason is contention: every dirty buffer in the system holds a reference to a txg, and a single shared counter would serialise all writers. Splitting the counter per CPU means a writer only touches its own CPU's mutex. The `TXG_SIZE`-sized arrays exist because up to three txgs are live at once (open, quiescing, syncing), and each needs its own hold count and commit-callback list.
+
+The per-pool state is `tx_state` in the same file:
+
+```c
+typedef struct tx_state {
+	tx_cpu_t	*tx_cpu;	/* protects access to tx_open_txg */
+	kmutex_t	tx_sync_lock;	/* protects the rest of this struct */
+
+	uint64_t	tx_open_txg;	/* currently open txg id */
+	uint64_t	tx_quiescing_txg; /* currently quiescing txg id */
+	uint64_t	tx_quiesced_txg; /* quiesced txg waiting for sync */
+	uint64_t	tx_syncing_txg;	/* currently syncing txg id */
+	uint64_t	tx_synced_txg;	/* last synced txg id */
+	...
+	kthread_t	*tx_sync_thread;
+	kthread_t	*tx_quiesce_thread;
+
+	taskq_t		*tx_commit_cb_taskq; /* commit callback taskq */
+} tx_state_t;
+```
+
+Those five txg fields *are* the pipeline: open, quiescing, quiesced, syncing, synced. The same comment block notes that advancing the open txg requires `txg_quiesce()` to take every CPU's `tc_open_lock`, increment `tx_open_txg`, and release them — which is the exact moment new writes start landing in the next group.
+
+### The DMU: objset, dnode, dbuf
+
+`struct objset` at `sys/contrib/openzfs/include/sys/dmu_objset.h:93` is one DMU object store — in practice, one dataset:
+
+```c
+struct objset {
+	/* Immutable: */
+	struct dsl_dataset *os_dsl_dataset;
+	spa_t *os_spa;
+	arc_buf_t *os_phys_buf;
+	objset_phys_t *os_phys;
+	boolean_t os_encrypted;
+	...
+	dnode_handle_t os_meta_dnode;
+	dnode_handle_t os_userused_dnode;
+	dnode_handle_t os_groupused_dnode;
+	dnode_handle_t os_projectused_dnode;
+	zilog_t *os_zil;
+	...
+	enum zio_checksum os_checksum;
+	enum zio_compress os_compress;
+	...
+	zfs_logbias_op_t os_logbias;
+```
+
+`os_phys_buf` is the ARC buffer holding the physical objset block, and `os_phys` points into its data: the on-disk header that records the dataset's properties and where its top-level structures live. `os_meta_dnode` is object 3, the metadata dnode that roots every other dnode in the dataset; the comment in the header notes these "special" dnodes have no parent and are exempt from `dnode_move()`. `os_logbias` is the dataset property (`logbias=latency` or `throughput`) that decides whether the ZIL is used aggressively or bypassed for large synchronous writes.
+
+`struct dnode` at `sys/contrib/openzfs/include/sys/dnode.h:268` describes one object's block layout:
+
+```c
+struct dnode {
+	/*
+	 * Protects the structure of the dnode, including the number of levels
+	 * of indirection (dn_nlevels), dn_maxblkid, and dn_next_*
+	 */
+	krwlock_t dn_struct_rwlock;
+	...
+	struct objset *dn_objset;
+	uint64_t dn_object;
+	struct dmu_buf_impl *dn_dbuf;
+	struct dnode_handle *dn_handle;
+	dnode_phys_t *dn_phys; /* pointer into dn->dn_dbuf->db.db_data */
+	...
+	uint8_t dn_nblkptr;		/* number of blkptrs (immutable) */
+	uint8_t dn_checksum;		/* ZIO_CHECKSUM type */
+	uint8_t dn_compress;		/* ZIO_COMPRESS type */
+	uint8_t dn_nlevels;
+	...
+	uint8_t dn_next_type[TXG_SIZE];
+	...
+	uint8_t dn_next_nlevels[TXG_SIZE];
+	...
+	uint32_t dn_next_blksz[TXG_SIZE];	/* next block size in bytes */
+```
+
+The `dn_next_*[TXG_SIZE]` arrays are the copy-on-write trick in miniature. A dnode's *current* shape (number of levels, block size, checksum) cannot change while readers are using it. So a modification writes into the `dn_next_` slot for the txg being built, and at sync time the new values are published atomically into the on-disk dnode. This is why ZFS can change a file's compression or block size on the fly — the old blocks keep the old interpretation until every reader has moved on.
+
+`struct dmu_buf_impl` at `sys/contrib/openzfs/include/sys/dbuf.h:196` is the cached block:
+
+```c
+typedef struct dmu_buf_impl {
+	/*
+	 * The following members are immutable, with the exception of
+	 * db.db_data, which is protected by db_mtx.
+	 */
+
+	/* the publicly visible structure */
+	dmu_buf_t db;
+
+	/* the objset we belong to */
+	struct objset *db_objset;
+	...
+	struct dmu_buf_impl *db_parent;
+	...
+	struct dmu_buf_impl *db_hash_next;
+
+	/*
+	 * Our link on the owner dnodes's dn_dbufs list.
+	 * Protected by its dn_dbufs_mtx.  Should be on the same cache line
+	 * as db_level and db_blkid for the best avl_add() performance.
+	 */
+	avl_node_t db_link;
+
+	/* our block number */
+	uint64_t db_blkid;
+	...
+	/*
+	 * Our indirection level.  Data buffers have db_level==0.
+	 * Indirect buffers which point to data buffers have
+	 * db_level==1. etc.  Buffers which contain dnodes have
+	 * db_level==0, since the dnodes are stored in a file.
+	 */
+	uint8_t db_level;
+```
+
+The [dbuf](#glossary) cache exists because of an asymmetry: a sequential read of a large file generates enormous pressure on the cache, and without a separate metadata cache that pressure would evict the indirection blocks and dnodes needed to *find* the data. `db_level` is the discriminator — level 0 is user data, level ≥ 1 is indirection. The functions `dbuf_cache_target_bytes()` and `dbuf_metadata_cache_target_bytes()` keep the two budgets apart, and `dbuf_is_metadata()` makes the classification decision.
+
+### The ARC: arc_buf, arc_buf_hdr, l1arc_buf_hdr
+
+The ARC splits a cached block into a small always-resident header and a variable-size data buffer, because the header must survive even when the data is evicted — that is what makes the ghost lists work.
+
+`struct arc_buf` at `sys/contrib/openzfs/include/sys/arc.h:191` is the whole thing:
+
+```c
+struct arc_buf {
+	arc_buf_hdr_t		*b_hdr;
+	arc_buf_t		*b_next;
+	void			*b_data;
+	arc_buf_flags_t		b_flags;
 };
 ```
 
-Each mutation a [thread](../../kern/README_process.md#glossary) makes is recorded as a *hold* on the transaction, also
-in `dmu_tx.h`. The hold remembers which [dnode](#glossary) it touched and how much space it
-will need, so that `dmu_tx_assign()` can decide which transaction group the
-change belongs to and reserve space before the change is made:
+`b_data` is the variable-size payload and `b_hdr` points at the header described below; `b_next` is free-list linkage — the ARC threads retired `arc_buf`s onto a list through this field so a later allocation can reuse one instead of allocating fresh memory.
+
+`struct arc_buf_hdr` at `sys/contrib/openzfs/include/sys/arc_impl.h:516` holds identity and provenance:
 
 ```c
-typedef struct dmu_tx_hold {
-	dmu_tx_t *txh_tx;
-	list_node_t txh_node;
-	struct dnode *txh_dnode;
-	zfs_refcount_t txh_space_towrite;
-	zfs_refcount_t txh_memory_tohold;
-	enum dmu_tx_hold_type txh_type;
-	uint64_t txh_arg1;
-	uint64_t txh_arg2;
-} dmu_tx_hold_t;
-```
+struct arc_buf_hdr {
+	/* protected by hash lock */
+	dva_t			b_dva;
+	uint64_t		b_birth;
 
-The transaction groups themselves are tracked per-pool by a small ring of
-lists, in `sys/contrib/openzfs/include/sys/txg.h`. There are always three
-concurrent states (open, quiescing, syncing), so the ring is sized to the next
-power of two:
-
-```c
-#define	TXG_CONCURRENT_STATES	3	/* open, quiescing, syncing	*/
-#define	TXG_SIZE		4		/* next power of 2	*/
-#define	TXG_MASK		(TXG_SIZE - 1)	/* mask for size	*/
-
-typedef struct txg_node {
-	struct txg_node	*tn_next[TXG_SIZE];
-	uint8_t		tn_member[TXG_SIZE];
-} txg_node_t;
-
-typedef struct txg_list {
-	kmutex_t	tl_lock;
-	size_t		tl_offset;
-	spa_t		*tl_spa;
-	txg_node_t	*tl_head[TXG_SIZE];
-} txg_list_t;
-```
-
-Dirty blocks are linked into these lists through a *dirty record*, defined in
-`sys/contrib/openzfs/include/sys/dbuf.h`. A dirty record is the unit the sync
-walks: it knows which transaction group it belongs to and which `zio_t` is
-writing it:
-
-```c
-typedef struct dbuf_dirty_record {
-	/* link on our parents dirty list */
-	list_node_t dr_dirty_node;
-
-	/* transaction group this data will sync in */
-	uint64_t dr_txg;
-
-	/* zio of outstanding write IO */
-	zio_t *dr_zio;
-
-	/* pointer back to our dbuf */
-	struct dmu_buf_impl *dr_dbuf;
-
-	/* list link for dbuf dirty records */
-	list_node_t dr_dbuf_node;
-
-	dnode_t *dr_dnode;
-
-	/* pointer to parent dirty record */
-	struct dbuf_dirty_record *dr_parent;
-
-	/* How much space was changed to dsl_pool_dirty_space() for this? */
-	unsigned int dr_accounted;
-
-	/* A copy of the bp that points to us */
-	blkptr_t dr_bp_copy;
+	arc_buf_contents_t	b_type;
+	uint8_t			b_complevel;
+	uint8_t			b_reserved1;	/* used for 4 byte alignment */
+	uint16_t		b_l2size;	/* alignment or L2-only size */
+	arc_buf_hdr_t		*b_hash_next;
+	arc_flags_t		b_flags;
 	...
-} dbuf_dirty_record_t;
+	uint16_t		b_psize;
+	...
+	uint16_t		b_lsize;	/* immutable */
+	uint64_t		b_spa;		/* immutable */
+
+	/* L2ARC fields. Undefined when not in L2ARC. */
+	l2arc_buf_hdr_t		b_l2hdr;
+	/* L1ARC fields. Undefined when in l2arc_only state */
+	l1arc_buf_hdr_t		b_l1hdr;
 ```
 
-The ZIL's on-disk header is the smallest of the important structures and is
-defined in `sys/contrib/openzfs/include/sys/zil.h`. It points at the head of a
-chain of log blocks:
+`b_dva` (the device/vaddr/aux triple identifying the physical block) is the hash key, and `b_hash_next` chains collisions. Note the comment about `b_psize` versus `b_lsize`: one is the *compressed* size, the other the size before compression, and the header comment explains the 512-byte bias that forces two separate fields. `b_birth` is the txg at which the block was written, which is how ZFS answers "is this cached copy older than the snapshot I care about".
+
+The mutable, per-list state lives in `l1arc_buf_hdr` at `sys/contrib/openzfs/include/sys/arc_impl.h:186`:
 
 ```c
-typedef struct zil_header {
-	uint64_t zh_claim_txg;	/* txg in which log blocks were claimed */
-	uint64_t zh_replay_seq;	/* highest replayed sequence number */
-	blkptr_t zh_log;	/* log chain */
-	uint64_t zh_claim_blk_seq; /* highest claimed block sequence number */
-	uint64_t zh_flags;	/* header flags */
-	uint64_t zh_claim_lr_seq; /* highest claimed lr sequence number */
-	uint64_t zh_pad[3];
-} zil_header_t;
+typedef struct l1arc_buf_hdr {
+	/* protected by arc state mutex */
+	arc_state_t		*b_state;
+	multilist_node_t	b_arc_node;
+
+	/* protected by hash lock */
+	clock_t			b_arc_access;
+	uint32_t		b_mru_hits;
+	uint32_t		b_mru_ghost_hits;
+	uint32_t		b_mfu_hits;
+	uint32_t		b_mfu_ghost_hits;
+	uint8_t			b_byteswap;
+	arc_buf_t		*b_buf;
+
+	/* self protecting */
+	zfs_refcount_t		b_refcnt;
+
+	arc_callback_t		*b_acb;
+	abd_t			*b_pabd;
+
+#ifdef ZFS_DEBUG
+	zio_cksum_t		*b_freeze_cksum;
+	kmutex_t		b_freeze_lock;
+#endif
+} l1arc_buf_hdr_t;
 ```
 
-Finally, the ZIO carries its per-block properties in a packed `zio_prop_t`
-(`sys/contrib/openzfs/include/sys/zio.h`). Its fields — `zp_complevel`,
-`zp_level`, `zp_copies`, `zp_gang_copies`, and a set of bit flags
-(`zp_type`, `zp_storage_type`, `zp_dedup`, `zp_dedup_verify`, `zp_nopwrite`,
-`zp_brtwrite`) — are what tell the pipeline how to treat a block: its level in
-the B-tree, its checksum and compression, and whether it is a candidate for
-dedup or the birth-time reftree.
+The four hit counters are the whole point of the ghost lists. When a buffer is evicted from the MRU (Most Recently Used) list, its header stays behind in the MRU ghost list with `b_mru_ghost_hits` intact; a run of misses that increments ghost hits tells the ARC that the workload is scanning, not that the cache is too small, so it should not admit the scan data into the main list. `b_state` is the buffer's current queue, and `b_arc_node` is its position in that queue's multilist (a list that supports removing an element from any position in O(1), without unlinking and relinking). The multilist exists so that moving a buffer from MRU to MFU (Most Frequently Used) is a pointer swap rather than an unlink-and-relink under a lock.
+
+The queues themselves are `arc_state` at `sys/contrib/openzfs/include/sys/arc_impl.h:101`:
+
+```c
+typedef struct arc_state {
+	/*
+	 * list of evictable buffers
+	 */
+	multilist_t arcs_list[ARC_BUFC_NUMTYPES];
+	/*
+	 * supports the "dbufs" kstat
+	 */
+	arc_state_type_t arcs_state;
+	/*
+	 * total amount of data in this state.
+	 */
+	zfs_refcount_t arcs_size[ARC_BUFC_NUMTYPES] ____cacheline_aligned;
+	/*
+	 * total amount of evictable data in this state
+	 */
+	zfs_refcount_t arcs_esize[ARC_BUFC_NUMTYPES];
+	/*
+	 * amount of hit bytes for this state (counted only for ghost states)
+	 */
+	wmsum_t arcs_hits[ARC_BUFC_NUMTYPES];
+} arc_state_t;
+```
+
+There is one `arc_state` per ARC queue, and each holds a multilist *per buffer content type* (`ARC_BUFC_NUMTYPES`), because user data and metadata are budgeted separately. `arcs_esize` tracks only the *evictable* portion — a buffer with outstanding references counts toward `arcs_size` but cannot be reclaimed.
+
+### The I/O unit: zio and abd
+
+`struct zio` at `sys/contrib/openzfs/include/sys/zio.h:493` is large; the load-bearing fields are:
+
+```c
+struct zio {
+	/* Core information about this I/O */
+	zbookmark_phys_t	io_bookmark;
+	zio_prop_t		io_prop;
+	zio_type_t		io_type;
+	enum zio_child	io_child_type;
+	...
+	uint8_t			io_state[ZIO_WAIT_TYPES];
+	uint64_t		io_txg;
+	spa_t			*io_spa;
+	blkptr_t		*io_bp;
+	...
+	list_t			io_parent_list;
+	list_t			io_child_list;
+	zio_t			*io_logical;
+	zio_transform_t		*io_transform_stack;
+	...
+	/* Data represented by this I/O */
+	struct abd		*io_abd;
+	struct abd		*io_orig_abd;
+	...
+	/* Stuff for the vdev stack */
+	vdev_t			*io_vd;
+	...
+	/* Internal pipeline state */
+	zio_flag_t		io_flags;
+	enum zio_stage		io_stage;
+	enum zio_stage		io_pipeline;
+	...
+	int			io_child_error[ZIO_CHILD_TYPES];
+	uint64_t		io_children[ZIO_CHILD_TYPES][ZIO_WAIT_TYPES];
+```
+
+`io_stage` is where the pipeline currently is and `io_pipeline` is the terminating stage for this particular zio; `zio_execute()` advances `io_stage` and calls the corresponding handler. `io_children[]` and `io_child_error[]` are indexed by child type, which is how a RAID-Z write knows which parity child failed. `io_transform_stack` is the list of transformations (compress, encrypt, checksum) applied to the data on the way down and undone on the way up.
+
+`struct abd` at `sys/contrib/openzfs/include/sys/abd.h:43` abstracts the memory holding the data:
+
+```c
+typedef struct abd {
+	abd_flags_t	abd_flags;
+	uint_t		abd_size;	/* excludes scattered abd_offset */
+	list_node_t	abd_gang_link;
+#ifdef ZFS_DEBUG
+	struct abd	*abd_parent;
+	zfs_refcount_t	abd_children;
+#endif
+	kmutex_t	abd_mtx;
+	union {
+		struct abd_scatter	abd_scatter;
+		struct abd_linear	abd_linear;
+		struct abd_gang {
+			list_t abd_gang_chain;
+		} abd_gang;
+	} abd_u;
+} abd_t;
+```
+
+The ABD exists because a block's bytes can arrive from several places — contiguous kernel memory, a set of pages, or a scatter list from a device — and the code above the I/O layer should not care. `abd_is_from_pages()`, `abd_is_linear()`, `abd_is_gang()`, `abd_copy_to_buf()`, and `abd_get_offset()` are the accessor family; `abd_take_ownership_of_buf()` and `abd_release_ownership_of_buf()` handle the case where an ABD was constructed over an existing `arc_buf` and must not free it.
+
+The third representation in the union, `abd_gang`, is needed because neither of the other two fits a composite buffer. Once a zio has been split into children — a RAID-Z write's data and parity children, say — each child has its own ABD, but the pipeline still wants to reason about them as one unit: one size, one reference count, one place to hang the I/O. A gang chains several ABDs on `abd_gang_chain` (linked through `abd_gang_link`) and presents them as a single logical buffer, so the parent can be sized, copied, and freed without concatenating the children into a fresh buffer. A caller ends up with a gang when it composes rather than allocates: when a zio is split, each child is handed its own ABD, and those per-child ABDs are then chained onto the parent's `abd_gang_chain` so the split is visible as one buffer. `abd_is_gang()` is the test for that case, and it matters because the gang accessors walk the chain instead of touching `abd_u` directly.
+
+### The POSIX layer: zfsvfs and znode
+
+`struct zfsvfs` (FreeBSD definition at `sys/contrib/openzfs/include/os/freebsd/zfs/sys/zfs_vfsops_os.h:40`) is the per-mount bridge:
+
+```c
+struct zfsvfs {
+	vfs_t		*z_vfs;		/* generic fs struct */
+	zfsvfs_t	*z_parent;	/* parent fs */
+	objset_t	*z_os;		/* objset reference */
+	uint64_t	z_flags;	/* super_block flags */
+	uint64_t	z_root;		/* id of root znode */
+	uint64_t	z_unlinkedobj;	/* id of unlinked zapobj */
+	uint64_t	z_max_blksz;	/* maximum block size for files */
+	...
+	zilog_t		*z_log;		/* intent log pointer */
+	...
+	zfs_teardown_lock_t z_teardown_lock;
+	zfs_teardown_inactive_lock_t z_teardown_inactive_lock;
+	list_t		z_all_znodes;	/* all vnodes in the fs */
+	kmutex_t	z_znodes_lock;	/* lock for z_all_znodes */
+	struct zfsctl_root	*z_ctldir;	/* .zfs directory pointer */
+	...
+	boolean_t	z_use_namecache; /* make use of FreeBSD name cache */
+```
+
+`z_vfs` is the FreeBSD `vfs_t`, `z_os` is the DMU objset, and `z_log` is the ZIL. `z_unlinkedobj` is the object number of the zap object holding the unlink-in-progress entries: a file whose directory entry has already been removed but which still has an open reference must be recorded somewhere until the last close, and that record lives in this object. `z_all_znodes` plus `z_znodes_lock` is the teardown machinery: to unmount or destroy a dataset you must find and invalidate every cached znode, which requires a list of all of them. The two teardown locks split that work in two — `z_teardown_lock` guards the transition out of active use, and `z_teardown_inactive_lock` (of type `zfs_teardown_inactive_lock_t`) covers the inactive phase in which the last znodes are drained, so no new znode can slip in behind a teardown that is already under way. `z_use_namecache` records whether the FreeBSD name cache is being used — ZFS has its own directory-entry caching, so this is a choice, not a given. Turning the FreeBSD name cache on buys lookup reuse above the filesystem: once a [path](../../cam/README.md#glossary) component has been resolved, the VFS can answer the next lookup of the same name without descending into ZFS's dirent (directory-entry) code at all, which is what a workload doing many lookups per byte read (many small files, deep path traversal, a shell repeatedly resolving the same prefix) wants. The price is that every directory mutation now has to invalidate entries in a second cache, so ZFS must push those invalidations itself and keep the two views agreeing. Leaving it off keeps one cache with one set of invalidation rules and no duplicate entries to reconcile, which suits deployments where I/O dominates rather than name resolution, or where the extra kernel memory is unwelcome. Lookup-bound deployments enable it; I/O-bound ones do not need it.
+
+`struct znode` at `sys/contrib/openzfs/include/sys/zfs_znode.h:199` is the per-file in-core state:
+
+```c
+typedef struct znode {
+	uint64_t	z_id;		/* object ID for this znode */
+	kmutex_t	z_lock;		/* znode modification lock */
+	krwlock_t	z_parent_lock;	/* parent lock for directories */
+	krwlock_t	z_name_lock;		/* "master" lock for dirent locks */
+	zfs_dirlock_t	*z_dirlocks;	/* directory entry lock list */
+	zfs_rangelock_t	z_rangelock;	/* file range locks */
+	boolean_t	z_unlinked;		/* file has been unlinked */
+	boolean_t	z_atime_dirty;		/* atime needs to be synced */
+	...
+	uint64_t	z_seq;		/* modification sequence number */
+	uint64_t	z_mapcnt;		/* number of pages mapped to file */
+	...
+	uint64_t	z_size;		/* file size (cached) */
+	uint64_t	z_pflags;	/* pflags (cached) */
+	...
+	list_node_t	z_link_node;	/* all znodes in fs link */
+	sa_handle_t	*z_sa_hdl;		/* handle to sa data */
+
+	/*
+	 * Platform specific field, defined by each platform and only
+	 * accessible from platform specific code.
+	 */
+	ZNODE_OS_FIELDS;
+} znode_t;
+```
+
+`z_id` is the DMU object number — the znode is a thin cache over a dnode. The rangelock (`z_rangelock`) exists because ZFS allows concurrent readers and writers at different file offsets, which a plain [vnode](../../kern/README_syscall.md#glossary) lock cannot express. `ZNODE_OS_FIELDS` is the macro that expands differently per platform; on FreeBSD it is filled in by `sys/contrib/openzfs/module/os/freebsd/zfs/zfs_znode_os.c`.
+
+The on-disk counterpart is `struct znode_phys` at `sys/contrib/openzfs/include/sys/zfs_sa.h:92`, whose comment documents the layout:
+
+```c
+	/*
+	 * Data may pad out any remaining bytes in the znode buffer, eg:
+	 *
+	 * |<---------------------- dnode_phys (512) ------------------------>|
+	 * |<-- dnode (192) --->|<----------- "bonus" buffer (320) ---------->|
+	 *			|<---- znode (264) ---->|<---- data (56) ---->|
+	 *
+	 * At present, we only use this space to store symbolic links.
+	 */
+```
+
+The "bonus" buffer is the reason a small file needs no extra I/O: file attributes and up to 320 bytes of payload (a symlink target, say) fit inside the same 512-byte block as the dnode header.
+
+### The intent log
+
+`struct zilog` at `sys/contrib/openzfs/include/sys/zil_impl.h:187`:
+
+```c
+struct zilog {
+	kmutex_t	zl_lock;	/* protects most zilog_t fields */
+	struct dsl_pool	*zl_dmu_pool;	/* DSL pool */
+	spa_t		*zl_spa;	/* handle for read/write log */
+	const zil_header_t *zl_header;	/* log header buffer */
+	objset_t	*zl_os;		/* object set we're logging */
+	zil_get_data_t	*zl_get_data;	/* callback to get object content */
+	lwb_t		*zl_last_lwb_opened; /* most recent lwb opened */
+	hrtime_t	zl_last_lwb_latency; /* zio latency of last lwb done */
+	uint64_t	zl_lr_seq;		/* on-disk log record sequence number */
+	uint64_t	zl_commit_lr_seq; /* last committed on-disk lr seq */
+	...
+	uint64_t	zl_replayed_seq[TXG_SIZE]; /* last replayed rec seq */
+	uint64_t	zl_replaying_seq; /* current replay seq number */
+	...
+	uint8_t		zl_logbias;	/* latency or throughput */
+	...
+	uint8_t		zl_replay;		/* replaying records while set */
+```
+
+`zl_last_lwb_opened` is the current log write batch. The ZIL groups small records into one batch and writes the batch when it is full or when it has been open too long, so that a workload of many tiny `fsync()`s produces one large striped write rather than many small ones. `zl_replay` is set while records are being replayed after an unclean shutdown, `zl_replaying_seq` holds the sequence number currently being replayed, and `zl_replayed_seq[TXG_SIZE]` records the last replayed sequence number per txg so that a record already applied is not applied twice.
+
+`zil.c` implements that batching as a state machine over the log write batch (LWB) rather than as a loop over records. A record is appended to the batch that `zl_last_lwb_opened` names; when the batch reaches its size limit, or when it has been open long enough that further waiting would cost more latency than the extra records are worth, the batch is closed. Closing writes the batch's records as one zio to the log class, advances `zl_commit_lr_seq` to the sequence number of the last record included, and opens a fresh batch for the next arrivals. Closing is the event `fsync()` is waiting for: the application's durability requirement is satisfied there, not at the next txg, and the records stay in the log until the txg that carries their data has been synced. Replay walks the log forward from the per-txg `zl_replayed_seq[]` values up to `zl_replaying_seq`, applying each record through the DMU exactly once, which is why `zl_replay` and `zl_replaying_seq` exist as separate fields.
 
 ## Deep Dive
 
-**A synchronous write, end to end.** Start in the ZPL. `zfs_fsync()` in
-`sys/contrib/openzfs/module/zfs/zfs_vnops.c` is the simplest synchronous
-entry point:
+### Reading a file: from `read()` down to the platter
+
+A [`read(2)`](../../../lib/libsys/read.2) on a ZFS file enters the ZPL through the FreeBSD vnode vector, which lands in `zfs_read()` in `sys/contrib/openzfs/module/zfs/zfs_vnops.c`. That file bounds how much it will ask for at once:
+
+```c
+/*
+ * Maximum bytes to read per chunk in zfs_read().
+ */
+#ifdef _ILP32
+static uint64_t zfs_vnops_read_chunk_size = 1024 * 1024;
+#else
+static uint64_t zfs_vnops_read_chunk_size = DMU_MAX_ACCESS / 2;
+#endif
+```
+
+The chunking matters because ZFS reads are expressed as *ranges of DMU block numbers*, not byte ranges. The ZPL converts a byte offset into a set of block numbers by calling `dmu_buf_hold_array_by_dnode()` in `sys/contrib/openzfs/module/zfs/dmu.c`.
+
+That function is where `dmu.c` earns its place: it takes a dnode handle plus a byte offset and length, and walks the dnode's indirection tree downward. The dnode says how deep the tree is (`dn_nlevels`) and what the largest block number in it is (`dn_maxblkid`); the caller's byte range is divided by the current block size (`dn_next_blksz[TXG_SIZE]` for the group being written, `dn_blksize` for what is published) to get the first and last level-0 block numbers in range. `dmu_buf_hold_array_by_dnode()` then descends one indirection level at a time — holding each intermediate `dmu_buf_impl` (the `db_parent` chain you saw in `struct dmu_buf_impl`) so the levels cannot be freed or reshaped underneath the walk — until it reaches `db_level == 0`, and fills the caller's array with one `dmu_buf_t` per level-0 block spanned by the range. A block number past `dn_maxblkid` yields a hole rather than an error, which is what lets a read past end-of-data return zeros.
+
+So the returned array is not a list of byte ranges: it is a list of *held* buffers, one per level-0 dbuf, each of which is a reference into the dbuf cache. Holding them is the point — the reference is what keeps the indirection path alive for the duration of the read, and it is what the rest of the walkthrough operates on.
+
+For each dbuf, `dbuf_read()` (in `sys/contrib/openzfs/module/zfs/dbuf.c`) decides what to do. If the dbuf is already resident and clean, it hands back the existing `arc_buf`. If it is resident but dirty, it returns the dirty data without touching disk. If the block number is zero, `dbuf_read_hole()` synthesises zeros — this is why sparse files and `SEEK_DATA`/`SEEK_HOLE` work without any on-disk representation. Otherwise it allocates an `arc_buf` via `dbuf_alloc_arcbuf()` and issues a read zio.
+
+The read zio travels down the pipeline driven by `zio_execute()` / `__zio_execute()` in `sys/contrib/openzfs/module/zfs/zio.c`. Along the way it is split according to the vdev layout: a RAID-Z read becomes data children plus a parity child that is only touched during reconstruction — on a healthy vdev the parity block is never read at all, and it sits in the tree so that a failed data child can be rebuilt from the rest of the stripe — a mirror read picks one side, and at the leaf the zio is handed to GEOM through `sys/contrib/openzfs/module/os/freebsd/zfs/vdev_geom.c`.
+
+`zio.c` is where that pipeline is actually driven. `__zio_execute()` runs the stage named by `io_stage`, and when a stage completes it either advances to the next stage or hands the zio to `zio_done()`. `zio_done()` does not act on a failure immediately; it records the decision in `io_post` flags and lets the tree settle first:
+
+```c
+	if (IO_IS_ALLOCATING(zio) &&
+	    !(zio->io_flags & ZIO_FLAG_CANFAIL) &&
+	    !(zio->io_post & ZIO_POST_DIO_CHKSUM_ERR)) {
+		if (zio->io_error != ENOSPC)
+			zio->io_post |= ZIO_POST_REEXECUTE;
+		else
+			zio->io_post |= ZIO_POST_SUSPEND;
+	}
+```
+
+Reexecution is top-down, and the comment in the file says so explicitly: a failing zio that is not the root marks itself, notifies its parent, and stays put; the parent, still seeing children in its own `zio_done()`, does the same; the decision percolates all the way to the root, which then either reexecutes the whole tree or suspends the pool. That is why one unreadable block on a non-redundant vdev suspends the pool instead of failing a single `read()`. The same file also translates allocation failures before they reach that logic:
+
+```c
+/*
+ * An allocation fails with ENOSPC when no vdev in the class can be
+ * written, too. Report that as EIO to a zio that may fail. Other
+ * zios keep ENOSPC, which makes zio_done() suspend the pool.
+ */
+static int
+zio_alloc_error(zio_t *zio, metaslab_class_t *mc, int error)
+{
+	if (error == ENOSPC && (zio->io_flags & ZIO_FLAG_CANFAIL) &&
+	    metaslab_class_unwritable(mc))
+		return (SET_ERROR(EIO));
+	return (error);
+}
+```
+
+A zio that is allowed to fail (`ZIO_FLAG_CANFAIL`) gets `EIO` when the whole metaslab class is unwritable, because reporting `ENOSPC` upward would suspend the pool over an error the caller could have handled.
+
+On completion the checksum is verified against the block pointer, and the verified bytes are placed into the `arc_buf`. `dbuf_assign_arcbuf()` then attaches the `arc_buf` to the dbuf, and the ARC takes its own reference so the block survives after the dbuf is evicted. The dbuf is marked clean and the caller copies the bytes out with `abd_copy_to_buf()` or friends.
+
+The key ordering property: **verification happens before caching**. A block that fails its checksum is never inserted into the ARC as good data; on a redundant vdev the read is retried from another copy and the bad block is corrected. This is impossible with the FreeBSD buffer cache, which caches bytes without knowing anything about checksums. Note that the checksum is what carries *content* identity: it is computed over the block's bytes and stored in the blkptr, not in the ARC's hash key, so it can be checked on every read against what the indirection entry claims about that location.
+
+### Writing a file and the txg lifecycle
+
+A write dirties a dbuf rather than writing to disk. `dbuf_dirty()` in `sys/contrib/openzfs/module/zfs/dbuf.c` marks the dbuf dirty for the current txg and links it onto the dataset's dirty list for that txg — the `dn_dirty_link[TXG_SIZE]` member of `struct dnode` is the per-txg linkage, and `dirty_leaf`, `dirty_indirect`, and `dirty_lightweight_leaf` are the list-head structures used to categorise what is pending.
+
+The txg then moves through the states visible in `tx_state`:
+
+1. **Open.** Writes accumulate. `tx_open_txg` is the group new changes join. The hold count in `tc_count[txg & TXG_MASK]` on each CPU is incremented, marking the group as having pending work.
+2. **Quiesce.** `txg_quiesce()` takes every CPU's `tc_open_lock`, advances `tx_open_txg`, and releases the locks. From this instant, new writes go into the *next* group and this group can no longer change. This is the barrier that makes the sync deterministic.
+3. **Sync.** `tx_sync_thread` (a field of `tx_state`) wakes and calls down through `dsl_pool_sync()` in `sys/contrib/openzfs/module/zfs/dsl_pool.c`. The DSL syncs datasets, then the DMU syncs objects: `dbuf_sync_list()` walks the dirty lists and dispatches `dbuf_sync_leaf()` for level-0 buffers and `dbuf_sync_indirect()` for indirection levels. `dbuf_sync_lightweight()` handles the case where a dbuf's contents did not actually change. Each of these ultimately produces write zios.
+4. **Sync done.** The new [uberblock](#glossary) is written to the pool labels, `tx_synced_txg` advances, and commit callbacks queued in `tc_callbacks[]` run on `tx_commit_cb_taskq`.
+
+What triggers a sync is a combination of a timer and pressure. The timer is `zfs_txg_timeout`, exposed as `vfs.zfs.txg.timeout` and defaulting to five seconds, so the worst-case latency on an unflushed write is bounded by that knob rather than by anything open-ended; `dbuf_cache_target_bytes()` and `dbuf_cache_hiwater_bytes()` bound memory. If the dirty data in the open txg exceeds the cache high-water mark, the sync is forced early — this is the mechanism behind "ZFS waits for the next txg" being a *bounded* wait rather than an unbounded one.
+
+Because the write path never overwrites, a sync writes: the new data blocks, new indirection blocks for every level that changed, the new dnodes, and finally the new uberblock. If the system crashes between the data write and the uberblock write, none of it is visible; the pool reverts to the previous txg. The only cost is the lost writes.
+
+### The ZIL: when it is actually used
+
+The ZIL is not a general write cache. It exists to solve one problem: a txg commits every few seconds, but POSIX says `fsync()` must be durable *now*. The FreeBSD-visible entry point is in `sys/contrib/openzfs/module/zfs/zfs_vnops.c`:
 
 ```c
 int
@@ -294,271 +637,302 @@ zfs_fsync(znode_t *zp, int syncflag, cred_t *cr)
 	if (zfsvfs->z_os->os_sync != ZFS_SYNC_DISABLED) {
 		if ((error = zfs_enter_verify_zp(zfsvfs, zp, FTAG)) != 0)
 			return (error);
-		error = zil_commit(zfsvfs->z
+		error = zil_commit(zfsvfs->z_log, zp->z_id);
+		zfs_exit(zfsvfs, FTAG);
+	}
+	return (error);
+}
 ```
 
-A data write follows the same shape minus the ZIL commit. The ZPL calls into
-the DMU, which first creates a transaction with `dmu_tx_create()` (in
-`dmu_tx.c`) and then records the change with a hold. `dmu_tx_hold_dnode_impl()`
-in `dmu_tx.c` is representative of how a hold pins a dnode to the transaction:
+Note what this does *not* do: it does not write the file's data blocks to their final location. `zil_commit()` forces the pending log records for this objset and object to be written to the log and flushed. The actual data blocks are still in the open txg and will be written at the next sync to their permanent home. The log is a *durability* device, not a *placement* device. The "few seconds" is a specific figure, and a tunable one: `zfs_txg_timeout`, exposed as `vfs.zfs.txg.timeout` and defaulting to five seconds.
+
+So: asynchronous writes (`write()` without `fsync()`) never touch the ZIL at all — they just dirty dbufs. Synchronous writes do, [subject](../../kern/README_cred.md#glossary) to `os_logbias`. With `logbias=throughput`, large synchronous writes skip the log entirely and go straight into the txg, because writing them twice to save a few seconds of latency is a bad trade. With `logbias=latency`, they are logged.
+
+On an unclean shutdown, `zil_replay()` in `sys/contrib/openzfs/module/zfs/zil.c` reads the log records that were committed but whose txg never made it to disk, and re-applies them through the DMU. `zl_replay` is set while this happens. Note that there is no mount-level replay flag in FreeBSD's `struct zfsvfs` — the `z_replay` member exists only in the Linux port — so the ZPL does not read the field directly; it asks through `zil_replaying()` in `sys/contrib/openzfs/module/zfs/zil.c`, which is what stops it from trying to interpret half-applied structures.
+
+### ARC memory accounting on FreeBSD
+
+The generic ARC in `sys/contrib/openzfs/module/zfs/arc.c` asks the platform how much memory it may use. On FreeBSD that [hook](../../netgraph/README.md#glossary) is `arc_available_memory()` in `sys/contrib/openzfs/module/os/freebsd/zfs/arc_os.c`:
 
 ```c
-static dmu_tx_hold_t *
-dmu_tx_hold_dnode_impl(dmu_tx_t *tx, dnode_t *dn, enum dmu_tx_hold_type type,
-    uint64_t arg1, uint64_t arg2)
+int64_t
+arc_available_memory(void)
 {
-	dmu_tx_hold_t *txh;
+	int64_t lowest = INT64_MAX;
+	int64_t n __unused;
 
-	if (dn != NULL) {
-		(void) zfs_refcount_add(&dn->dn_holds, tx);
-		if (tx->tx_txg != 0) {
-			mutex_enter(&dn->dn_mtx);
-			ASSERT0(dn->dn_assigned_txg);
-			dn->dn_assigned_txg = tx->tx_txg;
-			(void) zfs_refcount_add(&dn->dn_tx_holds, tx);
-			mutex_exit(&dn->dn_mtx);
-		}
+	/*
+	 * Cooperate with pagedaemon when it's time for it to scan
+	 * and reclaim some pages.
+	 */
+	n = PAGESIZE * ((int64_t)freemem - zfs_arc_free_target);
+	if (n < lowest) {
+		lowest = n;
 	}
-
-	txh = kmem_zalloc(sizeof (dmu_tx_hold_t), KM_SLEEP);
-	txh->txh_tx = tx;
-	txh->txh_dnode = dn;
-	...
 ```
 
-The change is not visible to other threads and not on disk yet. The data block
-itself is marked dirty through `dbuf_dirty()` (in `dbuf.c`), which attaches a
-`dbuf_dirty_record_t` to the dnode's dirty list for the transaction group the
-write was assigned to. The new block's contents live in an *anonymous* ARC
-buffer — the `arc.c` header comment explains that anonymous buffers "hold dirty
-block copies before they are written to stable storage" and "will acquire a
-[DVA](#glossary) as they are written and migrate onto the arc_mru list."
+`zfs_arc_free_target` is initialised from the VM subsystem at boot:
 
-**How a transaction group batches and commits.** `dmu_tx_assign()` (in
-`dmu_tx.c`) is the gate. It walks the holds, computes the total space the
-transaction needs, and picks a target transaction group. If the current open
-group is full or the change is large, the assignment is deferred to a later
-group (the `tx_wait_dirty` and `tx_dirty_delayed` flags in `dmu_tx_t` track
-this throttling). Once assigned, `dmu_tx_commit()` applies the holds: for a
-write, it updates the dnode's block pointer to point at the new block. Because
-ZFS is copy-on-write, the *old* block is not freed immediately; it is added to
-the pool's free list and reclaimed asynchronously by the [DSL](#glossary) (Data Structure
-Layer) scan.
+```c
+static void
+arc_free_target_init(void *unused __unused)
+{
+	zfs_arc_free_target = vm_cnt.v_free_target;
+}
+SYSINIT(arc_free_target_init, SI_SUB_KTHREAD_PAGE, SI_ORDER_ANY,
+    arc_free_target_init, NULL);
+```
 
-The commit is still only in memory. The actual flush happens when the
-transaction group *syncs*. The `txg.h` interface exposes `txg_sync_start()` and
-`txg_sync_stop()`, and `txg_wait_synced()` for a caller (like `fsync`) that
-must block until the group is durable. The sync itself is driven by the SPA:
-`spa_sync()` in `spa.c` walks the dirty records for the quiescing group, issues
-`zio_write()` for each, and only when all of them complete does it write a new
-uberblock that advances the pool's "most recent transaction group" number. That
-uberblock write is the atomic commit point: before it, the old [state](../../netpfil/pf/README.md#glossary) is what a
-reader sees; after it, the whole group is durable. This is the mechanism that
-turns a pile of independent writes into one atomic, crash-consistent step.
+This is the whole of the ARC's cooperation with the pagedaemon: it reads the pagedaemon's own free-page target and refuses to grow past the point where the pagedaemon would start scanning. It is also exposed as a tunable:
 
-**A read, and why it goes through the ARC.** A [`read(2)`](../../../lib/libsys/read.2) lands in the ZPL,
-which calls `dmu_read()`, which calls `dbuf_read()` (in `dbuf.c`), which calls
-`arc_read()` (in `arc.c`). `arc_read()` looks the block up in the ARC by its
-DVA. On a hit it hands the buffer to the callback and returns; on a miss it
-issues a `zio_read()` down the ZIO pipeline to the vdev. The block, once read,
-is inserted into the ARC and, on a second reference, promoted from the
-`mru` (most-recently-used) state to the `mfu` (most-frequently-used) state —
-the two-list mechanism described in the `arc.c` header comment, derived from
-Megiddo and Modha's FAST 2003 paper. The ARC keeps separate lists for
-metadata and for data so that a flood of cold data cannot evict the hot
-indirect blocks and dnodes the pool needs to function.
+```c
+ZFS_MODULE_PARAM_CALL(zfs_arc, zfs_arc_, free_target,
+    param_set_arc_free_target, 0, CTLFLAG_RW,
+	"Desired number of free pages below which ARC triggers reclaim");
+```
 
-**Why not the buffer cache.** FreeBSD's [`buf(9)`](../../../share/man/man9/buf.9) buffer cache is keyed by
-(device, block number) and is managed by the VM. A ZFS block is not identified
-by a stable (device, block number): with copy-on-write, the same logical
-offset can live at a different physical location after every write, and a
-block's identity includes its checksum and birth transaction group. The ARC is
-keyed by the DVA and carries the `blkptr_t`, so it can validate a block against
-its checksum on read and know exactly which transaction group created it.
-Reusing the buffer cache would mean either losing that identity or maintaining
-a second, redundant cache. The FreeBSD integration therefore moves `vm_page`s
-straight into the ARC via `dmu_read_pages()`/`dmu_write_pages()`, and the
-`vm_object` for a mounted file is backed by ARC-backed pages rather than by the
-buffer cache. (Direct I/O, controlled by `zfs_dio_enabled` in `zfs_vnops.c`,
-is disabled by default on FreeBSD pending a range-locking fix, so the normal
-path is the ARC.)
+The default maximum is computed in the same file:
 
-**When the ZIL actually writes.** The `zil.c` header comment states the two
-conditions under which an in-memory intent transaction is committed to disk:
-either it is "committed to the pool by the DMU transaction group (txg), at
-which point they can be discarded," or it is "committed to the on-disk ZIL for
-the dataset being modified (e.g. due to an fsync, O_DSYNC, or other
-synchronous requirement)." In other words, the ZIL is *not* a write-ahead log
-in the database sense for every write. Asynchronous writes rely on the
-transaction group's uberblock commit for durability and never touch the ZIL.
-Only operations that must survive a crash *before* the next txg sync —
-[`fsync(2)`](../../../lib/libsys/fsync.2), `O_DSYNC`/`O_SYNC` writes, and a few metadata operations — are
-serialized into the per-dataset ZIL. `zil_commit()` (called from `zfs_fsync()`
-above) is what does that: it gathers the pending intent transactions, writes
-them into a chain of log blocks (the `zil_chain_t` linked from
-`zil_header_t.zh_log`), and waits for the write to complete. Those log blocks
-are allocated preferentially from a dedicated log vdev (the "slog"); the
-`vdev.c` header comment describes the three sources tried in order — dedicated
-log vdevs, "embedded slog metaslabs," and finally normal metaslabs. On a clean
-mount, each dataset's on-disk ZIL is replayed to recover the small window of
-synchronous operations that had not yet been folded into a transaction group.
+```c
+uint64_t
+arc_default_max(uint64_t min, uint64_t allmem)
+{
+	uint64_t size;
+
+	if (allmem >= 1 << 30)
+		size = allmem - (1 << 30);
+	else
+		size = min;
+	return (MAX(allmem * 5 / 8, size));
+}
+```
+
+The ARC takes the larger of two numbers: five eighths of physical memory, or one gigabyte below the total. The five-eighths term only wins on small machines — on 2 GiB of RAM that is 1.25 GiB against 1 GiB — and above roughly 2.7 GiB the one-gigabyte term takes over. On a machine with 8 GiB of RAM the ARC therefore defaults to about 7 GiB, not 5 GiB. The ARC also registers for the VM's low-memory event handler:
+
+```c
+void
+arc_lowmem_init(void)
+{
+	arc_event_lowmem = EVENTHANDLER_REGISTER(vm_lowmem, arc_lowmem, NULL,
+	    EVENTHANDLER_PRI_FIRST);
+}
+```
+
+and when it must reclaim from inside the pagedaemon's own thread it uses a non-blocking path, because blocking there would deadlock against the reclaim thread:
+
+```c
+	if (curproc == pageproc) {
+		arc_wait_for_eviction(to_free, B_FALSE, B_FALSE);
+		ARCSTAT_BUMP(arcstat_memory_indirect_count);
+	} else {
+		ARCSTAT_BUMP(arcstat_memory_direct_count);
+	}
+```
 
 ## Flow / Diagram
 
 ```mermaid
 classDiagram
+  class zfsvfs {
+    +vfs_t z_vfs
+    +objset z_os
+    +zilog z_log
+    +uint64_t z_root
+    +zfs_teardown_lock z_teardown_lock
+    +list z_all_znodes
+  }
   class znode {
-    +sa_handle_t z_sa_hdl
-    +zattr_table z_attr_table
-    +uint64_t z_pflags
-    +zfsvfs_t z_zfsvfs
-    +vnode_t z_vnode
+    +uint64_t z_id
+    +krwlock_t z_parent_lock
+    +zfs_rangelock z_rangelock
+    +uint64_t z_size
+    +sa_handle z_sa_hdl
+    +list_node z_link_node
   }
   class objset {
-    +dsl_dataset_t os_dsl_dataset
-    +spa_t os_spa
-    +objset_phys_t os_phys
+    +dsl_dataset os_dsl_dataset
+    +spa os_spa
+    +arc_buf os_phys_buf
+    +zilog os_zil
+    +dnode_handle os_meta_dnode
+    +zio_compress os_compress
+  }
+  class spa {
+    +char spa_name
+    +dsl_pool spa_dsl_pool
+    +metaslab_class spa_normal_class
+    +metaslab_class spa_log_class
+    +spa_taskqs_t spa_zio_taskq[ZIO_TYPES][ZIO_TASKQ_TYPES]
+    +pool_state spa_state
+  }
+  class vdev {
+    +uint64_t vdev_id
+    +uint64_t vdev_guid
+    +uint64_t vdev_asize
+    +uint8_t vdev_ashift
+    +uint64_t vdev_guid_sum
   }
   class dnode {
-    +objset_t dn_objset
+    +objset dn_objset
     +uint64_t dn_object
-    +dmu_buf_impl_t dn_dbuf
-    +dnode_handle_t dn_handle
+    +dmu_buf_impl dn_dbuf
+    +dnode_phys dn_phys
+    +uint8_t dn_nlevels
+    +uint8_t dn_checksum
   }
-  class dmu_tx {
-    +objset_t tx_objset
-    +dsl_pool_t tx_pool
-    +uint64_t tx_txg
-    +list_t tx_holds
+  class dmu_buf_impl {
+    +dmu_buf db
+    +objset db_objset
+    +dmu_buf_impl db_parent
+    +uint64_t db_blkid
+    +uint8_t db_level
+    +avl_node db_link
   }
-  class dmu_tx_hold {
-    +dmu_tx_t txh_tx
-    +dnode_t txh_dnode
-    +uint64_t txh_arg1
-    +uint64_t txh_arg2
-  }
-  class dbuf_dirty_record {
-    +uint64_t dr_txg
-    +zio_t dr_zio
-    +dmu_buf_impl_t dr_dbuf
-    +dnode_t dr_dnode
-    +dbuf_dirty_record_t dr_parent
+  class arc_buf {
+    +arc_buf_hdr_t *b_hdr
+    +arc_buf_t *b_next
+    +void b_data
+    +arc_buf_flags b_flags
   }
   class arc_buf_hdr {
     +dva_t b_dva
-    +uint64_t b_birth
-    +uint8_t b_type
-    +arc_buf_hdr_state_t b_state
-    +arc_buf_t b_buf
+    +uint16_t b_psize
+    +uint16_t b_lsize
+    +uint64_t b_spa
+    +l1arc_buf_hdr b_l1hdr
+    +arc_buf_hdr_t *b_hash_next
+  }
+  class l1arc_buf_hdr {
+    +arc_state b_state
+    +multilist_node b_arc_node
+    +arc_buf_t *b_buf
+    +abd_t *b_pabd
+    +arc_callback b_acb
+  }
+  class arc_state {
+    +multilist arcs_list
+    +arc_state_type arcs_state
+    +zfs_refcount arcs_size
+    +wmsum arcs_hits
   }
   class zio {
-    +spa_t io_spa
-    +blkptr_t io_bp
-    +void io_data
-    +uint64_t io_size
-    +uint64_t io_offset
-    +vdev_t io_vd
+    +zbookmark_phys io_bookmark
+    +zio_type io_type
+    +spa io_spa
+    +abd io_abd
+    +vdev io_vd
+    +zio_stage io_stage
   }
-  class vdev {
-    +vdev_ops_t vdev_ops
-    +vdev_queue_t vdev_queue
-    +vdev_state_chan_t vdev_state_chan
+  class abd {
+    +abd_flags abd_flags
+    +uint_t abd_size
+    +kmutex abd_mtx
+    +abd_linear abd_linear
   }
-  class txg_list {
-    +kmutex_t tl_lock
-    +spa_t tl_spa
-    +txg_node_t tl_head
+  class zilog {
+    +dsl_pool zl_dmu_pool
+    +spa zl_spa
+    +objset zl_os
+    +lwb_t zl_last_lwb_opened
+    +uint64_t zl_lr_seq
   }
-  class zil_header {
-    +uint64_t zh_claim_txg
-    +uint64_t zh_replay_seq
-    +blkptr_t zh_log
+  class tx_state {
+    +tx_cpu tx_cpu
+    +uint64_t tx_open_txg
+    +uint64_t tx_quiescing_txg
+    +uint64_t tx_syncing_txg
+    +uint64_t tx_synced_txg
   }
-
-  znode --> objset : z_os
-  objset --> dnode : holds
-  dmu_tx --> dmu_tx_hold : tx_holds
-  dmu_tx_hold --> dnode : txh_dnode
-  dnode --> dbuf_dirty_record : dirty list
-  dbuf_dirty_record --> zio : dr_zio
-  zio --> arc_buf_hdr : caches block
-  zio --> vdev : io_vd
-  objset --> txg_list : per pool
-  objset --> zil_header : ZIL
-  txg_list --> vdev : spa
+  class dsl_pool {
+    +spa dp_spa
+    +tx_state dp_tx
+    +avl_tree dp_objsets
+  }
+  zfsvfs --> objset
+  zfsvfs --> znode
+  zfsvfs --> zilog
+  znode --> objset
+  objset --> dsl_pool
+  dsl_pool --> spa
+  dsl_pool --> tx_state
+  objset --> dnode
+  objset --> zilog
+  dnode --> dmu_buf_impl
+  dmu_buf_impl --> arc_buf
+  arc_buf --> arc_buf_hdr
+  arc_buf_hdr --> l1arc_buf_hdr
+  l1arc_buf_hdr --> arc_state
+  l1arc_buf_hdr --> abd
+  zio --> abd
+  zio --> vdev
+  zio --> spa
+  spa --> vdev
+  zilog --> spa
 ```
+
+The shape of the diagram is the shape of the argument: everything above `arc_buf` is about *naming* data (files, objects, block numbers), and everything at or below it is about *moving* bytes. The `dmu_buf_impl → arc_buf` edge is the seam where the two worlds meet, and the `arc_buf → arc_buf_hdr → l1arc_buf_hdr → arc_state` chain is the seam where cached bytes become reclaimable.
 
 ## Advanced Notes
 
-**Debugging with DTrace.** OpenZFS ships an SDT [probe](../../kern/README_driver.md#glossary) set; the FreeBSD header
-`sys/contrib/openzfs/include/os/freebsd/zfs/sys/trace_zfs.h` declares the
-probes (e.g. around `dmu_tx_assign`, `arc_read`, and the ZIL commit path). The
-kstat surfaces are the cheapest first stop: `dmu_tx_stats` (defined in
-`dmu_tx.c`, with counters like `dmu_tx_assigned`, `dmu_tx_delay`, and
-`dmu_tx_dirty_throttle`) tells you whether writers are being held back by the
-dirty-space throttle, and the ZIL's `zil_stats` (in `zil.c`, with
-`zil_commit_count`, `zil_commit_stall_count`, and `zil_commit_waiter_count`)
-tells you whether synchronous commits are stalling. A high `dmu_tx_dirty_delay`
-with a low ARC hit rate is the classic signature of a pool that cannot sync
-fast enough for its write load.
+### Observing the system
 
-**Performance and the sync pass.** The ZIO pipeline is where most of the
-tunable surface lives. `zio.c` documents a set of `zfs_sync_pass_*` tunables
-that control, per sync pass, when deferred frees and compression kick in; the
-comment warns that changing them "may introduce subtle performance pathologies
-and should only be done in the context of performance analysis." The ARC's
-size (`zfs_arc_max`, bounded below by `MIN_ARC_MAX` in `arc.h`) and the
-metadata/data split are the two knobs that matter most for latency. Because
-metadata is kept in its own ARC lists, a metadata-heavy workload (many small
-files) is far more sensitive to ARC size than a sequential-data workload.
+The one DTrace [probe](../../cddl/dev/dtrace/README.md#glossary) we can point at concretely from this tree is in the FreeBSD ARC glue:
 
-**Pitfalls.** Three things trip people up. First, the ZIL is not a general
-write-ahead log: assuming that `O_DSYNC` is the only thing that uses it, and
-then being surprised that an `fsync` on a dataset without a [slog](#glossary) is slow, is a
-common mistake — the `vdev.c` comment makes clear that without a dedicated log
-vdev the ZIL shares space with the data vdevs. Second, copy-on-write means a
-"free" is not immediate: freed blocks are queued (the `bptree.c` header
-describes the pool's queue of root block pointers from destroyed datasets,
-freed asynchronously by the DSL scan), so `zfs` used-space does not drop the
-moment you `rm` a file. Third, the FreeBSD page-cache bridge is the one place
-the generic OpenZFS code diverges: the range-locking rules in
-`zfs_znode_impl.h` (whole-file `RL_WRITER` for truncation, ranged `RL_WRITER`
-for writes, `RL_READER` for reads) are what keep `dmu_write_pages()` from
-corrupting a file under concurrent [`write(2)`](../../../lib/libsys/write.2), and they are why Direct I/O is
-off by default on this platform.
+```c
+	DTRACE_PROBE1(arc__available_memory, int64_t, lowest);
+	return (lowest);
+}
+```
 
-**Connection to OS theory.** The ARC is a direct, if heavily adapted,
-instantiation of the second-chance / two-list replacement idea found in
-standard textbooks: the `mru`/`mfu` split approximates the frequency-vs.-
-recency trade-off that a plain LRU gets wrong on scan-like workloads, and the
-"ghost" lists (`mru_ghost`, `mfu_ghost`) are the bookkeeping that lets a
-one-time reference be distinguished from a repeated one. The transaction
-group is the filesystem analogue of a database commit: the holds in
-`dmu_tx_t` are the read-set/write-set, `dmu_tx_assign()` is the decision of
-which commit point a change joins, and the uberblock write in `spa_sync()` is
-the durable commit record. The ZIL, used only for synchronous operations, is
-the write-ahead log that fills the gap between a user's `fsync` and the next
-group's commit — exactly the role a WAL plays when a transaction must be
-durable before the checkpoint.
+Firing a script at that probe tells you what the ARC thinks its ceiling is *at the moment it asked*, which is not always what you expect — on a busy system `arc_available_memory()` can return a number far below `vfs.zfs.arc.max` because `freemem` is low. If you see the ARC shrinking on its own, probe this before blaming the ARC. Probes elsewhere in the OpenZFS [provider](../../geom/README.md#glossary) follow the same module-and-function naming, so `dtrace -l` filtered on the zfs module is the way to find what is available on your build; the FreeBSD Handbook's DTrace chapter covers enabling probes in out-of-kernel modules, which is what ZFS is.
+
+Beyond DTrace, the useful counters are exported as kstats rather than sysctls. `dataset_kstats_create()` and `dataset_kstats_update_read_kstats()` / `dataset_kstats_update_write_kstats()` maintain per-dataset statistics, `dbuf_kstat_update()` maintains the dbuf cache statistics, and `ddt_kstat_update()` maintains dedup statistics. `zpool iostat` and `zfs get` read these.
+
+### Sizing the ARC and its metadata budget
+
+The FreeBSD Handbook documents the tunables and their defaults. `vfs.zfs.arc.max` caps the ARC; `vfs.zfs.arc.min` is the reclaim floor; `vfs.zfs.arc_meta_limit` caps the metadata portion, defaulting to one quarter of `arc.max`. The metadata limit exists because of the asymmetry described earlier: dnodes and indirection blocks are small, numerous, and disproportionately expensive to re-read, so letting user data evict them turns a metadata-heavy workload into a latency cliff. If you run many small files and see high `dbuf` eviction rates, raising `arc_meta_limit` trades file-data hit rate for metadata hit rate.
+
+`vfs.zfs.l2arc_write_max` bounds how much is written to an L2ARC device per second, which the Handbook notes is partly an SSD longevity control.
+
+### Pitfalls
+
+**The ARC is not a free cache.** On FreeBSD the default is one gigabyte below total RAM on a typical machine, but the ARC also competes with ZFS's own kernel allocations — the dbuf cache, the znode cache, the ZIL, and the dedup table (`ddt.c`) all live in kernel memory outside the ARC's accounting in some configurations. `arc_available_memory()` has a second clause for platforms without a direct map that checks `uma_avail()` against `uma_limit()`, precisely because the kernel heap can run out before physical memory does. That heap is **[UMA](../../kern/README_process.md#glossary)** (FreeBSD's general-purpose kernel heap allocator. UMA is a [slab](../../vm/README.md#glossary) allocator: it keeps pools of same-sized objects ready to hand out rather than carving arbitrary byte counts out of a general heap, which is why it is the allocator behind most small kernel objects and hands out fixed-size zones).
+
+**Dirty data is not durable data.** A `write()` that returns successfully may sit in a dbuf for several seconds. Only `fsync()`/`O_SYNC`/`O_DSYNC` (and the ZIL) make it durable, and even then the *log* is what is durable, not the final block placement. Code that assumes `write()` followed by process exit is safe will lose data.
+
+**`zfs_dio_strict`.** `sys/contrib/openzfs/module/zfs/zfs_vnops.c` carries a file-scope `static int zfs_dio_strict = 0;` with a comment explaining that direct-I/O requests must be page-aligned and that without this flag ZFS silently falls back to uncached I/O instead of returning `EINVAL`. If you are benchmarking direct I/O and seeing unexpected behaviour, check whether the fallback is happening.
+
+**Send and receive are multi-threaded.** The `send_thread_arg`, `send_reader_thread_arg`, `send_merge_thread_arg`, `receive_record_arg`, and `receive_writer_arg` structures in the DMU show that `zfs send` and `zfs receive` are implemented as producer/[consumer](../../geom/README.md#glossary) pipelines with merge points, not as a linear copy. A slow receiving device stalls the sender through backpressure in these queues, which is a common source of confusion when `zfs send` appears to hang.
+
+**Dedup is a memory commitment.** The `ddt` (dedup table) code — `ddt_enter()`, `ddt_lookup()`, `ddt_object_sync()`, `ddt_log_*` — keeps an in-memory table of every block's checksum. It is not sized by the ARC and it is not evictable. Enabling dedup on a pool without accounting for the table's size is the classic way to exhaust kernel memory.
+
+### Connection to OS theory
+
+Textbooks describe filesystems as a mapping from names to blocks with a buffer cache in front of the device. ZFS inverts several of those assumptions, and seeing how is instructive:
+
+- **The buffer cache is keyed by (device, block number).** ZFS's ARC is keyed the same way — by physical block *location*, the `b_dva` device/vaddr/aux triple in `arc_buf_hdr` — plus the txg at which the block was born. Keying on location rather than on content is what lets a cached copy be matched against the txg a snapshot cares about: the same logical data written to a new location is a different cache entry, and the rewritten block coexists with the old copy instead of overwriting it.
+- **Crash consistency is usually an afterthought handled by journaling.** In ZFS it falls out of copy-on-write plus a single atomic publish point (the uberblock). The `dn_next_*[TXG_SIZE]` arrays in `struct dnode` are the same idea applied one level down: never mutate what readers can see, publish a new version atomically.
+- **Write batching trades latency for throughput, and the trade is usually made in the VM layer** (flushing dirty pages on a timer). ZFS makes the trade explicit and observable through the five txg fields in `tx_state`, and gives the application a way to opt out per-call via `fsync()`.
+- **Cache admission is a policy problem that pure LRU gets wrong.** Sequential scans defeat LRU by evicting hot data. The MRU/MFU/ghost split in `l1arc_buf_hdr` — with `b_mru_ghost_hits` and `b_mfu_ghost_hits` counted after eviction — is a direct implementation of the "one-size-fits-all replacement is wrong" argument, and it is measurable: if ghost hits are high, your workload is scanning.
+
+The FreeBSD port is the clearest place to see that ZFS is not a monolith bolted onto the kernel but a set of layers with explicit platform hooks: `arc_available_memory()`, `arc_default_max()`, `arc_all_memory()`, `arc_free_memory()`, and the `vm_lowmem` event handler are all FreeBSD implementations of questions the generic ARC asks.
 
 ## See Also
 - [VFS — Virtual File System Layer](../../fs/README.md)
 - [GEOM — Storage Framework](../../geom/README.md)
 - [Virtual Memory Subsystem — vm_page, UMA, and Pagers](../../vm/README.md)
 
+Source directories worth reading next:
 
+- [`sys/contrib/openzfs/module/zfs/`](module/zfs) — the platform-independent core; start with `dbuf.c` and `arc.c` if you want to understand caching, or `zio.c` if you want to understand the I/O pipeline.
+- [`sys/contrib/openzfs/module/os/freebsd/zfs/`](module/os/freebsd/zfs) — the FreeBSD porting layer: `arc_os.c` (memory accounting), `vdev_geom.c` (GEOM binding), `zfs_vfsops.c` and `zfs_vnops_os.c` (VFS binding), `zfs_znode_os.c` (platform znode fields), `zvol_os.c` (the block-device clone).
+- [`sys/contrib/openzfs/include/sys/`](include/sys) — the headers; some types are opaque in the plain header with their body in a `*_impl.h`, while others are defined in the plain header itself, so follow the citation given with each structure above.
+- [`sys/cddl/boot/zfs/zfsimpl.h`](../../cddl/boot/zfs/zfsimpl.h) — a compact, self-contained restatement of the on-disk formats (`spa_t`, `vdev_t`, `zio_t`, `znode_phys_t`), useful as a cross-check against the kernel structures.
 
-- [`sys/contrib/openzfs/module/zfs/`](module/zfs) — the DMU, ARC, ZIO, SPA, vdev, and ZIL
-  implementation files read in this chapter.
-- [`sys/contrib/openzfs/include/sys/`](include/sys) — the core headers: `dmu_tx.h`, `txg.h`,
-  `dbuf.h`, `arc.h`, `zio.h`, `vdev_impl.h`, `zil.h`, `dnode.h`,
-  `dmu_objset.h`.
-- [`sys/contrib/openzfs/include/os/freebsd/zfs/sys/`](include/os/freebsd/zfs/sys) — the FreeBSD-specific
-  bridge: `zfs_znode_impl.h`, `zfs_vnops_os.h`, `trace_zfs.h`.
-- The VFS and vnode layer that the ZPL plugs into, and the `vm_page`/VM
-  machinery that `dmu_read_pages()`/`dmu_write_pages()` move data through.
-- Man pages: [`zfs(8)`](man/man8/zfs.8), [`zpool(8)`](man/man8/zpool.8), [`buf(9)`](../../../share/man/man9/buf.9), [`vnode(9)`](../../../share/man/man9/vnode.9).
+Related chapters: the VFS and vnode layer (how `zfs_vnops.c` plugs into FreeBSD's filesystem interface), the VM system (pagedaemon targets, `vm_lowmem` events, and how the ARC cooperates with page reclaim), the GEOM layer (what `vdev_geom.c` binds to), and the block-device and device-driver chapters for what sits below a leaf vdev.
+
+Man pages: [`zpool(8)`](man/man8/zpool.8), [`zfs(8)`](man/man8/zfs.8), [`dtrace(1)`](../../../cddl/contrib/opensolaris/cmd/dtrace/dtrace.1), [`sysctl(8)`](../../../sbin/sysctl/sysctl.8), `kdump(8)`.
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-09-04 00:02 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10788-e107984bc`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-08 15:43 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b1-8f50b1d`). AI-generated content — verify against source before relying on it._

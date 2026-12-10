@@ -9,110 +9,501 @@
 ---
 
 
+
 ## Quick Summary
 
-The FreeBSD virtual memory (VM) subsystem makes physical RAM appear to each process as a large, contiguous, private address space. It solves three problems at once: mapping virtual addresses to physical pages, deciding which pages to evict when memory is tight, and moving page contents to and from backing stores (files, swap, or nothing) when a needed page is not resident. Each problem is owned by a distinct layer, and the layers are separated by small interfaces so that adding a new pager or a new machine does not force changes in the others.
+Virtual memory is the lie the operating system tells a program: every process
+believes it owns a large, private, contiguous array of bytes starting at
+address zero, when in reality those bytes are scattered across physical DRAM,
+written out to swap on disk, or not backed by anything at all until the moment
+they are touched. FreeBSD's virtual memory subsystem is the machinery that
+makes this lie convincing. It lives mostly in `sys/vm/`, with the hardware-
+specific half in `sys/amd64/amd64/pmap.c` (`pmap` is FreeBSD's name for one address space's page-table hierarchy, and for the interface that builds and tears it down) and the architecture-specific header
+in `sys/amd64/include/pmap.h`. Everything else in the kernel — the file system,
+the network stack, the device drivers, the executable loader — asks this
+subsystem for memory and never has to think about where it came from.
 
-The subsystem is built around three interlocking abstractions. A `vm_map` (in `sys/vm/vm_map.h`) is a process's entire virtual address space, stored as an ordered set of `vm_map_entry` intervals in a red-black tree. Each entry points at a `vm_object` (in `sys/vm/vm_object.h`), the abstract backing store for a region of memory. An object is anonymous (backed by nothing), a file (backed by a vnode, the kernel's per-file-description object), or swap (backed by a swap partition). When a page is actually resident in RAM, it is tracked by a `vm_page` (in `sys/vm/vm_page.h`), which records the page's physical address, its queue [state](../netpfil/pf/README.md#glossary) (free, active, inactive, wired), and its position in the object's resident-page radix tree.
+The subsystem is organized as a stack of three abstractions plus a translator.
+A `vm_map` (defined in `sys/vm/vm_map.h`) is one process's virtual address
+space: a collection of `vm_map_entry` records, each describing a range of
+addresses, its protection bits, and the object it refers to. A `vm_object`
+(defined in `sys/vm/vm_object.h`) is a backing store — a file, an anonymous
+chunk of memory, a device's registers, a swap partition — indexed by page
+number rather than by byte offset. A `vm_page` (defined in `sys/vm/vm_page.h`)
+is the kernel's bookkeeping record for one page of physical memory. The
+`pmap` — short for *physical map*, the machine-dependent object that owns and
+walks the hardware page tables for one address space — sits underneath all of
+these and owns the actual page tables the CPU walks; `pmap_enter()` installs a
+mapping, `pmap_extract_and_hold()` asks
+"what physical page is this virtual address on, and please hold it for me."
+The separation matters: `vm_map` and `vm_object` are machine-independent and
+understand files and sharing, while `pmap` is machine-dependent and understands
+nothing but page tables and translation lookaside buffers (the CPU's cache of
+address translations).
 
-Beneath the VM layer, `sys/vm/vm_phys.c` owns physical memory. It keeps free pages in free lists indexed by order (block size as a power of two) and by [NUMA domain](#glossary) — a buddy-style allocator. Every VM page allocation flows through `vm_page_alloc()` in `sys/vm/vm_page.c`, the single entry point. The pmap (page map) layer (`sys/vm/pmap.h` plus the machine-dependent `sys/amd64/amd64/pmap.c`) turns the abstract "map this page here" request into concrete hardware page-table entries and TLB flushes, and it maintains the reverse (PV) mapping that makes copy-on-write and [TLB shootdown](#glossary) possible.
+When a process touches an address with no valid page table entry — a PTE —
+the CPU raises a fault and control transfers into `vm_fault()` in `sys/vm/vm_fault.c`. That
+function is the traffic controller of the whole subsystem. It looks up the map
+entry, walks the object's [radix tree](#glossary) to see whether the page is already
+resident, allocates a page from the physical allocator if not, asks the object's
+[pager](#glossary) to fill it by reading from disk — or, when the object has no
+backing store, zero-fills it directly through `vm_page_alloc()` — then marks the page valid, and
+finally calls `pmap_enter()` to install the translation. The fault handler is
+also where [copy-on-write](../kern/README_process.md#glossary) — letting two address spaces share one physical page
+until one of them writes to it, at which point the writer gets a private copy —
+happens: a write to a page shared by two processes
+after `fork()` triggers a copy, which is why `fork()` can be nearly free.
 
-Kernel-internal fixed-size allocations — `vm_page` structures themselves, `mbuf`s, `struct proc` — bypass the [buddy allocator](#glossary) and use the Universal Memory Allocator ([UMA](README_bcache.md#glossary)) in `sys/vm/uma_core.c`. UMA is a [slab](#glossary) allocator: it takes large chunks from the buddy allocator, subdivides them into fixed-size items, and keeps per-CPU caches of free items to avoid lock contention. A two-level hierarchy of kegs (which own slabs) and zones (the user-facing interface) lets several zones share one slab layout, cutting waste when allocation types have the same size and alignment.
+Below all of this is the physical page allocator in `sys/vm/vm_phys.c`, which
+manages memory as a set of contiguous segments and keeps free pages in
+power-of-two-sized free queues — a [buddy allocator](#glossary), the same family of scheme
+textbooks describe for general kernel heaps. Above it sits [UMA](../kern/README_process.md#glossary) — the Uniform Memory Allocator — the [slab](#glossary) allocator in
+`sys/vm/uma_core.c`, which chops pages into fixed-size items and caches them per-CPU so that a driver allocating a few hundred small structures per second never contends on a global lock. A *slab* is a run of contiguous pages carved into equal-sized items of one size; carving pages into equal items beats a general-purpose allocator because there is no per-[item](../netgraph/README.md#glossary) metadata to store, allocation and free are both O(1) (hand back or take the next free offset), and a freed item stays warm inside its slab for reuse rather than being returned to a page-sized pool. Understanding how these pieces fit
+together is the point of this chapter: each one exists because the naive
+alternative — one global free list, page tables built by hand, no sharing —
+either cannot express the sharing and copy-on-write mappings a multiprocessor
+system needs, or cannot run on more than one CPU without collapsing under
+contention.
 
 ## Glossary
 
-- **Buddy allocator** — Free-list scheme that keeps pages grouped by power-of-two block size; freeing a block coalesces it with its adjacent "buddy" of the same size to prevent fragmentation.
-- **Slab** — A run of physically contiguous pages that UMA carves into fixed-size items; the slab is the unit at which UMA talks to the buddy allocator.
-- **Keg** — UMA's internal owner of a set of slabs for one item size, alignment, and domain; many zones can point at the same keg and share its slab pool.
-- **Zone** — The user-facing UMA interface, created with `uma_zcreate()` and allocated with `uma_zalloc()`/`uma_zfree()`; it is what kernel code actually calls.
-- **Shadow chain** — A linked list of `vm_object`s that implements copy-on-write at `fork()`: the child's object shadows the parent's, so only pages the child actually writes are duplicated.
-- **TLB shootdown** — An inter-processor interrupt used to invalidate a translation-lookaside-buffer entry on every CPU that has the page mapped; FreeBSD issues it when a page's mapping changes.
-- **PV list** — The reverse page mapping: for each physical page, a list of the virtual addresses that map to it; it is what lets the kernel find every mapping of a page for shootdown or copy-on-write.
-- **NUMA domain** — A memory node whose local RAM is faster to access than remote nodes; FreeBSD keeps separate free lists and a per-domain page daemon so allocations stay local.
+**buddy allocator** — a scheme that keeps free memory in lists indexed by
+power-of-two size, splitting an oversized block in half and rejoining two
+adjacent halves ("buddies") when both are free.
+
+**slab** — UMA's unit of physical memory: a run of contiguous pages carved into
+`uk_ipers` equal-sized items of one size class.
+
+**radix tree** — a trie indexed by the bits of an integer key, used here to map
+a page index to a resident page and to answer ordered range scans.
+
+**page daemon** — the kernel thread that reclaims memory, aging pages down the
+page queues and writing dirty ones out to swap.
+
+**pager** — the per-object-type code (`OBJT_VNODE`, `OBJT_DEFAULT`,
+`OBJT_DEVICE`) that knows how to fill pages of that object.
+
+**pmap** — short for *physical map*: on one hand the machine-dependent object
+that owns and walks one address space's hardware page tables, on the other the
+interface that builds and tears those tables down (`pmap_enter()`,
+`pmap_remove()`, `pmap_extract()`).
+
+**TLB shootdown** — the cross-CPU invalidation of stale Translation Lookaside
+Buffer entries: when a mapping changes, every CPU that may still hold the old
+translation is interrupted and told to drop it.
+
+**IPI** — inter-processor interrupt: a software interrupt one CPU sends to one
+or more other CPUs, used here to reach the remote CPUs that must perform a TLB
+shootdown.
 
 ## Architecture
 
-FreeBSD splits the work of virtual memory into a strict stack, and each level only talks to the one directly below it through a small interface.
+The subsystem is a stack, and reading it top-down is the clearest way to see
+what each layer is for.
 
-**Top: `vm_map` and `vm_map_entry`** (`sys/vm/vm_map.c`, `sys/vm/vm_map.h`). A process's address space is a `vm_map`, which holds an ordered set of `vm_map_entry` intervals in a red-black tree. A red-black tree is used so that a lookup of "which entry contains virtual address X" is O(log n) rather than a linear scan, which matters because the fault path does this on every missing page. Each entry records its `start` and `end` addresses, a pointer to the backing object (or to another map, for shared mappings), an offset into that object, the protection and inheritance bits, and control information for virtual copy operations. The per-process wrapper is `vmspace` (also in `vm_map.h`), which pairs the `vm_map` with the process's `pmap` and is what `fork()` and `exec` manipulate.
+**Address space: `vm_map`.** `sys/vm/vm_map.h` defines `struct vm_map`, whose
+`root` field is the root of a binary search tree of `vm_map_entry` records. A
+binary tree is used rather than a simple linked list because address-space
+operations are dominated by lookup ("which entry contains this address?") and
+by insertion of a new mapping in the middle of an existing space; both are
+O(log n) on a tree and O(n) on a list, and a process can have thousands of
+entries. The tree and the list are the same links: `left` and `right` serve as
+tree child pointers *and* as the in-order list neighbours, which is why the
+comments in the struct say "left child or previous entry." `kernel_map` is the
+map for the whole kernel address space; each process has a `vmspace` (also in
+`sys/vm/vm_map.h`) that owns its user map.
 
-**Middle: `vm_object`** (`sys/vm/vm_object.c`, `sys/vm/vm_object.h`). An object is the abstract backing store for a region of virtual memory, independent of any particular mapping. It carries a reference count, a size, a type flag, a pointer to its pager, and a radix tree of the pages currently resident in it. The radix tree exists so that, given an object and an offset, the kernel can find the resident `vm_page` in O(log n) without scanning. Objects come in three flavors: anonymous (no backing store), file (backed by a vnode), and swap (backed by a swap partition).
+The tree and the list are both exercised by `sys/vm/vm_map.c`, which is where
+the lookup the fault [path](../cam/README.md#glossary) depends on actually lives. `vm_map_lookup_locked()`
+is the non-blocking variant used when the caller already holds the map lock, and
+it shows the entry fields doing their jobs in sequence:
 
-**Bottom of the VM layer: `vm_page`** (`sys/vm/vm_page.c`, `sys/vm/vm_page.h`). One `vm_page` exists per physical page, indexed by page number. It is a member of two collections at once: the object's resident-page radix tree (for object/offset lookup) and an ordered pageout list (for the page daemon to evict). It also holds the object and offset the page belongs to, plus status bits for its state.
+```c
+	if (!vm_map_lookup_entry(map, vaddr, out_entry))
+		return (KERN_INVALID_ADDRESS);
 
-**Physical memory: the buddy allocator** (`sys/vm/vm_phys.c`, `sys/vm/_vm_phys.h`). Free pages are kept in free lists indexed by *order* (block size as a power of two) and by *pool*, per NUMA domain. The reason for the power-of-two indexing is coalescing: when a block is freed, the allocator checks whether its adjacent "buddy" of the same size is also free and, if so, merges the pair into one larger block, which keeps long-running systems from fragmenting into unusable small pieces. `vm_page_alloc()` in `vm_page.c` is the single entry point through which all VM page allocations pass.
+	entry = *out_entry;
 
-**The pmap layer** (`sys/vm/pmap.h`, `sys/amd64/amd64/pmap.c`). The pmap is the machine-dependent translation engine. It owns the hardware page tables (the four-level x86_64 page-table hierarchy: PML4 (page-map level 4), PDPE (page-directory pointer entry), PDE (page-directory entry), and PTE (page-table entry)), installs and removes page-table entries, and issues TLB flushes. It also keeps the [PV list](#glossary) — for each physical page, the list of virtual addresses that map to it. The PV list is the reason FreeBSD can do copy-on-write and TLB shootdown at all: when a page's protection or ownership must change, the kernel walks the PV list to find every mapping that needs a new PTE or an IPI (inter-processor interrupt).
+	if (entry->eflags & MAP_ENTRY_IS_SUB_MAP)
+		return (KERN_FAILURE);
 
-**UMA** (`sys/vm/uma_core.c`, `sys/vm/uma_int.h`, `sys/vm/uma.h`). UMA is a slab allocator for fixed-size kernel objects. A *[keg](#glossary)* owns a set of *slabs* for one [item](../netgraph/README.md#glossary) size/alignment/domain; a *[zone](#glossary)* is the user-facing interface that kernel code allocates from. The kegs-vs-zones split exists so that several zones with the same item size and alignment can share one keg's slab pool instead of each carving their own, which reduces wasted space. Zones keep per-CPU caches of free items so that the common case of an allocation never takes a shared lock.
+	prot = entry->protection;
+	fault_type &= VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE;
+	if ((fault_type & prot) != fault_type)
+		return (KERN_PROTECTION_FAILURE);
 
-**Pagers** (`sys/vm/vm_pager.h` plus one file per backing store). A pager is a set of function pointers — the `pagerops` structure — that knows how to read pages in, write pages out, and report whether a page exists. The concrete pagers are: `vnode_pager.c` (files), `swap_pager.c` (swap), `device_pager.c` (character devices), `phys_pager.c` (direct physical mappings), and `sg_pager.c` (scatter/gather lists). The VM layer never knows what a page is backed by; it just calls the object's pager.
+	if (entry->eflags & MAP_ENTRY_NEEDS_COPY) {
+		if (fault_type & VM_PROT_WRITE)
+			return (KERN_FAILURE);
+		prot &= ~VM_PROT_WRITE;
+	}
+```
+
+`vm_map_lookup_entry()` is the tree walk — it descends from `map->root`
+comparing `start` values and returns the entry whose range contains `vaddr` —
+while the rest of the function is pure entry-field interpretation: the
+`protection` mask decides whether the requested [access](../fs/nfs/README.md#glossary) is legal, and
+`MAP_ENTRY_NEEDS_COPY` is the flag that marks a copy-on-write entry. Note that a
+*write* to such an entry returns `KERN_FAILURE` rather than being serviced here;
+that failure is what tells `vm_fault()` a copy must be made. The offset
+arithmetic at the end of the lookup, `OFF_TO_IDX((vaddr - entry->start) +
+entry->offset)`, is where a virtual address becomes the object-relative page
+index the radix tree is later searched with.
+
+Locking is implemented in this file too, not just in the header. The
+`_vm_map_lock_read()` / `_vm_map_unlock_and_wait()` helpers are the retry
+mechanism the fault path relies on: `_vm_map_unlock_and_wait()` drops the lock
+and sleeps until the map's generation counter has moved, so the caller can tell
+whether the map changed underneath it. That is exactly what
+`faultstate.map_generation` and `lookup_still_valid` exist to check.
+
+**Backing store: `vm_object`.** `sys/vm/vm_object.c` implements the object
+lifecycle — allocation, shadow-chain (the list of objects that shadow one object; each shadow forwards page faults to its `backing_object`) management, coalescing and collapsing —
+while `sys/vm/vm_object.h` holds the structure itself. A map entry does not
+point at pages; it points at a `vm_object` plus an `offset` into that object. This indirection is what
+makes sharing and copy-on-write possible: two map entries in two different
+processes can name the same object, and a `fork()` can create a new object
+whose `backing_object` points at the parent's. The resident pages of an object
+are indexed by page number in a radix tree, `struct vm_radix rtree`, in the
+object. A radix tree is used rather than a hash table because the index is a
+dense integer and the kernel needs ordered range scans — "give me all resident
+pages in this pindex range" — which a radix tree answers by walking a subtree
+while a hash table cannot.
+
+**Physical memory: `vm_page` and `vm_phys`.** Every page of DRAM has exactly one
+`vm_page` structure, allocated at boot from a dedicated UMA zone and never
+freed. `sys/vm/vm_phys.c` divides physical address space into segments
+(`struct vm_phys_seg`, defined in `sys/vm/_vm_phys.h`) — one per contiguous
+region of memory the bootloader handed over — and each [segment](../kern/README_busdma.md#glossary) — one contiguous run of physical
+addresses, the unit the bootloader hands over — carries a `free_queues`
+*pointer* rather than an array of its own. That pointer addresses a slot in the
+per-[domain](../kern/README_socket.md#glossary) global free-queue table in `sys/vm/vm_phys.c`, where a *domain* is a
+group of CPUs with similarly-priced access to a region of memory (on a NUMA
+machine, the memory hanging off one socket), so the segment says which memory a
+page is and the domain index says which lock protects a free into it. `PHYS_TO_VM_PAGE()` converts a
+physical address to the `vm_page` describing it; `sys/vm/vm_page.c` builds the
+`vm_page` array over these segments at boot and then hands every page to the
+free lists.
+
+**Translation: `pmap`.** The `pmap` — short for *physical map*, the
+machine-dependent object that owns and walks the hardware page tables for one
+address space — is the layer this section is about. The machine-independent
+contract has two halves, and keeping them apart avoids confusion later. `sys/vm/pmap.h` is the interface
+header: it `#include`s `<machine/pmap.h>` and declares the per-page query and
+attribute helpers that machine-independent code calls on any architecture —
+`pmap_page_get_memattr()`, `pmap_page_is_mapped()`, `pmap_page_is_write_mapped()`
+and `pmap_page_set_memattr()` — plus `struct pmap_statistics`, the counters
+every architecture must fill in. The entry points that actually build and tear
+down translations are *not* declared there; each architecture implements them
+itself, and on amd64 they live in `sys/amd64/amd64/pmap.c` (`pmap_enter()`,
+`pmap_remove()`, `pmap_extract()`, and the page-table-page machinery behind
+them). The cross-CPU half of the contract lives in a third place again: the
+TLB-shootdown (invalidating stale entries in the Translation Lookaside Buffer — the CPU's cache of virtual-to-physical translations — on every CPU that may hold them) IPIs (inter-processor interrupts — software interrupts one
+CPU sends to one or more others) are registered and handled in
+`sys/amd64/amd64/mp_machdep.c`, not in `pmap.c`.
+
+**Small allocations: UMA.** `sys/vm/uma_core.c` and `sys/vm/uma_int.h` implement
+the slab allocator that sits on top of the page allocator and underneath most
+kernel subsystems. `zone.9` records the history: the zone allocator first
+appeared in 3.0-RELEASE and "was radically changed in 5.0 to function as a slab
+allocator," citing Jeff Bonwick's 1994 paper.
 
 ## Key Data Structures
 
-The following are quoted from the actual headers. Where a definition is long, the verified leading fields are shown and the rest are described in prose.
+### `struct vm_map` — one address space
 
-**`vm_map_entry` and `union vm_map_object`** (`sys/vm/vm_map.h`):
+From `sys/vm/vm_map.h:203`:
 
 ```c
-union vm_map_object {
-	struct vm_object *vm_object;	/* object object */
-	struct vm_map *sub_map;		/* belongs to another map */
+struct vm_map {
+	struct vm_map_entry header;	/* List of entries */
+	union {
+		struct sx lock;			/* Lock for map data */
+		struct mtx system_mtx;
+	};
+	int nentries;			/* Number of entries */
+	vm_size_t size;			/* virtual size */
+	u_int timestamp;		/* Version number */
+	u_int flags;			/* flags for this vm_map */
+	vm_map_entry_t root;		/* Root of a binary search tree */
+	pmap_t pmap;			/* (c) Physical map */
+	vm_offset_t anon_loc;
+	int busy;
+#ifdef DIAGNOSTIC
+	int nupdates;
+#endif
 };
+```
 
-/*
- *	Address map entries consist of start and end addresses,
- *	a VM object (or sharing map) and offset into that object,
- *	and user-exported inheritance and protection information.
- *	Also included is control information for virtual copy operations.
- *
- *	For stack gap map entries (MAP_ENTRY_GUARD | MAP_ENTRY_STACK_GAP),
- *	the next_read member is reused as the stack_guard_page storage,
- *	and offset is the stack protection.
- */
+The `header` entry is a sentinel: the entry list is circular with `header` as
+the [anchor](../netpfil/pf/README.md#glossary) entry, so insertion and deletion need no NULL special cases. The lock is a
+union of an `sx` (for user maps) and a plain `mtx` (for `kernel_map`, which must
+be usable from contexts where sleeping is illegal). An `sx` is a sleepable
+exclusive/shared lock, cheaper than an `rwlock` when readers rarely overlap,
+because it supports recursion and hand-off in a single word-sized field. The
+union exists because exactly one of the two is ever meaningful, and a union occupies the size of its larger member rather than the sum of both, so every map in the system pays for one lock instead of two. `nupdates`
+is compiled in only under `DIAGNOSTIC` because it exists purely to let the fault
+path detect that it lost a race and must retry.
+
+### `struct vm_map_entry` — one mapping
+
+From `sys/vm/vm_map.h:100`:
+
+```c
 struct vm_map_entry {
 	struct vm_map_entry *left;	/* left child or previous entry */
 	struct vm_map_entry *right;	/* right child or next entry */
-	/* ... start, end, object (union vm_map_object), offset,
-	 *     protection, max_protection, inheritance, behavior,
-	 *     and virtual-copy control fields follow ... */
+	vm_offset_t start;		/* start address */
+	vm_offset_t end;		/* end address */
+	vm_offset_t next_read;		/* vaddr of the next sequential read */
+	vm_size_t max_free;		/* max free space in subtree */
+	union vm_map_object object;	/* object I point to */
+	vm_ooffset_t offset;		/* offset into object */
+	vm_eflags_t eflags;		/* map entry flags */
+	vm_prot_t protection;		/* protection code */
+	vm_prot_t max_protection;	/* maximum protection */
+	vm_inherit_t inheritance;	/* inheritance */
+	uint8_t read_ahead;		/* pages in the read-ahead window */
+	int wired_count;		/* can be paged if = 0 */
+	struct ucred *cred;		/* tmp storage for creator ref */
+	struct thread *wiring_thread;
 };
 ```
 
-The `left`/`right` pointers double as red-black-tree child pointers and as the in-order predecessor/successor links, which is how the map walks its entries in address order. The `union vm_map_object` lets an entry point either at a real object or at another map, which is how read-write sharing between maps is expressed.
+`start`/`end` are the virtual address range. `object` is a union that can hold
+either a `vm_object_t` or a `vm_paddr_t`, which is how a map entry can describe
+a direct physical mapping with no object at all. `protection` is what the
+hardware currently permits; `max_protection` is the ceiling the entry's owner
+will ever allow, so that `mprotect()` can only ever *reduce* what a mapping may
+do. `wired_count` being zero means the pages of this mapping may be moved to
+swap; a non-zero count means they are pinned in memory. `next_read` and
+`read_ahead` exist for read-ahead: when a fault pulls in a page, the handler
+records how far ahead the next sequential access is likely to be so the next
+fault can prefetch a cluster instead of one page.
 
-**`vm_page`** (`sys/vm/vm_page.h`). The header comment describes the structure's role before the definition:
+### `struct vm_object` — a backing store
+
+From `sys/vm/vm_object.h:96` (abridged to the fields that matter, in order):
 
 ```c
-/*
- *	Management of resident (logical) pages.
- *
- *	A small structure is kept for each resident
- *	page, indexed by page number.  Each structure
- *	is an element of several collections:
- *
- *		A radix tree used to quickly
- *		perform object/offset lookups
- *
- *		An ordered list of pages due for pageout.
- *
- *	In addition, the structure contains the object
- *	and offset to which this page belongs (for pageout),
- *	and sundry status bits.
- */
+struct vm_object {
+	struct rwlock lock;
+	TAILQ_ENTRY(vm_object) object_list; /* list of all objects */
+	LIST_HEAD(, vm_object) shadow_head; /* objects that this is a shadow for */
+	LIST_ENTRY(vm_object) shadow_list; /* chain of shadow objects */
+	struct vm_radix rtree;		/* root of the resident page radix trie*/
+	vm_pindex_t size;		/* Object size */
+	struct domainset_ref domain;	/* NUMA policy. */
+	volatile int generation;	/* generation ID */
+	int cleangeneration;		/* Generation at clean time */
+	volatile u_int ref_count;	/* How many refs?? */
+	int shadow_count;		/* how many objects that this is a shadow for */
+	vm_memattr_t memattr;		/* default memory attribute for pages */
+	objtype_t type;			/* type of pager */
+	u_short pg_color;		/* (c) color of first page in obj */
+	u_int flags;			/* see below */
+	blockcount_t paging_in_progress; /* (a) Paging (in or out) so don't collapse or destroy */
+	blockcount_t busy;		/* (a) object is busy, disallow page busy. */
+	int resident_page_count;	/* number of resident pages */
+	struct vm_object *backing_object; /* object that I'm a shadow of */
+	vm_ooffset_t backing_object_offset;/* Offset in backing object */
+	TAILQ_ENTRY(vm_object) pager_object_list; /* list of all objects of this pager type */
+	LIST_HEAD(, vm_reserv) rvq;	/* list of reservations */
+	void *handle;
+	union {
+		/* VNode pager ... */
+		struct {
+			off_t vnp_size;
+			vm_ooffset_t writemappings;
+		} vnp;
+		/* Device pager ... */
+		struct {
+			const struct cdev_pager_ops *ops;
+			void *handle;
+		} devp;
+		/* SG pager ... */
+		struct {
+			TAILQ_HEAD(, vm_page) sgp_pglist;
+		} sgp;
+		/* Swap pager ... */
+		struct {
+			void *swp_priv;
+			struct pctrie swp_blks;
+			vm_ooffset_t writemappings;
+		} swp;
+		/* Phys pager ... */
+		struct {
+			const struct phys_pager_ops *ops;
+			union {
+				void *data_ptr;
+				uintptr_t data_val;
+			};
+			void *phys_priv;
+		} phys;
+	} un_pager;
+	struct ucred *cred;
+	void *umtx_data;
+};
 ```
 
-A page's queue membership is recorded in its `a.queue` field (the page-queue index) together with the `PGA_ENQUEUED` flag, which says whether the page is actually on that queue's `TAILQ`; modifying `a.queue` requires the page's busy lock. The page also carries its physical address, the object and offset it belongs to, a set of `pg_` status flags (free/active/inactive/wired, valid, busy, dirty), and the links that place it in the object's radix tree and in the pageout list.
+The shadow fields are the interesting ones. `shadow_head`/`shadow_list` link
+the objects that derive from this one, and `backing_object` points backwards.
+The problem shadow chains solve: `fork()` must give the child a copy of the
+parent's address space, but copying every page eagerly would make `fork()` cost
+proportional to resident set size and would waste memory on pages the child
+immediately overwrites. Instead the child gets a new object whose
+`backing_object` is the parent's, and pages are duplicated lazily on write.
+`shadow_count` being non-zero is what stops `vm_object_collapse()` and object
+destruction from yanking pages out from under a live shadow.
 
-**The buddy allocator** (`sys/vm/_vm_phys.h`):
+The `un_pager` union is dispatch-by-object-type: `type` (`OBJT_VNODE`,
+`OBJT_DEFAULT`, `OBJT_DEVICE`, and so on) selects which member is live, and the
+pager functions in `sys/vm/` switch on it. The swap member's `swp_blks` is a
+`pctrie` — a radix trie indexed by the bits of an integer key, the same shape as
+the object's `rtree` above, used here as a lock-light key/value index. A tagged union was chosen over
+per-object storage for the operation pointers because the set of object types is
+fixed at compile time while the number of objects is not: the union costs no
+pointer per object and no per-object allocation for ops storage, while
+`pagertab[]` keeps the operation pointers in one global table indexed by `type`.
+The union also makes the storage for each type mutually exclusive, so a
+wrongly-typed object cannot be handed the wrong pager by accident. What it costs is that every pager call site in `sys/vm/`
+must switch on `type` explicitly rather than calling through one uniform set of
+ops, which is why `OBJT_*` cases are scattered through the object and pager
+code instead of being confined to a table. `resident_page_count` and
+`paging_in_progress` are counters that let the [page daemon](#glossary) and the object
+collapsing code make decisions without walking the radix tree.
+
+### `struct vm_page` — one page of physical memory
+
+From `sys/vm/vm_page.h:217`:
 
 ```c
-struct vm_page;
-#ifndef VM_PAGE_HAVE_PGLIST
-TAILQ_HEAD(pglist, vm_page);
-#define VM_PAGE_HAVE_PGLIST
-#endif
+struct vm_page {
+	union {
+		TAILQ_ENTRY(vm_page) q; /* page queue or free list (Q) */
+		struct {
+			SLIST_ENTRY(vm_page) ss; /* private slists */
+		} s;
+		struct {
+			u_long p;
+			u_long v;
+		} memguard;
+		struct {
+			void *slab;
+			void *zone;
+		} uma;
+	} plinks;
+	vm_object_t object;		/* which object am I in (O) */
+	vm_pindex_t pindex;		/* offset into object (O) */
+	vm_paddr_t phys_addr;		/* physical address of page (C) */
+	struct md_page md;		/* machine dependent stuff */
+	u_int ref_count;		/* page references (A) */
+	u_int busy_lock;		/* busy owners lock (A) */
+	union vm_page_astate a;		/* state accessed atomically (A) */
+	uint8_t order;			/* index of the buddy queue (F) */
+	uint8_t pool;			/* vm_phys freepool index (F) */
+	uint8_t flags;			/* page PG_* flags */
+	uint8_t oflags;			/* page VPO_* flags (O) */
+	int8_t psind;			/* pagesizes[] index (O) */
+	int8_t segind;			/* vm_phys segment index (C) */
+	/* NOTE that these must support one bit per DEV_BSIZE in a page */
+	/* so, on normal X86 kernels, they must be at least 8 bits wide */
+	vm_page_bits_t valid;		/* valid DEV_BSIZE chunk map (O,B) */
+	vm_page_bits_t dirty;		/* dirty DEV_BSIZE chunk map (M,B) */
+};
+```
 
+The letters in the comments are lock annotations, and they are the key to
+reading this struct: `(O)` means the object lock, `(B)` the busy lock, `(C)`
+const after boot, `(A)` atomic, `(F)` protected by the free mutex, `(Q)` the
+page queue lock, and `(M)` machine-dependent — the synchronization of `dirty`
+is a mix of machine-dependent `(M)` and busy `(B)` access, so the machine-
+independent layer must hold the page busy to operate on the field while the
+[pmap](#glossary) layer may set its bits without that lock (see the Advanced Notes
+dirty-bit passage below). `plinks` is a union because a `vm_page` is on exactly one list
+at a time — a page queue, a UMA private slist, or a free list — and reusing the
+same eight bytes for all three keeps `struct vm_page` small enough that a
+machine with gigabytes of RAM does not spend a large fraction of its memory
+merely describing it.
+
+`valid` and `dirty` are not booleans but bitmaps, one bit per `DEV_BSIZE` chunk
+of the page. The reason is partial I/O: a device may fill in only part of a page
+before failing or being interrupted, and the kernel must know precisely which of
+the eight 512-byte chunks are usable rather than either trusting the whole page or
+discarding it. The comment in `sys/vm/vm_page.h` around line 136 spells out the
+consequence:
+machine-independent code must hold the page busy to modify `dirty`, but "the
+pmap layer is permitted to set all bits within the field without holding that
+lock," because the hardware sets dirty bits on its own.
+
+### `struct pmap` — the amd64 page tables
+
+From `sys/amd64/include/pmap.h:322`:
+
+```c
+struct pmap {
+	struct mtx		pm_mtx;
+	pml4_entry_t		*pm_pmltop;	/* KVA of top level page table */
+	pml4_entry_t		*pm_pmltopu;	/* KVA of user top page table */
+	uint64_t		pm_cr3;
+	uint64_t		pm_ucr3;
+	TAILQ_HEAD(,pv_chunk)	pm_pvchunk;	/* list of mappings in pmap */
+	cpuset_t		pm_active;	/* active on cpus */
+	enum pmap_type		pm_type;	/* regular or nested tables */
+	struct pmap_statistics	pm_stats;	/* pmap statistics */
+	struct vm_radix		pm_root;	/* spare page table pages */
+	long			pm_eptgen;	/* EPT pmap generation id */
+	smr_t			pm_eptsmr;
+	int			pm_flags;
+	struct pmap_pcid	*pm_pcidp;
+	struct rangeset		pm_pkru;
+};
+```
+
+`pm_pmltop` and `pm_pmltopu` are the kernel and user top-level tables, and the
+comments name them as the [KVA](README_bcache.md#glossary) — kernel virtual address — of each, because the
+tables themselves are ordinary kernel memory and only the physical address
+inside each entry goes into the hardware. `pm_cr3`/`pm_ucr3` are the values
+loaded into the CR3 register to activate them. The split between kernel and user
+tables is what makes the kernel mapping survive a `PCID` switch or a user
+address-space switch: the kernel's entries are present in both. A PCID is a
+process-context identifier — a tag stored alongside each TLB entry so that
+entries belonging to different address spaces can coexist in the TLB instead of
+being flushed on every switch. `pm_pvchunk` is a list of `pv_chunk`s — the reverse mapping,
+"which address spaces map this physical page, and where" — which is the data
+structure that makes a [TLB shootdown](#glossary) — the cross-CPU invalidation of stale
+Translation Lookaside Buffer entries on every CPU that may hold them — possible
+at all: without a reverse mapping the kernel could not find the other CPUs to
+invalidate. `pm_root` is a radix
+tree of spare page-table pages, kept because allocating a page table page in the
+middle of a fault path is exactly the kind of allocation you would rather not
+have to make.
+
+The last two fields belong to nested paging. `pm_eptgen` is a generation counter
+and `pm_eptsmr` is a safe-memory-reclaim handle for the EPT tables, where EPT
+means *extended page tables* — the second level of translation used by
+hardware-assisted virtualization, in which the CPU walks a guest physical
+address through EPT to a host physical address. Because a guest can be
+suspended and resumed while its EPT tables are still referenced, the EPT pmap
+carries its own generation id and its own SMR context rather than reusing the
+regular table's lifetime rules; `pm_type` is what selects between them, and it is the three-valued
+`enum pmap_type` in `sys/amd64/include/pmap.h` — `PT_X86`, `PT_EPT`, `PT_RVI` —
+that the bit-accessor helpers switch on in the Deep Dive.
+
+The machine-independent statistics contract is in `sys/vm/pmap.h`:
+
+```c
+struct pmap_statistics {
+	long resident_count;	/* # of pages mapped (total) */
+	long wired_count;	/* # of pages wired */
+};
+```
+
+### `struct vm_phys_seg` and the buddy free queues
+
+From `sys/vm/_vm_phys.h:49` and `:54`:
+
+```c
 struct vm_freelist {
 	struct pglist pl;
 	int lcnt;
@@ -131,14 +522,349 @@ struct vm_phys_seg {
 	int		domain;
 	struct vm_freelist (*free_queues)[VM_NFREEPOOL][VM_NFREEORDER_MAX];
 };
-
-extern struct vm_phys_seg vm_phys_segs[];
-extern int vm_phys_nsegs;
 ```
 
-`vm_phys_segs[]` is the array of physical segments (one per NUMA domain's contiguous range). Each segment's `free_queues` is a two-dimensional table indexed first by pool and then by order, so `free_queues[pool][order]` is the `TAILQ` of free blocks of that size in that domain. `vm_freelist` is one such list: a `pglist` of pages plus an `lcnt` count. The `first_page` field is the `vm_page` that corresponds to the segment's first physical page; the `PHYS_TO_VM_PAGE()` macro in `sys/vm/vm_page.h` recovers that pointer from any physical address by subtracting the segment start and scaling by page size.
+`free_queues` is a pointer to a two-dimensional array indexed by free pool and
+by order; the segment does not own the storage, it points into the per-domain
+global table in `sys/vm/vm_phys.c` (see the Deep Dive). Order is the base-2
+logarithm of the number of contiguous pages: order 0 is one page, order 12 is a 16 MiB superpage on a 4 KiB-page system — a single page-table entry that maps a large contiguous run of memory instead of 4096 separate 4 KiB entries. This is the buddy allocator proper. The reason for power-of-two granularity is that it makes
+splitting and coalescing exact: a block of order *n* splits into two blocks of
+order *n-1* with no waste, and two physically adjacent order-*n* blocks whose
+addresses differ only in the *n*-th bit are each other's only possible partner.
+Textbooks describe the same structure for general kernel heaps — the Linux
+chapter of *Operating System Concepts* calls it a "buddy-heap" and notes that
+"a larger free region will be subdivided into two partners to satisfy the
+request" and that "separate linked lists are used to record the free memory
+regions of each allowable size."
 
-**The pager interface** (`sys/vm/vm_pager.h`). Every pager implements a `pagerops` table; the VM layer calls into it by name, which is what decouples the VM core from the backing store:
+The per-segment placement of `free_queues` is a NUMA (non-uniform memory
+access — memory whose latency depends on which CPU asks) decision, and it is
+worth being precise about how the four dimensions of the global table collapse
+into the two the segment sees. The leading indices *are* carried by the
+pointer: at boot each segment's `free_queues` is set to the address of its own
+slice, `&vm_phys_free_queues[domain][freelist]`, so the domain and free-list
+indices are resolved once and baked into the pointer, leaving only the
+`[VM_NFREEPOOL][VM_NFREEORDER_MAX]` dimensions to be indexed at run time. The
+segment stores the domain separately, in its own `domain` field, because that
+index is needed for something the pointer no longer encodes: a free is
+protected by the `vmd_free_mtx` of the *domain* the page belongs to — that is
+the `MAXMEMDOM` index — not by the segment. The free-list index is the other
+partition, used for devices with addressing limits, and it too is already baked
+into the pointer. So the chain is: segment tells you the domain, domain selects
+the lock, and the free-list partition — which the pointer already points inside
+of — selects which queue within it. A caller therefore supplies only `pool` and
+`order`; it never indexes the domain or the free list itself. Free pages therefore return
+to the queue of the domain they came from, so a CPU allocating memory gets
+memory from its own local domain without a lock that spans the machine.
+
+### `struct vm_pagequeue` and `struct vm_domain`
+
+From `sys/vm/vm_pagequeue.h:65`:
+
+```c
+struct vm_pagequeue {
+	struct mtx	pq_mutex;
+	struct pglist	pq_pl;
+	int		pq_cnt;
+	const char	* const pq_name;
+	uint64_t	pq_pdpages;
+} __aligned(CACHE_LINE_SIZE);
+```
+
+Pages are sorted into queues by how eagerly they should be reclaimed. The
+design rationale is written out in the comment block above the struct: "each of
+the paging queues operates in a LRU fashion. A page is typically placed in a
+wired or active state initially... The VM system ages the page by scanning pages
+in a more active paging queue (LRU) in order to move them to a less-active
+paging queue." Multiple queues rather than one exist because a single LRU
+(least recently used) list cannot distinguish "recently referenced and worth
+keeping" from "free and ready to hand out" from "dirty and needs writing
+before it can be reused" —
+those need different scan policies and different locks.
+
+`struct vm_domain` (same file, line 235) is the per-NUMA-domain control block:
+
+```c
+struct vm_domain {
+	struct vm_pagequeue vmd_pagequeues[PQ_COUNT];
+	struct mtx_padalign vmd_free_mtx;
+	struct mtx_padalign vmd_pageout_mtx;
+	struct vm_pgcache {
+		int domain;
+		int pool;
+		uma_zone_t zone;
+	} vmd_pgcache[VM_NFREEPOOL];
+	struct vmem *vmd_kernel_arena;	/* (c) per-domain kva R/W arena. */
+	struct vmem *vmd_kernel_rwx_arena; /* (c) per-domain kva R/W/X arena. */
+	struct vmem *vmd_kernel_nofree_arena; /* (c) per-domain kva NOFREE arena. */
+	u_int vmd_domain;		/* (c) Domain number. */
+	u_int vmd_page_count;		/* (c) Total page count. */
+	long vmd_segs;			/* (c) bitmask of the segments */
+	struct pglist vmd_nofreeq;	/* (f) NOFREE page bump allocator. */
+	u_int __aligned(CACHE_LINE_SIZE) vmd_free_count; /* (a,f) free page count */
+	u_int vmd_pageout_deficit;	/* (a) Estimated number of pages deficit */
+	uint8_t vmd_pad[CACHE_LINE_SIZE - (sizeof(u_int) * 2)];
+
+	/* Paging control variables, used within single threaded page daemon. */
+	struct pidctrl vmd_pid;		/* Pageout controller. */
+	bool vmd_oom;			/* An OOM kill was requested. */
+	bool vmd_helper_threads_enabled;/* Use multiple threads to scan. */
+	u_int vmd_inactive_threads;	/* Number of extra helper threads. */
+	u_int vmd_inactive_shortage;		/* Per-thread shortage. */
+	blockcount_t vmd_inactive_running;	/* Number of inactive threads. */
+	blockcount_t vmd_inactive_starting;	/* Number of threads started. */
+	u_int vmd_addl_shortage;	/* (a) Shortage accumulator. */
+	u_int vmd_inactive_freed;	/* (a) Successful inactive frees. */
+	u_int vmd_inactive_us;		/* (a) Microseconds for above. */
+	u_int vmd_inactive_pps;		/* Exponential decay frees/second. */
+	int vmd_oom_seq;
+	/* ... remaining paging-control and statistics fields elided ... */
+};
+```
+
+`vmd_free_count` and `vmd_pageout_deficit` share a cache line deliberately —
+they are the two values read on every allocation and every page daemon pass, and
+putting them together avoids pulling in two lines per operation. `vmd_pid` is a
+PID controller: the page daemon does not scan a fixed number of pages per pass
+but adjusts its scan rate from feedback, because a fixed rate is either too
+slow when memory pressure arrives suddenly or wasteful when there is none.
+`vmd_pgcache` is a per-domain cache of `vm_page` structures itself, so that
+allocating a page descriptor does not require a global lock.
+
+### UMA: `uma_keg` and `uma_zone`
+
+From `sys/vm/uma_int.h:335`:
+
+```c
+struct uma_keg {
+	struct uma_hash	uk_hash;
+	LIST_HEAD(,uma_zone)	uk_zones;	/* Keg's zones */
+
+	struct domainset_ref uk_dr;	/* Domain selection policy. */
+	uint32_t	uk_align;	/* Alignment mask */
+	uint32_t	uk_reserve;	/* Number of reserved items. */
+	uint32_t	uk_size;	/* Requested size of each item */
+	uint32_t	uk_rsize;	/* Real size of each item */
+
+	uma_init	uk_init;	/* Keg's init routine */
+	uma_fini	uk_fini;	/* Keg's fini routine */
+	uma_alloc	uk_allocf;	/* Allocation function */
+	uma_free	uk_freef;	/* Free routine */
+
+	u_long		uk_offset;	/* Next free offset from base KVA */
+	void		*uk_kva;	/* Zone base KVA */
+
+	uint32_t	uk_pgoff;	/* Offset to uma_slab struct */
+	uint16_t	uk_ppera;	/* pages per allocation from backend */
+	uint16_t	uk_ipers;	/* Items per slab */
+	uint32_t	uk_flags;	/* Internal flags */
+
+	/* Least used fields go to the last cache line. */
+	const char	*uk_name;		/* Name of creating zone. */
+	LIST_ENTRY(uma_keg)	uk_link;	/* List of all kegs */
+
+	/* Must be last, variable sized. */
+	struct uma_domain	uk_domain[];	/* Keg's slab lists. */
+};
+```
+
+A *keg* is UMA's unit of ownership for one item size: it holds the slabs and
+the per-domain slab lists, and every zone requesting that size shares the
+same keg. The keg/zone split answers a question the naive design gets
+wrong. If every
+zone owned its own memory, then two zones asking for 64-byte items would each
+pull separate pages from the allocator and neither would be able to reuse the
+other's freed items — internal fragmentation would be paid twice. A `uma_keg`
+instead owns memory for one *item size*, and multiple `uma_zone`s with the same
+size share kegs (`uk_zones` is the list). `uk_rsize` is the real size after
+rounding up for alignment; `uk_ipers` is items per slab; `uk_ppera` is pages per
+[backend](../kern/README_kdb.md#glossary) allocation. `uk_domain[]` is a flexible array member because the number
+of NUMA domains is not known at compile time, and each domain needs its own
+slab lists.
+
+From `sys/vm/uma_int.h:460`, the zone side (abridged, with the original cache-
+line comments intact):
+
+```c
+struct uma_zone {
+	/* Offset 0, used in alloc/free fast/medium fast path and const. */
+	uint32_t	uz_flags;	/* Flags inherited from kegs */
+	uint32_t	uz_size;	/* Size inherited from kegs */
+	uma_ctor	uz_ctor;	/* Constructor for each allocation */
+	uma_dtor	uz_dtor;	/* Destructor */
+	smr_t		uz_smr;		/* Safe memory reclaim context. */
+	uint64_t	uz_max_items;	/* Maximum number of items to alloc */
+	uint64_t	uz_bucket_max;	/* Maximum bucket cache size */
+	uint16_t	uz_bucket_size;	/* Number of items in full bucket */
+	uint16_t	uz_bucket_size_max; /* Maximum number of bucket items */
+	uint32_t	uz_sleepers;	/* Threads sleeping on limit */
+	counter_u64_t	uz_xdomain;	/* Total number of cross-domain frees */
+
+	/* Offset 64, used in bucket replenish. */
+	uma_keg_t	uz_keg;		/* This zone's keg if !CACHE */
+	uma_import	uz_import;	/* Import new memory to cache. */
+	uma_release	uz_release;	/* Release memory from cache. */
+	void		*uz_arg;	/* Import/release argument. */
+	...
+	/* Offset 256. */
+	struct mtx	uz_cross_lock;	/* Cross domain free lock */
+
+	/*
+	 * This HAS to be the last item because we adjust the zone size
+	 * based on NCPU and then allocate the space for the zones.
+	 */
+	struct uma_cache	uz_cpu[]; /* Per cpu caches */
+
+	/* domains follow here. */
+};
+```
+
+The comments naming the offsets that survive the abridgement above — 0, 64 and
+256 — are not decoration; the elided middle carries the same kind of marker for
+the intervening cache lines. They are the reason the fields are in this order. The fast allocation path touches
+only the first cache line; the bucket-replenish path — the code that refills a CPU's bucket cache, a cache of items of one size [class](../geom/README.md#glossary) drawn from a keg's slab — touches the second;
+statistics and [sysctl](../kern/README_cred.md#glossary) bookkeeping are pushed to the end so that a hot allocation
+on one CPU does not drag in a line that another CPU is hammering with counters.
+`uz_cpu[]` is a per-CPU array of bucket caches. A *bucket* is a cache of items of one size class drawn from a keg's slab; because it belongs to a single CPU it can be popped without taking the keg lock, which is what makes the fast path fast. Each CPU has three of them — an allocation bucket, a free bucket, and a cross-domain bucket for items freed on a CPU other than the one that allocated them (`struct uma_cache` in `sys/vm/uma_int.h`) — and the trailing comment about adjusting the size "based on NCPU" is exactly why `uz_cpu[]` is a flexible array member.
+`uz_smr` is a safe-memory-reclaim context, which exists because freeing an item
+that another CPU might still be dereferencing cannot be done immediately — the
+item goes on a deferred list and is actually recycled only after a grace period
+during which no CPU can be inside a read-side critical section.
+
+## Deep Dive
+
+### Tracing a page fault
+
+`vm_fault()` in `sys/vm/vm_fault.c` is the entry point for every trap the CPU
+takes because of a bad or missing translation. It is a large function, and it
+uses a single `struct faultstate` (defined at `sys/vm/vm_fault.c:119`) as its
+working set, which is worth reading in full because it doubles as documentation
+of every decision the handler makes:
+
+```c
+struct faultstate {
+	/* Fault parameters. */
+	vm_offset_t	vaddr;
+	vm_page_t	*m_hold;
+	vm_prot_t	fault_type;
+	vm_prot_t	prot;
+	int		fault_flags;
+	boolean_t	wired;
+
+	/* Control state. */
+	struct timeval	oom_start_time;
+	bool		oom_started;
+	int		nera;
+	bool		can_read_lock;
+
+	/* Page reference for cow. */
+	vm_page_t m_cow;
+
+	/* Current object. */
+	vm_object_t	object;
+	vm_pindex_t	pindex;
+	vm_page_t	m;
+	bool		m_needs_zeroing;
+
+	/* Top-level map object. */
+	vm_object_t	first_object;
+	vm_pindex_t	first_pindex;
+	vm_page_t	first_m;
+
+	/* Map state. */
+	vm_map_t	map;
+	vm_map_entry_t	entry;
+	int		map_generation;
+	bool		lookup_still_valid;
+
+	/* Vnode if locked. */
+	struct vnode	*vp;
+};
+```
+
+Note the distinction between `object`/`pindex`/`m` (the current position as the
+handler walks down a shadow chain) and `first_object`/`first_pindex`/`first_m`
+(the top of the chain). The handler has to remember both because a copy-on-write
+decision is made against the *current* object while the page that ends up being
+installed is often taken from the *first* one. `map_generation` and
+`lookup_still_valid` are the retry mechanism: the fault path drops and retakes
+locks, and if the map changed underneath it, the whole lookup must be redone.
+
+The tail of the handler shows the payoff. From `sys/vm/vm_fault.c` around line
+1900:
+
+```c
+	if (fs.m_cow != NULL) {
+		KASSERT(vm_page_none_valid(fs.m),
+		    ("vm_fault: page %p is already valid", fs.m_cow));
+		vm_page_valid(fs.m);
+	}
+
+	/*
+	 * Page must be completely valid or it is not fit to
+	 * map into user space.  vm_pager_get_pages() ensures this.
+	 */
+	vm_page_assert_busied(fs.m);
+	KASSERT(vm_page_all_valid(fs.m),
+	    ("vm_fault: page %p partially invalid", fs.m));
+
+	vm_fault_dirty(&fs, fs.m);
+
+	/*
+	 * Put this page into the physical map.  We had to do the unlock above
+	 * because pmap_enter() may sleep.  We don't put the page
+	 * back on the active queue until later so that the pageout daemon
+	 * won't find it (yet).
+	 */
+	pmap_enter(fs.map->pmap, vaddr, fs.m, fs.prot,
+	    fs.fault_type | (fs.wired ? PMAP_ENTER_WIRED : 0), 0);
+```
+
+Three things are worth pausing on. First, the copy-on-write page is marked valid
+*here* and not earlier — the comment above explains that marking it valid sooner
+"can end up with a shadowed, mapped page in the backing object, which violates
+an invariant of `vm_object_collapse()` that shadowed pages are not mapped."
+Second, `pmap_enter()` may sleep, which is why the object lock has already been
+dropped by this point ("We had to do the unlock above") while the pmap lock is
+still held; a fault handler is not atomic. Third, the page is
+deliberately *not* put on the active queue yet, so that the page daemon cannot
+select it while the mapping is still being installed.
+
+Immediately after, the handler decides whether to prefetch:
+
+```c
+	if (faultcount != 1 && (fs.fault_flags & VM_FAULT_WIRE) == 0 &&
+	    fs.wired == 0)
+		vm_fault_prefault(&fs, vaddr,
+		    faultcount > 0 ? behind : PFBAK,
+		    faultcount > 0 ? ahead : PFFOR, false);
+```
+
+and then releases the page to the page daemon's reach:
+
+```c
+	if ((fs.fault_flags & VM_FAULT_WIRE) != 0)
+		vm_page_wire(fs.m);
+	else
+		vm_page_activate(fs.m);
+```
+
+`vm_page_wire()` pins it; `vm_page_activate()` puts it on the active queue where
+the page daemon may later age it down. At the end of a hard fault the handler
+bumps `curthread->td_ru.ru_majflt++`, and for a soft fault `ru_minflt++` — the
+same counters [`getrusage(2)`](../../lib/libsys/getrusage.2) reports. `curthread` is the per-CPU pointer to the
+current `struct thread`, and it is safe to dereference here without any locking
+because the only thing that could change it on this CPU is a context switch
+(the switch of the CPU from one thread's register state to another's, which
+reloads `curthread`) or an interrupt, and an interrupt on this CPU runs on
+this same thread.
+
+### Filling the page: the pagers
+
+When the radix lookup finds no resident page, `vm_fault()` has to ask whoever
+owns the object's contents to supply one. That is the pager's job, and the
+dispatch is a single indexed call. `sys/vm/vm_pager.h` declares the operation
+table:
 
 ```c
 struct pagerops {
@@ -151,139 +877,531 @@ struct pagerops {
 	pgo_putpages_t		*pgo_putpages;		/* Put (write) page. */
 	pgo_haspage_t		*pgo_haspage;		/* Query page. */
 	pgo_populate_t		*pgo_populate;		/* Bulk spec pagein. */
-	pgo_pageunswapped_t	*pgo_pageunswapped;
-	pgo_writecount_t	*pgo_update_writecount;
-	pgo_writecount_t	*pgo_release_writecount;
-	pgo_set_writeable_dirty_t *pgo_set_writeable_dirty;
-	pgo_mightbedirty_t	*pgo_mightbedirty;
-	pgo_getvp_t		*pgo_getvp;
-	/* ... further callbacks (freespace, page_inserted, page_removed,
-	 *     can_alloc_page) follow in the same header ... */
+	...
+	pgo_page_inserted_t	*pgo_page_inserted;
+	pgo_page_removed_t	*pgo_page_removed;
+	pgo_can_alloc_page_t	*pgo_can_alloc_page;
 };
 ```
 
-The type aliases that the function pointers use are defined just above the structure in the same header, for example `pgo_getpages_t` is `int pgo_getpages_t(vm_object_t, vm_page_t *, int, int *, int *)` and `pgo_putpages_t` is `void pgo_putpages_t(vm_object_t, vm_page_t *, int, int, int *)`.
-
-**The pmap statistics and the machine pmap** (`sys/vm/pmap.h`, `sys/amd64/include/pmap.h`). The machine-independent header requires every pmap implementation to report two counters:
+and the table that selects one, indexed by the object's `type`:
 
 ```c
-struct pmap_statistics {
-	long resident_count;	/* # of pages mapped (total) */
-	long wired_count;	/* # of pages wired */
-};
+extern const struct pagerops *pagertab[] __read_mostly;
+
+int vm_pager_get_pages(vm_object_t, vm_page_t *, int, int *, int *);
 ```
 
-On x86_64 the machine-dependent `struct pmap` (in `sys/amd64/include/pmap.h`) holds, among other fields, the pmap lock (`pm_mtx`) and the per-process page-table-base registers `pm_cr3` and `pm_ucr3`. The `md_page` structure (also in that header) is the per-physical-page machine state; it carries the PV list and the PAT mode. The amd64 pmap defines its page-attribute bits in terms of the raw x86 PTE bits, with a few repurposed "available" bits as FreeBSD's own pseudo-flags:
+The two structures play different roles, which is why both exist. `pagertab[]`
+is one global table indexed by `object->type`, so the operation pointers cost
+nothing per object; the `un_pager` union in `struct vm_object` is the per-object
+*private state* that the selected operation set needs — the [vnode](../kern/README_syscall.md#glossary)'s size and
+write-mapping count, the device's `cdev_pager_ops`, the swap device's block `pctrie` —
+FreeBSD's per-CPU radix trie, a lock-light key/value index that lets readers
+walk it without holding a global lock. A call site still has to switch on `type`
+to reach the right union member, which is the cost the union discussion above
+describes.
+
+The return values are enumerated in the same header and are worth knowing,
+because they are what the fault path branches on: `VM_PAGER_OK` (the page is
+now completely valid), `VM_PAGER_BAD` (the requested range is out of bounds),
+`VM_PAGER_FAIL` (in range but does not exist — for a file, a sparse or
+truncated hole), `VM_PAGER_PEND` (initiated but not completed, so the caller
+must wait), `VM_PAGER_ERROR` (an I/O error on data that exists), and
+`VM_PAGER_AGAIN` (a temporary resource shortage). Only `VM_PAGER_OK` leaves a
+page fit to map, which is what the `vm_page_assert_busied()` and
+`vm_page_all_valid()` assertions in the fault path are checking.
+
+The implementations in `sys/vm/` differ in where the bytes come from.
+`vnode_pager.c` (`OBJT_VNODE`) reads the object's file through the vnode layer — a `vnode` being the kernel's per-open-file object, the thing a file descriptor resolves to —
+and is the pager for every memory-mapped file and executable text page;
+`swap_pager.c` reads back pages that the page daemon wrote out, using the
+`swp_blks` `pctrie` to find a swapped page's device and block;
+`device_pager.c` (`OBJT_DEVICE`) hands the request to the driver's
+`cdev_pager_ops`, which is how a driver-backed mapping such as a device's
+registers gets filled; `phys_pager.c` (`OBJT_PHYS`) maps physical address
+ranges directly and has no backing store at all, since the "contents" are
+already wherever the caller pointed; and `vm_pager.c` holds the
+stub `pagerops` (`deadpagerops`) and the `pagertab[]` dispatch table itself;
+anonymous memory (pages with no backing store — no file, no device — whose contents are defined to be zeroes) and copy-on-write destinations are zero-filled by
+`vm_page_alloc()` in `sys/vm/vm_page.c` via the `PG_ZERO` flag.
+`vm_pager_allocate()` is what attaches one to a new object, taking the
+`objtype_t` that later indexes `pagertab[]`.
+
+### `fork()` and `vm_fault_copy_entry()`
+
+`vm_fault_copy_entry()` in `sys/vm/vm_fault.c` (around line 2288) is what
+`fork()` calls for each map entry. Its documented contract is short:
 
 ```c
-#define	PG_W		X86_PG_AVAIL3	/* "Wired" pseudoflag */
-#define	PG_MANAGED	X86_PG_AVAIL2
-#define	PG_PROMOTED	X86_PG_AVAIL(54)	/* PDE only */
+ *	In/out conditions:
+ *		The source and destination maps must be locked for write.
+ *		The source map entry must be wired down (or be a sharing map
+ *		entry corresponding to a main map entry that is wired down).
 ```
 
-`PG_W` (wired) and `PG_MANAGED` are stored in PTE bits that the hardware ignores, which is how the kernel marks pages as wired or as managed by the VM without spending a real hardware bit.
+The interesting part is the choice it makes about the destination object:
 
-## Deep Dive
+```c
+	src_object = src_entry->object.vm_object;
+	src_pindex = OFF_TO_IDX(src_entry->offset);
 
-### Tracing a page fault
+	if (upgrade && (dst_entry->eflags & MAP_ENTRY_NEEDS_COPY) == 0) {
+		dst_object = src_object;
+		vm_object_reference(dst_object);
+	} else {
+		/*
+		 * Create the top-level object for the destination entry.
+		 * Doesn't actually shadow anything - we copy the pages
+		 * directly.
+		 */
+		dst_object = vm_object_allocate_anon(atop(dst_entry->end -
+		    dst_entry->start), NULL, NULL);
+```
 
-The trap entry for a missing page is `vm_fault_trap()` (declared in `sys/vm/vm_extern.h`), which hands off to `vm_fault()`, the main fault routine in `sys/vm/vm_fault.c`. The routine works in a fixed sequence:
+and, earlier in the same function, the protection handling:
 
-1. **Find the map entry.** The faulting virtual address is looked up in the [thread](../kern/README_process.md#glossary)'s `vm_map`. Because the map is a red-black tree of `vm_map_entry`, this is an O(log n) search for the entry whose `start`/`end` range contains the address. The entry's `union vm_map_object` tells the routine whether the region is backed by a `vm_object` or by a shared map.
+```c
+	access = prot = dst_entry->protection;
+	if (!upgrade)
+		access &= ~VM_PROT_WRITE;
+```
 
-2. **Resolve the object and offset.** The entry's offset, plus the page-within-the-entry, gives the object's page index (`pindex`). The routine then asks the object's radix tree whether a `vm_page` is already resident at that index. This is the fast path: if the page is resident, the fault is just a protection or access-bit issue and no I/O is needed.
+That single line is copy-on-write. The child's mappings are installed as
+read-only in the pmap even though the entry's `protection` says writable. When
+the child writes, the CPU faults, `vm_fault()` sees a write to a read-only
+mapping, allocates a fresh page, copies the contents, and only then grants write
+permission. Pages the child never writes are never duplicated.
 
-3. **If not resident, ask the pager.** When no resident page exists, the routine calls the object's pager through the `pagerops` table. For a file-backed object that is `vnode_pager_getpages()`; for swap it is the swap pager's `getpages`; for a character device it is `dev_pager_getpages()` (in `sys/vm/device_pager.c`); for a direct physical mapping it is `phys_pager_getpages()` (in `sys/vm/phys_pager.c`). The pager fills the page and returns it. `vm_fault_object_needs_getpages()` is the helper that decides whether the object actually needs a page-in at all.
+### Installing the mapping: `pmap_enter()` and the amd64 implementation
 
-4. **Map the page in.** With a resident, valid `vm_page` in hand, the fault calls `pmap_enter()` in `sys/amd64/amd64/pmap.c` to install the PTE for the faulting virtual address. `pmap_enter()` walks the PML4/PDPE/PDE hierarchy, allocating intermediate page-table pages as needed, writes the PTE with the correct protection bits, and updates the PV list so the physical page now knows it is mapped at this virtual address. For the common case where the PDE already exists, `pmap_enter_quick()` takes a lighter-weight path that skips the intermediate-table allocation.
+`sys/amd64/amd64/pmap.c` is where the machine-independent fault path lands. The
+public entry point is `pmap_enter()`; for a superpage it delegates to
+`pmap_enter_pde()`, whose [opening](../cam/README.md#glossary) lines are a compact statement of the
+architecture's preconditions:
 
-5. **Handle copy-on-write.** If the fault is a write to a page that is shared (for example, a page the child inherited from the parent at `fork()`), the routine must first duplicate the page. `vm_fault_might_be_cow()` is the predicate that detects this case. The new page is allocated, the contents copied, and the child's PTE pointed at the copy, so subsequent writes in the child do not clobber the parent's data.
+```c
+static int
+pmap_enter_pde(pmap_t pmap, vm_offset_t va, pd_entry_t newpde, u_int flags,
+    vm_page_t m, struct rwlock **lockp)
+{
+	struct spglist free;
+	pd_entry_t oldpde, *pde;
+	pt_entry_t PG_G, PG_RW, PG_V;
+	vm_page_t mt, pdpg;
+	vm_page_t uwptpg;
 
-6. **Release the page and unlock.** The fault finishes with `vm_fault_page_release()` (or `vm_fault_page_free()` if the page turned out to be unneeded), which drops the page's busy lock and returns it to the appropriate page queue. The map lock is released by `vm_fault_unlock_map()` and the vnode, if one was held, by `vm_fault_unlock_vp()`.
+	PG_G = pmap_global_bit(pmap);
+	PG_RW = pmap_rw_bit(pmap);
+	KASSERT((newpde & (pmap_modified_bit(pmap) | PG_RW)) != PG_RW,
+	    ("pmap_enter_pde: newpde is missing PG_M"));
+	KASSERT((flags & (PMAP_ENTER_NOREPLACE | PMAP_ENTER_NORECLAIM)) !=
+	    PMAP_ENTER_NORECLAIM,
+	    ("pmap_enter_pde: flags is missing PMAP_ENTER_NOREPLACE"));
+	PG_V = pmap_valid_bit(pmap);
+	PMAP_LOCK_ASSERT(pmap, MA_OWNED);
+```
 
-The whole routine is written to release locks as early as possible — note the dedicated `vm_fault_unlock_map()`, `vm_fault_unlock_vp()`, and `vm_fault_unlock_and_deallocate()` helpers — because the pager's I/O can block, and the kernel does not want to hold the map lock across a disk read.
+Three things this fixes in place. First, the caller must already hold the pmap
+lock — `PMAP_LOCK_ASSERT(pmap, MA_OWNED)` — and that precondition is never
+relaxed: what the fault path drops before calling in is the *object* lock
+(`VM_OBJECT_WUNLOCK(fs.object)`), not `pmap->pm_mtx`. The pmap lock is a
+sleepable mutex, so it can be held across the point where `pmap_enter()` may
+sleep; dropping it would both break the assertion and let another CPU mutate
+the page tables underneath this mapping. Second, the bit masks are
+not constants: `pmap_global_bit()`, `pmap_rw_bit()`, `pmap_modified_bit()` and
+`pmap_valid_bit()` all switch on `pmap->pm_type`, so the same code path serves a
+regular x86 table (`PT_X86`), one of AMD's nested page tables (`PT_RVI`,
+Rapid Virtualization Indexing — the AMD counterpart of EPT, selected when the
+machine's [hypervisor](../dev/pci/README.md#glossary) support is AMD's rather than Intel's), and an EPT table
+(`PT_EPT`), the latter two with the accessed and dirty bits emulated in
+software. Third, the `KASSERT` that `newpde` is not `PG_RW` without `PG_M` is the
+invariant the fault path must satisfy before it calls in: a writable mapping is never installed
+without the dirty bit already set.
 
-### Tracing a page allocation
+The rest of the function is the allocation and replacement policy, and the
+comments state the return codes precisely — `KERN_FAILURE` if
+`PMAP_ENTER_NOREPLACE` was specified and a 4 KiB mapping already exists in the
+2 MiB range, `KERN_NO_SPACE` if a 2 MiB mapping already exists there, and
+`KERN_RESOURCE_SHORTAGE` if `PMAP_ENTER_NOSLEEP` was specified and a page table
+page allocation failed. That last case is the one the Advanced Notes section
+connects to the interrupt-priority allocation panic.
 
-Every VM page allocation enters through `vm_page_alloc()` in `sys/vm/vm_page.c`. The call chain is:
+The cross-CPU half of the contract is not in `pmap.c` at all. The [IPI](#glossary) — inter-processor interrupt, a software interrupt one CPU sends to one
+or more others — vectors are installed in `sys/amd64/amd64/mp_machdep.c`:
 
-- `vm_page_alloc()` is the public entry point. It calls `vm_page_alloc_iter()`, which iterates over NUMA domains (via the `vm_domainset` iterator in `sys/vm/vm_domainset.c`) and, for each domain, asks the buddy allocator for a free page.
-- The buddy allocator lives in `sys/vm/vm_phys.c`. It consults the `free_queues[pool][order]` table in the relevant `vm_phys_seg`, popping a page from the free list of the requested size. If the requested size is not a power of two that has a free block, it splits a larger block from a higher order.
-- The returned physical address is converted to a `vm_page` pointer by `PHYS_TO_VM_PAGE()` (in `sys/vm/vm_page.h`), which uses the segment's `first_page` field and the page's offset within the segment.
-- The `vm_page` is initialized with its physical address, its queue state, and its position in the object's radix tree, and returned to the caller.
+```c
+	/* Install an inter-CPU IPI for cache and TLB invalidations. */
+	setidt(IPI_INVLOP, pti ? IDTVEC(invlop_pti) : IDTVEC(invlop),
+	    SDT_SYSIGT, SEL_KPL, 0);
+```
 
-The reverse operation, `vm_page_free()` (also in `vm_page.c`), walks the same path in the other direction: it clears the page's object and queue state, then returns the page to the buddy allocator, which coalesces it with its free buddy if one exists. `vm_page_free_prep()` does the bookkeeping (clearing the page, updating the object's radix tree) and `vm_page_free_toq()` does the actual return to the free list. `vm_page_free_zero()` is a variant that zeroes the page before returning it, used when the page's contents must not survive.
+with the targeted variant selected through a function pointer at load time:
 
-### Tracing a UMA allocation
+```c
+smp_targeted_tlb_shootdown_t smp_targeted_tlb_shootdown =
+    &smp_targeted_tlb_shootdown_native;
+```
 
-UMA allocations enter through `uma_zalloc()` (in `sys/vm/uma.h`), which is a thin wrapper over the per-zone fast path in `sys/vm/uma_core.c`. The common case is:
+This is the mechanism behind the `pm_pvchunk` reverse mapping described above:
+`pmap` finds the address spaces mapping a physical page, `mp_machdep.c` sends
+them an IPI, and the handler on each remote CPU performs the actual invalidation.
+It is also why the diagram's `TLB invalidate affected entries` message runs from `CPU` back to `MP` rather than terminating inside `PM`: the invalidation is performed by the handler running on each remote CPU, so `pmap.c` only asks for the shootdown and never performs it itself.
 
-- `uma_zalloc()` looks at the zone's per-CPU cache (`uma_cache`) and, if the local cache has a free item, returns it immediately without taking any shared lock. This is the `cache_alloc()` path.
-- If the local cache is empty, `cache_alloc_retry()` refills it. The refill pulls a batch of items from the zone's keg. If the keg has no items in its free slabs, `keg_fetch_slab()` (in `sys/vm/uma_core.c`) obtains a new slab, and `keg_alloc_slab()` carves it out of the buddy allocator by calling `vm_page_alloc_contig()` for a physically contiguous run of pages.
-- The slab is subdivided into items, the free items are added to the keg's free list, and the per-CPU cache is refilled.
+### Collapsing and coalescing objects: `sys/vm/vm_object.c`
 
-The two-level keg/zone design pays off here: `keg_fetch_free_slab()` and `keg_free_slab()` operate on the keg's slab pool, which is shared by every zone that points at that keg. So when two zones have the same item size and alignment, they draw from the same slabs instead of each maintaining its own, and the per-CPU caches in `uma_cache_bucket` (in `sys/vm/uma_int.h`) keep the hot path lock-free.
+`vm_object_collapse()` is what pulls a shadowed object's pages back into its
+`backing_object` once the shadow is no longer needed. Its caller
+`vm_object_coalesce()` shows the guard conditions that matter, and why the
+`shadow_count` field exists:
 
-### The page daemon
+```c
+	VM_OBJECT_WLOCK(prev_object);
+	/*
+	 * Try to collapse the object first.
+	 */
+	vm_object_collapse(prev_object);
 
-When free memory drops below a threshold, the per-domain page daemon (one per `vm_domain`, in `sys/vm/vm_pagequeue.h`) wakes up and runs a scan. The scan state is the `scan_state` structure in `sys/vm/vm_pageout.c`, which holds a `vm_batchqueue` (`bq`), the page queue it is scanning (`pq`), a `marker` position, a `maxscan` bound, and a `scanned` count. The daemon walks the inactive queue, aging pages and writing out dirty ones through their pager's `putpages` callback, until enough memory is free. The `vm_domain` structure (in `vm_pagequeue.h`) holds the page queues (`vmd_pagequeues[PQ_COUNT]`), the free-list lock (`vmd_free_mtx`), and the pageout lock (`vmd_pageout_mtx`), and is aligned to a cache line so that the daemon's counters do not share a cache line with the free-list path.
+	/*
+	 * Can't coalesce if: . more than one reference . paged out . shadows
+	 * another object . has a copy elsewhere (any of which mean that the
+	 * pages not mapped to prev_entry may be in use anyway)
+	 */
+	if (prev_object->backing_object != NULL) {
+		VM_OBJECT_WUNLOCK(prev_object);
+		return (FALSE);
+	}
+```
+
+Collapse runs *before* the coalescing decision, and the `backing_object != NULL`
+test afterwards is the shadow check: an object that is still a shadow cannot be
+merged, because the pages it appears to own may belong to the parent and may be
+in use by the parent's mappings. The `ref_count > 1` and `OBJ_ONEMAPPING` tests
+that follow are the same argument in a different form.
+
+### Freeing pages: `sys/vm/vm_page.c`
+
+The free path has to cope with pages that are in flight. `vm_page.c` scans
+physical memory in ascending address order and extends a run of contiguous free
+pages whenever it finds the first page of a buddy block:
+
+```c
+		} else if ((order = m->order) < VM_NFREEORDER) {
+			/*
+			 * The page is enqueued in the physical memory
+			 * allocator's free page queues.  Moreover, it is the
+			 * first page in a power-of-two-sized run of
+			 * contiguous free pages.  Add these pages to the end
+			 * of the current run, and jump ahead.
+			 */
+			run_ext = 1 << order;
+			m_inc = 1 << order;
+		} else {
+```
+
+The `else` arm enumerates the cases where a page is *not* usable, and one of them
+is the race the `ref_count` comment warns about: a page that "is not reserved,
+and it is transitioning from free to allocated," with the comment noting that
+"the transition from allocated to free for managed pages is blocked by the page
+busy lock." That is the concrete form of the concurrency the Advanced Notes
+section describes — a page can be on a free list and being freed at the same
+time as it is being scanned, and the busy lock plus the `order` field are what
+make the scan safe.
+
+### The physical allocator
+
+`sys/vm/vm_phys.c` opens with the segment table and the free queues:
+
+```c
+static struct vm_freelist __aligned(CACHE_LINE_SIZE)
+    vm_phys_free_queues[MAXMEMDOM][VM_NFREELIST][VM_NFREEPOOL]
+    [VM_NFREEORDER_MAX];
+```
+
+Four dimensions: NUMA domain, free list (a partition of a domain's memory for
+devices with addressing limits), free pool (the allocator class), and order.
+
+The domain and free-list indices are both about *where* the memory is: which
+CPU's lock protects it, and whether a device with a limited address window can
+reach it. The pool index is about *who is asking*. `sys/amd64/include/vmparam.h`
+defines three of them: `VM_FREEPOOL_DEFAULT` is the pool ordinary allocations
+come from, `VM_FREEPOOL_DIRECT` is the pool from which page-table pages and
+small UMA objects are allocated, and `VM_FREEPOOL_LAZYINIT` is populated only
+during boot to implement deferred initialization of page structures. Keeping
+the second category separate means a fault path that needs a page table page
+does not have to compete with, or be blocked by, the general-purpose free list —
+which is exactly the allocation whose failure ends in a kernel panic. Hence
+two partitions rather than one. "Two partitions" here names the two axes of the
+free-queue table — the free-list axis (addressing limits) and the free-pool axis
+(allocation class) — not two pools: the three pools above are three values of a
+single axis. Folding the two axes together would multiply the number of lists
+instead of adding to them.
+
+The file also documents the boot-time memory handoff:
+
+```c
+vm_paddr_t phys_avail[PHYS_AVAIL_COUNT];
+vm_paddr_t dump_avail[PHYS_AVAIL_COUNT];
+```
+
+with the comment explaining that "each physically contiguous region of memory is
+defined by a start address at an even index and an end address at the following
+odd index," that `dump_avail` tells the crash-dump code what to include, and
+that "initially dump_avail and phys_avail are identical. Boot time memory
+allocations remove extents from phys_avail that may still be included in dumps."
+
+Translating an address to a segment is a binary search, in
+`sys/vm/vm_phys.h`:
+
+```c
+static inline int
+vm_phys_lookup_segind(vm_paddr_t pa)
+{
+	u_int hi, lo, mid;
+
+	lo = 0;
+	hi = vm_phys_nsegs;
+	while (lo != hi) {
+		/*
+		 * for i in [0, lo), segs[i].end <= pa
+		 * for i in [hi, nsegs), segs[i].end > pa
+		 */
+		mid = lo + (hi - lo) / 2;
+		if (vm_phys_segs[mid].end <= pa)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return (lo);
+}
+```
+
+The loop invariant in the comment is the whole algorithm: segments are sorted by
+address, so the search narrows to the one whose `end` is the first to exceed
+`pa`. `vm_phys_paddr_to_seg()` wraps it and returns `NULL` when the address falls
+in a gap between segments — a real possibility, since physical memory is not
+contiguous on any machine with a hole punched by reserved firmware regions.
+
+The sysctls it registers are `vm.phys_free` ("Phys Free Info"), `vm.phys_segs`
+("Phys Seg Info"),
+`vm.phys_fictitious_segs` ("Fictitious Phys Seg Info"), `vm.phys_locality`
+("Phys Locality Info", under `#ifdef NUMA`), and `vm.ndomains` ("Number of
+physical memory domains available.").
+
+### UMA on top
+
+UMA's entry points are `uma_zalloc()` and `uma_zfree()`, declared in
+`sys/vm/uma.h` and implemented in `sys/vm/uma_core.c`. The allocation path walks
+from the per-CPU bucket cache (`cache_alloc()`, `cache_bucket_pop()`) to the
+shared bucket (`cache_bucket_load_alloc()`, `cache_bucket_unload_alloc()`) to
+the slab (`keg_alloc_slab()`, `keg_fetch_slab()`) to the page allocator. The
+free path is the mirror image: `cache_free()`, `cache_bucket_push()`,
+`cache_drain()`. The reason for three levels is contention: the per-CPU bucket
+is lock-free on the fast path, the shared bucket needs one lock per bucket, and
+only when both are empty does the path reach the global slab machinery.
+`zone.9` notes that "the memory that these allocation calls return is not
+executable" and that `uma_zalloc` does not support the `M_EXEC` flag.
 
 ## Flow / Diagram
 
-The following sequence diagram shows the control and data flow for a page fault on a file-backed page that is not yet resident. The participants are the user process, the trap handler, the map layer, the object/pager layer, the physical allocator, and the pmap layer.
+A write fault on a copy-on-write page in a forked child, from the CPU to the
+physical allocator and back:
 
 ```mermaid
 sequenceDiagram
-  participant U as User process
-  participant T as vm_fault_trap / vm_fault
-  participant M as vm_map (red-black tree)
-  participant O as vm_object + pagerops
-  participant P as vm_page_alloc / buddy
-  participant PM as pmap_enter (amd64)
+    participant CPU as CPU / MMU
+    participant Trap as Trap vector
+    participant VF as vm_fault() sys/vm/vm_fault.c
+    participant VM as vm_map sys/vm/vm_map.c
+    participant VO as vm_object sys/vm/vm_object.c
+    participant PG as vm_page sys/vm/vm_page.c
+    participant PH as vm_phys sys/vm/vm_phys.c
+    participant PM as pmap sys/amd64/amd64/pmap.c
+    participant MP as mp_machdep.c sys/amd64/amd64/mp_machdep.c
 
-  U->>T: access missing page (trap)
-  T->>M: find vm_map_entry for VA
-  M-->>T: entry + vm_object + offset
-  T->>O: object radix lookup at pindex
-  O-->>T: no resident vm_page
-  T->>O: pagerops->pgo_getpages (vnode_pager_getpages)
-  O->>P: vm_page_alloc() for a page
-  P-->>O: free vm_page (buddy coalesce/split)
-  O->>O: read file block into page
-  O-->>T: page valid
-  T->>PM: pmap_enter(va, vm_page, prot)
-  PM->>PM: walk PML4/PDPE/PDE, write PTE, update PV list
-  PM-->>T: mapping installed (TLB flushed)
-  T-->>U: resume at faulting instruction
+    CPU->>Trap: page fault on write to read-only PTE
+    Trap->>VF: vm_fault(vaddr, VM_PROT_WRITE)
+    VF->>VM: _vm_map_lock_read() + lookup vaddr
+    VM-->>VF: vm_map_entry (protection, object, offset)
+    Note over VF: struct faultstate populated<br/>map_generation recorded
+    VF->>VO: descend shadow chain, radix lookup pindex
+    alt page already resident in first_object
+        VO-->>VF: vm_page m (not valid, COW source)
+        Note over VF: m_cow set: write fault on shared page
+        VF->>PG: allocate new page, copy contents, vm_page_valid()
+    else page not resident
+        VF->>PG: vm_page_alloc(object, pindex, priority)
+        PG->>PH: allocate from vm_phys_free_queues[domain][list][pool][order]
+        PH-->>PG: contiguous run of pages
+        PG-->>VF: vm_page m (zero-filled here via PG_ZERO for anon/COW)
+        VF->>VO: pager fills page (read from file)
+    end
+
+    VF->>PM: pmap_enter(map->pmap, vaddr, m, prot, fault_type)
+    Note over PM: may sleep; installs PTE writable
+    PM-->>VF: KERN_SUCCESS
+    PM->>MP: request shootdown for affected pv_chunks
+    MP->>CPU: IPI invlop to remote CPUs
+    CPU-->>MP: TLB invalidate affected entries
+    MP-->>PM: shootdown complete
+    VF->>PG: vm_page_activate(m) or vm_page_wire(m)
+    VF->>VM: _vm_map_unlock_and_wait()
+    VF-->>Trap: KERN_SUCCESS
+    Trap-->>CPU: resume instruction, write now succeeds
 ```
 
-The diagram deliberately elides the copy-on-write branch: when the page is shared and the fault is a write, `vm_fault_might_be_cow()` diverts the flow to allocate a second page, copy the contents, and point the faulting process's PTE at the copy before `pmap_enter()` is called. The allocation branch is the same `vm_page_alloc()` → buddy path shown above, and the page daemon's pageout is the reverse: it walks the inactive queue, calls `pagerops->pgo_putpages` to write dirty pages out, and returns the pages to the buddy allocator via `vm_page_free()`.
+The critical ordering constraint visible in the diagram: `pmap_enter()` happens
+*before* `vm_page_activate()`, because a page on the active queue is visible to
+the page daemon and must not be reclaimed while its mapping is incomplete.
 
 ## Advanced Notes
 
-**Locking and the fault path.** The fault path holds several locks at once — the map lock, the object lock, the page's busy lock, and (for file-backed faults) the vnode lock — and the order in which they are acquired is fixed to avoid deadlock. The dedicated unlock helpers in `sys/vm/vm_fault.c` (`vm_fault_unlock_map()`, `vm_fault_unlock_vp()`, `vm_fault_unlock_and_deallocate()`) exist because the pager's I/O can sleep, and the kernel must drop the vnode lock before blocking on disk. When debugging a hang in the VM, check which of these locks is held with `witness(9)`; the [witness](../kern/README_kdb.md#glossary) system records the lock-ordering history and will name the two locks whose acquisition order is inconsistent.
+**Where to look when memory is short.** The thresholds that govern behaviour are
+documented in the long comment block in `sys/vm/vm_pagequeue.h`. Three
+allocation priorities exist — `VM_ALLOC_NORMAL`, `VM_ALLOC_SYSTEM` and
+`VM_ALLOC_INTERRUPT` — and the comment is explicit about the consequences: an
+interrupt-priority allocation "can claim any free page" and is used by the pmap
+layer for page table pages, "in such cases an allocation failure will usually
+result in a kernel panic"; system priority is used by "UMA's slab allocator or
+the buffer cache" and fails below `interrupt_free_min`; normal priority fails
+below `free_reserved`. When you see a panic claiming an interrupt-priority
+allocation failed, the diagnosis is not "the allocator is broken" but "the
+system ran out of reclaimable memory before the pmap could get a page table
+page."
 
-**TLB shootdown and the PV list.** `pmap_enter()` and the unmap path must invalidate the TLB on every CPU that has the page mapped. The amd64 pmap batches these invalidations: instead of issuing one IPI per PTE change, it coalesces a set of page-table changes and fires a single shootdown. The `pv_chunks_list` structure in `sys/amd64/amd64/pmap.c` (with its `pvc_lock`, `pvc_list`, and `active_reclaims` fields) is the data structure that tracks which page-table pages are pending invalidation so the shootdown can be issued once. If you see a process stall in `pmap_activate()` or a TLB-flush storm, look at the PV list length and the shootdown batching.
+The page daemon's own target is stated as an inequality:
 
-**Buddy fragmentation.** The buddy allocator's `free_queues[pool][order]` table is the thing to watch for fragmentation. If the high-order lists are empty while the low-order lists are full, the system is fragmented: it has free memory but cannot satisfy a contiguous request. `vm_page_alloc_contig()` (used by UMA slabs and by `kmem_alloc_contig()`) is the function that fails under fragmentation, because it needs a physically contiguous run. The `vm_phys_seg` structure's `domain` field is what lets the allocator prefer the local NUMA domain; the `vm_domainset` iterator in `sys/vm/vm_domainset.c` is written so that the first "nowait" pass has the shortest possible code path, on the assumption that most allocations succeed locally.
+```
+ *         len(I) + len(L) + free_target - free_count < inactive_target
+```
 
-**UMA per-CPU caches.** The `uma_cache` and `uma_cache_bucket` structures (in `sys/vm/uma_int.h`) are the per-CPU free-item caches. The `ucb_bucket`, `ucb_cnt`, `ucb_entries`, and `ucb_spare` fields of `uma_cache_bucket` track how many items are cached and where they are. When a zone is heavily contended, the per-CPU cache absorbs the load and the shared keg lock is only taken on a cache miss. The [reclaim](../sys/README_mbuf.md#glossary) path (`cache_drain()`, `bucket_drain()`, `keg_drain()`) is what returns idle items and slabs to the buddy allocator when memory pressure rises.
+with the comment explaining that the daemon "aggressively scans active pages so
+long as" this holds, and otherwise "periodically scans a small portion of the
+active queue in order to maintain up-to-date per-page access history." If you
+are tuning reclaim behaviour, `vmd_pid` is the feedback loop to understand: the
+scan rate is derived, not fixed.
 
-**Theory connection.** The three-layer split (map → object → page) is the same split that every textbook virtual-memory chapter makes: the map is the "virtual address space" of the textbook, the object is the "page table plus backing store" abstraction, and the page is the "frame" in physical memory. The difference in FreeBSD is that the object is a reference-counted object with its own radix tree, which is what makes copy-on-write and shared mappings cheap: the map entry points at the object, and the object's radix tree is shared by every map that maps it. The buddy allocator is the textbook's "free-frame list" generalized to power-of-two block sizes, and the page daemon is the textbook's "page replacement algorithm" (here, a clock-like scan of the inactive queue) made concrete in `sys/vm/vm_pageout.c`.
+**Out-of-memory is a designed path, not a crash.** OOM means out-of-memory: the
+kernel's deliberate decision to kill a process and take its pages back, rather
+than spinning forever waiting for reclaim to succeed. The same header documents
+two triggers. First: "The page daemons collectively fail to reclaim any pages during
+their inactive queue scans. After `vm_pageout_oom_seq` consecutive scans fail,
+the page daemon thread votes for an OOM kill, and an OOM kill is triggered when
+all page daemons have voted" — note the comment's own caveat that "this
+heuristic is strict and may fail to trigger even when the system is effectively
+deadlocked." Second: "After `vm_pfault_oom_attempts` page allocation failures
+with intervening `vm_wait()` calls, the faulting thread will trigger an OOM
+kill." The `faultstate` fields `oom_start_time` and `oom_started` are how a
+single fault handler tracks that it has entered this regime.
 
-**Debugging with DTrace and [dtrace(1)](../../cddl/contrib/opensolaris/cmd/dtrace/dtrace.1).** The VM subsystem exposes DTrace probes at the fault and pageout boundaries; tracing the fault and pager probes shows the rate and cause of faults. The `pmap_statistics` structure's `resident_count` and `wired_count` are what `vmstat` reports. For a live system, the free-page count reported by `vm_free_count()` in `sys/vm/vm_meter.c` shows how many pages the buddy allocator currently has available.
+**Batched queue operations.** Page queue manipulation is not done one page at a
+time. From `sys/vm/vm_page.h`: "To avoid contention on page queue locks, page
+queue operations (enqueue, dequeue, requeue) are batched using fixed-size
+per-CPU queues. A deferred operation is requested by setting one of the flags in
+`PGA_QUEUE_OP_MASK` and inserting an entry into a batch queue. When a queue is
+full, an attempt to insert a new entry will lock the page queues and trigger
+processing of the pending entries." The batch size is `VM_BATCHQUEUE_SIZE`,
+which is 63 on 64-bit and 15 otherwise. The same comment warns that "the
+type-stability of `vm_page` structures is crucial to this scheme" — a batch
+queue holds raw pointers, so a `vm_page` must never be moved or freed while an
+entry referencing it is pending. This is the kind of invariant that breaks silently under a KASAN or memguard build rather than obviously: KASAN is the kernel address sanitizer, which poisons and checks freed memory, and memguard is the `vm_page` debugging mode that poison-checks freed page slots through the `plinks.memguard` fields shown in `struct vm_page` above.
+
+**The dirty-bit race is real and documented.** The `vm_page.h` comment says that
+machine-independent code must hold the page busy to modify `dirty`, "however,
+the pmap layer is permitted to set all bits within the field without holding
+that lock," and that where the architecture lacks atomic read-modify-write on
+the field's type, "the machine-independent layer uses a 32-bit atomic on the
+aligned 32-bit word that contains the dirty field," encapsulated in
+`vm_page_clear_dirty_mask()`. It closes with the rule that matters for driver
+authors: "An exclusive busy lock combined with `pmap_remove_{write/all}()` is
+the only way to ensure a page can not become dirty. I/O generally removes the
+page from pmap to ensure exclusive access and atomic writes." If your driver
+maps a page for DMA — direct memory access, where the device writes to physical
+memory without going through the CPU's translation path — without doing this,
+you have a data-corruption bug that will reproduce only under load. The
+hardware can dirty such a page with no software involvement at all, which is
+precisely why the pmap layer is permitted to set the dirty bits without the busy
+lock.
+
+**Reference counting subtleties.** The `ref_count` comment explains that
+references preventing reclaim are "called wirings and are counted in the low
+bits of `ref_count`," that the containing object's reference "is counted using
+the `VPRC_OBJREF` bit," and that `VPRC_BLOCKED` "is used to atomically check for
+wirings and prevent new wirings via `pmap_extract_and_hold()`." It also warns
+that "a page may be present in the page queues, or even actively scanned by the
+page daemon, without an explicitly counted reference," which is precisely why
+"the page daemon must therefore handle the possibility of a concurrent free of
+the page." Reading `vm_page_free()` and the daemon's scan loop together is the
+fastest way to understand this.
+
+**Debugging tools.** `debug_uma_reclaim()` and `debug_uma_reclaim_domain()` in
+`sys/vm/uma_core.c` force a reclaim pass; `debug_vm_lowmem()` exercises the
+low-memory path. `vm.phys_free`, `vm.phys_segs` and `vm.ndomains` give you the
+segment and free-queue layout at runtime. [`vmstat(8)`](../../usr.bin/vmstat/vmstat.8) is the user-visible
+counter surface. For DTrace work, the SDT [probe](../cddl/dev/dtrace/README.md#glossary) names — an SDT probe is a stable DTrace probe, a named
+instrumentation point in the source that a script can attach to — are defined in
+the source files themselves — check the `DTraceProbe` declarations in `sys/vm/vm_page.c`
+and `sys/vm/uma_core.c` before writing a script, and use `dtrace -l` to confirm
+what your kernel actually exposes rather than assuming a name from another
+version.
+
+**Textbook connections.** The paging hardware model in *Operating System
+Concepts* chapter 8 — page number as index into a page table, base address
+combined with the page offset — is exactly what `pm_pmltop` and the CR3 load
+implement, except that FreeBSD splits the table into kernel and user halves and
+adds PCID support (`pm_pcidp`) so that the kernel half survives a switch. The
+buddy-heap description in the same book's Linux chapter maps directly onto
+`vm_phys_free_queues[][VM_NFREEORDER_MAX]`. Tanenbaum's treatment of page
+replacement algorithms — clock, second-chance, working set, WSclock — is the
+background for why FreeBSD uses multiple queues with aging rather than a single
+LRU: a pure LRU is expensive to maintain exactly, and the active/inactive split
+approximates it with a scan-based aging rule instead. The FreeBSD Architecture
+Handbook's VM chapter (`books/arch-handbook/vm/_index.adoc`) and the
+`articles/vm-design/_index.adoc` article are the closest official prose to this source, and the latter's remark
+that taking a fault "just to determine if a page is being used appears to be an
+expensive proposition" but "is much less expensive than reusing the page for
+some other purpose only to find that a process needs it back" is the clearest
+statement in the corpus of why the fault path is the right place to make
+reclaim decisions.
+
+**Man pages**: [`zone(9)`](../../share/man/man9/zone.9), [`malloc(9)`](../../share/man/man9/malloc.9), [`smr(9)`](../../share/man/man9/smr.9), [`numa(4)`](../../share/man/man4/numa.4), [`vmstat(8)`](../../usr.bin/vmstat/vmstat.8).
 
 ## See Also
 - [Kernel Core — Structure and Entry Point](../README.md)
 - [Buffer Cache — Block I/O Subsystem](README_bcache.md)
 - [VFS — Virtual File System Layer](../fs/README.md)
 
-
-
-- **Source directories**: [`sys/vm/`](.) (the VM core, UMA, and pagers), [`sys/amd64/amd64/pmap.c`](../amd64/amd64/pmap.c) and [`sys/amd64/include/pmap.h`](../amd64/include/pmap.h) (the amd64 pmap), [`sys/kern/`](../kern) (process and vmspace lifecycle).
-- **Related chapters**: [Kernel Core — Structure and Entry Point](../README.md), [Process Management — Scheduling and Lifecycle](../kern/README_process.md), [Buffer Cache — Block I/O Subsystem](README_bcache.md), [VFS — Virtual File System Layer](../fs/README.md), [Locking Primitives — Mutexes, sx, rmlocks, and Atomics](../kern/README_locking.md).
-- **Man pages**: [`pmap(9)`](../../share/man/man9/pmap.9), [`vm_map(9)`](../../share/man/man9/vm_map.9), [`zone(9)`](../../share/man/man9/zone.9), `vm_page(9)`, `witness(9)`, [`dtrace(1)`](../../cddl/contrib/opensolaris/cmd/dtrace/dtrace.1), [`atomic(9)`](../../share/man/man9/atomic.9).
+- [`sys/vm/vm_map.c`](vm_map.c), [`sys/vm/vm_map.h`](vm_map.h) — the map entry tree, `vm_map_lookup()`,
+  `vm_map_findspace()`, and the lock helpers
+  `_vm_map_lock_read()`, `_vm_map_lock_upgrade()`, `_vm_map_unlock_and_wait()`.
+- [`sys/vm/vm_object.c`](vm_object.c), [`sys/vm/vm_object.h`](vm_object.h) — object allocation
+  (`_vm_object_allocate()`, `vm_object_allocate_anon()`), shadow chain
+  management, and object collapsing.
+- [`sys/vm/vm_page.c`](vm_page.c), [`sys/vm/vm_pageout.c`](vm_pageout.c), [`sys/vm/vm_pagequeue.h`](vm_pagequeue.h) — page
+  allocation and freeing, the page daemon, and the batched queue machinery.
+- [`sys/vm/vm_phys.c`](vm_phys.c), [`sys/vm/_vm_phys.h`](_vm_phys.h) — segment management and the buddy
+  free queues.
+- [`sys/vm/uma_core.c`](uma_core.c), [`sys/vm/uma_int.h`](uma_int.h) — the slab allocator, kegs, slabs,
+  buckets, and per-CPU caches.
+- [`sys/vm/vm_fault.c`](vm_fault.c) — the fault handler in full, including the read-ahead and
+  prefault logic.
+- [`sys/amd64/amd64/pmap.c`](../amd64/amd64/pmap.c), [`sys/amd64/include/pmap.h`](../amd64/include/pmap.h) — the amd64 page tables,
+  `pmap_enter()` and `pmap_enter_pde()`, and the page-table-page machinery.
+- [`sys/amd64/amd64/mp_machdep.c`](../amd64/amd64/mp_machdep.c) — the TLB shootdown IPI vectors
+  (`IPI_INVLOP`, `smp_targeted_tlb_shootdown`), which live here rather than in
+  `pmap.c`.
+- [`sys/vm/vm_kern.c`](vm_kern.c) and the `kva_alloc()` / `kmem_alloc_attr()` family — the
+  kernel address space allocator, which is a consumer of everything in this
+  chapter.
+- [`sys/vm/vm_pager.h`](vm_pager.h) — `struct pagerops`, `pagertab[]`, and the
+  `VM_PAGER_*` return codes that the fault path branches on.
+- [`sys/vm/vnode_pager.c`](vnode_pager.c), [`sys/vm/vm_pager.c`](vm_pager.c), [`sys/vm/swap_pager.c`](swap_pager.c),
+  `sys/vm/device_pager.c`, `sys/vm/phys_pager.c` — the pager implementations
+  that fill object pages.
+- Related chapters: the trap and interrupt entry path (how a fault reaches
+  `vm_fault()`), the file system buffer cache (a large UMA consumer), and the
+  process and `vmspace` lifecycle (who owns a `vm_map`).
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-09-01 17:54 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-08 11:49 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b1-8f50b1d`). AI-generated content — verify against source before relying on it._

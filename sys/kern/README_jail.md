@@ -9,99 +9,271 @@
 ---
 
 
+
 ## Quick Summary
 
-A FreeBSD jail is a boundary that lets one process tree see a different "root" of the
-system than the rest of the machine. Where [`chroot(2)`](../../lib/libsys/chroot.2) only changes where a process's
-relative pathnames resolve, a jail also confines that process's view of hosts, network
-addresses, and (optionally) its own network stack, and it gates the privileged system
-calls the process may make. The kernel object at the heart of this is the *[prison](README_cred.md#glossary)*:
-every process carries a pointer to the `struct prison` it belongs to, and the host
-itself is just the special prison with id 0, called `prison0`. Because the host is
-represented as a prison too, the same code paths that confine a jail apply uniformly to
-everything, and a "is this a real jail?" test reduces to checking whether the prison id is 0.
+A [jail](../fs/README.md#glossary) is a partition of one running FreeBSD kernel into several sets of processes
+that cannot see or interfere with each other. There is still exactly one kernel, one
+scheduler, one copy of the physical memory, and one set of hardware. What a jail
+changes is the *answers* a process gets when it asks the kernel questions: which files
+exist, which network interfaces and addresses it has, which processes are visible, which
+privileges its root user is allowed to exercise, and which cpusets and resource limits
+apply to it. This is why jails cost almost nothing compared to a virtual machine: there
+is no second kernel to boot, no [hypervisor](../dev/pci/README.md#glossary) to trap into, and no per-jail copy of the
+page tables.
 
-Jails solve a concrete engineering problem: a multi-tenant server needs to hand out
-root privileges to untrusted tenants without letting one tenant's root become the
-machine's root. The jail gives each tenant its own hostname, its own IP address, its
-own root directory, and a reduced set of privileges, while the tenants share the same
-kernel and the same physical memory. This is lighter than a virtual machine because
-there is no second kernel and no paravirtualized hardware; the cost of a jail is a
-single structure per tenant plus a handful of checks on the system calls that would
-otherwise escape the boundary.
+The kernel's record of a jail is called a *[prison](#glossary)*, and it is a plain C structure —
+`struct prison`, defined in `sys/sys/jail.h`. Every process carries a pointer to the
+prison it belongs to. That single pointer is the whole mechanism: instead of sprinkling
+"am I jailed?" tests through the kernel, each subsystem asks the process's prison a
+question and the prison answers. The host itself is not special-cased. The kernel
+defines a statically initialized prison named `prison0` for the whole machine, so a
+process that was never put in a jail is in `prison0` like any other process, and the
+same code [path](../cam/README.md#glossary) runs for everyone.
 
-The configuration is split into two kinds of parameters. Structural parameters — the
-root path, the hostname, the IP addresses, the CPU set, and whether the jail has its
-own network stack — describe *what the jail is*. The `allow.*` parameters describe
-*what the jail is permitted to do*: each one is a single bit in a privilege mask that
-the kernel consults before letting a jailed process perform a sensitive operation such
-as setting the time, mounting a filesystem, or creating a raw socket. Turning a bit on
-opens a specific door; leaving it off makes the corresponding system call fail with
-`EPERM`, even for a root process inside the jail.
+Isolation comes from four kinds of boundary, and it is worth keeping them separate in
+your head. The first is *identity*: the jail has its own hostname, its own IP address
+list, its own host id, and optionally its own complete network stack (the `vnet` jail parameter, which gives each
+jail separate routing tables, firewall state, and interface assignments). The second is *filesystem visibility*: the jail has a root directory, and
+path resolution starts there, so the jail's `/etc/passwd` is a different file from the
+host's. The third is *authority*: a mask of `allow.*` bits records which dangerous
+operations the jail's root user may still perform — mounting filesystems, creating raw sockets (sockets for hand-built
+packets that bypass the normal TCP/IP stack), setting the clock, changing the hostname, touching SysV IPC (the oldest of the three
+traditional Unix shared-memory, semaphore, and message-queue interfaces). This is the boundary people most often get wrong, and it is worth being exact about it. A jail does
+not remap `uid`s (user ids: the numeric identifiers the kernel uses for ownership and permission
+checks), so a uid-0 process inside a jail is uid 0 in the host's numbering too. What separates the
+jail's root from the host's root is `pr_root` — the directory path resolution starts in — plus the
+`allow.*` mask that decides what even that root may do, with [MAC](README_cred.md#glossary) labels layered on top. No uid
+translation is involved.
+The fourth is *process visibility*: jailed processes are linked onto their prison's
+process list, and process-facing queries [filter](README_ipc.md#glossary) by prison, so a jailed process does not
+enumerate host processes.
 
-This chapter traces the jail from the userland `jail_set` / `jail_get` system calls
-through the kernel's `struct prison`, shows how `do_jail_attach` binds a process to a
-jail, and explains the three isolation axes — the root directory, the per-jail network
-stack (VNET), and the privilege gate — together with the resource limits that [`rctl(8)`](../../usr.bin/rctl/rctl.8)
-imposes on a jail as a whole.
+The userland interface is a flat key/value interface: parameters are passed to
+`jail_set(2)` and read back with `jail_get(2)` as an `iovec` — the POSIX `{base, len}`
+structure that `readv(2)`/`writev(2)` take, here meaning an array of separate name/value
+buffers handed to the kernel as one list. This is the same shape as [`sysctl(3)`](../../lib/libc/gen/sysctl.3), the
+kernel's general-purpose store of named kernel parameters, though nothing else in this
+chapter depends on knowing that. It lets a jail be described as a flat list of strings —
+`path=/jail1`, `ip4.addr=10.0.0.1`, `allow.raw_sockets=1` — so a jail definition fits in a
+config file and a new parameter needs no change to the ABI (Application Binary
+Interface: the compiled agreement between kernel and userland about struct layouts and
+syscall numbers). Modules can register new parameters
+at runtime, so a jail parameter is not a fixed set of fields in a fixed struct; it is a
+name that the kernel resolves through a table.
+
+## Glossary
+
+**prison** — the kernel's in-memory record of a jail (`struct prison` in `sys/sys/jail.h`); "jail" is the userland word and "prison" the kernel one.
+**vnode** — the kernel's in-memory object for an open file or directory, and the unit every filesystem operation acts on.
+**vnet** — a per-jail instance of the entire network stack, selected by the `vnet` jail parameter and held in the prison's `pr_vnet` pointer.
+**cpuset** — a set of CPUs and NUMA (Non-Uniform Memory Access: memory attached to one CPU is reached faster than memory attached to another) domains a process may run on.
+**OSD (operating-system-dependent data)** — a per-prison blob of module-private storage reached through `pr_osd`.
+**jail descriptor** — a file descriptor that refers to a jail instead of a file, so a jail can be passed between processes and watched for removal.
+**securelevel** — a system-wide security setting that a jail may only raise, never lower, relative to its parent.
+**racct** — FreeBSD's resource-accounting subsystem, which charges processes for memory, CPU time, and file counts against limits scoped to a jail.
 
 ## Architecture
 
-The implementation lives almost entirely in `sys/kern/kern_jail.c`, with the shared
-types in `sys/sys/jail.h` and the descriptor type in `sys/sys/jaildesc.h`. Three
-objects work together:
+Seven source files carry the implementation, and the split between them is by job rather
+than by size.
 
-- **`struct prison`** (defined in the `_KERNEL` section of `sys/sys/jail.h`) is the
-  kernel's record of a jail: its id, name, root path, hostname, IP addresses, flags,
-  the `pr_allow` privilege mask, a child limit, and a `pr_mtx` mutex that serializes
-  changes to it.
-- **`struct jaildesc`** (defined in `sys/sys/jaildesc.h`) is a file-descriptor wrapper
-  around a prison. It exists so that a jail can be named by a file descriptor that can
-  be passed between processes, watched for events, and — when marked owning — removed
-  when the descriptor is closed. Each prison keeps a `LIST_HEAD` of the descriptors
-  that point at it.
-- **`struct proc`** carries a `p_prison` pointer. A process "is in" jail *N* when
-  `p->p_prison` points at that prison. Attachment is what changes this pointer.
+**`sys/sys/jail.h`** is the contract. It holds the userland ABI (`struct jail`,
+`struct xprison`, the `JAIL_*` flags for `jail_set(2)`/`jail_get(2)`), the kernel's
+`struct prison`, the `PR_ALLOW_*` [privilege](README_cred.md#glossary) bits, the `prison_lock()`/`prison_unlock()`
+inline accessors, and the `FOREACH_PRISON_CHILD` / `FOREACH_PRISON_DESCENDANT` traversal
+macros. It is also where the parameter *names* live, as string macros: `JAIL_PARAM_PATH`
+is `"path"`, `JAIL_PARAM_IP4_ADDR` is `"ip4.addr"`, `JAIL_PARAM_ALLOW_MOUNT` is
+`"allow.mount"`. The header states plainly that runtime-registered parameters (the
+`allow.mount.*` filesystem family, and anything a module registers) are *only*
+discoverable through the `security.jail.param` [sysctl](README_cred.md#glossary) tree, because they are not
+compile-time constants.
 
-The host is not a special case. `kern_jail.c` defines a statically initialized
-`prison0` with `pr_id = 0`, `pr_path = "/"`, and the `PR_HOST` flag set. Processes
-that are never put in a jail still point at `prison0`, so every privilege and address
-check can be written against a prison without a branch for "the host".
+**`sys/kern/kern_jail.c`** is the implementation: about 148 KB and roughly a hundred
+functions. It owns the prison lifecycle (create, configure, attach, remove), the
+`sys_jail_set`/`sys_jail_get` parameter parsers, the `prison_check`/`prison_priv_check`
+policy gates that the rest of the kernel calls, the `prison0` initializer, and the
+`M_PRISON` allocator. Two small tables near the top of the file (lines 133 and 138) do
+the mapping from userland parameter strings to kernel bits.
 
-Userland talks to the kernel with a versioned, `iovec`-based API that mirrors
-[`sysctl(3)`](../../lib/libc/gen/sysctl.3). The legacy `struct jail` (version 2, `JAIL_API_VERSION`) and the newer
-`struct xprison` (version 3, `XPRISON_VERSION`) are passed to `jail_set(2)` and
-`jail_get(2)` as a scatter-gather of name/value pairs. `jail_set(2)` accepts the flags
-shown below; `JAIL_CREATE`, `JAIL_UPDATE`, and `JAIL_ATTACH` are the important ones,
-and the `JAIL_*_DESC` flags operate on a descriptor rather than on a jail id.
+**`sys/sys/jaildesc.h`** and **`sys/kern/kern_jaildesc.c`** implement jail *descriptors*
+— file descriptors that name a jail. This exists because an integer jail id is a poor
+object reference: it cannot be passed safely across a socket, it cannot be polled for
+"this jail was removed" events, and it gives no ownership semantics. A descriptor can do
+all three.
 
-```c
-/* From sys/sys/jail.h */
-#define	JAIL_CREATE	0x01	/* Create jail if it doesn't exist */
-#define	JAIL_UPDATE	0x02	/* Update parameters of existing jail */
-#define	JAIL_ATTACH	0x04	/* Attach to jail upon creation */
-#define	JAIL_DYING	0x08	/* Allow getting a dying jail */
-#define JAIL_USE_DESC	0x10	/* Get/set jail in descriptor */
-#define JAIL_AT_DESC	0x20	/* Find/add jail under descriptor */
-#define	JAIL_GET_DESC	0x40	/* Return a new jail descriptor */
-#define	JAIL_OWN_DESC	0x80	/* Return a new owning jail descriptor */
-#define	JAIL_SET_MASK	0xff	/* JAIL_DYING is deprecated/ignored here */
-#define	JAIL_GET_MASK	0xf8
-```
+**`sys/kern/kern_jailmeta.c`** implements the metadata facility: arbitrary
+name/value metadata attached to a jail, split into private and shared namespaces (the
+macros `JAIL_META_PRIVATE` `"meta"` and `JAIL_META_SHARED` `"env"` in `sys/sys/jail.h`).
+This is what lets a jail carry information that no kernel field describes.
 
-The kernel keeps the jail list and the `prison0` bookkeeping under a global
-`allprison` lock plus each prison's own `pr_mtx`. The `M_PRISON` and
-`M_PRISON_RACCT` malloc classes (defined at the top of `kern_jail.c`) back the
-prison and the per-jail resource-accounting structures.
+**`sys/kern/sys_capability.c`** and **`sys/sys/caprights.h`** are the *other* isolation
+mechanism, and the chapter's treatment of capabilities is really about how the two
+compose. Jails are a coarse, administrative boundary set up by a privileged process
+before anything runs. Capsicum is a fine-grained, per-descriptor boundary that an
+unprivileged process sets up for itself at run time. A jailed process can still enter
+[capability mode](README_capsicum.md#glossary), and the restrictions multiply rather than substitute.
+
+The network-stack boundary is implemented by the `vnet` facility rather than by
+`kern_jail.c`: `struct prison` holds a `struct vnet *pr_vnet`, and `sys/net/vnet.c`
+manages the per-[vnet](#glossary) instances of every variable the network code touches. The jail code
+only records which vnet a prison uses; `PR_VNET` (0x00000010 in `sys/sys/jail.h`) is the
+flag that says this prison has one.
 
 ## Key Data Structures
 
-The userland-facing `struct jail` is a thin, versioned view of a prison. It is what
-`jail_set(2)`/`jail_get(2)` read and write; the kernel copies the fields it understands
-into the corresponding `struct prison`:
+### The kernel's record: `struct prison`
+
+This is the central object. Two of its fields are pointers into other subsystems:
+`pr_root` is a *[vnode](#glossary)*, the kernel's in-memory object for an open file or directory and
+the unit every filesystem operation acts on, and `pr_label` is the [label](README_cred.md#glossary) a Mandatory
+[Access](../fs/nfs/README.md#glossary) Control (MAC) module — a pluggable policy framework, such as Biba or Trusted
+BSD — attaches to a prison. Note the comment block above it in `sys/sys/jail.h`, which
+documents a *lock key* — a single letter after each field saying which lock must be held
+to touch it. That annotation exists because a prison is read by nearly every subsystem in
+the kernel and locking it with one global mutex would serialize everything; instead each
+field declares its own concurrency contract. A *mutex* is the kernel's basic lock: only one
+thread may hold it at a time, and a thread that arrives while it is held is blocked until the
+holder releases it.
 
 ```c
-/* From sys/sys/jail.h */
+/* sys/sys/jail.h:275 */
+struct prison {
+	TAILQ_ENTRY(prison) pr_list;			/* (a) all prisons */
+	int		 pr_id;				/* (c) prison id */
+	volatile u_int	 pr_ref;			/* (r) refcount */
+	volatile u_int	 pr_uref;			/* (r) user (alive) refcount */
+	unsigned	 pr_flags;			/* (p) PR_* flags */
+	LIST_HEAD(, prison) pr_children;		/* (a) list of child jails */
+	LIST_HEAD(, proc) pr_proclist;			/* (A) list of jailed processes */
+	LIST_ENTRY(prison) pr_sibling;			/* (a) next in parent's list */
+	struct prison	*pr_parent;			/* (c) containing jail */
+	struct mtx	 pr_mtx;
+	struct task	 pr_task;			/* (c) destroy task */
+	struct osd	 pr_osd;			/* (p) additional data */
+	struct cpuset	*pr_cpuset;			/* (p) cpuset */
+	struct vnet	*pr_vnet;			/* (c) network stack */
+	struct vnode	*pr_root;			/* (c) vnode to rdir */
+	struct prison_ip  *pr_addrs[PR_FAMILY_MAX];	/* (p,n) IPs of jail */
+	struct prison_racct *pr_prison_racct;		/* (c) racct jail proxy */
+	struct knlist	*pr_klist;			/* (m) attached knotes */
+	struct label	*pr_label;			/* (m) MAC label */
+	LIST_HEAD(, jaildesc) pr_descs;			/* (a) attached descriptors */
+	void		*pr_sparep;
+	int		 pr_childcount;			/* (a) number of child jails */
+	int		 pr_childmax;			/* (p) maximum child jails */
+	unsigned	 pr_allow;			/* (p) PR_ALLOW_* flags */
+	int		 pr_securelevel;		/* (p) securelevel */
+	int		 pr_enforce_statfs;		/* (p) statfs permission */
+	int		 pr_devfs_rsnum;			/* (p) devfs ruleset */
+	enum prison_state pr_state;			/* (q) state in life cycle */
+	volatile int	 pr_exportcnt;			/* (r) count of mount exports */
+	int		 pr_spare;
+	int		 pr_osreldate;			/* (c) kern.osreldate value */
+	unsigned long	 pr_hostid;			/* (p) jail hostid */
+	char		 pr_name[MAXHOSTNAMELEN];	/* (p) admin jail name */
+	char		 pr_path[MAXPATHLEN];		/* (c) chroot path */
+	char		 pr_hostname[MAXHOSTNAMELEN];	/* (p) jail hostname */
+	char		 pr_domainname[MAXHOSTNAMELEN];	/* (p) jail domainname */
+	char		 pr_hostuuid[HOSTUUIDLEN];	/* (p) jail hostuuid */
+	char		 pr_osrelease[OSRELEASELEN];	/* (c) kern.osrelease value */
+};
+```
+
+The lock-key legend, quoted from the same header, explains what the letters mean:
+
+```c
+ *   (a) allprison_lock
+ *   (A) allproc_lock
+ *   (c) set only during creation before the structure is shared, no mutex
+ *       required to read
+ *   (m) locked by pr_mtx
+ *   (p) locked by pr_mtx, and also at least shared allprison_lock required
+ *       to update
+ *   (q) locked by both pr_mtx and allprison_lock
+ *   (r) atomic via refcount(9), pr_mtx and allprison_lock required to
+ *       decrement to zero
+ *   (n) read access granted with the network epoch
+```
+
+The `(r)` annotation's [`refcount(9)`](../../share/man/man9/refcount.9) names the kernel's reference-counting helpers, documented on the [refcount(9)](../../share/man/man9/refcount.9) man page: atomic increment and decrement operations on a counter that several CPUs share at once, used under the convention that the thread which drops the count to zero is the one that frees the object.
+
+In that listing, "attached knotes" means the list of *[knote](README_ipc.md#glossary)* records — kernel
+notification records that wake a waiter when an event occurs — registered against this
+prison, which is how a process can block on a jail rather than poll it. The `pr_label`
+field is where a Mandatory Access Control (MAC) framework stores the policy label for the
+jail; MAC differs from `pr_allow` in that the policy is enforced by a pluggable module
+rather than by a fixed bit mask compiled into the kernel. The `pr_path` comment's "chroot" names
+the classic operation of changing the directory that `/` resolves to for a single process, which is
+what a jail root is: `pr_path` records that path as text, and `pr_root` is the vnode it was resolved
+to.
+
+Why two reference counts? `pr_ref` counts kernel references and `pr_uref` counts
+"alive" userland references, and they diverge on purpose. A jail being torn down still
+has kernel references — an in-flight `statfs`, a mount export (a directory a server agrees to
+serve to other machines over the network, which pins a reference on it while the export is live) —
+a jail directory handed out to NFS (Network File System: remote filesystem access over the network) clients — counted in `pr_exportcnt` — while no userland process considers it alive. Keeping the counts
+separate lets the kernel free the structure when the last *user* goes away without
+racing the last *kernel* user, and it is what makes the `PRISON_STATE_DYING` state
+meaningful rather than a formality.
+
+Two fields are worth calling out as design decisions rather than bookkeeping.
+`pr_osd` is a `struct osd`, an opaque per-prison extension point: a kernel module
+attaches private data to a jail through it, so the core jail code never needs to know
+what a module needs. `pr_addrs` is an array indexed by `pr_family_t` (`PR_INET = 0`,
+`PR_INET6 = 1`, `PR_FAMILY_MAX = 2`), pointing at variable-length `struct prison_ip`
+allocations rather than storing addresses inline — a jail may have thousands of
+addresses, and inlining them would make the prison enormous and fixed-size.
+
+```c
+/* sys/kern/kern_jail.c:634 */
+struct prison_ip {
+	struct epoch_context ctx;
+	uint32_t	ips;
+#ifdef FUTURE_C
+	/*
+	 * XXX Variable-length automatic arrays in union may be
+	 * supported in future C.
+	 */
+	union {
+		char pr_ip[];
+		struct in_addr pr_ip4[];
+		struct in6_addr pr_ip6[];
+	};
+#else /* No future C :( */
+	char pr_ip[];
+#endif
+};
+```
+
+The `struct epoch_context ctx` member is the reason IP lookups do not need a mutex.
+Reading the address list while another thread rewrites it is a race, but the network
+epoch — a read-mostly synchronization mechanism where readers enter and exit cheaply and
+writers wait for readers to drain — makes concurrent reads free. That is what the second
+half of the `(p,n)` annotation on `pr_addrs` means: writes take `pr_mtx`, while read
+access is granted by the network epoch.
+
+### Lifecycle state
+
+```c
+/* sys/sys/jail.h */
+enum prison_state {
+	PRISON_STATE_INVALID = 0,	/* New prison, not ready to be seen */
+	PRISON_STATE_ALIVE,		/* Current prison, visible to all */
+	PRISON_STATE_DYING		/* Removed but holding resources,
+					   optionally visible. */
+};
+```
+
+`PRISON_STATE_INVALID` is why a partially built prison cannot be found by a lookup: it
+is allocated, filled in field by field, and only then made visible. Without that third
+state, a concurrent `jail_get(2)` could observe a prison whose `pr_root` is set but whose
+`pr_allow` is not yet.
+
+### The userland ABI: `struct jail` and `struct xprison`
+
+```c
+/* sys/sys/jail.h:42 */
 struct jail {
 	uint32_t	version;
 	char		*path;
@@ -115,12 +287,15 @@ struct jail {
 #define	JAIL_API_VERSION	2
 ```
 
-The newer `struct xprison` replaces the pointer-based IP fields with fixed-size
-arrays and adds a CPU-set id and a [state](../netpfil/pf/README.md#glossary) field, so a single structure can be copied
-out to userland without a second round trip:
+The pointers are the problem this struct cannot solve: `ip4` must point at an array of
+`ip4s` addresses that the *caller* allocated, so the kernel has to trust a userland
+supplied length against a userland supplied pointer. `struct xprison` was designed to fix this: it makes the address list part of the struct's
+own allocation instead of a separate caller-owned buffer, and it adds the fields the old
+struct lacked. That is the design intent rather than what the code does today, and the
+difference matters, so it is worth being precise about it:
 
 ```c
-/* From sys/sys/jail.h */
+/* sys/sys/jail.h */
 struct xprison {
 	int		 pr_version;
 	int		 pr_id;
@@ -143,29 +318,61 @@ struct xprison {
 #define	XPRISON_VERSION		3
 ```
 
-The `pr_state` field is one of three values that drive the jail's visibility and
-lifetime:
+So where do the addresses actually live? Not in the struct as printed: both flexible
+arrays are inside `#if 0`, so `struct xprison` today carries only the counts
+`pr_ip4s`/`pr_ip6s` and no address storage. What `jail_set(2)` uses today is one of two
+other routes. The binary interface is `struct jail` above, whose `ip4` and `ip6` members
+are pointers paired with the `ip4s`/`ip6s` counts, so the caller still supplies a separate
+buffer. The text interface is the `ip4.addr`/`ip6.addr` parameters, which carry one address
+per name/value pair as a string and are parsed in `sys_jail_set`, where the kernel converts
+each dotted-quad or IPv6 string into a kernel-owned `struct prison_ip` entry. Neither route
+uses the `struct xprison` tail. The `#if 0` block is a real design note, not
+dead code: the intended layout is a flexible-array tail so that one allocation holds the
+struct plus every address, and the comment records that the offsets are computed from
+address counts — `sizeof(xprison)` is malloc'd and the addresses are appended after the
+struct in that same allocation, one after the other for IPv4 then IPv6. The tail is disabled because a C struct may not have two flexible-array members. A flexible
+array is a zero-length array declared as a struct's last field, so that one allocation can
+hold the struct plus space appended after it, and the language permits only one such member
+per struct. The comment's "No future C :(" is a separate point, about the union of two such
+arrays in `struct prison_ip`. Note also the comment above `struct xprison_v1` — "For all xprison structs, always keep the pr_version an int
+and the first variable so userspace can read the version at a fixed offset from the start of the struct" — which is an ABI rule,
+because userland must be able to tell versions apart without knowing the struct size in
+advance.
+
+### The parameter tables
+
+Two structs at the top of `sys/kern/kern_jail.c` are the entire mapping from userland
+strings to kernel state. The first turns a boolean parameter name into a bit in
+`pr_allow`; the second turns a per-jail feature name into the two `PR_*` flag values that mean
+"feature off" and "feature on", which the parser selects between using the `JAIL_SYS_*`
+mode the caller asked for.
 
 ```c
-/* From sys/sys/jail.h */
-enum prison_state {
-    PRISON_STATE_INVALID = 0,	/* New prison, not ready to be seen */
-    PRISON_STATE_ALIVE,		/* Current prison, visible to all */
-    PRISON_STATE_DYING		/* Removed but holding resources, */
-};				/* optionally visible. */
+/* sys/kern/kern_jail.c:133 */
+struct bool_flags {
+	const char	*name;
+	const char	*noname;
+	volatile u_int	 flag;
+};
+
+/* sys/kern/kern_jail.c:138 */
+struct jailsys_flags {
+	const char	*name;
+	unsigned	 disable;
+	unsigned	 new;
+};
 ```
 
-A prison moves `INVALID → ALIVE` when it is fully initialized and ready for a process
-to [attach](README_driver.md#glossary), and `ALIVE → DYING` when it is removed but still holds resources (open file
-descriptors, a network stack, resource-accounting state). The `DYING` state is what
-lets a jail be torn down gracefully instead of while processes are still inside it.
+`bool_flags` stores both spellings of a parameter — `allow.raw_sockets` and
+`allow.noraw_sockets` — in one row, so that setting either one is a single table lookup
+and the two can never disagree about which bit they mean. The `volatile` on `flag` is
+because the same bit may be written by a parent and a child concurrently during jail
+creation.
 
-The descriptor is deliberately small. It exists so a jail can be represented as a file
-descriptor — passable over a socket, pollable via select/poll, and closable — rather
-than only an integer id:
+### Jail descriptors
 
 ```c
-/* From sys/sys/jaildesc.h */
+/* sys/sys/jaildesc.h:54 */
 struct jaildesc {
 	LIST_ENTRY(jaildesc) jd_list;	/* (d,p) this prison's descs */
 	struct prison	*jd_prison;	/* (d) the prison */
@@ -173,16 +380,76 @@ struct jaildesc {
 	struct selinfo	 jd_selinfo;	/* (d) event notification */
 	unsigned	 jd_flags;	/* (d) JDF_* flags */
 };
-
-#define	JDF_REMOVED	0x00000002	/* jail was removed */
-#define	JDF_OWNING	0x00000004	/* closing descriptor removes jail */
 ```
 
-The kernel's `struct prison` is initialized for the host as `prison0`. This initializer
-is the most compact map of the kernel fields, because it names each one:
+Those `(d)` annotations belong to a second legend, not the one quoted above. `sys/sys/jaildesc.h`
+carries its own lock-key comment, because a descriptor has its own mutex rather than borrowing the
+prison's: `(c)` is set on creation and remains unchanged, `(d)` means the field is protected by the
+descriptor's own `jd_lock`, and `(p)` means `jd_prison->pr_mtx`, the mutex of the prison the
+descriptor points at. That is why `jd_list` is annotated `(d,p)` — it is linked into the prison's
+`pr_descs` list, so it must be touched with both locks held — while `jd_prison`, `jd_selinfo`, and
+`jd_flags` need only the descriptor's own `jd_lock`.
+
+The `jd_selinfo` member is the whole point of the descriptor's existence: it is the
+[`select(2)`](../../lib/libsys/select.2)/[`poll(2)`](../../lib/libsys/poll.2) bookkeeping that lets a process block until "this jail was
+removed". A bare integer id cannot express that event. The `jd_prison` pointer plus the
+`pr_descs` list in the prison form a many-to-one relationship — many descriptors may
+refer to one prison, and the prison tracks them so it can signal all of them at once.
+
+### Capabilities: `struct filecaps`
+
+Capabilities are per-descriptor, not per-process, and the storage reflects that.
 
 ```c
-/* From sys/kern/kern_jail.c */
+/* sys/sys/filedesc.h:49 */
+struct filecaps {
+	cap_rights_t	 fc_rights;	/* per-descriptor capability rights */
+	u_long		*fc_ioctls;	/* per-descriptor allowed ioctls */
+	int16_t		 fc_nioctls;	/* fc_ioctls array size */
+	uint32_t	 fc_fcntls;	/* per-descriptor allowed fcntls */
+};
+```
+
+```c
+/* sys/sys/caprights.h:51 */
+struct cap_rights {
+	uint64_t	cr_rights[CAP_RIGHTS_VERSION + 2];
+};
+```
+
+The rights are a fixed-size array of 64-bit words rather than a bitmask, because the set
+of rights has outgrown one word and the array layout lets a single masked comparison
+check "does this descriptor have all of rights X" without iterating. The separate
+`fc_ioctls` array exists because [`ioctl(2)`](../../lib/libsys/ioctl.2) requests are not enumerable at compile time
+— the kernel cannot pre-define a bit per ioctl number, so allowed ioctls are stored as
+an explicit list.
+
+## Deep Dive
+
+### The host is a prison
+
+The single most useful thing to understand about this subsystem is that the host is not
+the absence of a jail. `sys/kern/kern_jail.c` defines a statically initialized prison for
+the machine itself, and its initializer is the most compact map of the kernel's fields
+because it names each one:
+
+```c
+/* sys/kern/kern_jail.c */
+/*
+ * PR_ALLOW_PRISON0 are the allow flags that we apply by default to prison0,
+ * while PR_ALLOW_ALL_STATIC are all of the allow bits that we have allocated at
+ * build time.  PR_ALLOW_ALL_STATIC should contain any bit above that we expect
+ * to be used on the system, while PR_ALLOW_PRISON0 will be some subset of that.
+ */
+#define	PR_ALLOW_ALL_STATIC		\
+    (PR_ALLOW_SET_HOSTNAME | PR_ALLOW_SYSVIPC | PR_ALLOW_RAW_SOCKETS | \
+     PR_ALLOW_CHFLAGS | PR_ALLOW_MOUNT | PR_ALLOW_QUOTAS | \
+     PR_ALLOW_SOCKET_AF | PR_ALLOW_MLOCK | PR_ALLOW_READ_MSGBUF | \
+     PR_ALLOW_UNPRIV_DEBUG | PR_ALLOW_SUSER | PR_ALLOW_RESERVED_PORTS | \
+     PR_ALLOW_KMEM_ACCESS | PR_ALLOW_NFSD | PR_ALLOW_EXTATTR | \
+     PR_ALLOW_ADJTIME | PR_ALLOW_SETTIME | PR_ALLOW_ROUTING | \
+     PR_ALLOW_UNPRIV_PARENT_TAMPER | PR_ALLOW_SETAUDIT)
+
 /* prison0 describes what is "real" about the system. */
 struct prison prison0 = {
 	.pr_id		= 0,
@@ -207,18 +474,30 @@ _Static_assert((PR_ALLOW_PRISON0 & ~PR_ALLOW_ALL_STATIC) == 0,
     "Bits enabled in PR_ALLOW_PRISON0 that are not statically reserved");
 ```
 
-Reading the initializer: `pr_ref` is the kernel reference count and `pr_uref` the
-userland reference count, so a prison is freed only when both drop to zero. `pr_path`
-is the root the jail sees; `pr_securelevel` lets a jail inherit a minimum securelevel;
-`pr_childmax` caps how many processes the jail may hold (bounded by `JAIL_MAX`,
-999999); `pr_children` is the list of child prisons; `pr_flags` carries the structural
-bits `PR_HOST` and `PR_VNET` plus the IP source-address-selection bits; and `pr_allow`
-is the privilege mask. The `PR_*_SADDRSEL` bits are folded into a single
-`_PR_IP_SADDRSEL` macro so the initializer stays readable across `INET`/`INET6`
-configurations:
+Read `pr_allow = PR_ALLOW_PRISON0` carefully. The host's prison is given every statically
+reserved allow bit except `PR_ALLOW_UNPRIV_PARENT_TAMPER`, so every statically reserved
+privilege check that a jailed process might fail except that one *passes* for a host
+process. That is the trick which lets one code path serve both cases: the check
+is always "does this prison permit X", and for `prison0` the answer is structurally yes.
+The `_Static_assert` at the end is a compile-time guard, but it is worth being exact
+about what it can catch, because it is easy to over-read. `PR_ALLOW_PRISON0` is *defined* as a
+subset of `PR_ALLOW_ALL_STATIC`, so substituting that definition into the assertion leaves
+`(PR_ALLOW_ALL_STATIC & ~PR_ALLOW_UNPRIV_PARENT_TAMPER) & ~PR_ALLOW_ALL_STATIC`, which is
+identically zero for any mask. The assertion therefore cannot fire while `PR_ALLOW_PRISON0`
+keeps its derived form. Its value is as a tripwire against that form being changed: if someone
+replaces the derived definition with a hand-written literal mask — the natural thing to do when
+you want `prison0` to hold a bit that is not statically reserved — the build fails immediately
+and names the problem. What it does *not* catch is the likelier mistake, adding a new
+`PR_ALLOW_*` bit and forgetting to list it in `PR_ALLOW_ALL_STATIC`. Nothing in the build
+detects that; the new bit is absent from `prison0`'s mask, and the failure surfaces at
+run time as an `EPERM` from the host rather than at compile time.
+
+The `_PR_IP_SADDRSEL` macro folded into that initializer is a small readability device
+for a genuinely awkward configuration problem — the source-address-selection bits differ
+between IPv4-only, IPv6-only, both, and neither:
 
 ```c
-/* From sys/kern/kern_jail.c */
+/* sys/kern/kern_jail.c */
 /* Keep struct prison prison0 and some code in kern_jail_set() readable. */
 #ifdef INET
 #ifdef INET6
@@ -235,207 +514,522 @@ configurations:
 #endif
 ```
 
-Per-jail resource accounting is hung off the prison by a `struct prison_racct`, which
-links the jail name to a `struct racct` that [`rctl(8)`](../../usr.bin/rctl/rctl.8) uses to enforce limits:
+### Setting parameters: `sys_jail_set`
+
+`jail_set(2)` lands in `sys_jail_set` in `sys/kern/kern_jail.c` (declared in
+`sys/sys/sysproto.h`, where the argument is the pointer struct the syscall layer builds):
 
 ```c
-/* struct prison_racct, from sys/sys/jail.h */
-/* fields: prr_next, prr_name[MAXHOSTNAMELEN], prr_refcount, *prr_racct */
-```
-
-Finally, `kern_jail.c` uses a small table to map the boolean `allow.*` strings to the
-`pr_allow` bits they set; each row names the "on" and "off" spellings and the flag
-address:
-
-```c
-/* From sys/kern/kern_jail.c */
-struct bool_flags {
-	const char	*name;
-	const char	*noname;
-	volatile u_int	 flag;
+/* sys/sys/sysproto.h:834 */
+struct jail_args {
+	char jail_l_[PADL_(struct jail *)]; struct jail * jail; char jail_r_[PADR_(struct jail *)];
 };
 ```
 
-## Deep Dive
+The function walks the caller's `iovec` of name/value pairs and dispatches on the name.
+`path` sets the root, `host.hostname` the hostname, `ip4.addr`/`ip6.addr` and their
+counts the address lists, `children.max` the child limit, and a name beginning with
+`allow.` toggles a bit in `pr_allow` by looking the name up in the `bool_flags` table. With `JAIL_CREATE` the
+kernel allocates a prison from the `M_PRISON` allocator, fills it in, and — only once it
+is fully populated — flips `pr_state` from `PRISON_STATE_INVALID` to
+`PRISON_STATE_ALIVE`. With `JAIL_UPDATE` it finds an existing prison by id and rewrites
+the named fields under `pr_mtx`.
 
-### Creating and configuring a jail
+The three `JAIL_SYS_*` modes are the selector the `jailsys_flags` table is read through. The
+table maps a parameter name to the `PR_*` flag value to set in the off direction (`disable`)
+and in the on direction (`new`), and the mode the caller requested chooses the column:
 
-`jail_set(2)` is implemented by `sys_jail_set` in `sys/kern/kern_jail.c`. It walks the
-caller's `iovec` of name/value pairs. A name of `path` sets the root, `host` sets the
-hostname, `ip4`/`ip6` (and their `s` counts) set the address lists, `children` sets
-`pr_childmax`, and a name beginning with `allow.` toggles a bit in `pr_allow` through
-the `bool_flags` table. With `JAIL_CREATE`, the kernel allocates a `struct prison` from
-`M_PRISON`, fills it in, and — once it is fully populated — flips `pr_state` to
-`PRISON_STATE_ALIVE` so it becomes visible. With `JAIL_UPDATE` it finds an existing
-prison by id and rewrites the named fields under `pr_mtx`. The `JAIL_*_DESC` flags
-instead resolve a descriptor with `jaildesc_find` and operate on the prison it points
-at, and `JAIL_GET_DESC`/`JAIL_OWN_DESC` allocate a `struct jaildesc` (via
-`jaildesc_alloc`) and return its file descriptor to the caller.
+```c
+/* sys/sys/jail.h */
+#define	JAIL_SYS_DISABLE	0
+#define	JAIL_SYS_NEW		1
+#define	JAIL_SYS_INHERIT	2
+```
 
-`jail_get(2)` is the mirror image: `sys_jail_get` reads the same parameter names back
-out. This is how [`jail(8)`](../../usr.sbin/jail/jail.8) and the `jail` command in `rc.conf` inspect a running jail,
-and it is the same mechanism a monitoring tool uses to enumerate every jail on the
-host.
+`JAIL_SYS_DISABLE` means "this jail may not have that feature", `JAIL_SYS_NEW` means
+"give it a private instance", and `JAIL_SYS_INHERIT` means "share the parent's".
 
-### Attaching a process
+Neither column of a `jailsys_flags` row holds a `JAIL_SYS_*` value, which is the point that is easy
+to miss. The struct is a two-column truth table over a single `PR_*` flag: `disable` is the flag
+value to set when the feature is being turned off, and `new` is the flag value to set when it is
+being turned on, and the parser picks the column by the mode the caller asked for. So
+`JAIL_SYS_DISABLE` selects the `disable` column, `JAIL_SYS_NEW` selects the `new` column, and
+`JAIL_SYS_INHERIT` is the case where neither column is consulted — the row contributes no flag at
+all, because "inherit" means the child keeps whatever the parent already had. The rows show the range of what the two
+columns can carry: `{JAIL_PARAM_HOST, 0, PR_HOST}` sets `PR_HOST` only in the "on" direction and
+leaves the off column empty, because a prison is either the host's or it is not, and
+`{JAIL_PARAM_IP4, PR_IP4_USER, PR_IP4_USER}` puts the same value in both columns because for that
+parameter "on" and "off" are spelled identically at the flag level. This is the vocabulary for
+anything that could be per-jail but is expensive to duplicate — it is
+how `vnet` expresses "this jail gets its own stack" and how a shared resource expresses
+"this jail uses the host's".
 
-[`jail(8)`](../../usr.sbin/jail/jail.8) ultimately calls `jail_attach(2)` (and the descriptor variant
-`jail_attach_jd(2)`), which funnel into `do_jail_attach` in `sys/kern/kern_jail.c`.
-Attachment is what turns a configuration into a confinement: it changes the calling
-process's root directory to the jail's `pr_path` and rewrites the process credentials
-so that `p->p_prison` points at the target prison. From that moment on, every
-pathname the process resolves is relative to the jail root, and every privilege check
-is evaluated against the jail's `pr_allow` mask rather than the host's.
+### Attaching a process: `do_jail_attach`
 
-Because attachment rewrites credentials and the root directory, it must hold the
-`allprison` lock and the prison's `pr_mtx` at the right moments; a later commit
-specifically hardened this against two threads attaching to the same jail at once.
-That is the single most important locking invariant in the subsystem: a process's
-`p_prison` and its root must change together, and two attachments must not interleave
-halfway.
+`jail_attach(2)` and `jail_attach_jd(2)` both funnel into `do_jail_attach` in
+`sys/kern/kern_jail.c`. Attachment is the step that turns configuration into
+confinement: the calling process's root directory becomes the prison's `pr_path`, and the
+process credentials are rewritten so that the process's `p_prison` points at the target
+prison. From that moment every pathname the process resolves is relative to the jail
+root, and every privilege check consults the jail's `pr_allow`.
+
+Because attachment changes credentials and root *together*, it must hold `allprison` and
+the prison's `pr_mtx` in the right order. This is the subsystem's most delicate
+invariant: a process must never be observable with a new `p_prison` and an old root, or
+vice versa, and two threads attaching to the same jail must not interleave halfway.
 
 ### The privilege gate
 
-The `allow.*` parameters are not a list of syscalls that are blocked; they are a mask
-of *privileges* that a jailed root may exercise. The kernel's privilege-checking
-infrastructure (see [`priv(9)`](../../share/man/man9/priv.9)) asks, for a given privilege, whether the calling
-process's prison permits it. That decision is made in `prison_priv_check` in
-`sys/kern/kern_jail.c`: it looks at the process's prison and the `PR_ALLOW_*` bit for
-the privilege in question, and returns success only if the bit is set (or the process
-is in `prison0`, whose `pr_allow` is `PR_ALLOW_PRISON0`, the full static set).
+The `allow.*` parameters are not a list of blocked syscalls. They are a mask of
+*privileges* that a jailed root may exercise, and the kernel's privilege-checking
+infrastructure asks the prison about each one. `prison_priv_check` in
+`sys/kern/kern_jail.c` looks at the calling process's prison and the `PR_ALLOW_*` bit for
+the privilege in question, and succeeds only if the bit is set. The bits are declared in
+a single block of `#define`s in `sys/sys/jail.h`, with a deliberately unallocated range
+in the middle:
 
-The practical effect is that a system call which is normally gated on a privilege —
-setting the wall-clock time, mounting a filesystem, creating a raw socket, changing
-the hostname, manipulating SysV IPC — succeeds inside a jail only if the matching
-`allow.*` bit was turned on. The verified kernel bits and their userland `allow.*`
-names include:
+```c
+/* sys/sys/jail.h */
+/*
+ * Flags for pr_allow
+ * Bits not noted here may be used for dynamic allow.mount.xxxfs.
+ */
+#define	PR_ALLOW_SET_HOSTNAME		0x00000001
+#define	PR_ALLOW_SYSVIPC		0x00000002
+#define	PR_ALLOW_RAW_SOCKETS		0x00000004
+#define	PR_ALLOW_CHFLAGS		0x00000008
+#define	PR_ALLOW_MOUNT			0x00000010
+#define	PR_ALLOW_QUOTAS			0x00000020
+#define	PR_ALLOW_SOCKET_AF		0x00000040
+#define	PR_ALLOW_MLOCK			0x00000080
+#define	PR_ALLOW_READ_MSGBUF		0x00000100
+#define	PR_ALLOW_UNPRIV_DEBUG		0x00000200
+#define	PR_ALLOW_SUSER			0x00000400
+#define	PR_ALLOW_RESERVED_PORTS		0x00008000
+#define	PR_ALLOW_KMEM_ACCESS		0x00010000	/* reserved, not used yet */
+#define	PR_ALLOW_NFSD			0x00020000
+#define	PR_ALLOW_EXTATTR		0x00040000
+#define	PR_ALLOW_ADJTIME		0x00080000
+#define	PR_ALLOW_SETTIME		0x00100000
+#define	PR_ALLOW_ROUTING		0x00200000
+#define	PR_ALLOW_UNPRIV_PARENT_TAMPER	0x00400000
+#define	PR_ALLOW_SETAUDIT		0x00800000
+```
 
-| userland parameter | kernel bit | gates |
-|---|---|---|
-| `allow.sethostname` | `PR_ALLOW_SET_HOSTNAME` | `sethostname(2)` |
-| `allow.raw_sockets` | `PR_ALLOW_RAW_SOCKETS` | raw [`socket(2)`](../../lib/libsys/socket.2) / `packet` |
-| `allow.socket_af` | `PR_ALLOW_SOCKET_AF` | creating sockets of new address families |
-| `allow.settime` | `PR_ALLOW_SETTIME` | `settimeofday(2)` / `clock_settime(2)` |
-| `allow.sysvipc` | `PR_ALLOW_SYSVIPC` | SysV `shm`/`sem`/`msg` |
-| `allow.chflags` | `PR_ALLOW_CHFLAGS` | [`chflags(2)`](../../lib/libsys/chflags.2) |
-| `allow.mount` | `PR_ALLOW_MOUNT` | [`mount(2)`](../../lib/libsys/mount.2) / `umount(2)` |
-| `allow.setaudit` | `PR_ALLOW_SETAUDIT` | audit session state |
+Three things in that block are worth pausing on.
 
-So the difference between the jail parameters is this: `path`, `host`, `ip4`,
-`ip6`, `children`, and `cpuset` describe the jail's *identity* (what it is), while
-`allow.*` describe its *authority* (what it may do). A jail with `allow.mount` on can
-mount filesystems into its own root; the same jail with `allow.settime` off cannot
-move the clock even though it runs as root.
+First, the comment "Bits not noted here may be used for dynamic allow.mount.xxxfs"
+explains the gap in the numbering: the space between the last statically allocated low
+bit, `PR_ALLOW_SUSER` at `0x00000400`, and the next allocated bit, `PR_ALLOW_RESERVED_PORTS`
+at `0x00008000` — that is, `0x00000800` through `0x00007fff` — is deliberately unallocated
+so that the filesystem module can register `allow.mount.zfs`, `allow.mount.nullfs`, and
+friends at runtime without colliding with a bit added later to the core. This is why those parameters are discoverable only through the
+`security.jail.param` sysctl tree and not as `#define`s in the header.
 
-### Network isolation
+Second, `PR_ALLOW_KMEM_ACCESS` is marked "reserved, not used yet". It is allocated a bit
+so that the value can never be silently reused, which is the correct way to reserve a
+[namespace](../dev/acpica/README.md#glossary) in a bitmask that is part of a stable ABI.
 
-Two network modes exist. Without `PR_VNET`, the jail shares the host's network stack
-but is pinned to its configured IP addresses: `prison_check` and `prison_check_af` in
-`sys/kern/kern_jail.c` validate that a socket's local address belongs to the jail, so
-a jailed process cannot bind to or spoof an address outside its allocation. With
-`PR_VNET` set (the kernel is built with `VIMAGE`), each jail gets its own network
-stack — its own interfaces, routing table, and socket state — exactly as described by
-[`VNET(9)`](../../share/man/man9/VNET.9). This is the difference between "a jail that can only talk from its IP" and
-"a jail that has its own `lo0`, its own `rt_tables`, and its own firewall."
+Third, the two aggregate macros decide the default policy, and the difference between
+them is a security statement:
 
-### Filesystem isolation
+```c
+/* sys/sys/jail.h */
+#define	PR_ALLOW_PRISON0		\
+    (PR_ALLOW_ALL_STATIC & ~(PR_ALLOW_UNPRIV_PARENT_TAMPER))
 
-FreeBSD jails do not use per-jail mount namespaces the way Linux does. Instead, the
-isolation is the root directory: `do_jail_attach` points the process's root at
-`pr_path`, and the process is confined to that tree. The host mounts the filesystems a
-jail needs *into* that tree before the jail starts (for example, a `devfs` for
-`/dev`, a `procfs` for `/proc`, and the jail's own root filesystem). The jail sees a
-normal mount tree, but rooted elsewhere, and it cannot walk up past its root. This is
-why the `allow.mount` bit matters: without it, a jailed root cannot add or remove
-mounts even inside its own root.
+/*
+ * PR_ALLOW_DIFFERENCES determines which flags are able to be
+ * different between the parent and child jail upon creation.
+ */
+#define	PR_ALLOW_DIFFERENCES		\
+    (PR_ALLOW_UNPRIV_DEBUG | PR_ALLOW_UNPRIV_PARENT_TAMPER)
+```
+
+`prison0` gets everything except `PR_ALLOW_UNPRIV_PARENT_TAMPER`.
+
+`PR_ALLOW_DIFFERENCES` is easy to misread, so it is worth being precise about what it
+does and does not say. It enumerates *which* bits a child may set differently from its
+parent; it says nothing about direction, and the direction is not visible in the macro.
+The direction is imposed at the enforcement point, in the jail creation path in
+`sys/kern/kern_jail.c`: when a child prison is built from a parent, the kernel starts the
+child's `pr_allow` as a copy of the parent's and then applies the caller's requested
+deltas. For every bit *not* named in `PR_ALLOW_DIFFERENCES` that copy is the whole story,
+so on those axes the child's bits are a subset of the parent's without exception.
+`PR_ALLOW_DIFFERENCES` is the allowlist consulted at that point, and it names exactly two
+bits as *exempt* from the plain copy: `PR_ALLOW_UNPRIV_DEBUG` and
+`PR_ALLOW_UNPRIV_PARENT_TAMPER`. Exempt means the child's value for that bit is not taken
+from the parent at all — the bit starts clear, and is decided solely by the caller's request
+for the child.
+
+Exempt is not the same as inverted, and the two bits are not exceptions in the same way,
+which is where the count of "two" here and the count of "one" below come from. What decides
+the difference is whether `prison0` holds the bit. `PR_ALLOW_PRISON0` excludes only
+`PR_ALLOW_UNPRIV_PARENT_TAMPER` from `PR_ALLOW_ALL_STATIC`, so `prison0` *does* hold
+`PR_ALLOW_UNPRIV_DEBUG`. A request for the child can therefore only set that bit or leave it
+clear, and either result is still a subset of what `prison0` holds, so the host-superset
+property is untouched on this axis.
+
+`PR_ALLOW_UNPRIV_PARENT_TAMPER` is the interesting one precisely because it is the other
+half of that exclusion: it is the one statically reserved bit `prison0` does not hold, so a
+child may hold it while the host's prison does not. That single axis is a deliberate
+inversion rather than a violation of the rule above, and the reason the two statements can
+coexist is that the rule is a claim about the parent-to-child creation path. `prison0` is
+the root of the tree, and it is deliberately not a superset on this one bit. The exception is
+narrow: the bit governs whether an unprivileged process in the jail may tamper with its
+*parent* jail, which is a capability that only makes sense to hand out below the host, so
+the host holding it would be meaningless. Everywhere else the monotonicity property the
+whole design rests on holds: along the prison tree authority decreases as you go down, never
+increases, so a child jail cannot grant itself a privilege its parent did not have.
+
+### Process visibility
+
+The fourth boundary is the one the `pr_proclist` field promises. Every process that
+attaches to a prison is linked onto that prison's `LIST_HEAD(, proc) pr_proclist`, under
+`allproc_lock` — the lock key `(A)` in the legend above. Process-facing queries walk that
+list and filter by prison rather than walking the global process list, so a jailed process
+that asks "who else is running" gets the jail's processes and not the host's. The
+isolation here is weaker than the filesystem boundary — the kernel still schedules every
+process on the same CPU, from the same `struct proc` table — but [enumeration](../dev/usb/README.md#glossary), signalling,
+and `sysctl`-style process queries all resolve through the prison, which is why
+`allow.unprivileged_proc_debug` exists as a separate gate rather than following from
+`pr_proclist` alone.
+
+### Traversal
+
+
+Because jails nest, most operations have to walk the tree. `sys/sys/jail.h` provides the
+iteration primitives, and the comment on the descendant macro explains why it looks the
+way it does:
+
+```c
+/* sys/sys/jail.h */
+/* Traverse a prison's immediate children. */
+#define	FOREACH_PRISON_CHILD(ppr, cpr)					\
+	LIST_FOREACH(cpr, &(ppr)->pr_children, pr_sibling)
+
+/*
+ * Preorder traversal of all of a prison's descendants.
+ * This ugly loop allows the macro to be followed by a single block
+ * as expected in a looping primitive.
+ */
+#define	FOREACH_PRISON_DESCENDANT(ppr, cpr, descend)			\
+	for ((cpr) = (ppr), (descend) = 1;				\
+	    ((cpr) = (((descend) && !LIST_EMPTY(&(cpr)->pr_children))	\
+	      ? LIST_FIRST(&(cpr)->pr_children)				\
+	      : ((cpr) == (ppr)						\
+		 ? NULL							\
+		 : (((descend) = LIST_NEXT(cpr, pr_sibling) != NULL)	\
+		    ? LIST_NEXT(cpr, pr_sibling)			\
+		    : (cpr)->pr_parent))));)				\
+		if (!(descend))						\
+			;						\
+		else
+```
+
+The `descend` flag is a hand-rolled preorder iterator — preorder being the tree walk that
+visits a [node](../netgraph/README.md#glossary) before its children, so a prison is always yielded ahead of its descendants: it dives
+into the first child when there is one, otherwise it steps to the next sibling, and when siblings
+run out it climbs to the parent and resumes there. Writing this as a macro rather than a function is
+forced by the locking variant — `FOREACH_PRISON_DESCENDANT_LOCKED` locks each prison on
+the way down and unlocks it on the way up, which requires the loop body to be
+interleaved with the iteration itself. That is the engineering reason for the "ugly loop"
+the comment apologizes for: a function-based iterator cannot unlock the parent while the
+caller is still using the child.
+
+The lock/unlock helpers exist for the same reason:
+
+```c
+/* sys/sys/jail.h */
+/*
+ * Lock/unlock a prison.
+ * XXX These exist not so much for general convenience, but to be useable in
+ *     the FOREACH_PRISON_DESCENDANT_LOCKED macro which can't handle them in
+ *     non-function form as currently defined.
+ */
+static __inline void
+prison_lock(struct prison *pr)
+{
+
+	mtx_lock(&pr->pr_mtx);
+}
+```
+
+### Capabilities as the second boundary
+
+Jails and capabilities answer different questions and are enforced in different places.
+A jail is set up by a privileged process before anything runs, and asks "which set of
+processes shares this kernel's resources". Capability mode is entered by an unprivileged
+process for itself, and asks "which objects may this process still reach".
+
+The enforcement points differ too. Capability mode is a per-process flag set by
+`sys_cap_enter()` in `sys/kern/sys_capability.c`, and the system-call entry layer rejects
+calls that were not marked as allowed — the allowlist is not a hand-maintained C array
+but the `CAPENABLED` option on each call in `sys/kern/syscalls.master`, turned into a
+per-call flag by the syscall table generator. Rights, by contrast, are per-descriptor and
+stored in the `struct filecaps` shown above; the kernel tests them through the
+rights-aware descriptor lookup functions (`fget_read()`, `fget_write()`, `fget_cap()`)
+rather than a bare `fget()`, and returns `ENOTCAPABLE` — the error code meaning "this descriptor does not carry the right you asked for" — when a right is missing.
+
+The composition is multiplicative. A process inside a jail with `allow.mount` on can
+still enter capability mode and then be unable to open *any* new path, so the jail's
+grant of mount authority becomes unusable. A process in capability mode that is handed a
+[jail descriptor](#glossary) can still call `jail_set(2)` on it, because the descriptor is an existing
+object rather than a new path. Neither mechanism subsumes the other, which is why both
+exist.
+
+### Identity versus authority
+
+The question "what is the difference between the jail parameters?" has a clean answer once
+you sort them into the two groups the kernel actually treats differently.
+
+The *identity* parameters say what the jail is. `path` sets `pr_path`, the root directory
+the jail sees. `host.hostname`, `host.domainname`, `host.hostuuid`, and `host.hostid`
+set the corresponding prison fields. These are ordinary per-prison fields: a child jail
+gets its own hostname by having its own `pr_hostname`, and does not need any flag to get
+one. What `PR_HOST` (0x00000002, documented in `sys/sys/jail.h` as "Virtualize hostname
+et al") does is mark the prison that holds the *machine's* identity — it is set on
+`prison0`, whose `pr_hostname` and `pr_hostuuid` are the real ones reported to the
+outside world. `ip4.addr` and `ip6.addr` populate
+the `pr_addrs` lists. `children.max` sets `pr_childmax`. `cpuset.id` binds the jail to a
+[cpuset](#glossary). `securelevel` and `devfs_ruleset` set `pr_securelevel` and
+`pr_devfs_rsnum` — a `devfs` [ruleset](../netpfil/pf/README.md#glossary) being a numbered list of rules that decides which
+device nodes may appear inside the jail at all.
+`enforce_statfs` controls how much of the host's mount topology [`statfs(2)`](../../lib/libsys/statfs.2) will reveal.
+None of these grant or withhold capability; they only change what the jail looks like
+from inside.
+
+The *authority* parameters say what the jail may do. Each `allow.*` name sets or clears
+one `PR_ALLOW_*` bit in `pr_allow`, and the effect is not visible in the jail's own
+identity at all — it shows up later, as an `EPERM` (the error code meaning "operation not
+permitted", returned when a process lacks the privilege a call requires) from a specific syscall. `allow.mount`
+(`PR_ALLOW_MOUNT`) governs [`mount(2)`](../../lib/libsys/mount.2) and `umount(2)`. `allow.raw_sockets`
+(`PR_ALLOW_RAW_SOCKETS`) governs raw socket creation (hand-built packets that bypass
+TCP/UDP) and packet socket creation (direct access to a link-layer interface). `allow.socket_af`
+(`PR_ALLOW_SOCKET_AF`) governs creating sockets in address families that are new to the
+jail — an *address family* being the protocol family named by the first argument to [`socket(2)`](../../lib/libsys/socket.2),
+such as `AF_INET` for IPv4 or `AF_INET6` for IPv6. `allow.settime` (`PR_ALLOW_SETTIME`) governs `settimeofday(2)` and
+`clock_settime(2)`. `allow.adjtime` (`PR_ALLOW_ADJTIME`) governs adjusting the clock.
+`allow.sysvipc` (`PR_ALLOW_SYSVIPC`) governs SysV shared memory, semaphores, and message
+queues. `allow.chflags` (`PR_ALLOW_CHFLAGS`) governs [`chflags(2)`](../../lib/libsys/chflags.2). `allow.set_hostname`
+(`PR_ALLOW_SET_HOSTNAME`) governs `sethostname(2)`. `allow.mlock` (`PR_ALLOW_MLOCK`)
+governs locking memory. `allow.reserved_ports` (`PR_ALLOW_RESERVED_PORTS`) governs
+binding to privileged ports. `allow.suser` (`PR_ALLOW_SUSER`) governs whether the jailed
+root is treated as superuser at all. `allow.unprivileged_proc_debug`
+(`PR_ALLOW_UNPRIV_DEBUG`) and `allow.unprivileged_parent_tampering`
+(`PR_ALLOW_UNPRIV_PARENT_TAMPER`) govern debugging and parent-jail interaction.
+The remaining gates are `allow.extattr` (reading and writing extended attributes),
+`allow.quotas` (reading and setting disk quotas), `allow.read_msgbuf` (reading SysV message
+buffers), `allow.routing` (writing the routing table), `allow.nfsd` (running the NFS server
+daemon), and `allow.setaudit` (changing the audit flags).
+
+The distinction matters operationally. An identity parameter that you get wrong produces
+a jail that looks wrong — wrong hostname, wrong address, wrong root. An authority
+parameter that you get wrong produces a jail that looks perfect and fails at run time,
+sometimes only when a specific daemon tries a specific call. When a jailed service
+mysteriously fails, the first question is not "what does the jail look like" but "which
+`allow.*` bit is missing".
 
 ## Flow / Diagram
 
 ```mermaid
 flowchart TD
   subgraph UserlandGroup ["Userland"]
-    J8["jail(8) / jail_set / jail_get"]
-    APP["Application process"]
+    JAILCMD["jail(8) / jail_set(2) / jail_get(2)"]
+    IOV["iovec of name=value pairs"]
+    JAILCMD --> IOV
   end
-  subgraph KernelGroup ["Kernel"]
-    SYS["sys_jail_set / sys_jail_get / sys_jail_attach_jd"]
-    JD["struct jaildesc (fd -> prison)"]
-    PR["struct prison: pr_id, pr_path, pr_flags, pr_allow"]
-    PR0["prison0 (host, id 0)"]
-    ATTACH["do_jail_attach"]
-    PRIV["prison_priv_check (PR_ALLOW_* bits)"]
-    VNET["VNET per-jail network stack"]
-    RCTL["rctl / racct limits"]
-    P["struct proc: p_prison"]
-  end
-  J8 --> SYS
-  SYS --> JD
-  SYS --> PR
-  PR0 --> PR
-  JD --> PR
-  SYS --> ATTACH
-  ATTACH --> P
-  APP --> P
-  P --> PRIV
-  PRIV --> VNET
-  PRIV --> RCTL
-```
 
-The left column is the control plane: [`jail(8)`](../../usr.sbin/jail/jail.8) drives `sys_jail_set`/`sys_jail_get`,
-which create and configure a `struct prison` and, when asked, wrap it in a
-`struct jaildesc`. The right column is the data plane: once `do_jail_attach` points a
-process's `p_prison` at a prison, that process's privileged system calls are filtered
-by `prison_priv_check`, its sockets are checked by the VNET / `prison_check` path, and
-its aggregate resource use is bounded by `rctl`/`racct`.
+  subgraph SyscallGroup ["Syscall layer"]
+    SYJAIL["sys_jail_set / sys_jail_get<br/>sys/kern/kern_jail.c"]
+    SYATT["do_jail_attach<br/>sys/kern/kern_jail.c"]
+  end
+
+  IOV --> SYJAIL
+  SYJAIL --> PARSER{"parameter name"}
+  PARSER -->|"path, host.hostname, children.max"| IDFIELDS["identity fields<br/>pr_path, pr_hostname, pr_childmax"]
+  PARSER -->|"ip4.addr, ip6.addr"| ADDRS["struct prison_ip<br/>epoch-protected address lists"]
+  PARSER -->|"allow.raw_sockets, allow.mount"| BOOLTAB["struct bool_flags table<br/>kern_jail.c:133"]
+  PARSER -->|"vnet"| SYSCTLTAB["struct jailsys_flags table<br/>kern_jail.c:138"]
+
+  BOOLTAB --> ALLOWMASK["pr_allow : PR_ALLOW_* bits"]
+  SYSCTLTAB --> VNETSEL["JAIL_SYS_NEW / INHERIT / DISABLE"]
+
+  IDFIELDS --> PRISON["struct prison<br/>sys/sys/jail.h:275"]
+  ADDRS --> PRISON
+  ALLOWMASK --> PRISON
+  VNETSEL --> PRISON
+
+  PRISON -->|"pr_state"| STATE["INVALID -> ALIVE -> DYING"]
+
+  SYATT --> CRED["rewrite process credentials<br/>p_prison = target prison"]
+  CRED --> PRISON
+  PRISON --> ROOTVNODE["pr_root vnode<br/>jail root directory"]
+
+  subgraph EnforcementGroup ["Kernel enforcement points"]
+    PRIVCHK["prison_priv_check<br/>gates privileged syscalls"]
+    PATHLOOK["path resolution starts at pr_root"]
+    NETCHK["IP / vnet lookups<br/>pr_addrs, pr_vnet"]
+    RACCT["pr_prison_racct -> racct limits"]
+  end
+
+  PRISON --> PRIVCHK
+  PRISON --> PATHLOOK
+  PRISON --> NETCHK
+  PRISON --> RACCT
+
+  PRISON --> DESC["struct jaildesc<br/>sys/sys/jaildesc.h:54"]
+  DESC --> POLL["jd_selinfo: poll/select on jail removal"]
+
+  subgraph CapsGroup ["Second, independent boundary"]
+    CAPENT["sys_cap_enter()<br/>sys/kern/sys_capability.c"]
+    FILECAPS["struct filecaps<br/>sys/sys/filedesc.h:49"]
+    CAPENT --> FILECAPS
+  end
+
+  PRIVCHK -.->|"composes with, does not replace"| CAPENT
+
+  subgraph HostGroup ["Host prison (prison0)"]
+    HOST["prison0 : the host<br/>kern_jail.c, pr_allow = PR_ALLOW_PRISON0"]
+  end
+
+  HOST -.->|"same code path, structurally permitted"| PRISON
+  HOST --> PRIVCHK
+  HOST --> PATHLOOK
+```
 
 ## Advanced Notes
 
-**Debugging.** The [DDB](README_kdb.md#glossary) command `db_show_prison` (referenced from `kern_jail.c` under
-`#ifdef DDB`) prints a prison's fields at the crash prompt, which is the fastest way to
-confirm which jail a dead process belonged to. From userland, `jail_get(2)` (via the
-`jail` command) enumerates every `ALIVE` prison and its parameters; a `DYING` prison
-that refuses to disappear is usually one whose `pr_ref` or `pr_uref` has not dropped —
-something still holds a descriptor or a process is still attached. The `jaildesc`
-`jd_selinfo` field is what makes a descriptor pollable, so a supervisor can be woken
-when the jail it owns is removed.
+### Inspecting jails from the debugger
 
-**Locking and races.** The subsystem has two locks: the global `allprison` lock that
-guards the list of prisons and id allocation, and each prison's `pr_mtx` that guards
-its fields. The historical bug class here is an attach that changes the root directory
-and the credentials as two separate steps; if two threads attach to the same prison at
-once, they can interleave so one process ends up with the other's root. The fix holds
-the locks so that root and credentials change atomically. If you are adding a new
-`allow.*` parameter, set the bit under `pr_mtx` and make sure any reader of `pr_allow`
-that matters for ordering takes the same lock.
+`sys/kern/kern_jail.c` registers a [DDB](../README.md#glossary) (the FreeBSD kernel debugger) command, `show prison`, whose handler is
+`db_show_prison` — the same function the kernel's crash-dump path uses to print prison
+state. That makes it the fastest way to answer "what does the kernel actually think this
+jail's `pr_allow` is" when a permission failure does not match the config file. Two
+related DDB display helpers, `ddb_display_cpuset` and `ddb_display_domainset`, print the
+cpuset and domainset — the NUMA counterpart of a cpuset, being the set of memory and
+interleave domains a thread prefers — that a prison or thread is bound to, which is what you want when a
+jail's `cpuset.id` seems to be having no effect.
 
-**Reference counting.** A prison is freed only when both `pr_ref` (kernel) and
-`pr_uref` (userland) reach zero. A common operational pitfall is a jail that cannot be
-removed because a `jaildesc` with `JDF_OWNING` is still open, or a process is still
-inside it; the prison then parks in `PRISON_STATE_DYING`, holding its VNET stack and
-its `prison_racct` until the last reference goes away. The `M_PRISON` and
-`M_PRISON_RACCT` classes let you watch these allocations grow and leak with
-`vmstat`/`malloc` statistics.
+For live tracing, the facility is DTrace, FreeBSD's in-kernel dynamic tracing tool. The
+useful [hook](../netgraph/README.md#glossary) points are the ones already named in this chapter: `sys_jail_set` for parameter parsing (fire on entry to see the raw `iovec` before the
+kernel interprets it, which distinguishes "userland sent the wrong name" from "the kernel
+rejected a name it should accept"), `do_jail_attach` for the transition itself, and
+`prison_priv_check` for the gate. The last is the interesting one for debugging a
+mysterious `EPERM`: it is called on the hot path of every privileged operation, so a
+[probe](../cddl/dev/dtrace/README.md#glossary) on it will fire constantly on a busy system, and you want to filter on the
+prison or the privilege rather than trace everything.
 
-**Resource limits.** [`rctl(8)`](../../usr.bin/rctl/rctl.8) enforces per-jail limits through the `struct
-prison_racct` that each prison carries. The rule syntax is
-`rctl -a jail:<jailname>:resource:action=amount/percentage`; for example
-`rctl -a jail:classic:memoryuse:deny=2G` caps a jail's memory, and
-`jail:classic:memoryuse:deny=2G/jail` makes it persistent via `/etc/rctl.conf`. This is
-the mechanism that stops one tenant's memory or CPU use from starving the host, and it
-is orthogonal to the `allow.*` privilege gate: `allow.*` decides what a jailed root
-*may do*, while `rctl` decides how much of a resource it *may use*.
+The probe family that matters here is `fbt`, whose probes are named
+`fbt:module:function:name`, where the last component is a function name, and each fires at
+a function's entry and again at its return. A predicate in slashes after
+the probe description restricts when the action runs. To see which privilege a jailed process is being refused, probe the gate and
+filter on the calling process's prison rather than firing on every call:
 
-**Theory connection.** Textbooks describe OS security in terms of least privilege and
-capability-based access control (see the security chapters in Tanenbaum & Bos, and the
-[`priv(9)`](../../share/man/man9/priv.9) man page for FreeBSD's privilege model). A jail is a concrete instance of
-that: it does not give a tenant the full root capability, it gives a *reduced*
-capability set, encoded as the `pr_allow` mask and checked at each privileged system
-call by `prison_priv_check`. The root-directory confinement is the same idea as
-[`chroot(2)`](../../lib/libsys/chroot.2) extended into a persistent, multi-process domain, and the VNET stack is
-FreeBSD's answer to the network-namespace problem. The `allow.*` bits are, in effect,
-a coarse-grained capability set per tenant, which is why the kernel keeps them separate
-from the structural `pr_flags`: one describes the jail's shape, the other its
-authority.
+```
+# dtrace -n 'fbt:kern_jail:prison_priv_check /copyinstr(curproc->p_prison->pr_name) == "jail1"/ {
+    printf("priv check for jail1: allow=%x state=%d",
+        curproc->p_prison->pr_allow, curproc->p_prison->pr_state);
+}'
+```
+
+The predicate is the point: without it the same probe prints on every privileged
+operation system-wide, and on a busy host that is millions of lines per second. Narrowing
+on `pr_name` (or on the privilege being checked) turns an unusable firehose into the one
+record you wanted. Note that `fbt` (function-boundary tracing: a probe at the entry and
+one at the return of every kernel function) probes require a kernel built with `options
+FDT`/`KDTRACE_FRAME`; on a kernel without them, the same filter can be attached to a
+`syscall::` probe instead, at the cost of losing the prison context.
+
+### Where the cost is
+
+Jail creation is not free but it is not expensive either — one `M_PRISON` allocation, a
+vnode reference for `pr_root`, and, if `vnet` is requested, an entire network stack
+instance. The expensive part is `vnet`. Instantiating a second copy of every
+network-global variable is proportional to the size of the network code, not to the
+amount of traffic the jail generates, so a host running two hundred vnet jails pays for
+two hundred stacks whether or not any of them pass a packet. This is the single largest
+per-jail memory cost in the system and the reason `vnet` is opt-in rather than the
+default.
+
+Reads are cheap by design and the design is visible in the lock-key annotations.
+Several of the hottest fields are annotated `(c)` — set during creation, no mutex
+required to read — precisely so that the common path does not take a lock: `pr_root`,
+`pr_path`, `pr_parent`, and `pr_vnet` are the ones on the per-syscall path. `pr_addrs` is
+annotated `(p,n)`: writes take `pr_mtx`, while reads are granted by the network epoch, so
+an IP lookup by a process on the fast path does not contend with anything. The fields that do
+require a lock are the ones mutated at runtime, and they do not all take the same one:
+`pr_allow` updates take `pr_mtx` plus shared `allprison_lock` (the `(p)` annotation), while
+`pr_childcount` takes only `allprison_lock` (the `(a)` annotation).
+
+The one place where the design forces a lock on a path you might not expect is
+`FOREACH_PRISON_DESCENDANT_LOCKED`. Walking a prison tree locks each prison on the way
+down and unlocks on the way up, so an operation that touches every descendant — removing
+a parent jail, for instance — holds a growing number of mutexes proportional to tree
+depth. That is a lock-ordering constraint, not just a performance note: any code that
+takes a prison mutex and then something else must do so consistently, or it will deadlock
+against the traversal.
+
+### Pitfalls
+
+**The `allow.*` mask is not a syscall filter.** This is the most common misunderstanding
+and it produces real vulnerabilities. Turning off `allow.raw_sockets` does not block
+[`socket(2)`](../../lib/libsys/socket.2); it blocks the *privilege* that raw socket creation requires. A syscall that
+has no corresponding privilege bit is not affected by any `allow.*` parameter, no matter
+how the mask is set. If you need "this process may only make these calls", that is a
+different mechanism — capability mode, or a MAC framework — not a jail.
+
+**A jailed root is not the host root.** A process in a jail with uid 0 has uid 0 in the
+host's numbering as well, because jails do not remap uids, and the `pr_allow` mask plus MAC labels
+decide what it can do. Treating the
+jail's root as "host root, contained" is how jail configurations get escaped in
+practice; the containment comes from the mask and the root directory, not from the uid.
+
+**Authority decreases downward, with one designed exception.** A child's `pr_allow` is
+built as a copy of its parent's with the caller's deltas applied, so on every bit not named
+in `PR_ALLOW_DIFFERENCES` the child's mask is a subset of the parent's. The two named bits
+are exempt from that copy, and only `PR_ALLOW_UNPRIV_PARENT_TAMPER` is a bit `prison0` does
+not hold, so that one axis is an intentional inversion rather than a leak: it is the
+privilege of tampering with the parent jail, which only makes sense below the host.
+`PR_ALLOW_UNPRIV_DEBUG` is the other exempt bit, but `prison0` holds it, so the
+host-superset property still holds there. If a nested jail appears to have more privilege
+than its parent on any bit *other* than `PR_ALLOW_UNPRIV_PARENT_TAMPER`, the bug is in the
+setup, not in the kernel.
+
+**`DYING` is a real state, not a formality.** A removed jail can still hold resources —
+`pr_exportcnt` mount exports, descriptors, a vnet. Code that assumes "removed" and "gone"
+are the same will leak or will use freed state. The `JAIL_DYING` flag on `jail_get(2)`
+exists because a dying jail is deliberately *not* visible by default.
+
+**Attachment is two changes that must be atomic.** `p_prison` and the root directory
+change together under `allprison` and `pr_mtx`. If you write kernel code that changes
+either one, you inherit that invariant.
+
+### Connection to OS theory
+
+Textbooks present virtualization as a choice between a hypervisor and containers, and
+jails are the container side: Tanenbaum's *Modern Operating Systems* describes Windows
+containers in the same terms — the container's view of the filesystem is assembled from
+host resources at runtime, and a request that would shut down the machine is interpreted
+per-container rather than globally. FreeBSD's jail is the same idea implemented inside a
+monolithic kernel (one address space holding the whole operating system, as opposed to a
+microkernel that delegates services to separate ones) rather than as a layer above one.
+
+The interesting theoretical point is *where the check lives*. A capability system pushes
+the decision to the object: the descriptor carries its rights, and the kernel asks the
+descriptor. A jail pushes the decision to a per-process context: the process carries a
+prison pointer, and the kernel asks the prison. FreeBSD has both, and the two compose
+because they answer different questions at different granularities — the prison says what
+this *[class](../geom/README.md#glossary)* of process may do, the descriptor says what *this object* may be used for.
+Neither alone gives you both properties, which is why the kernel has `pr_allow` and
+`fc_rights` rather than one unified mechanism.
+
+The second theoretical point is monotonicity. Every restriction mechanism in the kernel —
+capability rights that can only be removed, [securelevel](#glossary) that can only be raised, a prison
+tree where authority can only decrease — is monotonic, and that is not an accident. A
+non-monotonic restriction can be escaped by finding any path that raises it, so the
+designers made raising impossible and the only remaining question is which subset of the
+initial restrictions a given process ends up with.
 
 ## See Also
 - [Process Management — Scheduling and Lifecycle](README_process.md)
@@ -443,12 +1037,32 @@ authority.
 - [Capsicum — Capability Mode and Sandboxing](README_capsicum.md)
 - [Kernel Core — Structure and Entry Point](../README.md)
 
+**Source files to read next**
 
+- [`sys/kern/kern_jail.c`](kern_jail.c) — the implementation: parameter parsing, the prison lifecycle, `prison0`, and the policy gates. Start at the `bool_flags` and `jailsys_flags` tables (lines 133 and 138) and work outward.
+- [`sys/sys/jail.h`](../sys/jail.h) — the contract: `struct prison`, the `PR_ALLOW_*` bits, the `JAIL_*` syscall flags, the parameter-name macros, and the `FOREACH_PRISON_*` traversal macros.
+- [`sys/sys/jaildesc.h`](../sys/jaildesc.h) and [`sys/kern/kern_jaildesc.c`](kern_jaildesc.c) — jail descriptors, and the `jaildesc_find`/`jaildesc_alloc` lifecycle.
+- [`sys/kern/kern_jailmeta.c`](kern_jailmeta.c) — per-jail metadata in the private (`"meta"`) and shared (`"env"`) namespaces.
+- [`sys/kern/sys_capability.c`](sys_capability.c), [`sys/sys/caprights.h`](../sys/caprights.h), [`sys/sys/filedesc.h`](../sys/filedesc.h) — the capability side: `sys_cap_enter()`, `struct cap_rights`, `struct filecaps`.
+- [`sys/kern/kern_cpuset.c`](kern_cpuset.c) — cpusets and domainsets, where the cpuset's `cs_id` and `cs_mask` fields are implemented.
+- [`sys/net/vnet.c`](../net/vnet.c) — how a per-jail network stack instance is allocated and how the per-vnet variables are laid out.
 
-- Source: [`sys/kern/kern_jail.c`](kern_jail.c) (prison lifecycle, `do_jail_attach`, `prison_priv_check`, `sys_jail_set`/`sys_jail_get`), [`sys/sys/jail.h`](../sys/jail.h) (`struct jail`, `struct xprison`, `struct prison`, the `JAIL_*` flags), [`sys/sys/jaildesc.h`](../sys/jaildesc.h) (`struct jaildesc`).
-- Related subsystems: [`sys/vm`](../vm) and the process management chapter for `struct proc` and `p_prison`; the virtual memory chapter for how a jail's processes share the host's address-space machinery; the locking chapter for the `pr_mtx`/`allprison` two-lock scheme.
-- Man pages: [`jail(8)`](../../usr.sbin/jail/jail.8), `jail_set(2)`, `jail_get(2)`, `jail_attach(2)`, `jail_remove(2)`, [`VNET(9)`](../../share/man/man9/VNET.9), [`priv(9)`](../../share/man/man9/priv.9), [`rctl(8)`](../../usr.bin/rctl/rctl.8), `racct(4)`, [`chroot(2)`](../../lib/libsys/chroot.2), [`mount(2)`](../../lib/libsys/mount.2).
+**Related chapters**
+
+- Capsicum — Capability Mode and Sandboxing: the per-descriptor and per-process capability mechanisms that compose with jails rather than duplicating them.
+- Process Management — Scheduling and Lifecycle: `struct proc`, `p_prison`, and where in the fork/exec path a prison is inherited.
+- System Calls and Image Activation — Entry, sysent, and exec: how `sys_jail_set` is reached, and how the `CAPENABLED` option is turned into a per-call flag.
+- Virtual Memory Subsystem — vm_page, UMA (the kernel's zone allocator for fixed-size objects), and Pagers: the `M_PRISON` allocator and the resource-accounting path.
+- Kernel Core — Structure and Entry Point: `allprison`, the global lock that sits above every prison.
+
+**Man pages**
+
+- [`jail(8)`](../../usr.sbin/jail/jail.8), [`jail(2)`](../../lib/libsys/jail.2), `jail_get(2)`, `jail_attach(2)` — the userland command and the syscalls it drives.
+- `jail(4)` — the parameter reference, including the `allow.*` names this chapter maps to kernel bits.
+- [`priv(9)`](../../share/man/man9/priv.9) — the privilege-checking framework that `prison_priv_check` plugs into.
+- [`rctl(8)`](../../usr.bin/rctl/rctl.8) — the resource-control interface that enforces limits against `pr_prison_racct`.
+- [`cap_enter(2)`](../../lib/libsys/cap_enter.2), [`cap_rights_limit(2)`](../../lib/libsys/cap_rights_limit.2) — the capability-mode entry points.
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-08-29 04:19 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-08 18:48 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b1-8f50b1d`). AI-generated content — verify against source before relying on it._

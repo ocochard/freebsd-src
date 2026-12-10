@@ -9,55 +9,56 @@
 ---
 
 
+
 ## Quick Summary
 
-Every time a userland program asks the kernel to do something — read a file, open a socket, spawn a child — it executes a single privileged instruction: `SYSCALL` on amd64 (or `INT 0x80` on the legacy path). That instruction is the only door from the unprivileged world into the kernel. This chapter traces what happens between that instruction and the C function that actually implements the call, and then follows one of the most consequential calls, `execve`, all the way to the point where a new program image replaces the caller's address space.
+A system call is the only door a user program has into the kernel. Everything a program does — reading a file, allocating memory, creating a network socket, starting a new program — goes through a single, narrow gate: a number in a register, a handful of argument values, and a CPU instruction that switches the processor from user mode to kernel mode. FreeBSD's job in this chapter is to show what happens in the few microseconds between that instruction and the C function that actually implements the call, and then to show the most interesting system call of all: [`execve(2)`](../../lib/libsys/execve.2), which does not merely *do* something to the process but replaces the entire program image the process is running.
 
-The machine-independent dispatch lives in `sys/kern/subr_syscall.c`. The syscall number that the user placed in a register is used to index a fixed table, `sysent[]`. Each entry in that table is a `struct sysent` that names the implementing function, the number of arguments, the audit event, and the DTrace [probe](README_driver.md#glossary) IDs. The arguments are copied from user memory into a per-[thread](README_process.md#glossary) `struct syscall_args`, the handler is invoked, and its integer result is either a return value or a negative `errno` that is propagated back to userland. A separate, machine-dependent stub does the register save/restore; the rest is shared by every architecture.
+The gate is a table. FreeBSD keeps an array of `struct sysent` entries — one per system call number — and each entry records how many arguments the call takes, which C function implements it, which audit event it maps to, and whether it is permitted once a process has entered [capability mode](README_capsicum.md#glossary). The array is not hand-written: it is generated at build time from a single description file, `sys/kern/syscalls.master`, which also produces the syscall numbers in `sys/sys/syscall.h` and the argument-structure prototypes in `sys/sys/sysproto.h`. The libc stubs in the C library are generated from the same description. That single-source arrangement is the reason a syscall number never silently drifts out of agreement with the kernel function or the userland wrapper — a problem the textbooks warn about at length, because a mismatch means compiled programs start invoking the wrong kernel routine.
 
-The table itself is not hand-maintained. It is generated at build time from a single declarative source, `sys/kern/syscalls.master`, which also produces the syscall number header and the libc stubs, so the three can never drift apart. Loadable kernel modules can add new system calls at runtime by claiming one of the reserved `lkmnosys` slots through the `SYSCALL_MODULE` mechanism, using the special `NO_SYSCALL` offset to let the kernel pick the first free slot.
+System calls are also not fixed at build time. A loadable kernel module can claim a slot in the table at runtime using `SYSCALL_MODULE`, and if it does not care which slot it gets it passes `NO_SYSCALL` and lets the registration code scan for a free one. This is why the generated table reserves slots filled with placeholder handlers (`lkmnosys` and `lkmressys` in `sys/kern/kern_syscalls.c`) rather than ending at the last real call: the table has to have room to grow without renumbering anything, since renumbering would break every binary already on disk. The two markers are not interchangeable: the `NO_SYSCALL` scan claims the first `lkmnosys` slot, and `lkmressys` is the second free-slot marker, accepted only when a module supplies its own offset.
 
-The second half of the chapter covers image activation. `execve` is itself a system call, but unlike most it does not merely read or write — it rebuilds the calling process's entire address space. `sys/kern/kern_exec.c` walks a list of registered image activators; the ELF activator (`sys/kern/imgact_elf.c`) maps the program's `PT_LOAD` segments, pulls in the dynamic linker (rtld) for dynamically-linked binaries, and lays down the auxiliary vector and initial stack. The shell activator (`sys/kern/imgact_shell.c`) handles `#!` scripts by rewriting the argument vector so the named interpreter runs the script. Connecting the two halves: `execve` is the system call that turns a file on disk into the very program that will next issue system calls.
+Image activation is the other half. When [`execve(2)`](../../lib/libsys/execve.2) runs, the kernel does not create a process — the process already exists (see the Process Management chapter). What it does is tear down the old address space and build a new one from a file on disk: map the executable's loadable segments, find and map the runtime linker if the binary is dynamically linked, copy the argument and environment strings onto the new stack, push an auxiliary vector of facts the program will need, and finally set the program counter to the entry point. `sys/kern/kern_exec.c` does not know how to parse ELF (Executable and Linkable Format, the standard container for Unix executables and shared libraries); it walks a registry of *image activators* — `imgact_elf.c` for ELF, `imgact_shell.c` for `#!` scripts, `imgact_aout.c` for the historical a.out format, `imgact_binmisc.c` for binary miscellany — and calls each one until one recognises the file. The registry is not incidental: a hardcoded switch over formats would mean editing `kern_exec.c` every time a new format, the `#!` shell layer, or the binmisc layer were added, and it would make the chaining case awkward. Because each activator is just a callback that either claims the file or declines it, a new format is a new registration and the `#!` → ELF chain falls out naturally from repeated `ex_imgact` calls. The two halves of this chapter meet at exactly one point: `execve` is itself an ordinary entry in the `sysent[]` table, dispatched by the same code [path](../cam/README.md#glossary) as [`read(2)`](../../lib/libsys/read.2) or `getpid()`.
 
 ## Glossary
 
-**sysent** — The per-architecture array of `struct sysent` entries that maps a numeric syscall number to its implementing function, argument count, audit event, and DTrace probe IDs.
+**trapframe** — the machine-dependent record of a user thread's registers, saved on the kernel stack at the moment of the *trap* that brought the thread into the kernel.
 
-**sysentvec** — The per-binary-format vector (`struct sysentvec`) that bundles a `sysent` table with the stack-fixup, signal-delivery, and core-dump helpers a given ABI needs.
+**sysentvec** — a per-ABI descriptor (`struct sysentvec`, `sys/sys/sysent.h:101`) that binds a process to a syscall table and to the machine/ABI rules for signal delivery, register setup, core dumping, and stack layout.
 
-**image activator** — A registered `struct execsw` entry whose `ex_imgact` function knows how to turn one specific binary format (ELF, a.out, a `#!` script) into a running address space.
+**image activator** — a registered callback (`struct execsw`, `sys/sys/exec.h:62`) that inspects a file's header and, if it recognises the format, builds the new address space.
 
-**PT_LOAD** — An ELF program-header segment that describes a contiguous region of the file to be mapped into the new process's address space, with its virtual address, file size, memory size, and protection.
+**auxiliary vector (auxv)** — a table of key/value facts about the process (page size, load base, random seed, hardware capabilities) that the kernel places on the new stack for the program and the runtime linker to read.
 
-**rtld (dynamic linker)** — The userland interpreter (`/libexec/ld-elf.so.1`) that the kernel maps and jumps into so that shared-library relocations are resolved in user mode rather than in the kernel.
+**vmspace** — a process's address space: the set of mappings that say which virtual addresses exist and what backs them.
 
-**auxiliary vector (auxv)** — A machine-word array placed on the initial user stack that carries ABI facts (page size, entry point, random seed, `AT_*` entries) from the kernel to the program and its rtld.
+**vm_map** — one such mapping tree, the kernel's record of where each range of virtual addresses lives.
 
-**NO_SYSCALL** — A sentinel offset value a loadable module passes to `SYSCALL_MODULE` meaning "assign me the next free `lkmnosys` slot in `sysent[]`."
+**vm_object** — the backing store for a range of pages, recording whether the contents come from a file, from swap, or are zero-filled.
 
-**copyin / copyinstr** — The kernel's safe user-to-kernel memory copy primitives; `copyin` copies a fixed-size object, `copyinstr` copies a NUL-terminated string, both validating the user address before touching it.
+**vnode** — the kernel's generic handle for a filesystem object, so that a file, a directory, or a device all look the same to the rest of the kernel.
 
 ## Architecture
 
-The boundary between user and kernel is enforced by the CPU's privilege modes. A userland `SYSCALL` instruction causes a transition into kernel mode with the syscall number in `%rax` (amd64) and the arguments in the standard register set. The machine-dependent trap stub — `sys/amd64/amd64/exception.S` for amd64 — saves the user registers into a `struct trapframe`, switches to a kernel stack, and hands control to the machine-independent entry, `syscallenter()` in `sys/kern/subr_syscall.c`. The exact save sequence is architecture-specific and is deliberately out of scope here; everything from `syscallenter()` on is shared.
+Three files carry the entry path. `sys/kern/subr_syscall.c` holds the machine-independent entry and exit logic in two functions, `syscallenter()` and `syscallret()` — the external entry/exit pair that the architecture trap code calls into. `sys/kern/kern_syscalls.c` owns the *table itself*: the placeholder handlers, the atomic (indivisible: no other CPU can see the update half-done) refcount that protects a dynamically registered entry from being pulled out from under a running [thread](README_process.md#glossary), and the register/deregister functions the module framework calls. `sys/sys/sysent.h` defines the data structures and every macro a module needs.
 
-`syscallenter()` (in `sys/kern/subr_syscall.c`) does the dispatch. It first calls the per-ABI `sv_fetch_syscall_args` [hook](../netgraph/README.md#glossary), which reads the syscall number and up to eight arguments out of the `trapframe` and stashes them in the thread's `struct syscall_args` (`td->td_sa`). That hook also sets `sa->callp` to point at the `sysent` table entry for that number. The number is then used to index `sysent[]`; the handler is `se->sy_call`, a pointer of type `sy_call_t` (`int (*)(struct thread *, void *)`). Before the call, the code consults KTrace and (when built with Capsicum) the capability-mode filter at the `cap_enter()` interposition point, gated by the `SV_CAPMODE` flag on the `sysentvec` — see the Capsicum chapter for the filtering rules. After the handler returns, the integer result is placed in `td->td_retval`; if it is negative it is reinterpreted as an `errno` (stored in `td->td_errno` and the user sees `-1`), otherwise it is the value returned to userland. The machine-dependent return path restores the `trapframe` and executes the return-to-user instruction.
+The hand-off from the machine-dependent side is deliberately thin. The architecture's trap entry code — a *trap* being a synchronous exception, the CPU's transfer of control into the kernel provoked by something the running thread itself did: an explicit `syscall` instruction, a page fault (the CPU signalling that the running thread touched a virtual address with no valid mapping, so the kernel must supply or map the page before resuming), an illegal instruction, or a breakpoint — arrives in kernel mode with a `struct trapframe` on the kernel stack — the layout differs per architecture (`sys/arm64/include/frame.h:46`, `sys/x86/include/frame.h:51`, and so on all define their own) — and calls into the machine-independent layer. What the machine-dependent part must supply is two function pointers stored in the process's `sysentvec`: `sv_fetch_syscall_args`, which reads the syscall number and arguments out of the [trapframe](#glossary) and fills in a `struct syscall_args`, and `sv_set_syscall_retval`, which stores the result and errno back. Everything between those two calls is written once and shared by every architecture. This split is why adding a new port to FreeBSD means writing a few dozen lines of argument-fetching glue rather than reimplementing syscall dispatch.
 
-`sysent[]` is a generated artifact. Its source is `sys/kern/syscalls.master`, a declarative table whose columns are `number`, `audit`, `type`, `name`, and optional `alt{name,tag,rtyp}`. The build's `sysent` generation pass consumes this one file to emit `sys/kern/init_sysent.c` (the table initializer), `sys/sys/syscall.h` (the `SYS_*` number macros), and the libc stubs under `lib/libc/sys/`. Because all three come from the same master file, adding a call in one place updates the kernel table, the number, and the userspace prototype together. New calls are appended at the bottom of the master file. The `type` column controls what is emitted: `STD` is always included; `COMPATn` is included only when the matching `COMPAT_FREEBSDn` option is set; `OBSOL`/`RESERVED`/`UNIMPL` are placeholders that reserve a number; and `NOSTD` marks a call that ships as a loadable module, so its `sysent` slot is pre-filled with `lkmressys` and the `SYSCALL_MODULE` macro can later claim it.
+The dispatch itself is one line: `error = (se->sy_call)(td, sa->args);`. Everything else in `syscallenter()` is either bookkeeping — the VM syscall counter, `ktrace` (the kernel's built-in event recorder, which appends timestamped records of syscalls and other events to a per-process file that [`ktrace(1)`](../../usr.bin/ktrace/ktrace.1) and `ktruss` read back), audit (the security journal), DTrace probes (named instrumentation points the [`dtrace(1)`](../../cddl/contrib/opensolaris/cmd/dtrace/dtrace.1) tool can attach to at runtime, without rebuilding the kernel), and `ptrace` stops (the hand-off that lets a debugger such as `gdb` intercept a process at each syscall) — or the machinery that makes dynamic registration safe. The argument structures are not passed as `struct read_args *` and friends, because C has no way to call a function whose type you discover at runtime; instead every syscall implementation is reached through the generic prototype `typedef int sy_call_t(struct thread *, void *);` (`sys/sys/sysent.h`). The `void *` is `sa->args`, the `register_t args[8]` array inside `struct syscall_args`, and each implementation casts it to the concrete type it wants. For `execve` that type is `struct execve_args`, and the definition that is in scope is the *generated, padded* one in `sys/sys/sysproto.h` — the same structure the libc stub fills in. This is the chapter's central ABI point, so it is worth stating plainly: the padded generated structure is what crosses the boundary, and the padding exists to make the structure's layout agree with the `register_t` array it is cast from. Step 5 shows the code and the one hand-written fallback declaration that does *not* cross the boundary.
 
-Dynamic registration lives in `sys/kern/kern_syscalls.c`. The table is seeded with `lkmnosys`/`lkmressys` placeholder entries (both call `kern_nosys()`). When a module built with `SYSCALL_MODULE` loads, `kern_syscall_register()` is called; if the module declared `static int offset = NO_SYSCALL;`, the function scans `sysent[]` for the first slot whose `sy_call` is `lkmnosys` and assigns it. A reference count (`sy_thrcnt`) protects the slot so a module cannot be unloaded while a thread is inside its call: `syscall_thread_enter()`/`syscall_thread_exit()` increment/decrement it, and `syscall_thread_drain()` spins until it reaches zero before the slot is released.
-
-Image activation is driven by `do_execve()` in `sys/kern/kern_exec.c`. It opens the target vnode (the kernel's per-file object that represents an open file or directory in the VFS layer), maps in the first page, and then walks the `execsw` array of registered image activators, calling each `ex_imgact` until one returns success. The ELF activator (`imgact_elf.c`, compiled once per word size via the `__elfN`/`__CONCAT` macros and the thin `imgact_elf32.c`/`imgact_elf64.c` wrappers) validates the header, maps `PT_LOAD` segments, loads the interpreter if present, builds the auxiliary vector, and sets the entry point. The shell activator (`imgact_shell.c`) matches the `#!` magic and rewrites argv so the named interpreter runs the script. Once an activator succeeds, `do_execve()` tears down the old vmspace, installs the new one, and the process resumes at the new entry point — having, in effect, replaced itself.
+On the exec side, `sys/kern/kern_exec.c` is the coordinator and the activators are plugins. `exec_register(const struct execsw *)` and `exec_unregister(const struct execsw *)` (`sys/sys/exec.h`) maintain the registry; `imgact_elf.c` and `imgact_shell.c` register themselves at startup. `sys/kern/imgact_elf.c` is a single source file compiled twice — once through the thin wrapper `sys/kern/imgact_elf32.c` and once through `sys/kern/imgact_elf64.c` — using the `__elfN(x)` macro from `sys/sys/elf_generic.h`, defined as `#define __elfN(x) __CONCAT(__CONCAT(__CONCAT(elf,__ELF_WORD_SIZE),_),x)`, so the same code yields `elf64_*` and `elf32_*` entry points without duplicating the source file.
 
 ## Key Data Structures
 
-`struct sysent` — one row of the dispatch table. Quoted verbatim from `sys/sys/sysent.h`:
+### struct sysent — one row per syscall number
+
+Quoted verbatim from `sys/sys/sysent.h:65`:
 
 ```c
 struct sysent {			/* system call table */
 	sy_call_t *sy_call;	/* implementing function */
 	systrace_args_func_t sy_systrace_args_func;
-			/* optional argument conversion function. */
+				/* optional argument conversion function. */
 	u_int8_t sy_narg;	/* number of arguments */
 	u_int8_t sy_flags;	/* General flags for system calls. */
 	au_event_t sy_auevent;	/* audit event associated with syscall */
@@ -67,69 +68,71 @@ struct sysent {			/* system call table */
 };
 ```
 
-`sy_call` is the handler; `sy_narg` tells the fetch hook how many registers to pull; `sy_flags` carries `SYF_CAPENABLED` (the call is permitted in [capability mode](README_cred.md#glossary)); `sy_auevent` is the audit event; `sy_entry`/`sy_return` are the DTrace probe IDs; and `sy_thrcnt` is the in-flight reference count used by the dynamic-registration path (its low bits encode `SY_THR_STATIC`, `SY_THR_INCR`, `SY_THR_DRAINING`, `SY_THR_ABSENT`).
+`sy_narg` exists so that the argument-fetching code knows how many `register_t` words to pull out of the trapframe; the kernel never guesses. `sy_flags` currently carries one bit, `#define SYF_CAPENABLED 0x00000001`, meaning "this call is allowed in capability mode". `sy_entry` and `sy_return` are the DTrace [probe](../cddl/dev/dtrace/README.md#glossary) IDs that let a syscall be traced without a kernel rebuild. `sy_thrcnt` is the least obvious field and the most interesting: it is a packed word holding a static/dynamic bit plus a thread refcount, and it exists because a module can be unloaded while another CPU is inside the module's syscall. The packing constants are in the same header:
 
-`struct syscall_args` — the per-thread scratch area the fetch hook fills. From `sys/sys/proc.h` (field names verified):
+```c
+#define	SY_THR_STATIC	0x01
+#define	SY_THR_DRAINING	0x02
+#define	SY_THR_ABSENT	0x04
+#define	SY_THR_INCR	0x08
+```
+
+A *dynamic* slot is one initially occupied by the placeholder handler `lkmnosys` and later overwritten with a real implementation at load time; protecting it needs an *atomic* operation — one that appears indivisible to the other CPUs — because two processors can touch the same `sy_thrcnt` word at the same instant. Step 3 covers the protocol.
+
+### struct syscall_args — the arguments, decoded
+
+From `sys/sys/proc.h:201`:
 
 ```c
 struct syscall_args {
-	int		code;		/* syscall number */
-	int		original_code;	/* number before any remap */
-	sy_call_t	*callp;	/* &sysent[code] */
-	uint64_t	args[8];	/* up to eight arguments */
+	u_int code;
+	u_int original_code;
+	struct sysent *callp;
+	register_t args[8];
 };
 ```
 
-`code` is the (possibly remapped) number, `original_code` is what the user actually issued, `callp` points at the resolved `sysent` row, and `args[8]` holds the register arguments. This is why the ABI caps a call at eight arguments.
+This structure lives in the thread (`td->td_sa`), not on the stack, because the exit path needs it after the call returns — `syscallret()` reads `sa->code` and `sa->original_code` to name the call in trace output and in capability-mode trap signals. `original_code` is kept separate from `code` because a compatibility ABI may translate an incoming number to a different internal one; the debugger-visible name should be the one the user asked for. The `args[8]` array is sized for the widest call in the table; `sy_narg` says how much of it is meaningful. `register_t` is the kernel's typedef for the machine's register width — 64 bits on amd64 and arm64, 32 bits on i386 — and because every syscall argument arrives in a register, both `sy_narg` and this array are counted in `register_t` words rather than in bytes or in "arguments".
 
-`struct sysentvec` — the per-ABI bundle. The leading fields, verbatim from `sys/sys/sysent.h`:
+### struct sysentvec — the ABI, not just the table
+
+`sys/sys/sysent.h:101` defines a large structure; the fields that matter for this chapter are:
 
 ```c
 struct sysentvec {
 	int		sv_size;	/* number of entries */
 	struct sysent	*sv_table;	/* pointer to sysent */
-	int		(*sv_fixup)(uintptr_t *, struct image_params *);
-				/* stack fixup function */
-	void		(*sv_sendsig)(void (*)(int), struct ksiginfo *, struct __sigset *);
-			/* send signal */
-	const char 	*sv_sigcode;	/* start of sigtramp code */
-	int 		*sv_szsigcode;	/* size of sigtramp code */
-	int		sv_sigcodeoff;
-	char		*sv_name;	/* name of binary type */
-	int		(*sv_coredump)(struct thread *, struct coredump_writer *,
-		    off_t, int);
-		/* function to dump core, or NULL */
-	int		sv_elf_core_osabi;
-	const char	*sv_elf_core_abi_vendor;
-	void		(*sv_elf_core_prepare_notes)(struct thread *,
-		    struct note_info_list *, size_t *);
-};
+	...
+	int		(*sv_copyout_auxargs)(struct image_params *,
+			    uintptr_t);
+	...
+	int		(*sv_copyout_strings)(struct image_params *,
+			    uintptr_t *);
+	void		(*sv_setregs)(struct thread *, struct image_params *,
+			    uintptr_t);
+	...
+	void		(*sv_set_syscall_retval)(struct thread *, int);
+	int		(*sv_fetch_syscall_args)(struct thread *);
+	const char	**sv_syscallnames;
+	...
+	u_long		*sv_hwcap;	/* Value passed in AT_HWCAP. */
+	u_long		*sv_hwcap2;	/* Value passed in AT_HWCAP2. */
 ```
 
-The struct continues with the hooks the dispatch and exec paths use: `sv_fetch_syscall_args` (called by `syscallenter()` to populate `struct syscall_args`), `sv_stack` (the stack-fixup entry used by `sv_fixup`), `sv_psstringssz` and `sv_shared_page_obj` (used by the `PROC_PS_STRINGS(p)` and `PROC_HAS_SHP(p)` macros in `sys/sys/exec.h`), and the `SV_CAPMODE`-related fields that gate the Capsicum filter. A process points at its `sysentvec` through `p->p_sysent`, which is how the same kernel serves native and compatibility ABIs.
+The reason `sysentvec` exists as a separate structure from `sysent` is that the kernel runs more than one ABI at a time. A FreeBSD/amd64 process and a Linux emulation process share one kernel but need different syscall tables, different signal [trampoline](../../stand/efi/loader/README.md#glossary) code, different stack layouts, and different auxiliary vectors. Bundling all of that into one descriptor means `exec` can pick the right one for the file it just opened and the process can switch ABI by switching `p_sysent`. Note that `exec_new_vmspace()` takes a `struct sysentvec *` argument — the same descriptor that supplies `sv_fetch_syscall_args` also governs how the new address space is laid out.
 
-`struct image_args` — the kernel-side copy of the argv/envv strings, built up during exec. Verbatim from `sys/sys/imgact.h`:
+### struct execsw and struct image_params
+
+The activator registry entry is tiny, from `sys/sys/exec.h:62`:
 
 ```c
-struct image_args {
-	char *buf;		/* pointer to string buffer */
-	void *bufkva;		/* cookie for string buffer KVA */
-	char *begin_argv;	/* beginning of argv in buf */
-	char *begin_envv;	/* (interal use only) beginning of envv in buf,
-				* access with exec_args_get_begin_envv(). */
-	char *endp;		/* current `end' pointer of arg & env strings */
-	char *fname;            /* pointer to filename of executable (system space) */
-	char *fname_buf;	/* pointer to optional malloc(M_TEMP) buffer */
-	int stringspace;	/* space left in arg & env buffer */
-	int argc;		/* count of argument strings */
-	int envc;		/* count of environment strings */
-	int fd;			/* file descriptor of the executable */
+struct execsw {
+	int (*ex_imgact)(struct image_params *);
+	const char *ex_name;
 };
 ```
 
-`buf` is a single contiguous kernel buffer that holds every argument and environment string; `begin_argv` and `begin_envv` mark where each region starts; `endp` is the write cursor. The `exec_args_add_*` helpers append strings here, and `fd` is set for `fexecve` so the same path can exec an already-open descriptor.
-
-`struct image_params` — the working [state](../netpfil/pf/README.md#glossary) shared by every [image activator](#glossary). The leading fields, verbatim from `sys/sys/imgact.h`:
+Everything an activator needs is packed into `struct image_params` (`sys/sys/imgact.h:58`), which is the single mutable record passed down the activator chain:
 
 ```c
 struct image_params {
@@ -151,16 +154,7 @@ struct image_params {
 	struct sysentvec *sysent;	/* system entry vector */
 	void *argv;			/* pointer to argv (user space) */
 	void *envv;			/* pointer to envv (user space) */
-	char *execpath;
-	void *execpathp;
-	char *freepath;
-	void *canary;
-	int canarylen;
-	void *pagesizes;
-	int pagesizeslen;
-	vm_prot_t stack_prot;
-	u_long stack_sz;
-	struct ucred *newcred;		/* new credentials if changing */
+	...
 #define IMGACT_SHELL	0x1
 #define IMGACT_BINMISC	0x2
 #define IMGACT_INTERP_ELF 0x4		/* only used within the ELF activator */
@@ -169,130 +163,168 @@ struct image_params {
 	bool vmspace_destroyed;		/* we've blown away original vm space */
 	bool opened;			/* we have opened executable vnode */
 	bool textset;
+	u_int map_flags;
+#define IMGP_ASLR_SHARED_PAGE	0x1
+	uint32_t imgp_flags;
+	struct vnode *interpreter_vp;	/* vnode of the interpreter */
 };
 ```
 
-`entry_addr`, `reloc_base`, and `et_dyn_addr` are set by the activator and consumed by the stack-fixup; `interpreter_name` and `auxargs` are the ELF-specific outputs; `args` links back to the `image_args`; and the `IMGACT_*` bits in `interpreted` record which interpreters have already run, which is how the kernel bounds the depth of nested interpreters (a shell script that execs another script that execs a binary).
+`image_header` is the first bytes of the file, already read into kernel memory, so an activator can identify the format without doing I/O. `interpreted` is a bitmask — that is the mechanism that lets `#!` scripts chain: `exec_shell_imgact()` sets `IMGACT_SHELL` and the loop calls the next activator, which is `imgact_elf.c` recognising the interpreter's ELF header. `vmspace_destroyed` marks the point of no return, after which failure paths must not try to restore the old address space.
 
-`struct execsw` — one row of the image-activator registry. Verbatim from `sys/sys/exec.h`:
+The argument strings are staged separately, in `struct image_args` (`sys/sys/imgact.h:43`):
 
 ```c
-struct execsw {
-	int (*ex_imgact)(struct image_params *);
-	const char *ex_name;
+struct image_args {
+	char *buf;		/* pointer to string buffer */
+	void *bufkva;		/* cookie for string buffer KVA */
+	char *begin_argv;	/* beginning of argv in buf */
+	char *begin_envv;	/* (interal use only) beginning of envv in buf,
+				 * access with exec_args_get_begin_envv(). */
+	char *endp;		/* current `end' pointer of arg & env strings */
+	char *fname;            /* pointer to filename of executable (system space) */
+	char *fname_buf;	/* pointer to optional malloc(M_TEMP) buffer */
+	int stringspace;	/* space left in arg & env buffer */
+	int argc;		/* count of argument strings */
+	int envc;		/* count of environment strings */
+	int fd;			/* file descriptor of the executable */
 };
 ```
 
-`ex_imgact` is the probe function (e.g. `exec_elf_imgact`, `exec_shell_imgact`, `exec_aout_imgact`); `ex_name` is a short label. Activators are added with `exec_register()` and removed with `exec_unregister()`, both declared in `sys/sys/exec.h`.
-
-`struct ps_strings` — the legacy header placed at the top of the new user stack so that [`ps(1)`](../../bin/ps/ps.1) can find argv/envv. Verbatim from `sys/sys/exec.h`:
-
-```c
-struct ps_strings {
-	char	**ps_argvstr;	/* first of 0 or more argument strings */
-	unsigned int ps_nargvstr; /* the number of argument strings */
-	char	**ps_envstr;	/* first of 0 or more environment strings */
-	unsigned int ps_nenvstr; /* the number of environment strings */
-};
-```
+The staging buffer exists because of an ordering problem: `argv` and `envv` live in the *old* address space, but they must end up in the *new* one, and the old one is destroyed in the middle of `exec`. So the strings are copied into a kernel buffer first (`exec_copyin_args()`), and only later written out onto the new stack (`exec_copyout_strings()`). The `bufkva` cookie exists because the buffer's kernel mapping is managed separately from the user-visible pointer, with helpers `exec_alloc_args_kva()`, `exec_args_kva_lowmem()`, `exec_prealloc_args_kva()`, and `exec_release_args_kva()` handling the allocation. That separation is what `KVA` — kernel virtual address, the kernel's own virtual address for a buffer that userland will see at some other address — is for: the staging buffer is addressed through a [KVA](../vm/README_bcache.md#glossary) while the strings it holds are later written out to user addresses. The `firstpage` field in `struct image_params` is an `sf_buf`, a "safe buffer": a kernel-managed, pre-mapped page used to hand a single page to userland without copying it, which is how the first page of the executable can be delivered to the new address space before the full mapping is in place.
 
 ## Deep Dive
 
-### Entry: from `SYSCALL` to the handler
+### Step 1: from the trapframe to `struct syscall_args`
 
-On amd64 the user executes `syscall`. The machine-dependent stub in `sys/amd64/amd64/exception.S` saves the user registers into a `struct trapframe`, moves to the kernel stack, and calls into the machine-independent `syscallenter()` in `sys/kern/subr_syscall.c`. The first thing `syscallenter()` does is the per-ABI argument fetch:
-
-```c
-error = (p->p_sysent->sv_fetch_syscall_args)(td);
-se = sa->callp;
-```
-
-`sv_fetch_syscall_args` reads the syscall number and the argument registers out of the `trapframe`, fills `td->td_sa` (the `struct syscall_args`), and points `sa->callp` at the resolved `sysent` row. The number in `sa->code` is what indexes `sysent[]`. If the fetch itself fails (a bad number), `syscallenter()` sets `td->td_errno = error;` and jumps to the `retval:` label, skipping the call entirely.
-
-The dispatch is then a single indirect call:
+The machine-independent entry point is `syscallenter()` in `sys/kern/subr_syscall.c`. After bumping a counter and refreshing the thread's [copy-on-write](README_process.md#glossary) generation — copy-on-write being the scheme where one page is mapped read-only into more than one address space until someone writes it, at which point the kernel duplicates it, so a thread's cached knowledge of its writable pages has to be refreshed — it delegates the entire machine-dependent part of argument extraction to one call:
 
 ```c
-	/* ... after cap_enter() and tracing ... */
-	error = (se->sy_call)(td, sa);
+	VM_CNT_INC(v_syscall);
+	p = td->td_proc;
+	sa = &td->td_sa;
+
+	td->td_pticks = 0;
+	if (__predict_false(td->td_cowgen != atomic_load_int(&p->p_cowgen)))
+		thread_cow_update(td);
+	traced = (p->p_flag & P_TRACED) != 0;
+	...
+	error = (p->p_sysent->sv_fetch_syscall_args)(td);
+	se = sa->callp;
+#ifdef KTRACE
+	if (KTRPOINT(td, KTR_SYSCALL))
+		ktrsyscall(sa->code, se->sy_narg, sa->args);
+#endif
+	KTR_START4(KTR_SYSC, "syscall", syscallname(p, sa->code),
+	    (uintptr_t)td, "pid:%d", td->td_proc->p_pid, "arg0:%p", sa->args[0],
+	    "arg1:%p", sa->args[1], "arg2:%p", sa->args[2]);
 ```
 
-`se->sy_call` has type `sy_call_t` (`int (*)(struct thread *, void *)`), so every handler has the same signature: it takes the current thread and a pointer to the `struct syscall_args`, and returns an `int`. That uniformity is what makes the table-driven dispatch possible — the kernel never needs to know the arity or the names of the arguments, only the row.
+Those last six lines are the entry half of the two tracing hooks, and they sit immediately after the argument fetch and before any dispatch decision — which is why a traced syscall records its arguments even when the call is never made. `ktrsyscall()` writes the record [`ktrace(1)`](../../usr.bin/ktrace/ktrace.1) stores; `KTR_START4()` writes the human-readable `KTR_SYSC` record whose matching `KTR_STOP4()` appears at the `retval:` [label](README_cred.md#glossary) in Step 4, so the START/STOP pair brackets the whole call.
 
-### Argument copy-in and result copy-out
+`sv_fetch_syscall_args` is where the syscall number and the arguments are pulled out of the trapframe and indexed against `p_sysent->sv_table`. By the time it returns, `sa->callp` already points at the `struct sysent` row — the table lookup happens inside the machine-dependent fetch, not in the generic code, which is why the generic path never touches the trapframe. If the fetch fails (an out-of-range number, or a number the ABI does not implement), `error` is non-zero and `syscallenter()` stores it in `td->td_errno` and jumps straight to the `retval:` label without ever calling a kernel function.
 
-The `struct syscall_args` holds raw register values. A handler that needs to dereference a user pointer must do so with the safe copy primitives. For example, `execve`'s arguments arrive as `struct execve_args` (fields `*fname`, `**argv`, `**envv`, per `sys/sys/sysproto.h`); the kernel does not trust those pointers. `exec_copyin_args()` in `sys/kern/kern_exec.c` walks the user argv/envv arrays, `copyinstr`-ing each string into the `image_args` buffer (via the `exec_args_add_*` helpers), and `copyin`-ing the `fname`. This is the "arguments are copied in" half of the chapter's focus: user memory is never dereferenced directly, and a bad pointer yields `EFAULT` rather than a kernel crash.
+The syscall number is not necessarily the number the user wrote. Compatibility ABIs translate on the way in, and `sa->original_code` preserves the user's value for reporting.
 
-On the way out, the handler's `int` return is the whole story. A value of `0` or positive is the syscall's return value; a negative value is an `errno`. In the exit path (the `retval:` label and the return-to-user sequence in `sys/kern/subr_syscall.c`, with the machine-dependent restore), a negative `td->td_retval` is split: the magnitude becomes `td->td_errno` and the user-visible return is set to `-1`. That is the "errno propagates back" half — the kernel's positive error codes become the user's `errno` and the conventional `-1` return.
+### Step 2: the capability-mode interposition
 
-### `syscalls.master` as the single source of truth
-
-`sys/kern/syscalls.master` is the file a developer edits to add a call. Its header comment states the contract directly:
-
-```
-; System call name/number master file.
-; Processed to created init_sysent.c, syscalls.c and syscall.h.
-;
-; New FreeBSD system calls should be added to the bottom of this file.
-;
-; Columns: number audit type name alt{name,tag,rtyp}/comments
-```
-
-Each data row is `number audit type name`. The `type` column is what varies the generated output. The master file documents the types inline; the ones that matter for this chapter:
-
-```
-;	STD	always included
-;	COMPAT	included on COMPAT #ifdef
-;	OBSOL	obsolete, not included in system, only specifies name
-;	RESERVED reserved for local or vendor use (not for FreeBSD)
-;	UNIMPL	not implemented, placeholder only
-;	NOSTD	implemented but as a lkm that can be statically
-;		compiled in; sysent entry will be filled with lkmressys
-;		so the SYSCALL_MODULE macro works
-;	NOARGS	same as STD except do not create structure in sys/sysproto.h
-;	NODEF	same as STD except only have the entry in the syscall table
-;	NOPROTO	same as STD except do not create structure or
-```
-
-The build's `sysent` generation pass reads this one file and emits three artifacts: `sys/kern/init_sysent.c` (the `sysent` table initializer, marked "DO NOT EDIT— this file is automatically generated"), `sys/sys/syscall.h` (the `SYS_*` number macros — e.g. `#define SYS_read 3`, `#define SYS_write 4`), and the libc stubs under `lib/libc/sys/`. Because the number, the kernel row, and the userspace prototype all derive from the same master row, they cannot drift: bump the number once and all three regenerate. The `COMPATn` types let the same master file describe multiple ABI generations, so a compatibility kernel (built with `COMPAT_FREEBSDn`) gets the older rows while a native build does not.
-
-We do not paste the generated `init_sysent.c` table here; the point is that it is a *consequence* of `syscalls.master`, not a source. To see a call's row, read the master file; to see the number, read `sys/sys/syscall.h`.
-
-### Dynamic registration: `SYSCALL_MODULE` and `NO_SYSCALL`
-
-A statically built kernel has a fixed `sysent[]`, but FreeBSD also allows a loadable module to introduce a new system call. The mechanism is in `sys/kern/kern_syscalls.c`. The table is seeded with placeholder entries so that free slots are recognizable:
+Immediately before dispatch, `syscallenter()` applies the one policy [filter](README_ipc.md#glossary) that lives in the generic path. This is the interposition point for [capability mode](README_capsicum.md#glossary), entered by [`cap_enter(2)`](../../lib/libsys/cap_enter.2); the filtering rules themselves belong to the Capsicum chapter:
 
 ```c
-int
-lkmnosys(struct thread *td, struct nosys_args *args)
-{
-
-	return (kern_nosys(td, 0));
-}
-
-int
-lkmressys(struct thread *td, struct nosys_args *args)
-{
-
-	return (kern_nosys(td, 0));
-}
+#ifdef CAPABILITY_MODE
+	/*
+	 * In capability mode, we only allow access to system calls
+	 * flagged with SYF_CAPENABLED.
+	 */
+	if ((se->sy_flags & SYF_CAPENABLED) == 0) {
+		if (CAP_TRACING(td))
+			ktrcapfail(CAPFAIL_SYSCALL, NULL);
+		if (IN_CAPABILITY_MODE(td)) {
+			td->td_errno = error = ECAPMODE;
+			goto retval;
+		}
+	}
+#endif
 ```
 
-`lkmnosys` marks a slot reserved for a module that has not yet loaded; `lkmressys` marks a `NOSTD` slot that *will* be claimed by a `SYSCALL_MODULE`. When a module built with `SYSCALL_MODULE` is loaded, `kern_syscall_register()` runs. If the module declared `static int offset = NO_SYSCALL;`, the function finds the first free slot:
+Note the shape: the check is a bit test on `sy_flags`, so the policy is data, not code. Adding a call to the capability-safe set means changing one line in the syscall's description, not editing the dispatcher.
+
+### Step 3: dispatch, and the refcount that makes modules safe
+
+The core of the function decides whether it needs to take a reference on the syscall entry:
 
 ```c
-	if (*offset == NO_SYSCALL) {
-		for (i = 1; i < SYS_MAXSYSCALL; ++i)
-			if (sysents[i].sy_call == (sy_call_t *)lkmnosys)
-				break;
-		if (i == SYS_MAXSYSCALL)
-			return (ENFILE);
-		*offset = i;
+	sy_thr_static = (se->sy_thrcnt & SY_THR_STATIC) != 0;
+
+	if (__predict_false(AUDIT_SYSCALL_ENABLED() ||
+	    SYSTRACE_ENABLED() || !sy_thr_static)) {
+		if (!sy_thr_static) {
+			syscall_thread_enter(td, &se);
+			sy_thr_static = (se->sy_thrcnt & SY_THR_STATIC) != 0;
+		}
+		...
+		AUDIT_SYSCALL_ENTER(sa->code, td);
+
+		error = (se->sy_call)(td, sa->args);
+		/* Save the latest error return value. */
+		if (__predict_false((td->td_pflags & TDP_NERRNO) != 0))
+			td->td_pflags &= ~TDP_NERRNO;
+		else
+			td->td_errno = error;
+		...
+		if (!sy_thr_static)
+			syscall_thread_exit(td, se);
+	} else {
+		error = (se->sy_call)(td, sa->args);
+		...
 	}
 ```
 
-This is why `NO_SYSCALL` exists: a loadable module cannot know its number at build time (the number depends on which other modules are already loaded), so it asks the kernel to hand it the first `lkmnosys` slot. The slot is then swapped to the module's real `sysent`.
+The engineering problem `sy_thrcnt` solves: a loadable module's `sy_call` pointer can be revoked by `kldunload` — the command that unloads a loadable kernel module at runtime, the counterpart to `kldload` which loads one — at any instant. If CPU 0 is inside the module's function while CPU 1 unloads it, the machine jumps into freed memory. The fix is a per-entry refcount: statically built-in calls have `SY_THR_STATIC` set and never take a reference, so the fast path is a single bit test and a single indirect call through the `sy_call` function pointer. Dynamically registered calls start with `SY_THR_ABSENT` and must be refcounted, and unloading first marks the entry `SY_THR_DRAINING` and waits for the count to reach zero. `syscall_thread_enter()` (`sys/kern/kern_syscalls.c`) implements this with a compare-and-set loop that *re-points* `*se` to `nosys_sysent` if the entry is draining or absent — so a thread that loses the race does not crash, it gets `ENOSYS` from `nosys()`:
 
-The swap must be safe against threads already inside the call, which is why each `sysent` carries `sy_thrcnt`. `syscall_thread_enter()` refuses to enter a slot that is draining or absent (falling back to `nosys_sysent`) and otherwise increments the count; `syscall_thread_exit()` decrements it; and `syscall_thread_drain()` sets `SY_THR_DRAINING` and spins until the count reaches `SY_THR_ABSENT` before the slot is released:
+```c
+void
+syscall_thread_enter(struct thread *td, struct sysent **se)
+{
+	uint32_t cnt, oldcnt;
+
+	KASSERT(((*se)->sy_thrcnt & SY_THR_STATIC) == 0,
+	    ("%s: not a static syscall", __func__));
+
+	do {
+		oldcnt = (*se)->sy_thrcnt;
+		if ((oldcnt & (SY_THR_DRAINING | SY_THR_ABSENT)) != 0) {
+			*se = &nosys_sysent;
+			break;
+		}
+		cnt = oldcnt + SY_THR_INCR;
+	} while (atomic_cmpset_acq_32(&(*se)->sy_thrcnt, oldcnt, cnt) == 0);
+}
+```
+
+The matching release is `syscall_thread_exit()`, called on the way out of the slow path in Step 3's dispatch snippet. It is the same compare-and-set loop with the increment reversed, and it is the only place the `SY_THR_INCR` count is ever decremented:
+
+```c
+void
+syscall_thread_exit(struct thread *td, struct sysent *se)
+{
+	uint32_t cnt, oldcnt;
+
+	KASSERT((se->sy_thrcnt & SY_THR_STATIC) == 0,
+	    ("%s: not a static syscall", __func__));
+
+	do {
+		oldcnt = se->sy_thrcnt;
+		cnt = oldcnt - SY_THR_INCR;
+	} while (atomic_cmpset_rel_32(&se->sy_thrcnt, oldcnt, cnt) == 0);
+}
+```
+
+Note the ordering suffix: enter uses `atomic_cmpset_acq_32` and exit uses `atomic_cmpset_rel_32`. The acquire on entry guarantees the entering thread sees the module's code and data as published; the release on exit guarantees that everything the syscall did — every read of the module's text and data — is complete and visible before the count drops, so a drainer that observes zero can conclude no thread still has the module in flight. Without the release half of the ordering, the decrement could be observed before the last accesses to the module's memory, and the unload would still race.
+
+`syscall_thread_drain()` is the third half, and it is what makes the exit's release meaningful: it spins until the count has fallen back to zero, which is only possible once every thread that entered has called `syscall_thread_exit()`:
+
+
 
 ```c
 static void
@@ -312,96 +344,386 @@ syscall_thread_drain(struct sysent *se)
 }
 ```
 
-The `SY_THR_STATIC` bit marks slots that are baked in and can never be drained; the assertion enforces that a drain is only ever attempted on a dynamic slot.
+It is worth being precise about the second loop, because it is not woken by anything. There is no [sleep queue](README_locking.md#glossary) and no wakeup call: the loop retries the compare-and-set on every pass, and it succeeds only while the count is exactly `SY_THR_DRAINING` — that is, only when every thread that had entered has since called `syscall_thread_exit()` and subtracted its `SY_THR_INCR`. Until then the CAS fails, `pause()` hints the CPU to spin cheaply, and the loop tries again after a short delay. The "wait" is therefore a poll on the refcount, not a blocked thread, which is why draining a syscall is a busy loop and why a module unload can be visible as a brief stall.
 
-### Image activation: probing the activators
+The `_acq_` and `_rel_` suffixes on these atomics name *acquire/release ordering*, the guarantee that a CPU performing an acquire load or compare-and-set will not have memory operations from after it reordered before it, and a release store will not have earlier operations reordered after it. That is what makes the refcount protocol sufficient rather than merely fast: a thread that acquires the entry is guaranteed to see the module's code and data as they were when registration published them, and a thread that publishes the flags with a release store guarantees no other CPU can see the entry as valid but see a half-initialised one.
 
-`do_execve()` in `sys/kern/kern_exec.c` (declared `static int do_execve(struct thread *td, struct image_args *args, struct mac *mac_p, struct vmspace *oldvmspace)`) is the heart of exec. After opening the target vnode, grabbing its `vattr`, and mapping the first page with `exec_map_first_page()`, it walks the `execsw` registry, calling each activator's `ex_imgact` until one returns `0`:
+### Step 4: errno and the return value
+
+Nothing in the syscall implementation writes to user memory to report its result. The implementation returns an `int`, and `syscallenter()` stores it:
 
 ```c
-	for (i = 0; i < nexecsw; i++) {
-		error = execsw[i].ex_imgact(&imgp);
-		if (error != ENOEXEC)
-			break;
+ retval:
+	KTR_STOP4(KTR_SYSC, "syscall", syscallname(p, sa->code),
+	    (uintptr_t)td, "pid:%d", td->td_proc->p_pid, "error:%d", error,
+	    "retval0:%#lx", td->td_retval[0], "retval1:%#lx",
+	    td->td_retval[1]);
+	if (__predict_false(traced)) {
+		PROC_LOCK(p);
+		td->td_dbgflags &= ~(TDB_SCE | TDB_BOUNDARY | TDB_SET_SC_RET);
+		PROC_UNLOCK(p);
+	}
+	(p->p_sysent->sv_set_syscall_retval)(td, error);
+	if (error != 0 && (td->td_pflags2 & TDP2_UEXTERR) != 0)
+		exterr_copyout(td);
+}
+```
+
+`sv_set_syscall_retval` is the architecture [hook](../netgraph/README.md#glossary) that puts `error` where userland will find it as `errno` and leaves the positive return value in `td->td_retval[]`, which the trap return path copies into the register the C library stub expects. The `TDP_NERRNO` flag seen earlier is the escape hatch: a syscall that has already set `td_errno` itself (because it wants to report something more specific than its final return code) sets this flag, and `syscallenter()` then skips the overwrite. `exterr_copyout()` handles the external-error mechanism used by debugging tools.
+
+On the way out, `syscallret()` — which the machine-dependent trap-return path calls once the return value is stored — emits the exit half of the ktrace pair, runs `userret(td, td->td_frame)` to do the end-of-syscall work — signal delivery, [preemption](README_process.md#glossary), the scheduler's turn — and asserts that no syscall left a stale error behind:
+
+```c
+#ifdef KTRACE
+	if (KTRPOINT(td, KTR_SYSRET)) {
+		ktrsysret(sa->code, td->td_errno, td->td_retval[0]);
+	}
+#endif
+```
+
+`ktrsysret()` is the counterpart to the `ktrsyscall()` call in Step 1, so a `ktrace`-enabled process gets one record per syscall per direction. `syscallret()` then asserts:
+
+```c
+	KASSERT(td->td_errno != ERELOOKUP,
+	    ("ERELOOKUP not consumed syscall %d", td->td_sa.code));
+```
+
+### Step 5: syscalls.master and the build
+
+`sys/kern/syscalls.master` is the single description of every call: its number, its ABI (native, and the compatibility variants), its prototype, and its flags. `sys/kern/Makefile` is short enough to quote in full:
+
+```
+# Makefile for init_sysent
+
+GENERATED=	init_sysent.c			\
+		syscalls.c			\
+		systrace_args.c			\
+		${SYSDIR}/sys/syscall.h		\
+		${SYSDIR}/sys/syscall.mk		\
+		${SYSDIR}/sys/sysproto.h
+
+.include "../conf/sysent.mk"
+```
+
+So one input produces six outputs: the `sysent[]` table (`init_sysent.c`), the syscall-name table (`syscalls.c`, backing `syscallnames[]`), the DTrace argument-decoding table (`systrace_args.c`), the `SYS_*` numbers (`sys/sys/syscall.h`), the per-architecture syscall list for the build (`sys/sys/syscall.mk`), and the `struct *_args` prototypes (`sys/sys/sysproto.h`). The generated prototype for `execve` looks like this, from `sys/sys/sysproto.h:235`:
+
+```c
+struct execve_args {
+	char fname_l_[PADL_(const char *)]; const char * fname; char fname_r_[PADR_(const char *)];
+	char argv_l_[PADL_(char **)]; char ** argv; char argv_r_[PADR_(char **)];
+	char envv_l_[PADL_(char **)]; char ** envv; char envv_r_[PADR_(char **)];
+};
+```
+
+The `PADL_`/`PADR_` padding fields are not decoration: on architectures where the syscall arguments are passed as a contiguous array of machine words, a `char *` and a `char **` may have different alignment requirements, and the padding guarantees the structure occupies exactly `sy_narg` words with no hidden holes.
+
+The name `struct execve_args` appears twice in the tree, and only one of the two definitions is ever compiled. The padded one above is the *generated* prototype, emitted by the build into `sys/sys/sysproto.h`; `kern_exec.c` includes `<sys/sysproto.h>`, so this is the type in scope for the implementation. The unpadded one below is a *fallback* declaration in `sys/kern/kern_exec.c`, wrapped in `#ifndef _SYS_SYSPROTO_H_` so that it is compiled only when `sysproto.h` has not been included:
+
+```c
+#ifndef _SYS_SYSPROTO_H_
+struct execve_args {
+	char    *fname;
+	char    **argv;
+	char    **envv;
+};
+#endif
+```
+
+So the answer to "what does `sys_execve()` cast `sa->args` to?" is: the generated, padded `struct execve_args` from `sys/sys/sysproto.h`. The dispatcher invokes `se->sy_call` through `sy_call_t(struct thread *, void *)`, passing `sa->args`, and the implementation receives that `void *` as its `uap` argument with the generated type:
+
+```c
+int
+sys_execve(struct thread *td, struct execve_args *uap)
+```
+
+The field names are identical in both declarations, which is why the fallback is harmless: `uap->fname`, `uap->argv`, and `uap->envv` name the same three values either way. The padding matters only for the layout of the word array the pointer is cast from, and that layout is decided once, by the generated header, on both sides of the boundary.
+
+The libc stubs are generated from the same file, which is the whole point: a new call added to `syscalls.master` gets a number, a table row, an argument structure, and a userland wrapper in one commit, and none of them can disagree. That third leg lives outside `sys/kern` — it is produced by the C library build under `lib/`, driven by the same `syscalls.master` and by the generated `sys/sys/syscall.mk` listed above, not by the kernel Makefile, so you will not find it in this directory. The generator is `lib/libsys/Makefile.sys`, which `lib/libc/sys/Makefile.inc` includes for the libc-specific portion. It consumes the kernel-generated list directly — `.include "${SRCTOP}/sys/sys/syscall.mk"` — and emits one assembly stub per call using the architecture's syscall-invocation macro defined in `lib/libsys/amd64/SYS.h` (one such header per architecture, e.g. `lib/libsys/aarch64/SYS.h`), each generated `.S` file [opening](../cam/README.md#glossary) with `#include "compat.h"` and `#include "SYS.h"`. That is the verifiable link: the stub list is read from the same file the kernel table is generated from, so the two cannot drift. The generated stub is deliberately dumb: it packs the call number and its arguments into the registers the trap instruction expects for that architecture, executes the trap, and then returns the value the trap path placed in the architecture's syscall return register (and sets `errno` from the error the kernel left behind). All of the interesting work happens on the kernel side of that boundary.
+
+### Step 6: modules and NO_SYSCALL
+
+A module declares its syscall with the `SYSCALL_MODULE` macro (`sys/sys/sysent.h`), which builds a `struct syscall_module_data` and hands it to the module framework along with `syscall_module_handler`:
+
+```c
+#define SYSCALL_MODULE(name, offset, new_sysent, evh, arg)	\
+static struct syscall_module_data name##_syscall_mod = {	\
+	evh, arg, offset, new_sysent, { 0, NULL, AUE_NULL }	\
+};								\
+								\
+static moduledata_t name##_mod = {				\
+	"sys/" #name,						\
+	syscall_module_handler,					\
+	&name##_syscall_mod					\
+};								\
+DECLARE_MODULE(name, name##_mod, SI_SUB_SYSCALLS, SI_ORDER_MIDDLE)
+```
+
+The data structure it fills in is at `sys/sys/sysent.h:222`:
+
+```c
+struct syscall_module_data {
+	int	(*chainevh)(struct module *, int, void *); /* next handler */
+	void	*chainarg;		/* arg for next event handler */
+	int	*offset;		/* offset into sysent */
+	struct sysent *new_sysent;	/* new sysent */
+	struct sysent old_sysent;	/* old sysent */
+	int	flags;			/* flags for syscall_register */
+};
+```
+
+`old_sysent` is embedded by value, not by pointer, so the previous contents of the slot survive the module's own unload and can be restored exactly. `offset` is a pointer because registration may *write* the assigned number back through it — that is the `NO_SYSCALL` mechanism. From `sys/sys/sysent.h`:
+
+```c
+#define	NO_SYSCALL (-1)
+```
+
+and the scan that consumes it is in `kern_syscall_register()` (`sys/kern/kern_syscalls.c`):
+
+```c
+int
+kern_syscall_register(struct sysent *sysents, int *offset,
+    struct sysent *new_sysent, struct sysent *old_sysent, int flags)
+{
+	int i;
+
+	if ((flags & ~SY_THR_STATIC) != 0)
+		return (EINVAL);
+
+	if (*offset == NO_SYSCALL) {
+		for (i = 1; i < SYS_MAXSYSCALL; ++i)
+			if (sysents[i].sy_call == (sy_call_t *)lkmnosys)
+				break;
+		if (i == SYS_MAXSYSCALL)
+			return (ENFILE);
+		*offset = i;
+	} else if (*offset < 0 || *offset >= SYS_MAXSYSCALL) {
+		return (EINVAL);
+	} else if (sysents[*offset].sy_call != (sy_call_t *)lkmnosys &&
+	    sysents[*offset].sy_call != (sy_call_t *)lkmressys) {
+		KASSERT(sysents[*offset].sy_call != NULL,
+		    ("undefined syscall %d", *offset));
+		return (EEXIST);
 	}
 ```
 
-An activator returns `ENOEXEC` to say "not my format, try the next one." This is why a single `execve` can launch an ELF binary, an a.out binary, or a `#!` script without the caller knowing which it is: the kernel probes in registration order. The ELF activator is `exec_elf_imgact` (built by the `__CONCAT(exec_, __elfN(imgact))` macro in `sys/kern/imgact_elf.c`); the shell activator is `exec_shell_imgact` in `sys/kern/imgact_shell.c`; the legacy a.out activator is `exec_aout_imgact` in `sys/kern/imgact_aout.c`.
-
-The ELF activator is compiled once per word size. `sys/kern/imgact_elf64.c` is a thin wrapper:
+The loop starts at `i = 1` because slot 0 is never handed out. Zero is the value an uninitialised or unset offset naturally has, and it is also what a zeroed-out table row looks like; holding the first number in reserve means neither case can be mistaken for a live registration, since a real entry always has a non-`NULL` `sy_call`. It searches for a slot whose handler is still the placeholder `lkmnosys`, defined at the top of the same file:
 
 ```c
-#define __ELF_WORD_SIZE 64
-#include <kern/imgact_elf.c>
+/*
+ * Acts like "nosys" but can be identified in sysent for dynamic call
+ * number assignment for a limited number of calls.
+ *
+ * Place holder for system call slots reserved for loadable modules.
+ */
+int
+lkmnosys(struct thread *td, struct nosys_args *args)
+{
+
+	return (kern_nosys(td, 0));
+}
 ```
 
-and `imgact_elf32.c` does the same with `32`. Inside, the `__elfN(name)` and `__CONCAT(exec_, __elfN(imgact))` macros expand to `elf64_...` / `elf32_...` names, so one source file serves both ABIs. The key steps, in order: `check_header` validates the `Elf_Ehdr`; the program headers are scanned and each `PT_LOAD` segment is mapped by `load_section` (which maps the file-backed portion and zero-fills the gap between `p_filesz` and `p_memsz`); if there is a `PT_INTERP`, `load_interp_file` maps the dynamic linker and makes *it* the effective entry point; `get_brandinfo`/`check_note` inspect brand notes (e.g. FreeBSD OS-release and the FCTL0 note); and the auxiliary vector is built and the initial stack is laid down. On success the activator sets `imgp->entry_addr`, `imgp->reloc_base`, `imgp->auxargs`, and (for a dynamically-linked binary) `imgp->interpreter_name`.
+Two distinct placeholders exist — `lkmnosys` and `lkmressys` — and the registration code treats them as the two "this slot is free" markers, refusing with `EEXIST` if it finds anything else. The `NO_SYSCALL` scan shown above picks the first `lkmnosys` slot; the `EEXIST` branch is the path taken when a module supplies its own offset, and it accepts either placeholder there too. The reason for placeholders rather than a short table is that a syscall number is an ABI commitment: once a binary is compiled against number 550, that number can never be reused for a different call. Reserving a block of numbers as `lkmnosys` slots means modules can be added later without disturbing anything.
 
-The auxiliary vector is the kernel-to-user ABI handshake. It is a machine-word array of `(type, value)` pairs placed just above the environment and argv on the new stack, terminated by `AT_NULL`. It carries the facts the rtld and the program need that only the kernel knows: the page size, the entry point, the random seed (`AT_RANDOM`), the `AT_PHDR`/`AT_PHENT`/`AT_PHNUM` program-header descriptors, and the `AT_EXECFN` program name. The rtld reads it first; the program's C runtime reads it too.
+The rest of the registration is a careful swap. It saves the old row, installs the new one with the refcount bit cleared, then publishes the flags with a release store, so no thread can observe a half-written entry:
 
-For a dynamically-linked binary the kernel does *not* do the relocations. It maps the `PT_LOAD` segments of the executable and of the interpreter, sets the entry point to the rtld's entry, and returns. The rtld then resolves the shared libraries and relocations in user mode and finally jumps to the program's `main`-bearing entry. This is a deliberate division of labor: keeping the dynamic linker in userland means the kernel never has to understand the ELF [relocation](README_kld.md#glossary) machinery, and a buggy library cannot take down the kernel.
+```c
+	KASSERT(sysents[*offset].sy_thrcnt == SY_THR_ABSENT,
+	    ("dynamic syscall is not protected"));
+	*old_sysent = sysents[*offset];
+	new_sysent->sy_thrcnt = SY_THR_ABSENT;
+	sysents[*offset] = *new_sysent;
+	atomic_store_rel_32(&sysents[*offset].sy_thrcnt, flags);
+	return (0);
+```
 
-The shell activator, `exec_shell_imgact` in `sys/kern/imgact_shell.c`, handles `#!` scripts. It matches the two-byte magic (`SHELLMAGIC`, `0x2123` little-endian, i.e. `#!`), reads the interpreter name and any extra tokens from the first line, and rewrites the argument vector so that the named interpreter runs the script. The resulting argv is: `arg[0]` is the interpreter name, `arg[1]` (only if extra tokens were present) is the remainder of the first line, then the full pathname of the script, then the original command-line arguments. This matches the behavior described in [`execve(2)`](../../lib/libsys/execve.2) and is what lets `#!/bin/sh -x` work. The `interpreted` mask in `struct image_params` bounds how many interpreter layers can nest, so a script that execs a script that execs a binary terminates.
+Unregistration mirrors it, and refuses outright if someone tried to deregister a built-in call:
 
-### The connection: `execve` rebuilds the caller
+```c
+	se = &sysents[offset];
+	if ((se->sy_thrcnt & SY_THR_STATIC) != 0)
+		return (EINVAL);
+	syscall_thread_drain(se);
+	sysents[offset] = *old_sysent;
+	return (0);
+```
 
-Tying the two halves together: `execve` is a system call that, unlike `read` or `write`, does not return to the caller in the ordinary sense. It reuses the *already-created* process — the same `struct proc`, the same file descriptors (those marked `O_CLOEXEC` are closed), the same credentials (modulo setid rules) — and replaces its address space. `do_execve()` tears down the old vmspace (`vmspace_destroyed`), installs the new one built by the activator, fixes up the stack, and the process resumes at the new `entry_addr`. From the process's point of view it never returned from `execve`; it is now a different program. This is the "exec does to an already-created process's address space" boundary the chapter owns: the process identity is preserved, the image is not. (How the process was created, how threads are managed, and how the scheduler picks it are covered in the Process Management chapter.)
+`syscall_module_handler()` is the `MOD_LOAD`/`MOD_UNLOAD` dispatch that calls these, and it chains to a user-supplied event handler (`data->chainevh`) so a module can both register a syscall and do its own initialisation. For modules that register several calls at once there is a helper path built on `struct syscall_helper_data` (`sys/sys/sysent.h:281`):
+
+```c
+struct syscall_helper_data {
+	struct sysent new_sysent;
+	struct sysent old_sysent;
+	int syscall_no;
+	int registered;
+};
+```
+
+`kern_syscall_helper_register()` walks the array until it hits an entry whose `syscall_no` is `NO_SYSCALL` — the array is terminated by `SYSCALL_INIT_LAST`, also defined in `sysent.h` — and rolls back everything it registered if any single one fails.
+
+### Step 7: execve — a syscall that rebuilds its own caller
+
+`execve` is an ordinary row in `sysent[]`. Its implementation is `sys_execve()`, which calls `kern_execve()` (declared in `sys/sys/syscallsubr.h`, defined in `sys/kern/kern_exec.c`). The sequence, in outline:
+
+1. **Copy the arguments in.** `exec_copyin_args()` uses the `struct image_args` staging buffer to pull `fname`, `argv`, and `envv` out of the *current* address space with `copyinstr()` and friends. This has to happen first, because everything after step 4 destroys the address space those pointers refer to. `copyin`/`copyinstr`/`copyout` are macros in `sys/sys/systm.h` that route through a sanitizer interceptor and refuse addresses outside the current thread's address space.
+2. **Open and identify.** The file is opened, its attributes checked by `exec_check_permissions()`, and its first bytes read into `imgp->image_header` so activators can sniff the format without further I/O.
+3. **Probe the activator registry.** For each registered `struct execsw`, `ex_imgact(imgp)` is called. `exec_shell_imgact()` recognises a file beginning with `#!`, reads the interpreter path and optional single argument, rewrites the staged argv with `exec_args_adjust_args()` and the sibling helper `exec_args_add_arg()`, sets `IMGACT_SHELL` in `imgp->interpreted`, and returns "not done, try again" — the loop then calls `imgact_elf.c` on the interpreter. `exec_aout_imgact()` and the binmisc activator occupy the same registry.
+
+   `sys/kern/imgact_shell.c` shows both halves of that claim — the `#!` sniff that sets the chaining bit, and the rewrite of the staged argv:
+
+   ```c
+   int
+   exec_shell_imgact(struct image_params *imgp)
+   {
+           const char *image_header = imgp->image_header;
+           ...
+
+           /* a shell script? */
+           if (((const short *)image_header)[0] != SHELLMAGIC)
+                   return (-1);
+
+           /*
+            * Don't allow a shell script to be the shell for a shell
+            *       script. :-)
+            */
+           if (imgp->interpreted & IMGACT_SHELL)
+                   return (ENOEXEC);
+
+           imgp->interpreted |= IMGACT_SHELL;
+           ...
+           maxp = &image_header[MIN(vattr.va_size, MAXSHELLCMDLEN)];
+           ihp = &image_header[2];
+           ...
+           error = exec_args_adjust_args(imgp->args, length, offset);
+           if (error != 0) {
+                   if (sname != NULL)
+                           sbuf_delete(sname);
+                   return (error);
+           }
+           ...
+           length = interpe - interpb;
+           bcopy(interpb, imgp->args->begin_argv, length);
+           *(imgp->args->begin_argv + length) = '\0';
+           offset = length + 1;
+           if (opte > optb) {
+                   length = opte - optb;
+                   bcopy(optb, imgp->args->begin_argv + offset, length);
+                   *(imgp->args->begin_argv + offset + length) = '\0';
+                   offset += length + 1;
+                   imgp->args->argc++;
+           }
+           ...
+           error = copystr(fname, imgp->args->begin_argv + offset,
+               imgp->args->stringspace, NULL);
+
+           if (error == 0)
+                   imgp->interpreter_name = imgp->args->begin_argv;
+   ```
+
+   `SHELLMAGIC` is the two-byte `#!` value, byte-order adjusted at the top of the file, and `image_header[2]` is where the interpreter path starts. `exec_args_adjust_args()` is the one that makes the rewrite possible: it shifts the existing strings in the `begin_argv` staging buffer to make room (`length` bytes removed, `offset` bytes added) before the new `argv` entries are copied in, which is exactly why the staging buffer of `struct image_args` exists at all. The `-1` return is the "not mine" decline that the activator loop understands, and `imgp->interpreted |= IMGACT_SHELL` is the bit that stops a script from interpreting itself and that the next activator later sees.
+4. **Build the address space.** `exec_new_vmspace(imgp, imgp->sysent)` discards the old `vmspace` — the process's whole set of address-space mappings — and creates a new one, then `exec_map_stack()` and the activator's own mapping code place the segments. `exec_map_first_page()` / `exec_unmap_first_page()` manage the temporary mapping of the file header used during identification.
+5. **Build the stack.** `exec_copyout_strings()` writes the argument and environment strings, the `argv`/`envv` pointer arrays, the `struct ps_strings` block (see `sys/sys/exec.h`, whose comment explains that [`ps(1)`](../../bin/ps/ps.1) used to read it and that [`setproctitle(3)`](../../lib/libc/gen/setproctitle.3) is the supported replacement), and the auxiliary vector via `imgp->sysent->sv_copyout_auxargs`.
+6. **Set up the registers.** `imgp->sysent->sv_setregs(td, imgp, entry)` writes the entry point into the trapframe's program counter and the new stack pointer into the stack register. The next thing userland sees is the new program running.
+
+Two helpers bracket the destructive part: `pre_execve(td, &oldvmspace)` and `post_execve(td, error, oldvmspace)`, declared in `sys/sys/imgact.h`, together with `execve_block()`, `execve_block_wait()`, `execve_block_pass()`, and `execve_unblock()`. Their purpose is to serialise exec against the rest of the process: while one thread is replacing the address space, other threads in the same process must not be running user code against a `vm_map` — the mapping tree describing that address space — that is being torn down. `exec_cleanup()` handles the failure path, and `fdcloseexec()` closes the descriptors marked close-on-exec.
+
+### Step 8: imgact_elf.c — file to address space
+
+`sys/kern/imgact_elf.c` is the activator that recognises the ELF magic in `imgp->image_header` and does the real work. The *magic* is the fixed byte sequence at the very head of a file that identifies its format — for ELF, the four bytes `0x7f 'E' 'L' 'F'` — so a handful of bytes read into `image_header` is enough to decide which activator can handle the file. Its entry points are generated by the `__elfN()` macro so that one source serves both ELF classes; the thin wrappers `sys/kern/imgact_elf32.c` and `sys/kern/imgact_elf64.c` set `__ELF_WORD_SIZE` and include the same file.
+
+The mapping work proceeds in the order the ELF format dictates. ELF files describe themselves with a table of *segments*, each tagged by type: `PT_LOAD` is a chunk to be mapped into memory with given permissions, `PT_NOTE` carries metadata such as build-id notes, and `PT_INTERP` names the runtime linker — `/libexec/ld-elf.so.1`, commonly called `rtld`, the program that resolves a dynamically linked binary's symbols before it starts. The kernel walks the program header table looking for loadable segments, mapping each one at its requested virtual address with the protections the [segment](README_busdma.md#glossary) header specifies — read-only text, read-write data — and recording the lowest and highest addresses in `imgp->reloc_base` and the entry point in `imgp->entry_addr`. Because the same walk is needed for sizing, for installing, and for coredump output, the file drives it through callbacks over a `struct phdr_closure` context (`sys/kern/imgact_elf.c:1584`), with helpers such as `cb_size_segment()`, `cb_put_phdr()`, and `cb_size()`, rather than open-coding three separate loops:
+
+```c
+struct phdr_closure {
+	Elf_Phdr *	phdr;		/* Program header to fill in */
+	Elf_Off	offset;		/* Offset of segment in core file */
+	int	numsegs;		/* Maximum number of segments */
+	int	nextseg;		/* Next segment to fill in */
+};
+```
+
+The closure carries the walk's state — which program header is current, how many segments were allowed for, and the offset at which the segment sits in a core file — so the same callback can be reused for the sizing pass, the mapping pass, and the coredump pass without duplicating the loop. (A *coredump* is the memory image the kernel writes to a file when a process crashes, which debuggers and `gdb` read afterwards; the `phdr_closure` walk is reused to emit the segment descriptions that coredump records carry.) `PT_NOTE` segments go through the `struct note_info` machinery and `append_note_data()`, which is how brand notes and other kernel-supplied metadata reach userland. A *brand note* is a `PT_NOTE` entry recording the executable's ABI brand — for example `Linux` or `FreeBSD` — so that a coredump or a [`procstat(1)`](../../usr.bin/procstat/procstat.1) listing can say which ABI the process was running under; the brand is the process-attribute record that `exec` stores alongside the `sysentvec`.
+
+If the file is dynamically linked, it carries a `PT_INTERP` segment naming the runtime linker. The activator records that path in `imgp->interpreter_name` and its [vnode](#glossary) in `imgp->interpreter_vp`, alongside the executable's own vnode in `imgp->vp`, then maps the interpreter as a second image and takes *its* entry point — the executable's own `e_entry` is not where execution starts. For a position-independent executable, the load base is not fixed at link time; `imgp->et_dyn_addr` carries the chosen base (the comment in `struct image_params` reads `/* PIE load base */`), and `sysctl_pie_base` in the same file exposes the knob controlling that randomisation. `IMGACT_INTERP_ELF` in `imgp->interpreted` marks that the ELF activator has already run once as an interpreter, which is what stops the activator loop from recursing forever when the interpreter is itself processed.
+
+Finally the auxiliary vector is written. The kernel fills `imgp->auxargs` and hands it to `sv_copyout_auxargs`, which knows the ABI-specific layout; the same `sysentvec` supplies `sv_hwcap`, `sv_hwcap2` and friends, whose comments in `sys/sys/sysent.h` read `/* Value passed in AT_HWCAP. */`. The runtime linker reads this vector to learn the page size, the load addresses, the random seed, and the machine capabilities before it starts resolving symbols.
 
 ## Flow / Diagram
 
 ```mermaid
 sequenceDiagram
-    participant U as Userland (SYSCALL)
-    participant MD as MD trap stub (exception.S / trap.c)
-    participant MI as syscallenter() [subr_syscall.c]
-    participant CAP as cap_enter() [Capsicum]
-    participant H as sysent[] handler (sys_execve)
-    participant EX as do_execve() [kern_exec.c]
-    participant IA as image activator (imgact_elf.c / imgact_shell.c)
-    U->>MD: syscall instruction (number in %rax)
-    MD->>MI: save struct trapframe, call syscallenter(td)
-    MI->>MI: sv_fetch_syscall_args -> sa->callp = &sysent[code]
-    MI->>CAP: cap_enter() filter (if SV_CAPMODE)
-    MI->>H: call se->sy_call(td, &sa)
-    H->>EX: execve -> do_execve(td, args, mac, oldvmspace)
-    EX->>IA: probe execsw[] (exec_elf_imgact / exec_shell_imgact)
-    IA->>IA: map PT_LOAD, load rtld, build auxv + stack
-    IA-->>EX: entry_addr, new vmspace, 0
-    EX-->>H: 0 (or errno)
-    H-->>MI: retval -> td_retval
-    MI->>MI: retval: (negative -> td_errno, return -1)
-    MI-->>MD: return path restores trapframe
-    MD-->>U: return value / errno
+    participant U as Userland libc stub
+    participant T as Machine dependent trap entry
+    participant SE as syscallenter in subr_syscall.c
+    participant SY as sysent table
+    participant EX as sys_execve in kern_exec.c
+    participant IA as Image activator chain
+    participant VM as Virtual memory
+    participant SR as syscallret in subr_syscall.c
+
+    U->>T: syscall number plus arguments in registers
+    T->>SE: trapframe saved on kernel stack
+    SE->>SY: sv_fetch_syscall_args indexes p_sysent->sv_table by syscall number
+    SY-->>SE: fetch sets sa->callp to the row, giving sy_call and sy_narg
+    SE->>SE: SYF_CAPENABLED check for capability mode
+    SE->>SE: syscall_thread_enter refcount if not static
+    SE->>EX: se sy_call called with td and sa args
+    EX->>EX: exec_copyin_args stages fname argv envv
+    EX->>IA: call each registered execsw ex_imgact
+    IA->>IA: exec_shell_imgact rewrites argv for hash bang
+    IA->>VM: exec_new_vmspace and exec_map_stack
+    IA->>VM: map PT_LOAD segments and PT_INTERP runtime linker
+    IA-->>EX: entry_addr and auxargs filled in
+    EX->>VM: exec_copyout_strings writes argv envv auxv ps_strings
+    EX->>EX: sv_setregs points the trapframe at entry_addr
+    EX-->>SE: return value or errno
+    SE->>SE: sv_set_syscall_retval stores errno and retval
+    SE-->>T: control returns to the trap exit path
+    T->>SR: machine dependent trap return calls syscallret
+    SR->>SR: userret delivers signals and preemption
+    SR-->>T: trapframe restored for return to user mode
+    T-->>U: return to userland at the new entry point
 ```
 
 ## Advanced Notes
 
-**Tracing the dispatch.** With KTrace enabled, `syscallenter()` emits a `KTR_SYSCALL` record via `ktrsyscall()` and a `KTR_START4(KTR_SYSC, ...)` event naming the call and its first arguments; the matching `KTR_SYSC` return event is emitted on the way out. [`ktr(4)`](../../share/man/man4/ktr.4) and `kdump(8)` surface these. With DTrace, the `sy_entry`/`sy_return` IDs in each `sysent` row are what the `syscall:entry`/`syscall:return` probes key off — so a probe like `syscall::read:return { ... }` is resolved through the same table the kernel dispatches on. The `systrace_args_func` field is the optional hook that lets a per-call function format the arguments for the systrace probe.
+**Tracing without rebuilding.** The `sy_entry` and `sy_return` fields of `struct sysent` are the DTrace hook points. `syscallenter()` fires them only when something is actually listening, and only on the slow path:
 
-**The eight-argument ceiling.** `struct syscall_args` has `args[8]`, so the ABI supports at most eight arguments. A call that needs more (rare, e.g. some `struct`-passing calls) passes a pointer to a user struct instead and the handler `copyin`s it. When you write a new call, keep the argument count at or below eight and prefer passing a pointer to a struct over a long argument list.
+```c
+#ifdef KDTRACE_HOOKS
+	/* Give the syscall:::entry DTrace probe a chance to fire. */
+	if (__predict_false(se->sy_entry != 0))
+		(*systrace_probe_func)(sa, SYSTRACE_ENTRY, 0);
+#endif
+```
 
-**Capability-mode interposition.** The `cap_enter()` filter, gated by the `SV_CAPMODE` flag on the `sysentvec`, is the single choke point where a process in capability mode has its syscall number rewritten or rejected. The `SYF_CAPENABLED` flag in `sysent.sy_flags` marks the calls that are allowed at all. The rules for which calls map to which capability rights are out of scope here — see the Capsicum chapter. The point for this chapter is that the filter sits *between* the `sysent[]` lookup and the `sy_call` invocation, so it can remap `sa->code` (hence the `original_code` field in `struct syscall_args`).
+The `__predict_false` and the `sy_entry != 0` test together mean an untraced system costs one well-predicted branch. `sy_systrace_args_func` is the companion: a per-syscall function that decodes the raw `register_t` argument array into typed values for a probe, generated into `systrace_args.c` from `syscalls.master` (see `sys/kern/Makefile`). Without it, a probe sees eight opaque words. Function-boundary tracing is a separate mechanism, [`dtrace_fbt(4)`](../../share/man/man4/dtrace_fbt.4), which does not need any of this and works on any kernel built with the option.
 
-**Pitfalls.** (1) Never dereference a user pointer in a handler without `copyin`/`copyinstr`; a wild pointer is `EFAULT`, not a panic. (2) A negative return from a handler is an `errno`, not a value — returning `-1` as a legitimate value is ambiguous and must be avoided. (3) A `SYSCALL_MODULE` must declare `static int offset = NO_SYSCALL;` (or a fixed number) and must not be unloaded while a thread is inside it; the `sy_thrcnt` drain in `syscall_thread_drain()` is what makes unloading safe, and the `SY_THR_STATIC` assertion will trip if you try to drain a built-in slot. (4) An image activator must return `ENOEXEC` (not `0` and not some other error) to decline a format, or the probe loop stops on the first non-`ENOEXEC` result.
+**The ktrace path is cheaper.** `syscallenter()` also emits `ktrsyscall(sa->code, se->sy_narg, sa->args)` on entry and `ktrsysret(sa->code, td->td_errno, td->td_retval[0])` on exit, both guarded by `KTRPOINT()`. If you want a complete syscall trace of one process with no DTrace dependency, [`ktrace(1)`](../../usr.bin/ktrace/ktrace.1) on that PID is the low-friction option; `KTR_START4(KTR_SYSC, "syscall", syscallname(p, sa->code), ...)` is what feeds the `ktruss`-style output (`ktruss` being the `ktrace` front end that decodes those records back into readable syscall lines).
 
-**OS theory connection.** The table-driven dispatch is the classic "system call table" from the textbooks: the number is an index, the table holds function pointers, and the kernel does a single indirect call. The `sysentvec` generalizes this to multiple ABIs, which is why a FreeBSD kernel can serve native amd64 and a 32-bit compatibility ABI from the same `syscallenter()`. The user/kernel mode transition that the `SYSCALL` instruction triggers is exactly the mode-bit trap the operating-systems texts describe: the CPU switches to kernel mode, the stub saves the user context, and the return path restores it and switches back. The ELF dynamic-linking split — kernel maps, userland rtld resolves — is the same division the texts draw between the loader (kernel) and the dynamic linker (user), and it is what keeps the relocation machinery out of the kernel.
+**The fast path is genuinely fast, and the branch layout shows it.** A built-in syscall with no tracer attached executes: one bit test on `sy_thrcnt`, one indirect call through `sy_call`, one store to `td_errno`, one indirect call through `sv_set_syscall_retval`. Every audit, DTrace, and ktrace hook sits behind `__predict_false`. The corollary is a real performance trap: enabling system-call auditing or a syscall DTrace script moves *every* call in the system onto the slow path, including `getpid()`-[class](../geom/README.md#glossary) calls that a workload may make millions of times per second. Measure before and after.
 
-**Performance.** The dispatch path is deliberately branch-light: `__predict_false` guards the traced, ptrace, and error paths so the common case is a fetch, a capability check, and an indirect call. The `td->td_cowgen`/`p->p_cowgen` check at the top of `syscallenter()` is a cheap way to notice that a copy-on-write update is pending without taking a lock. The `exec` path is the expensive one — it maps whole segments and, for a dynamically-linked binary, defers the heavy lifting to the rtld — which is why `exec` is the syscall you profile when a program is slow to *start* rather than slow to *run*.
+**The `nosys` fallback is a debugging aid as much as a safety net.** Because `syscall_thread_enter()` re-points `*se` at `nosys_sysent` when the entry is draining or absent, a race between `kldload`/`kldunload` and a call produces `ENOSYS` rather than a panic. If you see a burst of `ENOSYS` from a call you know is implemented, suspect a module unload, or a binary compiled against a different `syscalls.master` than the running kernel.
+
+**Slot 0 is special.** `kern_syscall_register()` scans from `i = 1`, and `kern_syscall_deregister()` returns 0 as a no-op when `offset == 0`, with a comment saying syscall #0 is reserved and not dynamically registered. The reason it is reserved is that 0 is the natural value for an offset that was never set, and for a row that has been zeroed; keeping the number out of circulation means a forgotten or corrupted offset can never alias a real call. Any module that hard-codes an offset must not pick 0.
+
+**Common exec pitfalls.** `execve` is not atomic with respect to the process's other threads — that is what `pre_execve()`/`post_execve()` and the `execve_block*()` family exist to manage, and a program that calls `execve` from one thread while another thread is in a syscall is relying on that machinery to keep the address space consistent. `imgp->vmspace_destroyed` marks the boundary past which a failure cannot be undone: after that point, an error means the process dies, it does not mean `execve` returns `E*`. For `#!` scripts, remember that only one optional argument is permitted after the interpreter path, and that the script's own name is replaced in `argv` — scripts that parse `argv[0]` expecting their own filename will see the interpreter's.
+
+**Theory to source.** Textbooks describe the system call as a "software interrupt" and show a jump table indexed by call number; FreeBSD's version of that table is `sysent[]`, but it carries far more than a function pointer, because a production kernel has to support auditing, tracing, capability filtering, ABI compatibility, and loadable extension through the same mechanism. The same is true of exec: the classic description is "load the program and jump to it", whereas `sys/kern/kern_exec.c` and `sys/kern/imgact_elf.c` show a format-sniffing plugin registry, a staging buffer for arguments that must outlive the address space they came from, and a per-ABI descriptor that decides how the final stack is laid out.
+
 
 ## See Also
 - [Kernel Core — Structure and Entry Point](../README.md)
 - [Process Management — Scheduling and Lifecycle](README_process.md)
 - [Capsicum — Capability Mode and Sandboxing](README_capsicum.md)
 
-
-
-- Process Management — Scheduling and Lifecycle ([`sys/kern/README_process.md`](README_process.md)): how the process that exec acts on is created, and how threads and the scheduler work. This chapter covers only what exec does to an *already-created* process's address space.
-- Capsicum — capability-mode syscall filtering: the `cap_enter()` / `SV_CAPMODE` interposition point in depth, and the capability-rights model.
-- Virtual Memory Subsystem — `vm_page`, UMA (the kernel's unified memory allocator), and pagers ([`sys/vm/README.md`](../vm/README.md)): the `vm_map`/`vm_object` (the kernel's in-memory representation of a file's pages) machinery that `load_section` and `exec_new_vmspace` build on.
-- Kernel Modules and the Linker — KLD (loadable kernel module), SYSINIT (the kernel's static initialization macro), and linker sets ([`sys/kern/README_kld.md`](README_kld.md)): how a `SYSCALL_MODULE` KLD is loaded and how its entry point is invoked.
-- Source directories: [`sys/kern/subr_syscall.c`](subr_syscall.c), [`sys/kern/kern_syscalls.c`](kern_syscalls.c), [`sys/kern/init_sysent.c`](init_sysent.c), [`sys/kern/syscalls.master`](syscalls.master), [`sys/kern/kern_exec.c`](kern_exec.c), [`sys/kern/imgact_elf.c`](imgact_elf.c), [`sys/kern/imgact_shell.c`](imgact_shell.c), [`sys/kern/imgact_aout.c`](imgact_aout.c), [`sys/sys/sysent.h`](../sys/sysent.h), [`sys/sys/imgact.h`](../sys/imgact.h), [`sys/sys/exec.h`](../sys/exec.h), [`sys/sys/sysproto.h`](../sys/sysproto.h), [`sys/sys/syscall.h`](../sys/syscall.h).
-- Man pages: [`execve(2)`](../../lib/libsys/execve.2), [`exec(3)`](../../lib/libc/gen/exec.3), [`symlink(7)`](../../bin/ln/symlink.7), [`elf(5)`](../../share/man/man5/elf.5), [`ktr(4)`](../../share/man/man4/ktr.4), `kdump(8)`, [`procstat(1)`](../../usr.bin/procstat/procstat.1), [`kldload(8)`](../../sbin/kldload/kldload.8), [`sysctl(8)`](../../sbin/sysctl/sysctl.8).
+- **Process Management** — how `struct proc` and `struct thread` are created; this chapter only covers what `exec` does to an address space that already belongs to a live process.
+- **Virtual Memory** — `exec_new_vmspace()`, `exec_map_stack()`, and the `vm_object` machinery that makes the mapped file pages work.
+- **Capsicum** — the capability-mode rules behind the `SYF_CAPENABLED` check in `syscallenter()` and the [`cap_enter(2)`](../../lib/libsys/cap_enter.2) entry point.
+- **Signal Delivery** — `sv_sendsig`, `sv_sigcode`, and the signal trampoline that `syscallret()`'s `userret()` may invoke.
+- Man pages: [`execve(2)`](../../lib/libsys/execve.2), [`intro(2)`](../../lib/libsys/intro.2), [`cap_enter(2)`](../../lib/libsys/cap_enter.2), [`ptrace(2)`](../../lib/libsys/ptrace.2), [`setproctitle(3)`](../../lib/libc/gen/setproctitle.3), [`dtrace(1)`](../../cddl/contrib/opensolaris/cmd/dtrace/dtrace.1), [`dtrace_fbt(4)`](../../share/man/man4/dtrace_fbt.4), [`kldload(8)`](../../sbin/kldload/kldload.8), [`ps(1)`](../../bin/ps/ps.1)
+- **Source directories**: [`sys/kern/`](.) (`subr_syscall.c`, `kern_syscalls.c`, `kern_exec.c`, `imgact_elf.c`, `imgact_shell.c`, `imgact_aout.c`, `imgact_binmisc.c`, `syscalls.master`), [`sys/sys/`](../sys) (`sysent.h`, `imgact.h`, `exec.h`, `syscallsubr.h`, `elf_generic.h`), [`sys/conf/sysent.mk`](../conf/sysent.mk), and the per-architecture [`sys/amd64/include/frame.h`](../amd64/include/frame.h) for the trapframe layout.
 
 ---
 
-> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-09-01 10:58 UTC using model `Qwen3.8-27B-Q8_0` (llama.cpp build `b10553-cd26896c1`). AI-generated content — verify against source before relying on it._
+> _Generated by [DaemonDocs](https://github.com/ocochard/DaemonDocs) on 2026-12-08 11:37 UTC using model `Qwen4-35B-A3B-Q8_0-00001-of-00003` (llama.cpp build `b13007-8f50b1db9`). AI-generated content — verify against source before relying on it._
