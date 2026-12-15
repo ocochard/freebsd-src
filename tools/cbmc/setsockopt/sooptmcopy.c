@@ -26,9 +26,9 @@
  */
 
 /*
- * cbmc(1) harness for soopt_mcopyin() and soopt_mcopyout(),
- * sys/kern/uipc_socket.c: the copy of a socket option value between a user
- * buffer (sopt_val, sopt_valsize bytes) and an mbuf chain, used by the
+ * cbmc(1) harness for soopt_mcopyin(), sys/kern/uipc_socket.c: the copy of
+ * a socket option value from a user buffer (sopt_val, sopt_valsize bytes)
+ * into an mbuf chain, used by the
  * IPv6 socket-option path (ip6_ctloutput through soopt_getm()).  Each mbuf
  * in the chain is copied in full while the user buffer still has room
  * (sopt_valsize >= m_len); the user pointer advances by m_len and
@@ -38,8 +38,8 @@
  * Not a program: run.sh compiles it with SOURCE naming uipc_socket.c or a
  * mutant of it, included whole.  The user buffer is a CBMC object of exactly
  * VALSIZE bytes and each mbuf is a separate CBMC object, so a copy past
- * either end is an out-of-bounds access CBMC catches.  copyin()/copyout()
- * are modelled to bounds-check both ends by touching the first and last byte
+ * either end is an out-of-bounds access CBMC catches.  copyin() is
+ * modelled to bounds-check both ends by touching the first and last byte
  * of each range (not a byte loop, which an MLEN-sized mbuf would blow up).
  * The proofs drive the user path (sopt_td != NULL); the chain's per-mbuf
  * lengths are a concrete geometry per job and VALSIZE a constant per job.
@@ -49,9 +49,9 @@
  *   proof_mcopyin	soopt_mcopyin() over a CNT-mbuf chain and a VALSIZE
  *			user buffer: every copyin stays within the user buffer
  *			and the mbuf, and the leftover-mbuf panic is never hit.
- *   proof_mcopyout	soopt_mcopyout() likewise for the copy-out direction,
- *			which returns EINVAL on a short user buffer instead of
- *			panicking, and reports the copied total in sopt_valsize.
+ *
+ * soopt_mcopyout() had a proof here until upstream removed it
+ * (27dbfb9e7c5b).
  */
 
 #include SOURCE
@@ -129,18 +129,6 @@ cbmc_copyin(const void *uaddr, void *kaddr, size_t len)
 	return (0);
 }
 
-int
-cbmc_copyout(const void *kaddr, void *uaddr, size_t len)
-{
-	if (nondet_bool()) {
-		g_fault = 1;
-		return (EFAULT);
-	}
-	touch_user(uaddr, len);
-	touch((const volatile char *)kaddr, len);	/* within the mbuf */
-	return (0);
-}
-
 static struct mbuf *
 build_chain(void)
 {
@@ -188,41 +176,4 @@ proof_mcopyin(void)
 	 * (touch_user) and within the mbuf (cbmc_memmove bounds-checks the
 	 * separate mbuf object).
 	 */
-}
-
-void
-proof_mcopyout(void)
-{
-	struct sockopt sopt;
-	struct thread td;
-	struct mbuf *m;
-	int error;
-
-	m = build_chain();
-	sopt.sopt_valsize = VALSIZE;
-	sopt.sopt_val = nondet_bool() ? g_uval : NULL;
-	sopt.sopt_td = &td;	/* user path: the modelled copyin/copyout */
-	g_fault = 0;
-	g_uoff = 0;
-
-	error = soopt_mcopyout(&sopt, m);
-
-	if (sopt.sopt_val == NULL) {
-		__CPROVER_assert(error == 0, "a NULL value is a no-op");
-		return;
-	}
-	if (g_fault) {
-		__CPROVER_assert(error == EFAULT, "a fault is reported");
-		return;
-	}
-	/*
-	 * No fault: either every mbuf fit (error 0, sopt_valsize is the copied
-	 * total) or the user buffer was too short for some mbuf (error EINVAL).
-	 * In both cases the copy stayed within the buffer, checked in the model.
-	 */
-	__CPROVER_assert(error == 0 || error == EINVAL,
-	    "success or a short-buffer EINVAL");
-	if (error == 0)
-		__CPROVER_assert(sopt.sopt_valsize == g_uoff,
-		    "the reported total is what was copied");
 }

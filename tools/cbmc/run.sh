@@ -920,11 +920,11 @@ if want accept; then
 	# ... the address copied out to the room given, its own length
 	# returned, the descriptor closed when that faults.
 	mutant accept_addrlen "$h" "$s" proof_accept4 "" "$ua" \
-	    '/^accept1(/,/^}/s/addrlen = min(ss.ss_len, addrlen);/addrlen = ss.ss_len;/'
+	    '/^user_accept(/,/^}/s/addrlen = min(ss.ss_len, addrlen);/addrlen = ss.ss_len;/'
 	mutant accept_retlen "$h" "$s" proof_accept4 "" "$ua" \
-	    '/^accept1(/,/^}/s/addrlen = ss.ss_len;/;/'
+	    '/^user_accept(/,/^}/s/addrlen = ss.ss_len;/;/'
 	mutant accept_efault "$h" "$s" proof_accept4 "" "$ua" \
-	    '/^accept1(/,/^}/s/fdclose(td, fp, td->td_retval\[0\]);/;/'
+	    '/^user_accept(/,/^}/s/fdclose(td, fp, td->td_retval\[0\]);/;/'
 fi
 
 if want kevent; then
@@ -1103,37 +1103,37 @@ if want ioctl; then
 	proof ioctl_copyin_compat "$h" "$s" proof_ioctl "$c" ""
 	# Raise the stack-buffer threshold: 129..136 bytes overrun smalldata.
 	mutant ioctl_small "$h" "$s" proof_ioctl "" "" \
-	    '/^sys_ioctl(/,/data = smalldata;/s/if (size > SYS_IOCTL_SMALL_SIZE)/if (size > SYS_IOCTL_SMALL_SIZE + 8)/'
+	    '/^user_ioctl(/,/data = smalldata;/s/if (size > SYS_IOCTL_SMALL_SIZE)/if (size > SYS_IOCTL_SMALL_SIZE + 8)/'
 	# No bzero: an out-only argument carries stale kernel stack.
 	mutant ioctl_zero "$h" "$s" proof_ioctl "" "" \
-	    '/^sys_ioctl(/,/^}/s/bzero(data, size);/;/'
+	    '/^user_ioctl(/,/^}/s/bzero(data, size);/;/'
 	# Copy in one byte too many.
 	mutant ioctl_copylen "$h" "$s" proof_ioctl "" "" \
-	    '/^sys_ioctl(/,/^}/s/error = copyin(uap->data, data, (u_int)size);/error = copyin(uap->data, data, (u_int)size + 1);/'
+	    '/^user_ioctl(/,/^}/s/error = copyin(udata, data, size);/error = copyin(udata, data, size + 1);/'
 	# Keep the int's size: the int argument is overwritten by a copy-in.
 	mutant ioctl_voidsz "$h" "$s" proof_ioctl "" "" \
-	    '/^sys_ioctl(/,/^}/s/			size = 0;/			;/'
+	    '/^user_ioctl(/,/^}/s/			size = 0;/			;/'
 	# Free whenever there is a size: the stack buffer is freed.
 	mutant ioctl_free "$h" "$s" proof_ioctl "" "" \
-	    '/^sys_ioctl(/,/^}/{/^out:/,/^}/s/if (size > SYS_IOCTL_SMALL_SIZE)/if (size > 0)/;}'
+	    '/^user_ioctl(/,/^}/{/^out:/,/^}/s/if (size > SYS_IOCTL_SMALL_SIZE)/if (size > 0)/;}'
 	# No copy-out: the user never gets an out argument.
 	mutant ioctl_copyout "$h" "$s" proof_ioctl "" "" \
-	    '/^sys_ioctl(/,/^}/s/if (error == 0 \&\& (com \& IOC_OUT))/if (0)/'
+	    '/^user_ioctl(/,/^}/s/if (error == 0 \&\& (com \& IOC_OUT))/if (0)/'
 	# Accept a void request of any size.
 	mutant ioctl_voidlen "$h" "$s" proof_ioctl "" "" \
-	    '/^sys_ioctl(/,/^}/s/size > 0 \&\& size != sizeof(int))/0)/'
+	    '/^user_ioctl(/,/^}/s/size > 0 \&\& size != sizeof(int))/0)/'
 	# Accept a request without a direction: an uninitialised buffer.
 	mutant ioctl_nodir "$h" "$s" proof_ioctl "" "" \
-	    '/^sys_ioctl(/,/^}/s/((com \& (IOC_VOID  | IOC_IN | IOC_OUT)) == 0) ||/0 ||/'
+	    '/^user_ioctl(/,/^}/s/((com \& (IOC_VOID  | IOC_IN | IOC_OUT)) == 0) ||/0 ||/'
 	# Accept an in or out request of size 0.
 	mutant ioctl_inout0 "$h" "$s" proof_ioctl "" "" \
-	    '/^sys_ioctl(/,/^}/s/((com \& (IOC_IN | IOC_OUT)) \&\& size == 0) ||/0 ||/'
+	    '/^user_ioctl(/,/^}/s/((com \& (IOC_IN | IOC_OUT)) \&\& size == 0) ||/0 ||/'
 	# COMPAT: accept an out request of size 0.
 	mutant ioctl_out0_compat "$h" "$s" proof_ioctl "$c" "" \
-	    '/^sys_ioctl(/,/^}/s/((com \& IOC_OUT) \&\& size == 0) ||/0 ||/'
+	    '/^user_ioctl(/,/^}/s/((com \& IOC_OUT) \&\& size == 0) ||/0 ||/'
 	# COMPAT: a size-0 in request no longer gets the pointer value.
 	mutant ioctl_in0_compat "$h" "$s" proof_ioctl "$c" "" \
-	    '/^sys_ioctl(/,/^}/s/data = (void \*)&uap->data;/data = smalldata;/'
+	    '/^user_ioctl(/,/^}/s/data = datap;/data = smalldata;/'
 fi
 
 if want cpuset; then
@@ -1264,7 +1264,7 @@ if want kenv; then
 	u="$u,cbmc_kern_getenv.0:5,cbmc_copyout.0:13,cbmc_memmove.0:5"
 	u="$u,cbmc_strlen.0:5"
 	kd='/^kenv_dump(/,/^}/'
-	kg='/^sys_kenv(/,/^}/'
+	kg='/^kern_kenv(/,/^}/'
 	proof kenv_dump "$h" "$s" proof_kenv_dump "" "$u"
 	proof kenv_get "$h" "$s" proof_kenv_get "" "$u"
 	# kenv(2) RETURN VALUES: KENV_DUMP returns "the number of bytes copied";
@@ -1292,7 +1292,7 @@ if want kenv; then
 	    "${kd}s/done += len;/done += len - 1;/"
 	# No clamp to len: past the user's buffer.
 	mutant kenv_get_clamp "$h" "$s" proof_kenv_get "" "$u" \
-	    "${kg}s/if (len > uap->len)/if (0)/"
+	    "${kg}s/if (len > u_len)/if (0)/"
 	mutant kenv_get_ret "$h" "$s" proof_kenv_get "" "$u" \
 	    "${kg}s/td->td_retval\[0\] = len;/td->td_retval[0] = 0;/"
 	# The value is never released.
@@ -1300,7 +1300,7 @@ if want kenv; then
 	    "${kg}s/freeenv(value);/;/"
 	# The name copy-in one byte past name[].
 	mutant kenv_get_name "$h" "$s" proof_kenv_get "" "$u" \
-	    "${kg}s/error = copyinstr(uap->name, name, KENV_MNAMELEN + 1, NULL);/error = copyinstr(uap->name, name, KENV_MNAMELEN + 2, NULL);/"
+	    "${kg}s/error = copyinstr(namep, name, KENV_MNAMELEN + 1, NULL);/error = copyinstr(namep, name, KENV_MNAMELEN + 2, NULL);/"
 fi
 
 if want uuid; then
@@ -1315,7 +1315,7 @@ if want uuid; then
 	u="$u,uuid_node.0:4,uuid_node.1:4"
 	g='/^kern_uuidgen(/,/^}/'
 	n='/^uuid_node(/,/^}/'
-	y='/^sys_uuidgen(/,/^}/'
+	y='/^user_uuidgen(/,/^}/'
 	proof uuidgen_two "$h" "$s" proof_uuidgen_two "" "$u"
 	proof uuidgen_sys "$hs" "$s" proof_uuidgen_sys "" "$u"
 	# uuidgen(2): without a MAC address "a random multicast address is
@@ -1345,12 +1345,12 @@ if want uuid; then
 	    "${n}s/		node\[i\] = uuid_ether\[0\].node\[i\];/		node[i] = 0;/"
 	# Accept a count of 0 or less, or past the limit.
 	mutant uuid_count_lo "$hs" "$s" proof_uuidgen_sys "" "$u" \
-	    "${y}s/if (uap->count < 1 ||/if (0 ||/"
+	    "${y}s/if (count < 1 ||/if (0 ||/"
 	mutant uuid_count_hi "$hs" "$s" proof_uuidgen_sys "" "$u" \
-	    "${y}s/|| uap->count > UUIDGEN_BATCH_MAX)/|| 0)/"
+	    "${y}s/|| count > UUIDGEN_BATCH_MAX)/|| 0)/"
 	# Copy out one UUID short.
 	mutant uuid_copylen "$hs" "$s" proof_uuidgen_sys "" "$u" \
-	    "${y}s/error = copyout(store, uap->store, count \* sizeof(struct uuid));/error = copyout(store, uap->store, (count - 1) * sizeof(struct uuid));/"
+	    "${y}s/error = copyout(store, ustore, count \* sizeof(struct uuid));/error = copyout(store, ustore, (count - 1) * sizeof(struct uuid));/"
 	# A buffer one UUID short.
 	mutant uuid_malloc "$hs" "$s" proof_uuidgen_sys "" "$u" \
 	    "${y}s/store = malloc(count \* sizeof(struct uuid)/store = malloc((count - 1) * sizeof(struct uuid)/"
@@ -1383,7 +1383,7 @@ if want vfs; then
 	proof extattr_get_name "$he" "$se" proof_extattr_get "" ""
 	# Pass a length past the buffer to copyinstr: the name copy-in overruns it.
 	mutant extattr_get_namelen "$he" "$se" proof_extattr_get "" "" \
-	    '/^sys_extattr_get_fd(/,/^}/s/copyinstr(uap->attrname, attrname, sizeof(attrname), NULL)/copyinstr(uap->attrname, attrname, sizeof(attrname) + 64, NULL)/'
+	    '/^user_extattr_get_fd(/,/^}/s/copyinstr(uattrname, attrname, sizeof(attrname), NULL)/copyinstr(uattrname, attrname, sizeof(attrname) + 64, NULL)/'
 
 	# kern_copy_file_range(), sys/kern/vfs_syscalls.c: the offset/length
 	# validation of copy_file_range(2).  For the same-file case it range-locks
@@ -1790,9 +1790,9 @@ if want setsockopt; then
 	mutant sooptcopyout_report "$h" "$s" proof_sooptcopyout "$do -DVALSIZE=12" "$oo" \
 	    '/^sooptcopyout(/,/^}/s/sopt->sopt_valsize = valsize;/;/'
 
-	# soopt_mcopyin()/soopt_mcopyout(), same file: the copy of a socket
-	# option value between the user buffer (sopt_val, sopt_valsize bytes)
-	# and an mbuf chain, on the IPv6 pr_ctloutput path.  Each mbuf is copied
+	# soopt_mcopyin(), same file: the copy of a socket option value from
+	# the user buffer (sopt_val, sopt_valsize bytes) into an mbuf chain, on
+	# the IPv6 pr_ctloutput path.  Each mbuf is copied
 	# in full while sopt_valsize >= m_len; sopt_val advances by m_len and
 	# sopt_valsize shrinks by it, so no copy runs past the user buffer or any
 	# mbuf.  The user buffer is a VALSIZE-byte CBMC object and each mbuf a
@@ -1801,25 +1801,14 @@ if want setsockopt; then
 	# two-mbuf chain, a chain with an empty mbuf, and an MLEN-full mbuf.
 	h="$here/setsockopt/sooptmcopy.c"
 	mi="soopt_mcopyin.0:5,build_chain.0:4,build_chain.1:4"
-	mo="soopt_mcopyout.0:5,build_chain.0:4,build_chain.1:4"
 	proof mcopyin_one   "$h" "$s" proof_mcopyin  "$do -DGEO=0 -DVALSIZE=8"       "$mi"
 	proof mcopyin_two   "$h" "$s" proof_mcopyin  "$do -DGEO=1 -DVALSIZE=14"      "$mi"
 	proof mcopyin_empty "$h" "$s" proof_mcopyin  "$do -DGEO=2 -DVALSIZE=14"      "$mi"
 	proof mcopyin_full  "$h" "$s" proof_mcopyin  "$do -DGEO=3 -DVALSIZE=(MLEN+4)" "$mi"
-	proof mcopyout_one   "$h" "$s" proof_mcopyout "$do -DGEO=0 -DVALSIZE=8"       "$mo"
-	proof mcopyout_two   "$h" "$s" proof_mcopyout "$do -DGEO=1 -DVALSIZE=14"      "$mo"
-	proof mcopyout_short "$h" "$s" proof_mcopyout "$do -DGEO=1 -DVALSIZE=10"      "$mo"
-	proof mcopyout_full  "$h" "$s" proof_mcopyout "$do -DGEO=3 -DVALSIZE=(MLEN+4)" "$mo"
 	# Drop the room check: a copy then runs past the user buffer (caught by
 	# touch_user / the VALSIZE object) once sopt_valsize is exhausted.
 	mutant mcopyin_guard "$h" "$s" proof_mcopyin "$do -DGEO=1 -DVALSIZE=10" "$mi" \
 	    '/^soopt_mcopyin(/,/^}/s/sopt->sopt_valsize >= m->m_len/1/'
-	mutant mcopyout_guard "$h" "$s" proof_mcopyout "$do -DGEO=1 -DVALSIZE=10" "$mo" \
-	    '/^soopt_mcopyout(/,/^}/s/sopt->sopt_valsize >= m->m_len/1/'
-	# Drop the advance: the user pointer stays put, so the reported total is
-	# wrong (mcopyout) and a later copy rereads the same bytes.
-	mutant mcopyout_advance "$h" "$s" proof_mcopyout "$do -DGEO=1 -DVALSIZE=14" "$mo" \
-	    '/^soopt_mcopyout(/,/^}/s/valsize += m->m_len;/;/'
 fi
 
 if want exec; then
@@ -2772,7 +2761,7 @@ if want getgroups; then
 	# The gidsetsize >= ngrp guard is load-bearing: dropping it copies ngrp
 	# entries into a user buffer smaller than ngrp, overrunning it.
 	mutant getgroups_size "$h" "$s" proof_getgroups "-DINET -DINET6 -DNGROUPS=4" "$gg" \
-	    '/^sys_getgroups(/,/^}/s/if (uap->gidsetsize < ngrp)/if (0)/'
+	    '/^kern_getgroups(/,/^}/s/if (gidsetsize < ngrp)/if (0)/'
 
 	# sys_setgroups(), same file: setgroups(2) copies a user group array into
 	# a kernel buffer -- an on-stack smallgroups[CRED_SMALLGROUPS_NB] for a
@@ -2788,7 +2777,7 @@ if want getgroups; then
 	# smallgroups array for a set larger than CRED_SMALLGROUPS_NB copies past
 	# it.
 	mutant setgroups_small "$hsg" "$s" proof_setgroups "-DINET -DINET6 -DNMAX=20" "$sgr" \
-	    '/^sys_setgroups(/,/^}/s/if (gidsetsize > CRED_SMALLGROUPS_NB)/if (0)/'
+	    '/^user_setgroups(/,/^}/s/if (gidsetsize > CRED_SMALLGROUPS_NB)/if (0)/'
 fi
 
 if want slcompress; then

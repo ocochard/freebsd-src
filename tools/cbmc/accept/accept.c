@@ -27,7 +27,7 @@
 
 /*
  * cbmc(1) harness for accept(2) and accept4(2), sys/kern/uipc_syscalls.c:
- * sys_accept(), sys_accept4(), accept1() and kern_accept4().
+ * sys_accept(), sys_accept4(), user_accept() and kern_accept4().
  *
  * Not a program: run.sh compiles it with SOURCE naming uipc_syscalls.c or
  * a mutant of it, included whole.  The descriptor table (fget_cap(),

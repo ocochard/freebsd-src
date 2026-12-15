@@ -419,7 +419,7 @@ asynchronously are past 100G.
 ## accept(2) and accept4(2): what is proven
 
 Harness `accept/accept.c`, for `sys_accept()`, `sys_accept4()`,
-`accept1()` and `kern_accept4()`, `sys/kern/uipc_syscalls.c`, against
+`user_accept()` and `kern_accept4()`, `sys/kern/uipc_syscalls.c`, against
 lib/libsys/accept.2.  The descriptor table, the listen queue, the
 protocol's address and the socket's ioctls are modelled by what they
 do.  On any descriptor (a listening socket, a socket not listening, a
@@ -706,7 +706,7 @@ Open question (`run.sh` question `kenv_dump_return`): RETURN VALUES says
 does not (`td->td_retval[0] = ((done == needed) ? 0 : needed)`).
 kenv(1)'s `kdumpenv()` relies on that (it retries while the return exceeds
 its buffer), and 06afcd9d10d8 (2004) chose it, so the page is the likely
-side to fix.  Not covered: a negative `len` for `KENV_GET`.  `len > uap->len`
+side to fix.  Not covered: a negative `len` for `KENV_GET`.  `len > u_len`
 compares a `size_t` with an `int`, so a negative `len` becomes huge, and the
 whole value (`strlen + 1` bytes) is copied out.  That is the user's own
 memory, checked by `copyout()`, so it is no kernel bug, but such a `len` is
@@ -1011,24 +1011,21 @@ the information-leak guard: the mutant `sooptcopyout_clamp`, which drops
 the `min()`, is caught by an out-of-bounds read of the kernel buffer.  The
 mutant `sooptcopyout_report` takes the reported length back.  No bug found.
 
-Harness `setsockopt/sooptmcopy.c`, for `soopt_mcopyin()` and
-`soopt_mcopyout()`, same file: the copy of an option value between the user
-buffer (`sopt_val`, `sopt_valsize` bytes) and an mbuf chain, on the IPv6
+Harness `setsockopt/sooptmcopy.c`, for `soopt_mcopyin()`, same file: the
+copy of an option value from the user buffer (`sopt_val`, `sopt_valsize`
+bytes) into an mbuf chain, on the IPv6
 `pr_ctloutput()` path through `soopt_getm()`.  Each mbuf is copied in full
 while the user buffer still has room (`sopt_valsize >= m_len`); the user
 pointer advances by `m_len` and `sopt_valsize` shrinks by it.
 
-- no copy, in either direction, runs past the user buffer or past any
-  mbuf's storage.
-- `soopt_mcopyout()` reports the copied total in `sopt_valsize`, and returns
-  `EINVAL` (not a panic) when the user buffer is too short for an mbuf.
+- no copy runs past the user buffer or past any mbuf's storage.
 
 The user buffer is a CBMC object of exactly `VALSIZE` bytes and each mbuf a
 separate object, so a copy past either end is an out-of-bounds access.  The
-room check is the guard: the mutants `mcopyin_guard` and `mcopyout_guard`,
-which force it true, are caught by an out-of-bounds dereference of the user
-buffer once `sopt_valsize` is exhausted.  `mcopyout_advance`, which drops the
-`sopt_val` advance, is caught by the reported-total check.  `GEO` sweeps a
+room check is the guard: the mutant `mcopyin_guard`, which forces it true, is
+caught by an out-of-bounds dereference of the user buffer once
+`sopt_valsize` is exhausted.  The `soopt_mcopyout()` proofs were retired when
+upstream removed the function (27dbfb9e7c5b).  `GEO` sweeps a
 single mbuf, a two-mbuf chain, a chain with an empty mbuf, and an `MLEN`-full
 mbuf; `VALSIZE` is sized to cover the chain, as `soopt_getm()` allocates.  No
 bug found.
