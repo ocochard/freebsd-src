@@ -1475,46 +1475,6 @@ if want unp; then
 	    '/^unp_externalize(/,/^}/s/free(fdep\[0\], M_FILECAPS);/;/'
 fi
 
-# Chains of up to three records (MAXREC), so walks of four iterations;
-# keys of up to 64 bytes.
-dk="-DKERN_TLS"
-uk="ktls_frame.2:4,proof_frame.0:4,records.0:4,framed.0:4,randomized.0:5"
-uk="$uk,session.0:9,ktls_enqueue.3:4,ktls_enqueue.12:4,ktls_enqueue.13:4"
-uk="$uk,ktls_enqueue.18:4,ktls_batched_records.0:4,proof_enqueue.0:4"
-uk="$uk,proof_enqueue_turn.3:4,proof_enqueue_turn.4:4"
-uk="$uk,proof_enqueue_turn.5:4,proof_enqueue_turn.8:4,cbmc_memmove.0:65"
-# The worker on one record (WREC) of up to five pages.
-dw="-DKERN_TLS -DWREC=1"
-uw="ktls_encrypt.4:2,ktls_encrypt_async.5:2,ktls_encrypt_record.4:6"
-uw="$uw,ktls_encrypt_record.6:6,ktls_finish_nonanon.1:6"
-uw="$uw,ktls_finish_nonanon.2:6,mb_free_notready.0:7,mb_free_extpg.0:6"
-uw="$uw,widx.0:2,cbmc_pr_ready.0:2,ktls_ocf_encrypt.0:6,batch.0:3"
-uw="$uw,check_batch.0:2,check_batch.1:2,check_batch.2:6"
-uw="$uw,proof_encrypt_async.0:2,session.0:9,cbmc_memmove.0:65"
-dw2="-DKERN_TLS -DWREC=2"
-# Receive: records of up to 40 bytes (RLEN) over three mbufs.
-ur="proof_rx_type.0:41,proof_rx_type.1:41,rx_chain.0:4"
-ur="$ur,tls13_find_record_type.0:41,tls13_find_record_type.1:4"
-ur="$ur,proof_rx_check.0:41,m_copydata.0:22,chain_byte.0:5,cbmc_memmove.0:41"
-dr12="-DKERN_TLS -DRLEN=12"
-ur12="proof_rx_detach.0:13,proof_rx_detach.1:13,m_length.0:5,chain_byte.0:5"
-ur12="$ur12,check_tls_chain.0:13,mbcnt.0:5,rx_chain.0:4"
-ur12="$ur12,ktls_detach_record.1:5,ktls_detach_record.3:5,cbmc_memmove.0:13"
-hr="$here/ktls/ktls_rx.c"
-# The send tag proofs have no loop of their own.
-ut="cbmc_memmove.0:65"
-drn="-DKERN_TLS -DRMBUF=1 -DRX_RECORD -DRX_NIC -DRX_CIPHER=CRYPTO_AES_NIST_GCM_16"
-drn="$drn -DRX_VMINOR=TLS_MINOR_VER_TWO"
-urn="proof_rx_decrypt.1:2,proof_rx_decrypt.3:3,ktls_decrypt.8:3"
-urn="$urn,ktls_decrypt.6:3,ktls_decrypt.7:3,m_freem.0:5,ktls_detach_record.1:4"
-urn="$urn,ktls_detach_record.3:4,tls13_find_record_type.1:3,m_copydata.0:22"
-urn="$urn,m_length.0:3,chain_byte.0:3,rx_chain.0:2,ktls_mbuf_crypto_state.0:2"
-urn32="$urn,proof_rx_decrypt.0:33,proof_rx_decrypt.2:33"
-urn32="$urn32,tls13_find_record_type.0:33,cbmc_memmove.0:33"
-urn20="$urn,proof_rx_decrypt.0:21,proof_rx_decrypt.2:21"
-urn20="$urn20,tls13_find_record_type.0:21,cbmc_memmove.0:21"
-uw2=$(echo "$uw" | sed -E 's/(ktls_encrypt\.4|widx\.0|cbmc_pr_ready\.0|check_batch\.[01]):2/\1:3/g; s/mb_free_notready\.0:7/mb_free_notready.0:12/; s/batch\.0:3/batch.0:4/; s/check_batch\.2:6/check_batch.2:11/')
-
 if want tcp; then
 	# tcp_dooptions(), sys/netinet/tcp_input.c, against RFC 9293 3.1,
 	# RFC 7323 and RFC 2018: the parser of a segment's options, driven
@@ -3160,6 +3120,46 @@ if want sysctl; then
 fi
 
 if want ktls; then
+	# Chains of up to three records (MAXREC), so walks of four iterations;
+	# keys of up to 64 bytes.
+	dk="-DKERN_TLS"
+	uk="ktls_frame.2:4,proof_frame.0:4,records.0:4,framed.0:4,randomized.0:5"
+	uk="$uk,session.0:9,ktls_enqueue.3:4,ktls_enqueue.12:4,ktls_enqueue.13:4"
+	uk="$uk,ktls_enqueue.18:4,ktls_batched_records.0:4,proof_enqueue.0:4"
+	uk="$uk,proof_enqueue_turn.3:4,proof_enqueue_turn.4:4"
+	uk="$uk,proof_enqueue_turn.5:4,proof_enqueue_turn.8:4,cbmc_memmove.0:65"
+	# The worker on one record (WREC) of up to five pages.
+	dw="-DKERN_TLS -DWREC=1"
+	uw="ktls_encrypt.4:2,ktls_encrypt_async.5:2,ktls_encrypt_record.4:6"
+	uw="$uw,ktls_encrypt_record.6:6,ktls_finish_nonanon.1:6"
+	uw="$uw,ktls_finish_nonanon.2:6,mb_free_notready.0:7,mb_free_extpg.0:6"
+	uw="$uw,widx.0:2,cbmc_pr_ready.0:2,ktls_ocf_encrypt.0:6,batch.0:3"
+	uw="$uw,check_batch.0:2,check_batch.1:2,check_batch.2:6"
+	uw="$uw,proof_encrypt_async.0:2,session.0:9,cbmc_memmove.0:65"
+	dw2="-DKERN_TLS -DWREC=2"
+	# Receive: records of up to 40 bytes (RLEN) over three mbufs.
+	ur="proof_rx_type.0:41,proof_rx_type.1:41,rx_chain.0:4"
+	ur="$ur,tls13_find_record_type.0:41,tls13_find_record_type.1:4"
+	ur="$ur,proof_rx_check.0:41,m_copydata.0:22,chain_byte.0:5,cbmc_memmove.0:41"
+	dr12="-DKERN_TLS -DRLEN=12"
+	ur12="proof_rx_detach.0:13,proof_rx_detach.1:13,m_length.0:5,chain_byte.0:5"
+	ur12="$ur12,check_tls_chain.0:13,mbcnt.0:5,rx_chain.0:4"
+	ur12="$ur12,ktls_detach_record.1:5,ktls_detach_record.3:5,cbmc_memmove.0:13"
+	hr="$here/ktls/ktls_rx.c"
+	# The send tag proofs have no loop of their own.
+	ut="cbmc_memmove.0:65"
+	drn="-DKERN_TLS -DRMBUF=1 -DRX_RECORD -DRX_NIC -DRX_CIPHER=CRYPTO_AES_NIST_GCM_16"
+	drn="$drn -DRX_VMINOR=TLS_MINOR_VER_TWO"
+	urn="proof_rx_decrypt.1:2,proof_rx_decrypt.3:3,ktls_decrypt.8:3"
+	urn="$urn,ktls_decrypt.6:3,ktls_decrypt.7:3,m_freem.0:5,ktls_detach_record.1:4"
+	urn="$urn,ktls_detach_record.3:4,tls13_find_record_type.1:3,m_copydata.0:22"
+	urn="$urn,m_length.0:3,chain_byte.0:3,rx_chain.0:2,ktls_mbuf_crypto_state.0:2"
+	urn32="$urn,proof_rx_decrypt.0:33,proof_rx_decrypt.2:33"
+	urn32="$urn32,tls13_find_record_type.0:33,cbmc_memmove.0:33"
+	urn20="$urn,proof_rx_decrypt.0:21,proof_rx_decrypt.2:21"
+	urn20="$urn20,tls13_find_record_type.0:21,cbmc_memmove.0:21"
+	uw2=$(echo "$uw" | sed -E 's/(ktls_encrypt\.4|widx\.0|cbmc_pr_ready\.0|check_batch\.[01]):2/\1:3/g; s/mb_free_notready\.0:7/mb_free_notready.0:12/; s/batch\.0:3/batch.0:4/; s/check_batch\.2:6/check_batch.2:11/')
+
 	h="$here/ktls/ktls.c"
 	s="$top/sys/kern/uipc_ktls.c"
 	proof ktls_frame "$h" "$s" proof_frame "$dk" "$uk"
@@ -3889,7 +3889,7 @@ while read -r kind name; do
 		# the mutant ran past, when there is one.
 		why=$( (violated "$work/$name.log"
 		    (grep ': FAILURE$' "$work/$name.log" |
-		    grep -v 'unwinding assertion'; grep -m1 ': FAILURE$' \
+		    grep -v 'unwinding assertion' || true; grep -m1 ': FAILURE$' \
 		    "$work/$name.log") | sed 's/^\[[^]]*\] //; s/: FAILURE$//') |
 		    head -1)
 		echo "ok   mutant $name: caught by $why"
