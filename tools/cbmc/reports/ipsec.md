@@ -5,14 +5,14 @@ re-check before filing.
 
 | # | Bug | Fix | Status |
 |---|---|---|---|
-| 1 | `ah_massage_headers()` zeroes an IPv4 option past the header before the length check | [fe43d6aeeaba](https://github.com/ocochard/freebsd-src/commit/fe43d6aeeaba) | ready |
-| 2 | `ah_massage_headers()` reads an IPv6 option's length byte one past the header copy | [fc020a85fb63](https://github.com/ocochard/freebsd-src/commit/fc020a85fb63) | ready |
+| 1 | `ah_massage_headers()` zeroes an IPv4 option past the header before the length check | [c1914b1be9ed](https://github.com/freebsd/freebsd-src/commit/c1914b1be9ed) | committed upstream |
+| 2 | `ah_massage_headers()` reads an IPv6 option's length byte one past the header copy | [337c01e48b77](https://github.com/freebsd/freebsd-src/commit/337c01e48b77) | committed upstream |
 
 ---
 
 ## 1. ah_massage_headers() writes zeros past an IPv4 header
 
-**Fix:** fe43d6aeeaba "ipsec: Reject an AH IPv4 option that runs past the header"
+**Fix:** c1914b1be9ed (upstream) "ipsec: Reject an AH IPv4 option that runs past the header"
 (`Fixes: b12a7532e390`)
 
 On input `ah_massage_headers()` zeroes each mutable IPv4 option
@@ -41,7 +41,7 @@ runs past `skip`.
 
 ## 2. ah_massage_headers() reads one byte past the IPv6 header copy
 
-**Fix:** fc020a85fb63 "ipsec: Reject an AH IPv6 option length byte past the header" (`Fixes: 055679e67e13`)
+**Fix:** 337c01e48b77 (upstream) "ipsec: Reject an AH IPv6 option length byte past the header" (`Fixes: 055679e67e13`)
 
 In the IPv6 option walk `ad = ptr[count + 1] + 2` reads the length byte
 before checking `count + 1` is in the header.  When a non-Pad1 option is the

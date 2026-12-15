@@ -12,7 +12,7 @@ again before filing.
 | 3 | a chain of packets loses its receiving interface | [c9599b80015a](https://github.com/freebsd/freebsd-src/commit/c9599b80015a) | committed upstream |
 | 4 | a CBC record with more than 128 bytes of padding is refused | [1ae48c201579](https://github.com/ocochard/freebsd-src/commit/1ae48c201579) | ready |
 | 5 | TLS receive on a spliced socket is refused with EALREADY, not EINVAL | [a71bb0992737](https://github.com/ocochard/freebsd-src/commit/a71bb0992737) | ready |
-| 6 | a record type message without its byte sends a byte of stale kernel memory | [dfa7f43dbdf6](https://github.com/ocochard/freebsd-src/commit/dfa7f43dbdf6) | ready |
+| 6 | a record type message without its byte sends a byte of stale kernel memory | [bd4975e5fb05](https://github.com/freebsd/freebsd-src/commit/bd4975e5fb05) | committed upstream |
 
 ---
 
@@ -209,7 +209,7 @@ socket (1000cc4a0d39)" (`proof_enable_rx`, `ktls/ktls_enable.c`).
 ## 6. sosend_generic() reads a TLS record type past its control message
 
 
-**Fix:** dfa7f43dbdf6 "ktls: Check the record type message holds its byte"
+**Fix:** bd4975e5fb05 (upstream) "ktls: Check the record type message holds its byte"
 (`Fixes: b2e60773c6b0`)
 
 **What happens:** on a socket with a TLS send session,

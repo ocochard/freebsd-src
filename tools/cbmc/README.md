@@ -57,12 +57,12 @@ syscalls and subsystems (79 harnesses, ~200 proofs, ~510 mutants).  A few:
   masks, so IPv6 RX TLS never re-got its tag (upstream 32a981471c01);
 - `icmp6_notify_error()` read a routing header through an mbuf a second
   `m_pullup()` had already freed -- a remote use-after-free
-  ([a07f0cadcfc4](https://github.com/ocochard/freebsd-src/commit/a07f0cadcfc4));
+  (upstream [c5a3d7922621](https://github.com/freebsd/freebsd-src/commit/c5a3d7922621));
 - with `log_redirect` set, `icmp_input()` read the quoted header past a
   short ICMP redirect
   ([2679c48d4cbd](https://github.com/ocochard/freebsd-src/commit/2679c48d4cbd));
 - AH header massaging zeroed an IPv4 option past the mbuf before checking
-  its length (this series; KASAN then panicked at the exact byte CBMC
+  its length (upstream c1914b1be9ed; KASAN then panicked at the exact byte CBMC
   flagged, `ah_massage_headers`).
 
 Each fix carries an ATF regression test where one is possible, or, when it
@@ -392,7 +392,7 @@ with a padding length byte of 128 or more was refused, against RFC
 5246, which allows up to 255 (`run.sh` mutant `ktls_ocf_cbc_sign` takes
 the fix back; ATF cases `ktls_receive_*_padding_128_extra`).
 
-Fix [dfa7f43dbdf6](https://github.com/ocochard/freebsd-src/commit/dfa7f43dbdf6): a `TLS_SET_RECORD_TYPE` control message was checked to
+Fix upstream [bd4975e5fb05](https://github.com/freebsd/freebsd-src/commit/bd4975e5fb05): a `TLS_SET_RECORD_TYPE` control message was checked to
 hold a `struct cmsghdr` only, not the byte after it: one of 12 to 16
 bytes had its record type read past its end, from what the mbuf held
 before, and sent to the peer (`run.sh` mutant `ktls_send_cmsglen` takes
@@ -1431,10 +1431,10 @@ job at a time under `SLOW=1`.
 
 | # | Bug | Fix | Status |
 |---|---|---|---|
-| 1 | reading `rth->ip6r_nxt` after the second `m_pullup()` frees the head is a use-after-free | [a07f0cadcfc4](https://github.com/ocochard/freebsd-src/commit/a07f0cadcfc4) | sent to glebius@ |
+| 1 | reading `rth->ip6r_nxt` after the second `m_pullup()` frees the head is a use-after-free | [c5a3d7922621](https://github.com/freebsd/freebsd-src/commit/c5a3d7922621) | committed upstream |
 
-The mutant `icmp6_notify_uaf` puts the read back after the pullup and is
-caught by the deallocated-object read at `icmp6.c` `nxt = rth->ip6r_nxt`.
+The mutant `icmp6_notify_uaf` drops the fix's re-derivation of `rth` after
+the pullup and is caught by a read of the deallocated head.
 Report: [reports/ip6.md](reports/ip6.md).
 
 ## sctp_validate_init_auth_params(): what is proven
@@ -1977,8 +1977,8 @@ option zeroing is not checked, only its bounds.
 
 | # | Bug | Fix | Status |
 |---|---|---|---|
-| 1 | an IPv4 option whose length runs past the header is zeroed past it before the length is checked | [fe43d6aeeaba](https://github.com/ocochard/freebsd-src/commit/fe43d6aeeaba) | ready |
-| 2 | an IPv6 option's length byte is read one past the `malloc()`ed header copy | [fc020a85fb63](https://github.com/ocochard/freebsd-src/commit/fc020a85fb63) | ready |
+| 1 | an IPv4 option whose length runs past the header is zeroed past it before the length is checked | [c1914b1be9ed](https://github.com/freebsd/freebsd-src/commit/c1914b1be9ed) | committed upstream |
+| 2 | an IPv6 option's length byte is read one past the `malloc()`ed header copy | [337c01e48b77](https://github.com/freebsd/freebsd-src/commit/337c01e48b77) | committed upstream |
 
 The IPv4 walk takes the options to be validated by `ip_dooptions()`, which
 `process_options=0` turns off: then up to 255 bytes of zeros are written

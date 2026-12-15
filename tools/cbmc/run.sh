@@ -2393,11 +2393,10 @@ if want ip6; then
 	dn6="-DINET -DINET6 -DIP6STAT_ADD(n,v)= -DIP6STAT_INC(n)= -DICMP6STAT_INC(n)="
 	un6="icmp6_notify_error.6:3,__m_pullup.0:4,m_freem.0:4"
 	slow proof icmp6_notify_error "$hn6" "$sn6" proof_notify_error "$dn6" "$un6"
-	# The fix reads nxt from the routing header before the second pullup;
-	# putting the read back after the pullup reads the freed head (the bug,
-	# a0d672-era; the UAF at icmp6.c nxt = rth->ip6r_nxt).
+	# The fix (c5a3d7922621) re-derives rth after the second pullup; not
+	# re-deriving it leaves rth, and rth0 taken from it, on the freed head.
 	slow mutant icmp6_notify_uaf "$hn6" "$sn6" proof_notify_error "$dn6" "$un6" \
-	    '/^			eoff += rthlen;$/s/eoff += rthlen;/eoff += rthlen; nxt = rth->ip6r_nxt;/'
+	    '/^icmp6_notify_error(/,/^}/s/^				rth = (struct ip6_rthdr \*)$/				rth0 = (struct ip6_rthdr0 *)/'
 
 	# ip6_nexthdr(), sys/netinet6/ip6_input.c: read the extension or
 	# upper-layer header at an offset and return the offset past it, the

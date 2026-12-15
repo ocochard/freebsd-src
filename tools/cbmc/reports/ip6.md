@@ -7,7 +7,7 @@ before filing.
 
 | # | Bug | Fix | Status |
 |---|---|---|---|
-| 1 | icmp6_notify_error() reads the routing header after an m_pullup() that freed it | [a07f0cadcfc4](https://github.com/ocochard/freebsd-src/commit/a07f0cadcfc4) | sent to glebius@ |
+| 1 | icmp6_notify_error() reads the routing header after an m_pullup() that freed it | [c5a3d7922621](https://github.com/freebsd/freebsd-src/commit/c5a3d7922621) | committed upstream |
 | 2 | ip6_process_hopopts() forms an ICMPv6 pointer past the option area | [4f2c4d73ff70](https://github.com/ocochard/freebsd-src/commit/4f2c4d73ff70) | ready (cleanup) |
 | 3 | ip6_process_hopopts() accepts an option running past its header, dest6_input() drops it | none | question |
 
@@ -15,10 +15,9 @@ before filing.
 
 ## 1. icmp6_notify_error() use-after-free reading rth->ip6r_nxt
 
-**Status:** sent to glebius@ (remotely triggerable; ask whether it goes
-through secteam@ before filing publicly)
-**Fix:** a07f0cadcfc4 "icmp6: fix use-after-free in icmp6_notify_error()"
-(`Fixes: a61b5cfbbfd5`)
+**Status:** committed upstream (D62410, reviewed by markj@)
+**Fix:** c5a3d7922621 (upstream) "icmp6: re-derive rth after the second
+m_pullup in icmp6_notify_error"
 
 **What happens:** in the `IPPROTO_ROUTING` case of the quoted-packet header
 walk, `rth` points into the mbuf.  The second `m_pullup(m, eoff + rthlen)`
@@ -42,15 +41,14 @@ cannot overflow).  A remote panic on KASAN/INVARIANTS kernels; a wrong
 ctlinput dispatch otherwise.  Not an info leak, no out-of-bounds index, no
 write.
 
-**Fix detail:** read `nxt` from the routing header before the second
-`m_pullup()`, while `rth` is still valid.
+**Fix detail:** re-derive `rth` from the new head after the second
+`m_pullup()`.
 
 **Reproduce:** the ATF test `tests/sys/netinet6/icmp6_rthdr_uaf` (and its
 `icmp6_rthdr_uaf.py`): a two-fragment ICMPv6 Packet Too Big error quoting a
 type 0 routing header, split inside that header; the target stops answering
-on a KASAN kernel.  CBMC mutant `icmp6_notify_uaf` restores the read after
-the pullup and is caught by "deallocated dynamic object in rth->ip6r_nxt" at
-`icmp6.c` `nxt = rth->ip6r_nxt`.
+on a KASAN kernel.  CBMC mutant `icmp6_notify_uaf` drops the re-derivation
+of `rth` and is caught by a read of the deallocated head.
 
 **Found by:** the property that no read of the quoted headers touches a freed
 mbuf, in the `ip6/icmp6_notify_error.c` proof.
