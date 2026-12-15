@@ -10,28 +10,28 @@ with the fix in a bhyve guest, the other cases unchanged.
 
 | # | Bug | Fix | Status |
 |---|---|---|---|
-| 1 | `nbytes` past `OFF_MAX` sends nothing | [b8708a7c4d8e](https://github.com/ocochard/freebsd-src/commit/b8708a7c4d8e) | ready |
-| 2 | partial trailer left out of `*sbytes` | [40f5b7d9c7a6](https://github.com/ocochard/freebsd-src/commit/40f5b7d9c7a6) | ready |
-| 3 | header dropped when there is no file data | [42f012912f61](https://github.com/ocochard/freebsd-src/commit/42f012912f61) | ready |
-| 4 | `SF_NODISKIO` sends bytes never read | [5ffb5c5fb98c](https://github.com/ocochard/freebsd-src/commit/5ffb5c5fb98c) | private, sent to glebius@ |
-| 5 | header/trailer dropped when the file shrinks | [6ee7ec9c8778](https://github.com/ocochard/freebsd-src/commit/6ee7ec9c8778) | waiting for the developer |
-| 6 | short header/trailer write reported as success | [67d6e7e09420](https://github.com/ocochard/freebsd-src/commit/67d6e7e09420) | confirmed by the developer |
-| 7 | truncated shared memory object sent as zeros | [20c3302e9d29](https://github.com/ocochard/freebsd-src/commit/20c3302e9d29) | ready |
+| 1 | `nbytes` past `OFF_MAX` sends nothing | [399b5b3def2a](https://github.com/ocochard/freebsd-src/commit/399b5b3def2a) | ready |
+| 2 | partial trailer left out of `*sbytes` | [a6b1394a698f](https://github.com/ocochard/freebsd-src/commit/a6b1394a698f) | ready |
+| 3 | header dropped when there is no file data | [cee4763b3c66](https://github.com/ocochard/freebsd-src/commit/cee4763b3c66) | ready |
+| 4 | `SF_NODISKIO` sends bytes never read | [70acce61450f](https://github.com/ocochard/freebsd-src/commit/70acce61450f) | private, sent to glebius@ |
+| 5 | header/trailer dropped when the file shrinks | [b4419cf8182f](https://github.com/ocochard/freebsd-src/commit/b4419cf8182f) | waiting for the developer |
+| 6 | short header/trailer write reported as success | [d81ce126254b](https://github.com/ocochard/freebsd-src/commit/d81ce126254b) | confirmed by the developer |
+| 7 | truncated shared memory object sent as zeros | [2853a44f05a5](https://github.com/ocochard/freebsd-src/commit/2853a44f05a5) | ready |
 
 Open question, no fix yet: data truncated after `sendfile()` queued it
 and before the socket transmitted it arrives part zeroed, part old (see
 `../README.md`, `sendfile_resize_window`); sendfile.2 says nothing of
 the file changing before transmission.
 
-The two manual page commits, `a5bf794ee696` (readahead wording) and
-`c602ed263a2b` (two more errors), were confirmed by the developer and
+The two manual page commits, `1020f61f70e4` (readahead wording) and
+`f85eee221035` (two more errors), were confirmed by the developer and
 need no report.
 
 ---
 
 ## 1. sendfile(2) sends nothing when nbytes exceeds OFF_MAX
 
-**Fix:** b8708a7c4d8e "sendfile: Send to EOF when nbytes does not fit an off_t"
+**Fix:** 399b5b3def2a "sendfile: Send to EOF when nbytes does not fit an off_t"
 
 **What happens:** `sendfile(fd, s, 0, SIZE_MAX, NULL, &sbytes, 0)` on a
 10-byte file returns 0 with `sbytes == 0` and sends nothing.  So does
@@ -53,7 +53,7 @@ file size changes during the call.  The bug predates the 2016 rewrite
 
 ## 2. sendfile(2) leaves a partial trailer out of *sbytes
 
-**Fix:** 40f5b7d9c7a6 "sendfile: Count a partial trailer in sbytes"
+**Fix:** a6b1394a698f "sendfile: Count a partial trailer in sbytes"
 
 **What happens:** when the trailer write stops short with an error such
 as EPIPE (the peer goes away mid-trailer), the bytes of the trailer
@@ -73,7 +73,7 @@ and part of a 1 MiB trailer, then exits; `sbytes` is 10, the file only.
 
 ## 3. sendfile(2) drops the header when there is no file data
 
-**Fix:** 42f012912f61 "sendfile: Send the header when there is no file data"
+**Fix:** cee4763b3c66 "sendfile: Send the header when there is no file data"
 (`Fixes: 2bab0c553588`)
 
 **What happens:** with `offset` at or past the end of the file, or an
@@ -98,7 +98,7 @@ run.
 **Status: security sensitive, sent privately to glebius@ on 2026-10-10.
 Do not file publicly until he answers.**
 
-**Fix:** 5ffb5c5fb98c "sendfile: Validate the pages of a short grab over all they send"
+**Fix:** 70acce61450f "sendfile: Validate the pages of a short grab over all they send"
 
 **What happens:** with `SF_NODISKIO`, when `vm_page_grab_pages_unlocked()`
 stops short of the run at a busy page, `sendfile_swapin()` checks the
@@ -126,7 +126,7 @@ over 1 byte and sent over 4096.
 is the intended behaviour; the manual says nothing of a file that
 changes size during the call.**
 
-**Fix:** 6ee7ec9c8778 "sendfile: Send the header and trailers when the file shrinks"
+**Fix:** b4419cf8182f "sendfile: Send the header and trailers when the file shrinks"
 
 **What happens:** when the file is truncated below the current offset
 during the call, `vn_sendfile()` takes `goto done`: a header copied in
@@ -145,7 +145,7 @@ trailer is sent", with the file size changing during the call.
 
 ## 6. sendfile(2) reports a short header or trailer write as success
 
-**Fix:** 67d6e7e09420 "sendfile: Fail when a header or trailer write is cut short"
+**Fix:** d81ce126254b "sendfile: Fail when a header or trailer write is cut short"
 
 **What happens:** the header (when there is no file data) and the
 trailers are written with `kern_filewrite()`.  On a stream socket,
@@ -168,7 +168,7 @@ EINTR or EAGAIN".
 
 ## 7. sendfile(2) sends a truncated shared memory object as zeros
 
-**Fix:** 20c3302e9d29 "sendfile: Keep a shared memory object from shrinking under the pages"
+**Fix:** 2853a44f05a5 "sendfile: Keep a shared memory object from shrinking under the pages"
 
 **What happens:** for a vnode, `vn_sendfile()` checks the size again on
 every pass under the vnode lock, which a truncation takes exclusive.

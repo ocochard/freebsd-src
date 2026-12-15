@@ -7,7 +7,7 @@ changes when the branch is rebased: look the hash up again before filing.
 
 | # | Bug | Fix | Status |
 |---|---|---|---|
-| 1 | async `VOP_GETPAGES` skips the completion on its no-I/O exits | [987722b47487](https://github.com/ocochard/freebsd-src/commit/987722b47487) | confirmed by the developer (kib@) |
+| 1 | async `VOP_GETPAGES` skips the completion on its no-I/O exits | [30cc1670a2a4](https://github.com/ocochard/freebsd-src/commit/30cc1670a2a4) | confirmed by the developer (kib@) |
 | 2 | `mlock(0, huge)` returns success locking nothing (round_page wrap) | (none) | question sent to the maintainers |
 
 ---
@@ -60,7 +60,7 @@ request", which fails for this input while the memory-safety property
 
 ## 1. async VOP_GETPAGES skips the completion on its no-I/O exits
 
-**Fix:** 987722b47487 "vm: Run the getpages completion on every requested
+**Fix:** 30cc1670a2a4 "vm: Run the getpages completion on every requested
 page"
 
 **What happens:** `vnode_pager_generic_getpages()` run asynchronously

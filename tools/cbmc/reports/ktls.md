@@ -7,11 +7,11 @@ again before filing.
 
 | # | Bug | Fix | Status |
 |---|---|---|---|
-| 1 | a NIC-decrypted record's length is not checked against its trailer (hardening) | [a482e648447b](https://github.com/ocochard/freebsd-src/commit/a482e648447b) | hardening, developer answered |
+| 1 | a NIC-decrypted record's length is not checked against its trailer (hardening) | [d27185aae5e2](https://github.com/ocochard/freebsd-src/commit/d27185aae5e2) | hardening, developer answered |
 | 2 | a receive tag reset tests the wrong capability bits | [32a981471c01](https://github.com/freebsd/freebsd-src/commit/32a981471c01) | committed upstream |
 | 3 | a chain of packets loses its receiving interface | [c9599b80015a](https://github.com/freebsd/freebsd-src/commit/c9599b80015a) | committed upstream |
-| 4 | a CBC record with more than 128 bytes of padding is refused | [1ae48c201579](https://github.com/ocochard/freebsd-src/commit/1ae48c201579) | ready |
-| 5 | TLS receive on a spliced socket is refused with EALREADY, not EINVAL | [a71bb0992737](https://github.com/ocochard/freebsd-src/commit/a71bb0992737) | ready |
+| 4 | a CBC record with more than 128 bytes of padding is refused | [07d27ea667e3](https://github.com/ocochard/freebsd-src/commit/07d27ea667e3) | ready |
+| 5 | TLS receive on a spliced socket is refused with EALREADY, not EINVAL | [2298ddca34e5](https://github.com/ocochard/freebsd-src/commit/2298ddca34e5) | ready |
 | 6 | a record type message without its byte sends a byte of stale kernel memory | [bd4975e5fb05](https://github.com/freebsd/freebsd-src/commit/bd4975e5fb05) | committed upstream |
 
 ---
@@ -23,7 +23,7 @@ to pass up an M_DECRYPTED record only with a length it knows to hold
 the header and trailer, as cxgbe does; the check makes ktls_decrypt()
 not depend on that.**
 
-**Fix:** a482e648447b "ktls: Refuse a NIC-decrypted record shorter than its trailer"
+**Fix:** d27185aae5e2 "ktls: Refuse a NIC-decrypted record shorter than its trailer"
 (`Fixes: fe8c78f0d202`)
 
 **What happens:** `ktls_decrypt()` checks a record's length against its
@@ -139,7 +139,7 @@ the last packet came in elsewhere" (`proof_rx_append`, `ktls/ktls_sb.c`).
 
 ## 4. ktls_ocf_tls_cbc_decrypt() refuses valid padding of more than 128 bytes
 
-**Fix:** 1ae48c201579 "ktls: Compare CBC padding bytes as unsigned"
+**Fix:** 07d27ea667e3 "ktls: Compare CBC padding bytes as unsigned"
 (`Fixes: 9a673b715897`)
 
 **What happens:** software decryption of an AES-CBC TLS 1.1 or 1.2
@@ -177,7 +177,7 @@ RFC 5246 allows goes on to the MAC" (`proof_cbc_decrypt`,
 
 ## 5. ktls_enable_rx() refuses a spliced socket with EALREADY
 
-**Fix:** a71bb0992737 "ktls: Return EINVAL for TLS receive on a spliced socket"
+**Fix:** 2298ddca34e5 "ktls: Return EINVAL for TLS receive on a spliced socket"
 (`Fixes: 1000cc4a0d39`)
 
 **What happens:** 1000cc4a0d39 ("so_splice: Disallow splicing with

@@ -7,14 +7,14 @@ up again before filing.
 
 | # | Bug | Fix | Status |
 |---|---|---|---|
-| 1 | a negative event list length is refused only after the changes, which can write EV_ERROR events past it | [cd32be5ec761](https://github.com/ocochard/freebsd-src/commit/cd32be5ec761) | ready |
-| 2 | a faulting EV_ERROR copyout is ignored and the event counted, so kevent() returns success having written nothing | [459c6f697997](https://github.com/ocochard/freebsd-src/commit/459c6f697997) | ready, developer confirmed |
+| 1 | a negative event list length is refused only after the changes, which can write EV_ERROR events past it | [2854d13052db](https://github.com/ocochard/freebsd-src/commit/2854d13052db) | ready |
+| 2 | a faulting EV_ERROR copyout is ignored and the event counted, so kevent() returns success having written nothing | [e71b4995901c](https://github.com/ocochard/freebsd-src/commit/e71b4995901c) | ready, developer confirmed |
 
 ---
 
 ## 1. kevent() writes EV_ERROR events with a negative event list length
 
-**Fix:** cd32be5ec761 "kevent: Refuse a negative event list length before the changes"
+**Fix:** 2854d13052db "kevent: Refuse a negative event list length before the changes"
 (`Fixes: e00bae5c181a`)
 
 **What happens:** e00bae5c181a ("kevent: Prohibit negative change and
@@ -59,7 +59,7 @@ nevents entries" (`proof_kevent -DNEGEVENTS`, `kevent/kevent.c`).
 like a (very minor) bug.  kevent() has behaved like this since the
 initial commit ... I don't object to fixing this."**
 
-**Fix:** 459c6f697997 "kevent: Return EFAULT when an EV_ERROR event cannot be copied out"
+**Fix:** e71b4995901c "kevent: Return EFAULT when an EV_ERROR event cannot be copied out"
 (`Fixes: 3ee12e4fe3c8`)
 
 **What happens:** in `kqueue_kevent()`, a change that fails or carries

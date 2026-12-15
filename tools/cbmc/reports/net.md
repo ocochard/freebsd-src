@@ -9,7 +9,7 @@ before filing.
 | # | Observation | Fix | Status |
 |---|---|---|---|
 | 1 | `sl_uncompress_tcp_core()` reads the VJ compressed header past a short wire buffer before validating the consumed length | (none) | latent, bounded by the caller's pullup; question to the maintainers |
-| 2 | `icmp_input()` logs a redirect (`log_redirect`) reading the quoted `ip_dst` past a message shorter than 28 bytes | [2679c48d4cbd](https://github.com/ocochard/freebsd-src/commit/2679c48d4cbd) | ready |
+| 2 | `icmp_input()` logs a redirect (`log_redirect`) reading the quoted `ip_dst` past a message shorter than 28 bytes | [29267b0215ef](https://github.com/ocochard/freebsd-src/commit/29267b0215ef) | ready |
 
 ---
 
@@ -65,7 +65,7 @@ safe (`slunc_small`, `slunc_big`).
 
 ## 2. icmp_input() reads past a short ICMP redirect to log it
 
-**Fix:** 2679c48d4cbd "icmp: Do not log a redirect too short to quote a header"
+**Fix:** 29267b0215ef "icmp: Do not log a redirect too short to quote a header"
 (`Fixes: 18d3153eadbd`)
 
 **What happens:** with `net.inet.icmp.log_redirect=1`, the `ICMP_REDIRECT`

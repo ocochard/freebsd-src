@@ -8,7 +8,7 @@ before filing.
 | # | Bug | Fix | Status |
 |---|---|---|---|
 | 1 | icmp6_notify_error() reads the routing header after an m_pullup() that freed it | [c5a3d7922621](https://github.com/freebsd/freebsd-src/commit/c5a3d7922621) | committed upstream |
-| 2 | ip6_process_hopopts() forms an ICMPv6 pointer past the option area | [4f2c4d73ff70](https://github.com/ocochard/freebsd-src/commit/4f2c4d73ff70) | ready (cleanup) |
+| 2 | ip6_process_hopopts() forms an ICMPv6 pointer past the option area | [7c3a9d63c24a](https://github.com/ocochard/freebsd-src/commit/7c3a9d63c24a) | ready (cleanup) |
 | 3 | ip6_process_hopopts() accepts an option running past its header, dest6_input() drops it | none | question |
 
 ---
@@ -58,7 +58,7 @@ mbuf, in the `ip6/icmp6_notify_error.c` proof.
 ## 2. ip6_process_hopopts() pointer arithmetic past the option area
 
 **Status:** ready (cleanup, no behaviour change)
-**Fix:** 4f2c4d73ff70 "ip6: Avoid out-of-object pointer arithmetic in ip6_process_hopopts()"
+**Fix:** 7c3a9d63c24a "ip6: Avoid out-of-object pointer arithmetic in ip6_process_hopopts()"
 (`Fixes: 33841545909f`)
 
 **What happens:** the offset of an ICMPv6 Parameter Problem is computed as

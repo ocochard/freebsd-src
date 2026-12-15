@@ -52,7 +52,7 @@ syscalls and input paths -- so far 17 committed fixes across some 25
 syscalls and subsystems (79 harnesses, ~200 proofs, ~510 mutants).  A few:
 
 - a shared-memory object truncated during `sendfile(2)` was sent as zeros
-  ([20c3302e9d29](https://github.com/ocochard/freebsd-src/commit/20c3302e9d29));
+  ([2853a44f05a5](https://github.com/ocochard/freebsd-src/commit/2853a44f05a5));
 - `ktls_reset_receive_tag()` tested interface-capability bit numbers as
   masks, so IPv6 RX TLS never re-got its tag (upstream 32a981471c01);
 - `icmp6_notify_error()` read a routing header through an mbuf a second
@@ -60,7 +60,7 @@ syscalls and subsystems (79 harnesses, ~200 proofs, ~510 mutants).  A few:
   (upstream [c5a3d7922621](https://github.com/freebsd/freebsd-src/commit/c5a3d7922621));
 - with `log_redirect` set, `icmp_input()` read the quoted header past a
   short ICMP redirect
-  ([2679c48d4cbd](https://github.com/ocochard/freebsd-src/commit/2679c48d4cbd));
+  ([29267b0215ef](https://github.com/ocochard/freebsd-src/commit/29267b0215ef));
 - AH header massaging zeroed an IPv4 option past the mbuf before checking
   its length (upstream c1914b1be9ed; KASAN then panicked at the exact byte CBMC
   flagged, `ah_massage_headers`).
@@ -128,22 +128,22 @@ file: [reports/sendfile.md](reports/sendfile.md).
 
 | # | Bug | Fix | Status |
 |---|---|---|---|
-| 1 | `nbytes` above `OFF_MAX` (e.g. `SIZE_MAX`) sends nothing and returns 0 | [b8708a7c4d8e](https://github.com/ocochard/freebsd-src/commit/b8708a7c4d8e) | ready |
-| 2 | a trailer cut short by EPIPE is left out of `*sbytes` | [40f5b7d9c7a6](https://github.com/ocochard/freebsd-src/commit/40f5b7d9c7a6) | ready |
-| 3 | with no file data (offset past EOF, empty file) the header is dropped | [42f012912f61](https://github.com/ocochard/freebsd-src/commit/42f012912f61) | ready |
-| 4 | `SF_NODISKIO` with a short page grab sends bytes never read from the file | [5ffb5c5fb98c](https://github.com/ocochard/freebsd-src/commit/5ffb5c5fb98c) | sent privately to glebius@ |
-| 5 | a file truncated during the call loses its header and trailer | [6ee7ec9c8778](https://github.com/ocochard/freebsd-src/commit/6ee7ec9c8778) | waiting for the developer |
-| 6 | a short header or trailer write is reported as success | [67d6e7e09420](https://github.com/ocochard/freebsd-src/commit/67d6e7e09420) | confirmed by the developer |
-| 7 | a shared memory object truncated during the call is sent as zeros | [20c3302e9d29](https://github.com/ocochard/freebsd-src/commit/20c3302e9d29) | ready |
-| 8 | sendfile.2: readahead is added to the internal one, not the larger used | [a5bf794ee696](https://github.com/ocochard/freebsd-src/commit/a5bf794ee696) | confirmed by the developer |
-| 9 | sendfile.2: document EINVAL for bad iovecs and pending socket errors | [c602ed263a2b](https://github.com/ocochard/freebsd-src/commit/c602ed263a2b) | confirmed by the developer |
+| 1 | `nbytes` above `OFF_MAX` (e.g. `SIZE_MAX`) sends nothing and returns 0 | [399b5b3def2a](https://github.com/ocochard/freebsd-src/commit/399b5b3def2a) | ready |
+| 2 | a trailer cut short by EPIPE is left out of `*sbytes` | [a6b1394a698f](https://github.com/ocochard/freebsd-src/commit/a6b1394a698f) | ready |
+| 3 | with no file data (offset past EOF, empty file) the header is dropped | [cee4763b3c66](https://github.com/ocochard/freebsd-src/commit/cee4763b3c66) | ready |
+| 4 | `SF_NODISKIO` with a short page grab sends bytes never read from the file | [70acce61450f](https://github.com/ocochard/freebsd-src/commit/70acce61450f) | sent privately to glebius@ |
+| 5 | a file truncated during the call loses its header and trailer | [b4419cf8182f](https://github.com/ocochard/freebsd-src/commit/b4419cf8182f) | waiting for the developer |
+| 6 | a short header or trailer write is reported as success | [d81ce126254b](https://github.com/ocochard/freebsd-src/commit/d81ce126254b) | confirmed by the developer |
+| 7 | a shared memory object truncated during the call is sent as zeros | [2853a44f05a5](https://github.com/ocochard/freebsd-src/commit/2853a44f05a5) | ready |
+| 8 | sendfile.2: readahead is added to the internal one, not the larger used | [1020f61f70e4](https://github.com/ocochard/freebsd-src/commit/1020f61f70e4) | confirmed by the developer |
+| 9 | sendfile.2: document EINVAL for bad iovecs and pending socket errors | [f85eee221035](https://github.com/ocochard/freebsd-src/commit/f85eee221035) | confirmed by the developer |
 
 The pager those proofs model has its own fix, in the VM interface, not in
 sendfile(2): report [reports/vm.md](reports/vm.md).
 
 | # | Bug | Fix | Status |
 |---|---|---|---|
-| 1 | async `VOP_GETPAGES` skips the completion on its no-I/O exits | [987722b47487](https://github.com/ocochard/freebsd-src/commit/987722b47487) | confirmed by the developer (kib@) |
+| 1 | async `VOP_GETPAGES` skips the completion on its no-I/O exits | [30cc1670a2a4](https://github.com/ocochard/freebsd-src/commit/30cc1670a2a4) | confirmed by the developer (kib@) |
 
 Open question: sendfile is zero-copy, so a file truncated after
 `sendfile()` returns, before the peer reads, arrives part old, part
@@ -364,7 +364,7 @@ to a payload of -9 bytes and a trailer trim walking off the chain to a
 NULL dereference.  The developer answered that a driver passes up such
 a record only with a length known to hold them, which cxgbe's TOE path
 does by building it; for mlx5 it is the NIC's.
-[a482e648447b](https://github.com/ocochard/freebsd-src/commit/a482e648447b)
+[d27185aae5e2](https://github.com/ocochard/freebsd-src/commit/d27185aae5e2)
 refuses one with EMSGSIZE all the same (`run.sh` mutant
 `ktls_rx_decrypt_tagless` takes it back).  Report:
 [reports/ktls.md](reports/ktls.md).
@@ -385,7 +385,7 @@ chain of two packets or more had no interface and a change of input
 interface went unnoticed (`run.sh` mutant `ktls_rx_append_first` takes
 the fix back).
 
-Fix [1ae48c201579](https://github.com/ocochard/freebsd-src/commit/1ae48c201579):
+Fix [07d27ea667e3](https://github.com/ocochard/freebsd-src/commit/07d27ea667e3):
 `check_padding()` compared each CBC padding byte, read as a signed
 `char`, with the padding length, a `uint8_t`, so on amd64 every record
 with a padding length byte of 128 or more was refused, against RFC
@@ -398,7 +398,7 @@ bytes had its record type read past its end, from what the mbuf held
 before, and sent to the peer (`run.sh` mutant `ktls_send_cmsglen` takes
 the fix back; ATF case `ktls_transmit_short_record_type`).
 
-Fix [a71bb0992737](https://github.com/ocochard/freebsd-src/commit/a71bb0992737):
+Fix [2298ddca34e5](https://github.com/ocochard/freebsd-src/commit/2298ddca34e5):
 `ktls_enable_rx()` refused a spliced socket with EALREADY, not the
 EINVAL 1000cc4a0d39 set, which `ktls_enable_tx()` returns (`run.sh`
 mutant `ktls_enable_rx_ret` takes the fix back; ATF case
@@ -456,7 +456,7 @@ changes after it left where not; the EV_ERROR events counted, or the
 events read up to `nevents` with the timeout given; the descriptor and
 kqueue references let go.
 
-Fix [cd32be5ec761](https://github.com/ocochard/freebsd-src/commit/cd32be5ec761):
+Fix [2854d13052db](https://github.com/ocochard/freebsd-src/commit/2854d13052db):
 a negative `nevents` was refused only in `kqueue_scan()`, after the
 changes, so a change that failed or had `EV_RECEIPT` was written as an
 EV_ERROR event past the event list and counted, where e00bae5c181a and
@@ -464,7 +464,7 @@ kqueue.2 give EINVAL (`run.sh` mutant `kevent_negevents_late` takes the
 fix back; ATF `tests/sys/kqueue/kqueue_lengths`).  Report:
 [reports/kevent.md](reports/kevent.md).
 
-Fix [459c6f697997](https://github.com/ocochard/freebsd-src/commit/459c6f697997):
+Fix [e71b4995901c](https://github.com/ocochard/freebsd-src/commit/e71b4995901c):
 an EV_ERROR event whose copyout faulted was counted and
 kevent() returned success with nothing written, where kqueue.2 gives
 EFAULT; markj@ confirmed the drop (from the 2000 original) was a bug
@@ -1353,7 +1353,7 @@ back.
 
 | # | Bug | Fix | Status |
 |---|---|---|---|
-| 2 | `icmp_input()` reads past a short redirect to log it | [2679c48d4cbd](https://github.com/ocochard/freebsd-src/commit/2679c48d4cbd) | ready |
+| 2 | `icmp_input()` reads past a short redirect to log it | [29267b0215ef](https://github.com/ocochard/freebsd-src/commit/29267b0215ef) | ready |
 
 Report: [reports/net.md](reports/net.md).
 
@@ -1513,7 +1513,7 @@ same value.  The mutant `hop_ptr_ub` puts the old expression back.
 
 | # | Bug | Fix | Status |
 |---|---|---|---|
-| 2 | `ip6_process_hopopts()` ICMPv6 pointer arithmetic past the option area | [4f2c4d73ff70](https://github.com/ocochard/freebsd-src/commit/4f2c4d73ff70) | ready (cleanup) |
+| 2 | `ip6_process_hopopts()` ICMPv6 pointer arithmetic past the option area | [7c3a9d63c24a](https://github.com/ocochard/freebsd-src/commit/7c3a9d63c24a) | ready (cleanup) |
 
 Open question (`run.sh` question `hopopts_strict`): `dest6_input()` drops
 an option whose data runs past the end of its header (`*(opt + 1) + 2 >
