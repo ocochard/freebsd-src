@@ -58,6 +58,21 @@ request", which fails for this input while the memory-safety property
 **Fix:** none yet -- a question to the maintainers on whether to add the
 `kern_mmap`-style rounded-length check.
 
+**Draft message (to the user to send):**
+
+    To: markj@, kib@
+    Subject: kern_mlock(): return EINVAL when round_page(addr + len) wraps?
+
+    I'm trying out CBMC on parts of the kernel and it found this:
+    mlock(0, SIZE_MAX) returns 0 and wires nothing (16-CURRENT, as an
+    unprivileged user); mlock(0, SIZE_MAX - PAGE_SIZE) gets ENOMEM.  In
+    kern_mlock(), last = addr + size does not wrap, but end =
+    round_page(last) does, to 0, so "end < addr" (0 < 0) misses it and
+    npages = atop(end - start) = 0.  mlock.2 promises EINVAL for a range
+    that wraps around zero; munmap/madvise (vm_map_range_valid()) and
+    mprotect/minherit/msync catch the same wrap.  Should kern_mlock()
+    check end < last (or use vm_map_range_valid()) and return EINVAL?
+
 ## 1. async VOP_GETPAGES skips the completion on its no-I/O exits
 
 **Fix:** 30cc1670a2a4 "vm: Run the getpages completion on every requested

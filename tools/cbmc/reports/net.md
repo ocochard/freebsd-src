@@ -32,24 +32,26 @@ So for a compressed packet whose `changes` mask asks for more fields than the
 wire buffer holds, the `DECODE` reads run past the end of `buf` before that
 check rejects the packet.  CBMC flags the `cp[1]`/`cp[2]` reads (e.g. at the
 `NEW_I` / `NEW_A` / `NEW_S` decodes) as out of bounds for a buffer shorter
-than the mask's worst-case 19-byte walk.
+than the mask's worst-case 16-byte walk.
 
 **Why:** the decoder is optimistic by design -- it decodes first and validates
-the length last.  The worst-case consumption is 19 bytes: `changes` (1) +
-explicit state index (1) + `th_sum` (2) + up to four `NEW_*` fields and
-`NEW_I`, each a `DECODE` of up to 3 bytes.
+the length last.  The worst-case consumption is 16 bytes: `changes` (1) +
+explicit state index (1) + `th_sum` (2) + three of `NEW_U`/`NEW_W`/`NEW_A`/
+`NEW_S` and `NEW_I`, each a `DECODE` of up to 3 bytes.  All four, or
+`NEW_S|NEW_W|NEW_U`, select the `SPECIAL_D`/`SPECIAL_I` encodings, which
+decode nothing.
 
 **Reachable:** the in-tree caller `ng_vjc` (`sys/netgraph/ng_vjc.c`) does
 `m_pullup(m, need2pullup)` with `need2pullup = min(MAX_VJHEADER, pkthdr.len)`
-and `MAX_VJHEADER == 19`.  So when `pkthdr.len >= 19` the buffer holds the
-full 19-byte worst case and no read runs past it.  When `pkthdr.len < 19`,
-`need2pullup` is clamped to `pkthdr.len`, the buffer is that short, and a
-compressed packet with an aggressive `changes` mask reads up to `19 -
-pkthdr.len` bytes past its valid data.  Those bytes are within the mbuf's
-storage in the common case (not a wild out-of-bounds), the decoded header is
-discarded because the subsequent `buflen < 0` check tosses the packet, and
-the read is of adjacent mbuf bytes, so this is a latent robustness/read-past
-issue rather than a demonstrated exploit.
+and `MAX_VJHEADER == 19`.  So when `pkthdr.len >= 16` the buffer holds the
+16-byte worst case and no read runs past it.  When `pkthdr.len < 16`, the
+buffer is that short, and a compressed packet with an aggressive `changes`
+mask reads up to `16 - pkthdr.len` bytes past its valid data.  Those bytes
+are within the mbuf's storage in the common case (not a wild out-of-bounds),
+and the `buflen < 0` check then tosses the packet.  The `DECODE` macros have
+already added them to the saved state (`cs`), which keeps them until that
+slot is refreshed.  A latent robustness/read-past issue rather than a
+demonstrated exploit.
 
 **Fix:** none proposed.  A lower bound on `buflen` before the decode walk (or
 a per-`DECODE` bound) would turn the optimistic read into an early reject.  A
@@ -60,6 +62,24 @@ the wire buffer", which fails for a buffer shorter than the change mask's walk
 (the open question `slcmp_short`, `tools/cbmc/slcompress/compress.c`).  The
 `TYPE_UNCOMPRESSED_TCP` path, with explicit `hlen > buflen` guards, is proven
 safe (`slunc_small`, `slunc_big`).
+
+**Draft message (to the user to send):**
+
+    To: net@
+    Subject: sl_uncompress_tcp_core(): bound buflen before the DECODE walk?
+
+    I'm trying out CBMC on parts of the kernel and it found this: on
+    TYPE_COMPRESSED_TCP, sl_uncompress_tcp_core() reads 1 to 3 bytes per
+    changed field through DECODEL/S/U and compares cp - buf with buflen
+    only afterwards.  The walk takes up to 16 bytes and ng_vjc pulls up
+    min(MAX_VJHEADER = 19, m_pkthdr.len), so a compressed packet shorter
+    than its change byte asks for (3 bytes, changes 0x67) is read up to
+    13 bytes past m_len, in the mbuf's storage in the usual case, then
+    dropped.
+    The DECODE macros have already added those bytes to the saved
+    state, which keeps them until that slot is refreshed.  Should the
+    decoder check the remaining length before each DECODE, or before
+    the walk?
 
 ---
 

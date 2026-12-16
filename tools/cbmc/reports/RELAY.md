@@ -35,8 +35,8 @@ Branch `cbmc` (re-check the latest hash before filing; it moves on rebase).
    `CMSG_SPACE(size)` collapses to 16, the plain-mbuf path is taken, and the
    payload `memcpy(CMSG_DATA(cp), p, size)` copies the full `size` bytes --
    far past the mbuf.  Not reachable in-tree: the variable-size callers bound
-   `size` to a packet (`ip6_input`: `(u8+1)<<3 <= 2048`) or pass `p == NULL`
-   so the copy is skipped (`uipc_usrreq`); the rest pass `sizeof(...)`.  So it
+   `size` to a packet (`ip6_input`: `(u8+1)<<3 <= 2048`) or to the control
+   mbuf it comes from (`uipc_usrreq`); the rest pass `sizeof(...)`.  So it
    is a latent gap that would bite a future or out-of-tree caller.
    **Question:** add a guard (e.g. `if (size > CMSG_SPACE(size)) return
    (NULL);`) so the wrap cannot undersize the mbuf?
@@ -50,9 +50,9 @@ Branch `cbmc` (re-check the latest hash before filing; it moves on rebase).
    through the `DECODE` macros and checks the consumed length only afterward
    (`vjlen = cp - buf; if (buflen < 0) bad`).  A compressed packet shorter
    than its change mask demands is read past before that check.  The `ng_vjc`
-   caller pulls up `min(MAX_VJHEADER = 19, pkthdr.len)`, which covers the
-   19-byte worst case only when `pkthdr.len >= 19`; a shorter packet reads up
-   to `19 - pkthdr.len` bytes past its valid data (within mbuf storage in the
+   caller pulls up `min(MAX_VJHEADER = 19, pkthdr.len)`, more than the
+   16-byte worst case of the walk; a packet shorter than 16 bytes reads up
+   to `16 - pkthdr.len` bytes past its valid data (within mbuf storage in the
    common case) and is tossed afterward.  Latent read-past, not a
    demonstrated exploit.
    **Question:** add a lower bound on `buflen` (or a per-`DECODE` bound)

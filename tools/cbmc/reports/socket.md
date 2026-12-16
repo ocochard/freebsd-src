@@ -41,8 +41,10 @@ the pointer alignment, `(l + 7) & ~7`, in the type of `l`.  For
 
 **Reachable:** not by any in-tree caller.  The callers with a variable `size`
 bound it to a received packet (`ip6_input.c`: `hbhlen`/`elen` are
-`(u8 + 1) << 3 <= 2048`) or pass `p == NULL` so the payload `memcpy` is
-skipped (`uipc_usrreq.c`: SCM_RIGHTS/SCM_CREDS).  The fixed-`size` callers
+`(u8 + 1) << 3 <= 2048`), pass `p == NULL` so the payload `memcpy` is
+skipped (`uipc_usrreq.c`: SCM_RIGHTS), or copy a message out of a control
+mbuf, whose length bounds it (`unp_externalize()`, `MPASS(clen >=
+cm->cmsg_len)`).  The fixed-`size` callers
 pass `sizeof(...)`.  So the wrap is a latent gap, not a live bug: it would
 bite a future or out-of-tree caller that passes an attacker-controlled
 near-`UINT_MAX` `size` with a non-NULL `p`.
@@ -56,3 +58,20 @@ maintainers on whether to add it.
 stay within the mbuf", which holds for small and MLEN-fitting sizes
 (`sbctl_small`, `sbctl_fit`) and fails for the wrap size (the open question
 `sbctl_wrap`) (`tools/cbmc/sockbuf/sbcreatecontrol.c`).
+
+**Draft message (to the user to send):**
+
+    To: glebius@
+    Subject: sbcreatecontrol(): refuse a size whose CMSG_SPACE() wraps?
+
+    I'm trying out CBMC on parts of the kernel and it found this:
+    sbcreatecontrol() sizes the mbuf with CMSG_SPACE(size) but copies
+    size bytes.  size is a u_int, so for size > 0xfffffff8 _ALIGN(size)
+    wraps to 0 and CMSG_SPACE(size) is 16: the MCLBYTES check and the
+    KASSERT pass, an MLEN mbuf is taken, and memcpy(CMSG_DATA(cp), p,
+    size) writes about 4 GB past it.  No in-tree caller gets there: the
+    variable sizes are bounded by a packet (ip_input, ip6_input) or by
+    the control mbuf they come from (unp_externalize).  Should
+    sbcreatecontrol() check it (NULL for M_NOWAIT, a KASSERT for
+    M_WAITOK, like the MCLBYTES check), or is the callers' bound the
+    contract?

@@ -1672,8 +1672,9 @@ MLEN (`sbctl_fit`).  The open question `sbctl_wrap` records a latent gap: for
 a `size` where `_ALIGN(size)` overflows `u_int`, `CMSG_SPACE(size)` collapses
 below MLEN and the mbuf is sized small, yet the payload `memcpy` still uses
 the full `size`, writing past the mbuf.  No in-tree caller passes such a
-`size` (the variable-size callers bound it to a packet, or pass `p == NULL`
-so the copy is skipped), so it is not reachable today; `reports/socket.md` has
+`size` (the variable-size callers bound it to a packet or a control mbuf, or
+pass `p == NULL` so the copy is skipped), so it is not reachable today;
+`reports/socket.md` has
 the analysis.
 
 ## mmap(2): what is proven
@@ -1914,10 +1915,10 @@ per changed field through the `DECODE` macros, and validates the consumed
 length only afterward (`vjlen = cp - buf; if (buflen < 0) bad`).  The wire
 buffer is a `BUFLEN`-byte object and the change mask is pinned per job (a
 symbolic mask blows up the field branching).  The open question `slcmp_short`
-records that for a buffer shorter than the mask's worst-case 19-byte walk,
+records that for a buffer shorter than the mask's worst-case 16-byte walk,
 the `DECODE` reads run past the buffer before that check.  The `ng_vjc`
 caller pulls up `min(MAX_VJHEADER = 19, pkthdr.len)` bytes, which covers the
-worst case only when `pkthdr.len >= 19`; a shorter compressed packet reads
+worst case only when `pkthdr.len >= 16`; a shorter compressed packet reads
 past its valid data (and is tossed afterward).  `reports/net.md` has the
 analysis.
 
