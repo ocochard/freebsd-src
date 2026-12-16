@@ -313,7 +313,7 @@ for f in $(sed -n 's/^#include "\(opt_[a-z0-9_]*\.h\)"/\1/p' \
     "$top/sys/kern/vfs_subr.c" "$top/sys/kern/vfs_extattr.c" \
     "$top/sys/kern/sysv_sem.c" "$top/sys/kern/vfs_syscalls.c" \
     "$top/sys/kern/kern_cpuset.c" "$top/sys/kern/kern_environment.c" \
-    "$top/sys/kern/kern_uuid.c"); do
+    "$top/sys/kern/kern_uuid.c" "$top/sys/netpfil/ipfw/ip_fw2.c"); do
 	: >"$work/inc/$f"
 done
 
@@ -2582,6 +2582,65 @@ if want ipsec; then
 	# Router Alert, immutable, zeroed.
 	mutant ah4_immutable "$ha" "$sa" proof_ah4 "$da -DSKIP=24" "$(ua4 24)" \
 	    's/			case 0x94:	\/\* Router alert \*\//			case 0x194:/'
+fi
+
+if want ipfw; then
+	# ipopts_match() and tcpopts_parse(), sys/netpfil/ipfw/ip_fw2.c: the
+	# IPv4 and TCP option walks behind the "ipoptions", "tcpoptions" and
+	# "tcpmss" rule options, run before the stack validates the options.
+	# No read past the header, and the options seen are those of the
+	# well-formed list (RFC 791 3.1 for IPv4, as ip_dooptions() reads
+	# it; RFC 9293 3.1, RFC 7323 and RFC 2018, as tcp_dooptions() reads
+	# them, for TCP).  The header length is a constant per job; the proof
+	# time grows fast with it (HLEN 24: 1 s, 32: 10 s, 36: 64 s, 40: over
+	# 20 minutes), so the IPv4 jobs stop at 16 option bytes, room for the
+	# four options the rule tells apart, and the TCP jobs at 12, room for
+	# every option but a SACK of more than one block.
+	h="$here/ipfw/opts.c"
+	s="$top/sys/netpfil/ipfw/ip_fw2.c"
+	ui() { echo "proof_ipopts.0:$(($1 + 1)),ipopts_match.0:$(($1 - 19)),ipopts_ref.0:$(($1 - 19))"; }
+	ut() { echo "proof_tcpopts.0:$(($1 + 21)),tcpopts_parse.0:$(($1 + 1)),tcpopts_ref.0:$(($1 + 1))"; }
+	for l in 24 28 32 36; do
+		proof ipopts_$l "$h" "$s" proof_ipopts "-DINET -DHLEN=$l" "$(ui $l)"
+	done
+	for c in 4 8 12; do
+		proof tcpopts_$c "$h" "$s" proof_tcpopts "-DINET -DCNT=$c" "$(ut $c)"
+	done
+	# 20 option bytes, room for a SACK of two blocks: 24 minutes, 4G.
+	slow proof tcpopts_20 "$h" "$s" proof_tcpopts "-DINET -DCNT=20" "$(ut 20)"
+	# The fix: an option's length byte read past the header ...
+	mutant ipopts_trunc "$h" "$s" proof_ipopts "-DINET -DHLEN=28" "$(ui 28)" \
+	    '/^ipopts_match(/,/^}/s/if (x < IPOPT_OLEN + sizeof(\*cp))/if (0)/'
+	# ... and a length of 1 taken, as the old optlen <= 0 test did.
+	mutant ipopts_minlen "$h" "$s" proof_ipopts "-DINET -DHLEN=28" "$(ui 28)" \
+	    '/^ipopts_match(/,/^}/s/if (optlen < IPOPT_OLEN + sizeof(\*cp) || optlen > x)/if (optlen <= 0 || optlen > x)/'
+	# An option running past the header.
+	mutant ipopts_fit "$h" "$s" proof_ipopts "-DINET -DHLEN=28" "$(ui 28)" \
+	    '/^ipopts_match(/,/^}/s/if (optlen < IPOPT_OLEN + sizeof(\*cp) || optlen > x)/if (optlen < IPOPT_OLEN + sizeof(*cp))/'
+	# A record-route option not seen.
+	mutant ipopts_rr "$h" "$s" proof_ipopts "-DINET -DHLEN=28" "$(ui 28)" \
+	    '/^ipopts_match(/,/^}/s/bits |= IP_FW_IPOPT_RR;/;/'
+	# TCP: a length byte past the header, an option past it, a length
+	# under 2 ...
+	mutant tcpopts_trunc "$h" "$s" proof_tcpopts "-DINET -DCNT=12" "$(ut 12)" \
+	    '/^tcpopts_parse(/,/^}/s/if (cnt < 2)/if (0)/'
+	mutant tcpopts_fit "$h" "$s" proof_tcpopts "-DINET -DCNT=12" "$(ut 12)" \
+	    '/^tcpopts_parse(/,/^}/s/if (optlen < 2 || optlen > cnt)/if (optlen < 2)/'
+	mutant tcpopts_minlen "$h" "$s" proof_tcpopts "-DINET -DCNT=12" "$(ut 12)" \
+	    '/^tcpopts_parse(/,/^}/s/if (optlen < 2 || optlen > cnt)/if (optlen > cnt)/'
+	# ... and each option's length check, and the MSS value.
+	mutant tcpopts_mss "$h" "$s" proof_tcpopts "-DINET -DCNT=12" "$(ut 12)" \
+	    '/^tcpopts_parse(/,/^}/s/if (optlen != TCPOLEN_MAXSEG)/if (0)/'
+	mutant tcpopts_mssval "$h" "$s" proof_tcpopts "-DINET -DCNT=12" "$(ut 12)" \
+	    '/^tcpopts_parse(/,/^}/s/\*mss = be16dec(cp + 2);/;/'
+	mutant tcpopts_ws "$h" "$s" proof_tcpopts "-DINET -DCNT=12" "$(ut 12)" \
+	    '/^tcpopts_parse(/,/^}/s/if (optlen == TCPOLEN_WINDOW)/if (1)/'
+	mutant tcpopts_sackok "$h" "$s" proof_tcpopts "-DINET -DCNT=12" "$(ut 12)" \
+	    '/^tcpopts_parse(/,/^}/s/if (optlen == TCPOLEN_SACK_PERMITTED)/if (1)/'
+	mutant tcpopts_sack "$h" "$s" proof_tcpopts "-DINET -DCNT=12" "$(ut 12)" \
+	    '/^tcpopts_parse(/,/^}/s/if (optlen > 2 \&\& (optlen - 2) % TCPOLEN_SACK == 0)/if (optlen > 2)/'
+	mutant tcpopts_ts "$h" "$s" proof_tcpopts "-DINET -DCNT=12" "$(ut 12)" \
+	    '/^tcpopts_parse(/,/^}/s/if (optlen == TCPOLEN_TIMESTAMP)/if (1)/'
 fi
 
 if want reass; then

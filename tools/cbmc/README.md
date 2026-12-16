@@ -1983,6 +1983,40 @@ The IPv4 walk takes the options to be validated by `ip_dooptions()`, which
 from within the IP header, past the mbuf's storage for a packet in a plain
 mbuf.  Report: [reports/ipsec.md](reports/ipsec.md).
 
+## ipfw option rules: what is proven, one fix
+
+Harness `ipfw/opts.c`, for `ipopts_match()` and `tcpopts_parse()`,
+`sys/netpfil/ipfw/ip_fw2.c`: the IPv4 and TCP option walks behind the
+`ipoptions`, `tcpoptions` and `tcpmss` rule options.  They read the
+options before the stack validates them: on input pfil runs before
+`ip_dooptions()` and `tcp_dooptions()`.  The header is an object of
+exactly `ip_hl << 2` or `th_off << 2` bytes, as `ipfw_chk()` hands it,
+every option byte free.  Proven, on the fixed source:
+
+- no read past the header.
+- `ipoptions`: an invalid or truncated option list (RFC 791 3.1, as
+  `ip_dooptions()` reads it) never matches; a valid one matches as its
+  LSRR, SSRR, RR and TS options say.
+- `tcpoptions` and `tcpmss`: the bits are those of the options before the
+  first malformed one, each with its RFC length (MSS 4, window scale 3,
+  SACK permitted 2, SACK 2 + 8n, timestamps 10), and the MSS is the last
+  valid MSS option's.
+
+Thirteen mutants (`ipopts_*`, `tcpopts_*`) are caught.  The header length
+is a constant per job, and the proof time grows fast with it: 16 IPv4
+option bytes take 64 s, 20 over 20 minutes; 12 TCP option bytes take
+10 s, 20 take 24 minutes (`SLOW=1`).  Not covered: the layer 2 and pfil
+memory paths, where `ipfw_chk()` does not check that the IPv4 header fits
+in the packet before `O_IPOPT` (an open question, in the report).
+
+| # | Bug | Fix | Status |
+|---|---|---|---|
+| 1 | `ipopts_match()` reads an option's length byte past the IPv4 header, and takes a length of 1 | [d85cb2fd7154](https://github.com/ocochard/freebsd-src/commit/d85cb2fd7154) | ready |
+
+The ATF test `tests/sys/netpfil/ipfw/ipoptions.sh` fails on the old code
+and passes with the fix (bhyve guest).  Report:
+[reports/ipfw.md](reports/ipfw.md).
+
 ## A CBMC soundness bug to work around
 
 CBMC 6.11.0 resolves a pointer to an array member of an array element at a
