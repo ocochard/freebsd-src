@@ -313,8 +313,10 @@ ipopts_match(struct ip *ip, ipfw_insn *cmd)
 		if (opt == IPOPT_NOP)
 			optlen = 1;
 		else {
+			if (x < IPOPT_OLEN + sizeof(*cp))
+				return 0; /* truncated */
 			optlen = cp[IPOPT_OLEN];
-			if (optlen <= 0 || optlen > x)
+			if (optlen < IPOPT_OLEN + sizeof(*cp) || optlen > x)
 				return 0; /* invalid or truncated */
 		}
 		switch (opt) {

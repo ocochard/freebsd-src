@@ -6,6 +6,7 @@ ATF_TESTS_C+=	nat44_config
 
 ATF_TESTS_SH+=	fwd \
 		divert \
+		ipoptions \
 		ipv6-flow-id \
 		log \
 		lookup \
