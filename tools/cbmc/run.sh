@@ -2670,6 +2670,33 @@ if want pf; then
 	# ... and DATA is never bundled with ABORT (RFC 4960 3.3.7).
 	mutant pf_sctp_abort_data "$h" "$s" proof_scan_sctp "-DINET -DINET6 -DTOTLEN=28" "$up" \
 	    's/if ((pd->sctp_flags & PFDESC_SCTP_ABORT) \&\&/if (0 \&\&/'
+
+	# pf_frent_index(), same file: files a fragment under one of 16 entry
+	# points by its offset.  Proven: the index is in range and monotone in
+	# the offset, so a later fragment never files below an earlier one.
+	proof pf_frent_index "$h" "$s" proof_frent_index "-DINET -DINET6" ""
+	# The 65536-octet offset space must split across all 16 entry points;
+	# a smaller divisor overflows the fr_firstoff[] array index.
+	mutant pf_frent_index_div "$h" "$s" proof_frent_index "-DINET -DINET6" "" \
+	    '/^pf_frent_index/,/^}/s#return frent->fe_off / (0x10000#return frent->fe_off / (0x1000#'
+
+	# pf_frent_holes(), same file: the change a fragment makes to fr_holes,
+	# the count of gaps left before the packet is whole.  Proven: the delta
+	# is in {-1, 0, 1} and equals the gap count (no abutting left neighbour,
+	# plus a missing tail), under the queue's non-overlap invariant.
+	proof pf_frent_holes "$h" "$s" proof_frent_holes "-DINET -DINET6" ""
+	# A left neighbour that abuts frent closes the left hole ...
+	mutant pf_frent_prevabut "$h" "$s" proof_frent_holes "-DINET -DINET6" "" \
+	    '/^pf_frent_holes/,/^}/s#frent->fe_off == prev->fe_off#frent->fe_off != prev->fe_off#'
+	# ... a right neighbour that abuts frent closes the right hole ...
+	mutant pf_frent_nextabut "$h" "$s" proof_frent_holes "-DINET -DINET6" "" \
+	    '/^pf_frent_holes/,/^}/s#next->fe_off == frent->fe_off#next->fe_off != frent->fe_off#'
+	# ... a terminal fragment (no more-fragments flag) closes the tail ...
+	mutant pf_frent_mff "$h" "$s" proof_frent_holes "-DINET -DINET6" "" \
+	    '/^pf_frent_holes/,/^}/s#if (!frent->fe_mff)#if (frent->fe_mff)#'
+	# ... and a first fragment at offset 0 closes the head.
+	mutant pf_frent_firstoff "$h" "$s" proof_frent_holes "-DINET -DINET6" "" \
+	    '/^pf_frent_holes/,/^}/s#if (frent->fe_off == 0)#if (frent->fe_off != 0)#'
 fi
 
 if want reass; then

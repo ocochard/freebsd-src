@@ -2020,9 +2020,14 @@ The ATF test `tests/sys/netpfil/ipfw/ipoptions.sh` fails on the old code
 and passes with the fix (bhyve guest).  Report:
 [reports/ipfw.md](reports/ipfw.md).
 
-## pf SCTP chunk walk: what is proven
+## pf packet normaliser: what is proven
 
-Harness `pf/norm.c`, for `pf_scan_sctp()`, `sys/netpfil/pf/pf_norm.c`:
+Harness `pf/norm.c`, for the chunk walk and the fragment-reassembly
+accounting of `sys/netpfil/pf/pf_norm.c`.
+
+### SCTP chunk walk
+
+For `pf_scan_sctp()`, `sys/netpfil/pf/pf_norm.c`:
 the SCTP chunk walk pf runs on a packet before the firewall acts on it.
 It reads each chunk header off the wire and advances by the chunk's own
 length.  The contract is `pf_pull_hdr()`'s: a copy of a run of packet
@@ -2047,6 +2052,36 @@ Three mutants are caught (`run.sh pf`, seconds).  No bug.  The chunk
 region length is a constant per job (28 bytes, room for the INIT read and
 a second chunk); the exact tiling check is not asserted (`chunk_off` is
 internal), so its removal is not among the mutants.
+
+### Fragment-reassembly accounting
+
+For `pf_frent_index()` and `pf_frent_holes()`, same file: the bookkeeping
+the reassembly queue keeps as fragments arrive.  Every fragment is filed
+under one of `PF_FRAG_ENTRY_POINTS` (16) entry points by its offset, and
+the queue tracks `fr_holes`, the number of gaps still to fill before the
+packet is whole; `fr_holes` reaching zero is what lets pf reassemble it.
+Both functions are small and self-contained; the full `pf_fillup_fragment()`
+around them drives UMA, two RB-trees and mbuf trimming, out of CBMC's
+reach, so the proofs take just the queue neighbours `pf_frent_holes()`
+reads.  Proven, on the real source:
+
+- `pf_frent_index()` lands in `[0, 15]` for every 16-bit offset and is
+  monotone: a fragment at a higher offset never files under a lower entry
+  point.  A wrong bucket strands a fragment where `pf_frent_previous()`
+  will not find it; a divisor too small (mutant `pf_frent_index_div`)
+  indexes `fr_firstoff[]` out of bounds.
+- `pf_frent_holes()` returns the change a fragment makes to `fr_holes`, in
+  `{-1, 0, 1}`, equal to (no left neighbour abutting, or not at offset 0)
+  plus (more fragments follow, or a right neighbour does not abut) less
+  one, under the non-overlap invariant the queue KASSERTs.  Each of the
+  four closing conditions has a mutant (`pf_frent_prevabut`,
+  `pf_frent_nextabut`, `pf_frent_mff`, `pf_frent_firstoff`); an off-by-one
+  here reassembles a packet with a gap, or never reassembles a whole one.
+
+Five mutants are caught (`run.sh pf`, seconds).  No bug.  The harness
+builds the one or two queue neighbours only; the overlap trimming in
+`pf_fillup_fragment()` that keeps the non-overlap invariant is assumed,
+not proven, here.
 
 ## A CBMC soundness bug to work around
 
