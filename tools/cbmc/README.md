@@ -2137,6 +2137,25 @@ walk one fragment early (`pf_prev_scan`).  The `TAILQ_LAST` shortcut's
 entry-point scan returns the same tail fragment when the probe offset
 equals it.  No bug.
 
+### Not proven here: pf_reassemble() and pf_join_fragment()
+
+`pf_reassemble()` is the IPv4 driver of the above: it fills a `pf_frent`
+from the IP header, calls `pf_fillup_fragment()` (proven), and once
+`fr_holes` is zero joins the queue into one mbuf with `pf_join_fragment()`.
+It is deliberately not a CBMC target.  Its one arithmetic risk is the
+unsigned `fe_len = ntohs(ip_len) - (ip_hl << 2)`, which would wrap for a
+packet whose claimed total length is below its header length; but the sole
+caller, `pf_normalize_ip()`, drops such a packet first (`if (hlen >
+ntohs(h->ip_len)) goto drop;`, `pf_norm.c`), and also rejects a misaligned
+fragment and one past `IP_MAXPACKET` -- exactly the preconditions
+`pf_fillup_fragment()` re-checks.  The rest of `pf_reassemble()` and all of
+`pf_join_fragment()` is mbuf plumbing (`mtod`, `m_cat`, `m_tag_get`,
+`pf_cksum_fixup`): modelling it all to reach a dozen lines of arithmetic
+whose safety lives in the caller's guards, not in these functions, would
+assert on the models rather than the source.  The guard belongs to
+`pf_normalize_ip()`, whose scrub-ruleset walk pulls in the pf.c include
+wall, so it is left unproven too.
+
 ## A CBMC soundness bug to work around
 
 CBMC 6.11.0 resolves a pointer to an array member of an array element at a
