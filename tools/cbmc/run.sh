@@ -313,7 +313,8 @@ for f in $(sed -n 's/^#include "\(opt_[a-z0-9_]*\.h\)"/\1/p' \
     "$top/sys/kern/vfs_subr.c" "$top/sys/kern/vfs_extattr.c" \
     "$top/sys/kern/sysv_sem.c" "$top/sys/kern/vfs_syscalls.c" \
     "$top/sys/kern/kern_cpuset.c" "$top/sys/kern/kern_environment.c" \
-    "$top/sys/kern/kern_uuid.c" "$top/sys/netpfil/ipfw/ip_fw2.c"); do
+    "$top/sys/kern/kern_uuid.c" "$top/sys/netpfil/ipfw/ip_fw2.c" \
+    "$top/sys/netpfil/pf/pf_norm.c"); do
 	: >"$work/inc/$f"
 done
 
@@ -2645,6 +2646,30 @@ if want ipfw; then
 	    '/^tcpopts_parse(/,/^}/s/if (optlen > 2 \&\& (optlen - 2) % TCPOLEN_SACK == 0)/if (optlen > 2)/'
 	mutant tcpopts_ts "$h" "$s" proof_tcpopts "-DINET -DCNT=12" "$(ut 12)" \
 	    '/^tcpopts_parse(/,/^}/s/if (optlen == TCPOLEN_TIMESTAMP)/if (1)/'
+fi
+
+if want pf; then
+	# pf_scan_sctp(), sys/netpfil/pf/pf_norm.c: the SCTP chunk walk pf runs
+	# on a packet before acting on it.  It reads each chunk header off the
+	# wire through pf_pull_hdr() (modelled as the bounds-checked copy it
+	# is) and advances by the chunk's own length.  Proven: the walk
+	# terminates (every chunk advances the offset, from the length >= 4
+	# guard), and on PF_PASS the chunk-bundling rules hold.  TOTLEN is the
+	# SCTP region length, a constant per job.
+	h="$here/pf/norm.c"
+	s="$top/sys/netpfil/pf/pf_norm.c"
+	up="pf_scan_sctp.0:6,pf_pull_hdr.0:25"
+	proof pf_scan_sctp "$h" "$s" proof_scan_sctp "-DINET -DINET6 -DTOTLEN=28" "$up"
+	# The length >= 4 guard is what makes the walk advance: without it a
+	# zero-length chunk loops forever (the unwinding assertion fails).
+	mutant pf_sctp_chunklen "$h" "$s" proof_scan_sctp "-DINET -DINET6 -DTOTLEN=28" "$up" \
+	    '/^pf_scan_sctp(/,/^}/s/if (ntohs(ch.chunk_length) < 4)/if (0)/'
+	# An INIT must be the only chunk in the packet (RFC 9260) ...
+	mutant pf_sctp_init_alone "$h" "$s" proof_scan_sctp "-DINET -DINET6 -DTOTLEN=28" "$up" \
+	    's/if ((pd->sctp_flags & PFDESC_SCTP_INIT) \&\&/if (0 \&\&/'
+	# ... and DATA is never bundled with ABORT (RFC 4960 3.3.7).
+	mutant pf_sctp_abort_data "$h" "$s" proof_scan_sctp "-DINET -DINET6 -DTOTLEN=28" "$up" \
+	    's/if ((pd->sctp_flags & PFDESC_SCTP_ABORT) \&\&/if (0 \&\&/'
 fi
 
 if want reass; then

@@ -2020,6 +2020,34 @@ The ATF test `tests/sys/netpfil/ipfw/ipoptions.sh` fails on the old code
 and passes with the fix (bhyve guest).  Report:
 [reports/ipfw.md](reports/ipfw.md).
 
+## pf SCTP chunk walk: what is proven
+
+Harness `pf/norm.c`, for `pf_scan_sctp()`, `sys/netpfil/pf/pf_norm.c`:
+the SCTP chunk walk pf runs on a packet before the firewall acts on it.
+It reads each chunk header off the wire and advances by the chunk's own
+length.  The contract is `pf_pull_hdr()`'s: a copy of a run of packet
+bytes, or a failure when they are not there; it is modelled as that
+bounds-checked copy (so a chunk header read, and an INIT chunk's
+optimistic 24-byte read, can succeed past the length the IP header
+claims, as they do with a longer mbuf).  The two multihome parameter
+scanners it calls are modelled as "pass or drop"; they walk their own
+parameters and belong to a proof of their own.  Proven, on the real
+source:
+
+- the walk terminates.  Every chunk advances the offset by at least its
+  rounded length, from the "length includes the header, this must be at
+  least 4" guard; the unwinding assertion holds only because of it, and
+  dropping the guard (mutant `pf_sctp_chunklen`) loops forever on a
+  zero-length chunk.
+- on `PF_PASS`, the chunk-bundling rules hold: an INIT, INIT ACK or
+  SHUTDOWN COMPLETE is the only chunk in the packet, and DATA is never
+  bundled with ABORT (RFC 9260, RFC 4960 3.3.7).
+
+Three mutants are caught (`run.sh pf`, seconds).  No bug.  The chunk
+region length is a constant per job (28 bytes, room for the INIT read and
+a second chunk); the exact tiling check is not asserted (`chunk_off` is
+internal), so its removal is not among the mutants.
+
 ## A CBMC soundness bug to work around
 
 CBMC 6.11.0 resolves a pointer to an array member of an array element at a
