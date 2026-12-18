@@ -2606,6 +2606,10 @@ if want ipfw; then
 	for c in 4 8 12; do
 		proof tcpopts_$c "$h" "$s" proof_tcpopts "-DINET -DCNT=$c" "$(ut $c)"
 	done
+	# 20 option bytes: 20 minutes, 3G.  The full 40-byte option area (a
+	# 60-byte header, ip_hl 15) exhausts the memory limit, so the worst
+	# case proven is 20 bytes.
+	slow proof ipopts_40 "$h" "$s" proof_ipopts "-DINET -DHLEN=40" "$(ui 40)"
 	# 20 option bytes, room for a SACK of two blocks: 24 minutes, 4G.
 	slow proof tcpopts_20 "$h" "$s" proof_tcpopts "-DINET -DCNT=20" "$(ut 20)"
 	# The fix: an option's length byte read past the header ...

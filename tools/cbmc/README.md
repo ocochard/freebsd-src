@@ -2004,10 +2004,13 @@ every option byte free.  Proven, on the fixed source:
 
 Thirteen mutants (`ipopts_*`, `tcpopts_*`) are caught.  The header length
 is a constant per job, and the proof time grows fast with it: 16 IPv4
-option bytes take 64 s, 20 over 20 minutes; 12 TCP option bytes take
-10 s, 20 take 24 minutes (`SLOW=1`).  Not covered: the layer 2 and pfil
-memory paths, where `ipfw_chk()` does not check that the IPv4 header fits
-in the packet before `O_IPOPT` (an open question, in the report).
+option bytes take 64 s, 20 take 20 minutes and 3 GB (`SLOW=1`); 12 TCP
+option bytes take 10 s, 20 take 24 minutes (`SLOW=1`).  The full 40-byte
+IPv4 option area (a 60-byte header, `ip_hl` 15) exhausts the 60 GB job
+limit, so the worst case proven is a 20-byte area.  Not covered: the
+layer 2 and pfil memory paths, where `ipfw_chk()` does not check that the
+IPv4 header fits in the packet before `O_IPOPT` (an open question, in the
+report).
 
 | # | Bug | Fix | Status |
 |---|---|---|---|
