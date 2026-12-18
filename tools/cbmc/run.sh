@@ -101,6 +101,9 @@ replace_frag6="cbmc_memmove:frag6_memmove
 	malloc:frag6_malloc
 	free:frag6_free"
 replace_syncookie="syncookie_mac:cbmc_syncookie_mac"
+replace_norm="pf_find_fragment:cbmc_pf_find_fragment
+	pf_free_fragment:cbmc_pf_free_fragment
+	uma_zfree_arg:cbmc_uma_zfree_noop"
 replace_ktls="ktls_buffer_alloc:cbmc_ktls_buffer_alloc
 	ktls_drop:cbmc_ktls_drop
 	ktls_destroy:cbmc_ktls_destroy"
@@ -2697,6 +2700,33 @@ if want pf; then
 	# ... and a first fragment at offset 0 closes the head.
 	mutant pf_frent_firstoff "$h" "$s" proof_frent_holes "-DINET -DINET6" "" \
 	    '/^pf_frent_holes/,/^}/s#if (frent->fe_off == 0)#if (frent->fe_off != 0)#'
+
+	# pf_fillup_fragment()'s overlap trimming, same file: when a new
+	# fragment overlaps a queued one, the head overlap is cut off the new
+	# fragment and each tail overlap is cut off the old ones (or the old
+	# one is dropped when fully covered), so the queue stays a strictly
+	# ordered, non-overlapping sequence.  pf_find_fragment() is modelled to
+	# hand back a pre-built two-fragment queue, m_adj()/m_freem() are
+	# no-ops and uma_zfree() does not deallocate the static entries; the
+	# trim and the inner pf_frent_insert()/pf_frent_remove() run on the
+	# real source.  About two minutes, ~4 GB.
+	upt="proof_trim.0:3 proof_trim.1:4 proof_trim.2:4"
+	upt="$upt pf_frent_previous.1:17 pf_frent_previous.3:4"
+	upt="$upt pf_frent_previous.4:4 pf_fillup_fragment.20:4"
+	upt=$(echo "$upt" | tr ' ' ',')
+	proof pf_trim "$h" "$s" proof_trim "-DINET -DINET6" "$upt"
+	# Not cutting the head overlap off the new fragment leaves it
+	# overlapping its predecessor (the insert overlap KASSERT).
+	mutant pf_trim_headcut "$h" "$s" proof_trim "-DINET -DINET6" "$upt" \
+	    '/^pf_fillup_fragment(/,/^}/s/frent->fe_off += precut;/frent->fe_off += 0;/'
+	# A new fragment fully covered by its predecessor must be dropped, not
+	# trimmed to a negative length and inserted.
+	mutant pf_trim_headdrop "$h" "$s" proof_trim "-DINET -DINET6" "$upt" \
+	    '/^pf_fillup_fragment(/,/^}/s/if (precut >= frent->fe_len) {/if (0) {/'
+	# Not advancing a tail-trimmed old fragment leaves it overlapping the
+	# new one (the ordered, no-overlap end check).
+	mutant pf_trim_tailcut "$h" "$s" proof_trim "-DINET -DINET6" "$upt" \
+	    '/^pf_fillup_fragment(/,/^}/s/after->fe_off += aftercut;/after->fe_off += 0;/'
 fi
 
 if want reass; then

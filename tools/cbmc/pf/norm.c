@@ -245,3 +245,142 @@ proof_frent_holes(void)
 	    "hole delta is in {-1, 0, 1}");
 	__CPROVER_assert(holes == expect, "hole delta is the gap count");
 }
+
+/*
+ * The overlap trimming of pf_fillup_fragment(): when a new fragment covers
+ * part of a neighbour already in the queue, the head overlap is cut off the
+ * new fragment and each tail overlap is cut off the old ones (or the old
+ * one is dropped when fully covered), so the queue stays a strictly ordered,
+ * non-overlapping sequence.  The inner pf_frent_insert()/pf_frent_remove()
+ * KASSERT the non-overlap and firstoff invariants on every step; CBMC
+ * checks them, and we add the end-state checks below.
+ *
+ * The queue setup and the trim run on the real source.  pf_find_fragment()
+ * is modelled to hand back the frag we built, so the uma_zalloc()/RB_INSERT
+ * first-fragment branch is never taken; m_adj()/m_freem() are no-ops (the
+ * fragment data is not modelled, only the (off, len) accounting);
+ * pf_free_fragment() is a no-op (the queue is static storage, and a freed
+ * queue ends the run).  Two pre-existing fragments is enough to exercise
+ * the head cut, a tail cut and a full-overlap drop in one queue.
+ */
+#define	NPRE	2
+
+static struct pf_fragment	g_frag;
+static struct pf_frnode		g_frnode;
+
+struct pf_fragment *
+cbmc_pf_find_fragment(struct pf_frnode *key, uint32_t id)
+{
+	return (&g_frag);
+}
+
+void
+cbmc_pf_free_fragment(struct pf_fragment *frag)
+{
+}
+
+/*
+ * The fragment entries are static storage here, not uma objects, so the
+ * trim path's uma_zfree() must not deallocate them; it only drops them from
+ * the queue, which pf_frent_remove() has already done.
+ */
+void
+cbmc_uma_zfree_noop(uma_zone_t zone, void *item, void *udata)
+{
+}
+
+void
+m_adj(struct mbuf *m, int req_len)
+{
+}
+
+void
+m_freem(struct mbuf *m)
+{
+}
+
+void
+proof_trim(void)
+{
+	static struct pf_frent pre[NPRE];
+	static struct pf_frent frent;
+	struct pf_frnode key;
+	struct pf_frent *fe, *prev;
+	u_short reason;
+	uint32_t end;
+	int i;
+
+	memset(&g_frag, 0, sizeof(g_frag));
+	memset(&g_frnode, 0, sizeof(g_frnode));
+	g_frnode.fn_af = AF_INET;
+	g_frag.fr_node = &g_frnode;
+	TAILQ_INIT(&g_frag.fr_queue);
+
+	/*
+	 * Build a valid queue of NPRE non-overlapping fragments in order,
+	 * through the real pf_frent_insert(), so fr_firstoff[], fr_entries[]
+	 * and fr_holes are exactly what the code maintains.  Each is 8-byte
+	 * aligned with the more-fragments flag set, as a non-final fragment
+	 * is; offsets ascend with a nondet gap so holes and abutting both
+	 * occur.
+	 */
+	end = 0;
+	for (i = 0; i < NPRE; i++) {
+		uint32_t off, len;
+
+		/*
+		 * Each offset and length is a free 16-bit value; the ordering
+		 * and non-overlap are stated as 32-bit comparisons so the
+		 * arithmetic cannot wrap.  off starts at or past the previous
+		 * fragment's end, so the queue is ordered and gap-or-abut.
+		 */
+		off = (uint16_t)nondet_int();
+		len = (uint16_t)nondet_int();
+		__CPROVER_assume((off & 0x7) == 0);
+		__CPROVER_assume((len & 0x7) == 0);
+		__CPROVER_assume(len > 0 && len <= 0x100);
+		__CPROVER_assume(off >= end);
+		__CPROVER_assume(off + len <= 0xffff);
+		pre[i].fe_off = (uint16_t)off;
+		pre[i].fe_len = (uint16_t)len;
+		pre[i].fe_mff = 1;
+		pre[i].fe_m = NULL;
+		prev = (i == 0) ? NULL : &pre[i - 1];
+		__CPROVER_assume(pf_frent_insert(&g_frag, &pre[i], prev) == 0);
+		end = off + len;
+	}
+	g_frag.fr_maxlen = pre[NPRE - 1].fe_len;
+
+	/* The new fragment: anywhere, 8-byte aligned, within the packet. */
+	frent.fe_off = (uint16_t)nondet_int();
+	frent.fe_len = (uint16_t)nondet_int();
+	frent.fe_mff = (uint16_t)nondet_int();
+	frent.fe_m = NULL;
+	__CPROVER_assume((frent.fe_off & 0x7) == 0);
+	__CPROVER_assume(frent.fe_len > 0);
+	__CPROVER_assume(frent.fe_mff <= 1);
+	__CPROVER_assume((frent.fe_len & 0x7) == 0 || !frent.fe_mff);
+	__CPROVER_assume((uint32_t)frent.fe_off + frent.fe_len <= IP_MAXPACKET);
+
+	memset(&key, 0, sizeof(key));
+	key.fn_af = AF_INET;
+	reason = 0;
+
+	if (pf_fillup_fragment(&key, 0, &frent, &reason) == NULL)
+		return;
+
+	/*
+	 * The queue is a strictly ordered, non-overlapping sequence: that is
+	 * the invariant pf_frent_previous(), pf_isfull_fragment() and
+	 * pf_join_fragment() all walk on.  (fr_holes is maintained by the
+	 * per-insert/remove deltas the inner KASSERTs already guard, not by a
+	 * sum over the queue, so it is not rechecked here.)
+	 */
+	prev = NULL;
+	TAILQ_FOREACH(fe, &g_frag.fr_queue, fr_next) {
+		if (prev != NULL)
+			__CPROVER_assert(prev->fe_off + prev->fe_len <=
+			    fe->fe_off, "queue stays ordered, no overlap");
+		prev = fe;
+	}
+}

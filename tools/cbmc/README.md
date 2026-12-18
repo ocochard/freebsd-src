@@ -2079,9 +2079,39 @@ reads.  Proven, on the real source:
   here reassembles a packet with a gap, or never reassembles a whole one.
 
 Five mutants are caught (`run.sh pf`, seconds).  No bug.  The harness
-builds the one or two queue neighbours only; the overlap trimming in
-`pf_fillup_fragment()` that keeps the non-overlap invariant is assumed,
-not proven, here.
+builds the one or two queue neighbours only; the overlap trimming that
+keeps the non-overlap invariant is proven separately, next.
+
+### Overlap trimming
+
+For the trimming in `pf_fillup_fragment()`, same file: when a new fragment
+overlaps one already queued, the head overlap is cut off the new fragment
+and each tail overlap is cut off the old ones, or an old fragment is
+dropped when the new one fully covers it, so the queue stays a strictly
+ordered, non-overlapping sequence.  That sequence is the invariant
+`pf_frent_previous()`, `pf_isfull_fragment()` and `pf_join_fragment()` all
+walk on.  The trim and the inner `pf_frent_insert()`/`pf_frent_remove()`,
+whose KASSERTs guard the non-overlap and `fr_firstoff[]` invariants on
+every step, run on the real source; CBMC checks those KASSERTs and the
+harness adds an end check that the final queue is ordered and
+non-overlapping.  Proven, on the real source:
+
+- after trimming and inserting a new fragment, the queue is a strictly
+  ordered, non-overlapping sequence.  Three mutants are caught: not cutting
+  the head overlap off the new fragment (`pf_trim_headcut`), not dropping a
+  new fragment its predecessor fully covers (`pf_trim_headdrop`), and not
+  advancing a tail-trimmed old fragment (`pf_trim_tailcut`) each leave an
+  overlap the insert KASSERT or the end check rejects.
+
+To stay in CBMC's reach the heavy context is modelled: `pf_find_fragment()`
+hands back a pre-built two-fragment queue (so the first-fragment
+`uma_zalloc()`/`RB_INSERT` branch is never entered), `m_adj()`/`m_freem()`
+are no-ops since only the `(off, len)` accounting is modelled, and
+`uma_zfree()` does not deallocate the static queue entries.  Two
+pre-existing fragments is enough for a head cut, a tail cut and a
+full-overlap drop in one queue; AF_INET is fixed, so the RFC 5722 IPv6
+"discard the whole datagram on any overlap" path is not exercised here.
+About two minutes and 4 GB a job (`run.sh pf`).
 
 ## A CBMC soundness bug to work around
 
