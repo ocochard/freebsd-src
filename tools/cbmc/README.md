@@ -2089,8 +2089,8 @@ overlaps one already queued, the head overlap is cut off the new fragment
 and each tail overlap is cut off the old ones, or an old fragment is
 dropped when the new one fully covers it, so the queue stays a strictly
 ordered, non-overlapping sequence.  That sequence is the invariant
-`pf_frent_previous()`, `pf_isfull_fragment()` and `pf_join_fragment()` all
-walk on.  The trim and the inner `pf_frent_insert()`/`pf_frent_remove()`,
+`pf_frent_previous()` and `pf_join_fragment()` walk on.  The trim and the
+inner `pf_frent_insert()`/`pf_frent_remove()`,
 whose KASSERTs guard the non-overlap and `fr_firstoff[]` invariants on
 every step, run on the real source; CBMC checks those KASSERTs and the
 harness adds an end check that the final queue is ordered and
@@ -2112,6 +2112,30 @@ pre-existing fragments is enough for a head cut, a tail cut and a
 full-overlap drop in one queue; AF_INET is fixed, so the RFC 5722 IPv6
 "discard the whole datagram on any overlap" path is not exercised here.
 About two minutes and 4 GB a job (`run.sh pf`).
+
+### Finding the predecessor
+
+For `pf_frent_previous()`, same file: given a new fragment, it finds the
+queued fragment the new one sorts behind, the one with the greatest offset
+not past it (or NULL if the new fragment sorts before them all).  Rather
+than walk the whole queue it jumps through the `fr_firstoff[]` entry points
+to a fragment in the new one's entry point or the next non-empty one,
+steps back if that overshoots, then walks forward to the closest.  Proven,
+on the real source: the result is exactly the fragment a plain linear scan
+of the queue would return.
+
+The harness builds a three-fragment queue through the real
+`pf_frent_insert()` (so `fr_firstoff[]` and `fr_entries[]` are what the
+code maintains), picks a free probe offset, and asserts
+`pf_frent_previous()` equals the scan's answer.  Three fragments are needed
+so the entry-point jump, the one-step back and the forward walk all occur;
+two left the forward walk's and the shortcut's distinguishing cases
+unreachable (their mutants survived).  Two mutants are caught:
+overshooting the back-step (`pf_prev_backstep`) and stopping the forward
+walk one fragment early (`pf_prev_scan`).  The `TAILQ_LAST` shortcut's
+`<=` has no mutant: weakening it to `<` is equivalent, as the fall-through
+entry-point scan returns the same tail fragment when the probe offset
+equals it.  No bug.
 
 ## A CBMC soundness bug to work around
 

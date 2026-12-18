@@ -2727,6 +2727,28 @@ if want pf; then
 	# new one (the ordered, no-overlap end check).
 	mutant pf_trim_tailcut "$h" "$s" proof_trim "-DINET -DINET6" "$upt" \
 	    '/^pf_fillup_fragment(/,/^}/s/after->fe_off += aftercut;/after->fe_off += 0;/'
+
+	# pf_frent_previous(), same file: for a new fragment it finds the queued
+	# fragment it sorts behind, through the fr_firstoff[] entry points
+	# instead of a full queue walk.  Prove it lands on the same fragment a
+	# plain scan would.  Three fragments, so the entry-point jump, its
+	# back-step and the forward walk all run; the queue is built by the real
+	# pf_frent_insert().
+	upp="proof_previous.1:4 proof_previous.2:4 pf_frent_previous.1:17"
+	upp="$upp pf_frent_previous.3:4 pf_frent_previous.4:4"
+	upp=$(echo "$upp" | tr ' ' ',')
+	proof pf_previous "$h" "$s" proof_previous "-DINET -DINET6" "$upp"
+	# Stepping back when the entry-point fragment is at (not past) the new
+	# offset returns the wrong, earlier fragment.
+	mutant pf_prev_backstep "$h" "$s" proof_previous "-DINET -DINET6" "$upp" \
+	    '/^pf_frent_previous/,/^}/s/if (prev->fe_off > frent->fe_off) {/if (prev->fe_off >= frent->fe_off) {/'
+	# Stopping the forward walk one fragment early when it abuts the new
+	# offset returns the predecessor instead of the match.
+	mutant pf_prev_scan "$h" "$s" proof_previous "-DINET -DINET6" "$upp" \
+	    '/^pf_frent_previous/,/^}/s/if (next->fe_off > frent->fe_off)/if (next->fe_off >= frent->fe_off)/'
+	# The TAILQ_LAST shortcut's "<=" has no mutant: changing it to "<" is
+	# equivalent, as the fall-through entry-point scan returns the same
+	# last fragment when the new offset equals it (it is the queue tail).
 fi
 
 if want reass; then

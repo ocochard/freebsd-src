@@ -264,6 +264,7 @@ proof_frent_holes(void)
  * the head cut, a tail cut and a full-overlap drop in one queue.
  */
 #define	NPRE	2
+#define	NPREV	3	/* proof_previous wants a third fragment for the walk */
 
 static struct pf_fragment	g_frag;
 static struct pf_frnode		g_frnode;
@@ -383,4 +384,62 @@ proof_trim(void)
 			    fe->fe_off, "queue stays ordered, no overlap");
 		prev = fe;
 	}
+}
+
+/*
+ * pf_frent_previous() finds, for a new fragment, the queued fragment it
+ * belongs behind: the one with the greatest offset not past the new one, or
+ * NULL if the new fragment sorts before them all.  It takes a shortcut
+ * through the fr_firstoff[] entry points instead of walking the whole
+ * queue; prove it lands on the same fragment a plain scan would.  The
+ * fragments span more than one 4096-octet entry point, so the index jump
+ * and its back-step are exercised, not just a single-bucket walk.
+ */
+void
+proof_previous(void)
+{
+	static struct pf_frent pre[NPREV];
+	static struct pf_frent probe;
+	struct pf_frent *prev, *fe, *want;
+	uint32_t end;
+
+	memset(&g_frag, 0, sizeof(g_frag));
+	memset(&g_frnode, 0, sizeof(g_frnode));
+	g_frnode.fn_af = AF_INET;
+	g_frag.fr_node = &g_frnode;
+	TAILQ_INIT(&g_frag.fr_queue);
+
+	/* An ordered, non-overlapping queue built by the real insert. */
+	end = 0;
+	for (int i = 0; i < NPREV; i++) {
+		uint32_t off, len;
+
+		off = (uint16_t)nondet_int();
+		len = (uint16_t)nondet_int();
+		__CPROVER_assume((off & 0x7) == 0);
+		__CPROVER_assume((len & 0x7) == 0);
+		__CPROVER_assume(len > 0 && len <= 0x100);
+		__CPROVER_assume(off >= end);
+		__CPROVER_assume(off + len <= 0xffff);
+		pre[i].fe_off = (uint16_t)off;
+		pre[i].fe_len = (uint16_t)len;
+		pre[i].fe_mff = 1;
+		pre[i].fe_m = NULL;
+		prev = (i == 0) ? NULL : &pre[i - 1];
+		__CPROVER_assume(pf_frent_insert(&g_frag, &pre[i], prev) == 0);
+		end = off + len;
+	}
+
+	probe.fe_off = (uint16_t)nondet_int();
+	__CPROVER_assume((probe.fe_off & 0x7) == 0);
+
+	/* The scan's answer: the last queued fragment at or before the probe. */
+	want = NULL;
+	TAILQ_FOREACH(fe, &g_frag.fr_queue, fr_next) {
+		if (fe->fe_off <= probe.fe_off)
+			want = fe;
+	}
+
+	__CPROVER_assert(pf_frent_previous(&g_frag, &probe) == want,
+	    "pf_frent_previous finds the scan's predecessor");
 }
