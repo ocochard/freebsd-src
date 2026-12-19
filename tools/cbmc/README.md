@@ -2156,6 +2156,15 @@ assert on the models rather than the source.  The guard belongs to
 `pf_normalize_ip()`, whose scrub-ruleset walk drives mbuf writes through
 the full packet descriptor, so it is left unproven too.
 
+`pf_reassemble6()`, the IPv6 twin, is the same shape and is left out for
+the same reason.  Its `fe_len = sizeof(struct ip6_hdr) + ntohs(ip6_plen) -
+hdrlen` can wrap when `hdrlen` exceeds the header-plus-payload length, but
+the wrap is unsigned-defined, not undefined, and `pf_fillup_fragment()`
+then rejects the result: a wrap lands `fe_len` high, so `fe_off + fe_len >
+IP_MAXPACKET` fires, and an exact zero is caught by the `fe_len == 0`
+check.  Everything past that fill is mbuf plumbing (`m_getptr`,
+`ip6_deletefraghdr`, `m_tag_get`) over the proven `pf_fillup_fragment()`.
+
 ### TCP option scan (in pf.c)
 
 Harness `pf/tcpopt.c`, for `pf_find_tcpopt()`, `sys/netpfil/pf/pf.c`: the
