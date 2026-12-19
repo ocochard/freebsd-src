@@ -2176,12 +2176,15 @@ out-of-bounds pointer arithmetic (UB; a CHERI trap).  The mutant
 exactly that overshoot.  About 40 seconds a job.
 
 The same overshoot was in every caller's `opt += opt[1]` re-advance, which
-hands the out-of-bounds pointer back to `pf_find_tcpopt()`; harness
-`pf/mss.c` proves one of them, `pf_normalize_mss()` in `pf_norm.c`, with
-`pf_find_tcpopt()` modelled by its proven contract.  The proof `pf_normalize_mss`
-holds with the cap, and the mutant `pf_mss_overrun` (the bare `opt += opt[1]`)
-fails on the overshoot (the match at `opts + 17` advances to `opts + 48`,
-past the buffer).
+hands the out-of-bounds pointer back to `pf_find_tcpopt()`.  Two callers are
+proven, each with `pf_find_tcpopt()` modelled by its proven contract (the
+real one, nested in the caller's loop, blows the proof up past ten minutes):
+`pf_normalize_mss()` in `pf_norm.c` (harness `pf/mss.c`) and `pf_get_wscale()`
+in `pf.c` (harness `pf/wscale.c`, proving the `opt[2]` scale-byte read is in
+bounds).  Each proof holds with the cap, and its mutant (`pf_mss_overrun`,
+`pf_wscale_overrun`, the bare `opt += opt[1]`) fails on the overshoot (the
+match at `opts + 17` advances to `opts + 48`, past the 40-byte buffer).  The
+four other callers share the one-line fix and are not each given a harness.
 
 `pf.c` includes `<sys/bus.h>`, whose generated `device_if.h`/`bus_if.h`
 kobj method wrappers the CBMC C frontend cannot parse ("member 'ops' not

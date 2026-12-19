@@ -104,6 +104,8 @@ replace_syncookie="syncookie_mac:cbmc_syncookie_mac"
 replace_norm="pf_find_fragment:cbmc_pf_find_fragment
 	pf_free_fragment:cbmc_pf_free_fragment
 	uma_zfree_arg:cbmc_uma_zfree_noop"
+replace_wscale="pf_pull_hdr:cbmc_pf_pull_hdr
+	pf_find_tcpopt:cbmc_pf_find_tcpopt"
 replace_ktls="ktls_buffer_alloc:cbmc_ktls_buffer_alloc
 	ktls_drop:cbmc_ktls_drop
 	ktls_destroy:cbmc_ktls_destroy"
@@ -2786,6 +2788,19 @@ if want pf; then
 	# byte advances opt past the buffer, an out-of-bounds pointer.
 	mutant pf_mss_overrun "$hm" "$s" proof_normalize_mss "-DINET -DINET6" "$upm" \
 	    '/^pf_normalize_mss/,/^}/s#opt += MIN(opt\[1\], olen - (opt - opts));#opt += opt[1];#'
+
+	# pf_get_wscale(), sys/netpfil/pf/pf.c: reads the window-scale value from
+	# the TCP window-scale option.  Same loop shape as pf_normalize_mss();
+	# prove the opt[2] read stays in the buffer and the capped advance keeps
+	# opt valid.  pf_find_tcpopt() is modelled by its proven contract (the
+	# real one, nested in the loop, blows the proof up), pf_pull_hdr() too.
+	hw="$here/pf/wscale.c"
+	upw="cbmc_pf_pull_hdr.0:41,pf_get_wscale.0:14"
+	proof pf_get_wscale "$hw" "$st" proof_get_wscale "-DINET -DINET6" "$upw"
+	# Without the cap (bug fixed in 9149acebc1a5), the option length byte
+	# advances opt past the buffer, an out-of-bounds pointer.
+	mutant pf_wscale_overrun "$hw" "$st" proof_get_wscale "-DINET -DINET6" "$upw" \
+	    '/^pf_get_wscale/,/^}/s#opt += MIN(opt\[1\], olen - (opt - opts));#opt += opt[1];#'
 fi
 
 if want reass; then
