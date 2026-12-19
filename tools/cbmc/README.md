@@ -2184,7 +2184,14 @@ in `pf.c` (harness `pf/wscale.c`, proving the `opt[2]` scale-byte read is in
 bounds).  Each proof holds with the cap, and its mutant (`pf_mss_overrun`,
 `pf_wscale_overrun`, the bare `opt += opt[1]`) fails on the overshoot (the
 match at `opts + 17` advances to `opts + 48`, past the 40-byte buffer).  The
-four other callers share the one-line fix and are not each given a harness.
+four other callers share the one-line fix and are not each given a harness:
+their option walk is the same shape, and their reads (`opt[2]`, and the
+timestamp walk's `opt[2]` and `opt[6]`, each four bytes) stay in bounds by
+the same `pf_find_tcpopt()` contract, which leaves `min_typelen` bytes from
+the match (`TCPOLEN_TIMESTAMP` = 10 covers `opt[6..9]`).  The bulk of
+`pf_normalize_tcp_stateful()` beyond its walk is PAWS timestamp arithmetic
+on connection state, a correctness question for RFC 1323, not the
+memory-safety class proven here.
 
 `pf.c` includes `<sys/bus.h>`, whose generated `device_if.h`/`bus_if.h`
 kobj method wrappers the CBMC C frontend cannot parse ("member 'ops' not
