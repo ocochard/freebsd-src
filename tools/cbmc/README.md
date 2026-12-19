@@ -2053,6 +2053,15 @@ region length is a constant per job (28 bytes, room for the INIT read and
 a second chunk); the exact tiling check is not asserted (`chunk_off` is
 internal), so its removal is not among the mutants.
 
+`pf_normalize_sctp()` is not a separate target: it has no option or chunk
+buffer walk of its own.  Its only new arithmetic is the unsigned
+`(tot_len - off - sizeof(struct sctphdr)) % 4` length check (no memory
+access, the subtraction wraps but is defined), and its INIT-alone check is
+the same invariant `pf_scan_sctp()` sets `pd->sctp_flags` for and the
+`pf_sctp_init_alone` mutant already proves.  The rest is the scrub-ruleset
+walk shared with `pf_normalize_ip/ip6()`, rule-matching correctness behind
+the rule infrastructure, not the memory-safety class proven here.
+
 ### Fragment-reassembly accounting
 
 For `pf_frent_index()` and `pf_frent_holes()`, same file: the bookkeeping
