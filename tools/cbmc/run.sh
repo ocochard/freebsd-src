@@ -292,9 +292,13 @@ mkdir -p "$work/inc"
 		awk -f "$top/sys/tools/vnode_if.awk" \
 		    "$top/sys/kern/vnode_if.src" $f
 	done
+	# device_if.h and bus_if.h are the kobj method wrappers <sys/bus.h>
+	# pulls in; the CBMC C frontend cannot parse their KOBJOPLOOKUP
+	# inlines, so emit empty stubs.  No harness source calls a device or
+	# bus method, so nothing in them is needed; this is what lets pf.c
+	# (which includes <sys/bus.h> transitively) compile at all.
 	for f in device_if bus_if; do
-		awk -f "$top/sys/tools/makeobjops.awk" \
-		    "$top/sys/kern/$f.m" -h
+		: >"$f.h"
 	done
 	ln -s "$top/sys/amd64/include" machine
 	ln -s "$top/sys/x86/include" x86
@@ -317,7 +321,7 @@ for f in $(sed -n 's/^#include "\(opt_[a-z0-9_]*\.h\)"/\1/p' \
     "$top/sys/kern/sysv_sem.c" "$top/sys/kern/vfs_syscalls.c" \
     "$top/sys/kern/kern_cpuset.c" "$top/sys/kern/kern_environment.c" \
     "$top/sys/kern/kern_uuid.c" "$top/sys/netpfil/ipfw/ip_fw2.c" \
-    "$top/sys/netpfil/pf/pf_norm.c"); do
+    "$top/sys/netpfil/pf/pf_norm.c" "$top/sys/netpfil/pf/pf.c"); do
 	: >"$work/inc/$f"
 done
 
@@ -2749,6 +2753,39 @@ if want pf; then
 	# The TAILQ_LAST shortcut's "<=" has no mutant: changing it to "<" is
 	# equivalent, as the fall-through entry-point scan returns the same
 	# last fragment when the new offset equals it (it is the queue tail).
+
+	# pf_find_tcpopt(), sys/netpfil/pf/pf.c: the one TCP option scanner pf
+	# uses to find an option by kind.  It walks a MAX_TCPOPTLEN byte buffer,
+	# skipping EOL/NOP one byte at a time and every other option by its own
+	# length byte.  Prove every read is in bounds, the walk terminates, and
+	# a match leaves min_typelen bytes in the buffer so the caller's read of
+	# it is safe.  Including pf.c needs the empty device_if.h/bus_if.h stubs
+	# (the CBMC frontend cannot parse their kobj wrappers).
+	ht="$here/pf/tcpopt.c"
+	st="$top/sys/netpfil/pf/pf.c"
+	upc="proof_find_tcpopt.0:41,pf_find_tcpopt.0:41"
+	proof pf_find_tcpopt "$ht" "$st" proof_find_tcpopt "-DINET -DINET6" "$upc"
+	# Without the "do not step past eoh" cap (bug fixed in 9149acebc1a5), a crafted
+	# option length byte advances opt far past the buffer, so the next
+	# eoh - opt is out-of-bounds pointer arithmetic.
+	mutant pf_find_tcpopt_overrun "$ht" "$st" proof_find_tcpopt "-DINET -DINET6" "$upc" \
+	    '/^pf_find_tcpopt/,/^}/s#if (MAX(opt\[1\], 2) > eoh - opt)#if (0)#'
+
+	# pf_normalize_mss(), sys/netpfil/pf/pf_norm.c: the scrub step that caps
+	# a segment's advertised MSS.  It loops over the MSS options
+	# pf_find_tcpopt() returns, reads the 2-byte value past each, and
+	# advances by the option's length byte.  Prove the read stays in the
+	# option buffer and the advance keeps opt a valid pointer (no
+	# out-of-bounds pointer handed back to pf_find_tcpopt()).  pf_find_tcpopt()
+	# is modelled by its proven contract (proven for real in pf/tcpopt.c);
+	# pf_patch_16()/m_copyback() only write the packet, modelled as no-ops.
+	hm="$here/pf/mss.c"
+	upm="pf_pull_hdr.0:41,pf_normalize_mss.0:11,cbmc_memmove.0:3"
+	proof pf_normalize_mss "$hm" "$s" proof_normalize_mss "-DINET -DINET6" "$upm"
+	# Without the cap (bug fixed in 9149acebc1a5), the option's own length
+	# byte advances opt past the buffer, an out-of-bounds pointer.
+	mutant pf_mss_overrun "$hm" "$s" proof_normalize_mss "-DINET -DINET6" "$upm" \
+	    '/^pf_normalize_mss/,/^}/s#opt += MIN(opt\[1\], olen - (opt - opts));#opt += opt[1];#'
 fi
 
 if want reass; then

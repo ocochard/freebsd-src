@@ -2153,8 +2153,41 @@ fragment and one past `IP_MAXPACKET` -- exactly the preconditions
 `pf_cksum_fixup`): modelling it all to reach a dozen lines of arithmetic
 whose safety lives in the caller's guards, not in these functions, would
 assert on the models rather than the source.  The guard belongs to
-`pf_normalize_ip()`, whose scrub-ruleset walk pulls in the pf.c include
-wall, so it is left unproven too.
+`pf_normalize_ip()`, whose scrub-ruleset walk drives mbuf writes through
+the full packet descriptor, so it is left unproven too.
+
+### TCP option scan (in pf.c)
+
+Harness `pf/tcpopt.c`, for `pf_find_tcpopt()`, `sys/netpfil/pf/pf.c`: the
+one scanner pf uses to find a TCP option by kind (MSS, window scale, SACK
+permitted).  It walks a `MAX_TCPOPTLEN` (40) byte buffer, skipping EOL and
+NOP a byte at a time and every other option by its own length byte, and
+returns the first option of the wanted kind at least `min_typelen` long.
+The callers (`pf_normalize_mss()`, `pf_get_wscale()`, ...) then read a
+fixed field past the returned pointer.  Proven, on the real source: every
+byte read is inside the buffer, the walk terminates, and a match leaves
+`min_typelen` bytes in the buffer so the caller's read of it is in bounds.
+
+This found a bug (reports/pf.md #1, fixed in 9149acebc1a5): the pre-fix
+advance `opt += MAX(opt[1], 2)` stepped the cursor up to 246 bytes past the
+40-byte buffer on a crafted length byte, so the next `eoh - opt` was
+out-of-bounds pointer arithmetic (UB; a CHERI trap).  The mutant
+`pf_find_tcpopt_overrun` takes the fix's cap back out and the proof fails on
+exactly that overshoot.  About 40 seconds a job.
+
+The same overshoot was in every caller's `opt += opt[1]` re-advance, which
+hands the out-of-bounds pointer back to `pf_find_tcpopt()`; harness
+`pf/mss.c` proves one of them, `pf_normalize_mss()` in `pf_norm.c`, with
+`pf_find_tcpopt()` modelled by its proven contract.  The proof `pf_normalize_mss`
+holds with the cap, and the mutant `pf_mss_overrun` (the bare `opt += opt[1]`)
+fails on the overshoot (the match at `opts + 17` advances to `opts + 48`,
+past the buffer).
+
+`pf.c` includes `<sys/bus.h>`, whose generated `device_if.h`/`bus_if.h`
+kobj method wrappers the CBMC C frontend cannot parse ("member 'ops' not
+found in struct kobj_ops").  `run.sh` writes those two headers as empty
+stubs: no harness source calls a device or bus method, so nothing in them
+is needed, and the stubs are what let any pf.c function be proven at all.
 
 ## A CBMC soundness bug to work around
 
