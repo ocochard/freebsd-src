@@ -1586,7 +1586,7 @@ pf_normalize_tcp_init(struct pf_pdesc *pd, struct tcphdr *th,
 		src->scrub->pfss_tsecr = ntohl(tsecr);
 		getmicrouptime(&src->scrub->pfss_last);
 
-		opt += opt[1];
+		opt += MIN(opt[1], olen - (opt - opts));
 	}
 
 	return (0);
@@ -1720,7 +1720,7 @@ pf_normalize_tcp_stateful(struct pf_pdesc *pd,
 			}
 
 			got_ts = 1;
-			opt += opt[1];
+			opt += MIN(opt[1], olen - (opt - opts));
 		}
 
 		if (copyback) {
@@ -2023,7 +2023,7 @@ pf_normalize_mss(struct pf_pdesc *pd)
 			    sizeof(struct tcphdr), (caddr_t)&pd->hdr.tcp);
 		}
 
-		opt += opt[1];
+		opt += MIN(opt[1], olen - (opt - opts));
 	}
 
 	return (0);

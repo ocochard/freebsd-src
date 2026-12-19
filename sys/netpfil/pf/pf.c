@@ -4422,7 +4422,7 @@ pf_modulate_sack(struct pf_pdesc *pd, struct tcphdr *th,
 			memcpy(&opt[i], &sack, sizeof(sack));
 		}
 		copyback = 1;
-		opt += opt[1];
+		opt += MIN(opt[1], olen - (opt - opts));
 	}
 
 	if (copyback)
@@ -5456,6 +5456,8 @@ pf_find_tcpopt(u_int8_t *opt, u_int8_t *opts, size_t hlen, u_int8_t type,
 			return (opt);
 		}
 
+		if (MAX(opt[1], 2) > eoh - opt)
+			break;
 		opt += MAX(opt[1], 2); /* evade infinite loops */
 	}
 
@@ -5481,7 +5483,7 @@ pf_get_wscale(struct pf_pdesc *pd)
 		wscale = MIN(wscale, TCP_MAX_WINSHIFT);
 		wscale |= PF_WSCALE_FLAG;
 
-		opt += opt[1];
+		opt += MIN(opt[1], olen - (opt - opts));
 	}
 
 	return (wscale);
@@ -5504,7 +5506,7 @@ pf_get_mss(struct pf_pdesc *pd)
 	    TCPOPT_MAXSEG, TCPOLEN_MAXSEG)) != NULL) {
 		memcpy(&mss, (opt + 2), 2);
 		mss = ntohs(mss);
-		opt += opt[1];
+		opt += MIN(opt[1], olen - (opt - opts));
 	}
 
 	return (mss);
