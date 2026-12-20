@@ -24,7 +24,7 @@
  * The buffer is a struct tcphdr followed by HLEN option bytes, the shape
  * pf_osfp_fingerprint() pulls off the wire with pf_pull_hdr(); here it is
  * free data.  pf_osfp_find() (a tree lookup) and the address printers are
- * modelled away: they do not touch the option buffer.
+ * modelled away where the option-walk proof does not need them.
  */
 
 #include SOURCE

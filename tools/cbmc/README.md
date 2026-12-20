@@ -2269,9 +2269,22 @@ changes the advance.
 and several iterations fit).  The walk's cost grows fast with it (the
 symbolic `optp += optlen` advance over the iterations), so the full 40-byte
 area is not swept, as the SCTP chunk walk fixes its region length for the
-same reason.  `pf_osfp_find()` (a tree lookup) and the address printers are
-modelled away; they do not touch the option buffer.  `pf_osfp.c` includes
-cleanly, without the `<sys/bus.h>` wall below.
+same reason.  `pf_osfp_find()` (the list match) and the address printers are
+modelled away in this harness; they do not touch the option buffer.
+`pf_osfp.c` includes cleanly, without the `<sys/bus.h>` wall below.
+
+Harness `pf/osfpfind.c`, for `pf_osfp_find()` itself: it matches a parsed
+fingerprint against the pfctl-loaded list, dividing and taking the remainder
+of fingerprint fields (the window size by the MSS or MTU, a field by a
+stored modulus).  Proven, on the real source: no division or remainder
+divides by zero, each divisor guarded by a preceding zero test (or a sum
+that cannot be zero).  CBMC does not generate division-by-zero checks by
+default, so the job adds `--div-by-zero-check`; without it the divisions are
+not even checked (an early version missed this, and a guard-removing mutant
+wrongly passed).  Two mutants are caught: dropping the `f->_field == 0`
+modulus guard (`pf_osfp_find_matchint`) and the `f->fp_wsize == 0` guard
+(`pf_osfp_find_wsize`).  A nondet query is matched against NFP (2) nondet
+fingerprints; `pf_osfp_find()` runs for real here.
 
 `pf.c` includes `<sys/bus.h>`, whose generated `device_if.h`/`bus_if.h`
 kobj method wrappers the CBMC C frontend cannot parse ("member 'ops' not

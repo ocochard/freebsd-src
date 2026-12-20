@@ -110,6 +110,7 @@ replace_walk6="pf_pull_hdr:cbmc_pf_pull_hdr"
 replace_osfp="pf_osfp_find:cbmc_pf_osfp_find
 	inet_ntoa_r:cbmc_inet_ntoa_r
 	ip6_sprintf:cbmc_ip6_sprintf"
+replace_osfpfind=""
 replace_ktls="ktls_buffer_alloc:cbmc_ktls_buffer_alloc
 	ktls_drop:cbmc_ktls_drop
 	ktls_destroy:cbmc_ktls_destroy"
@@ -160,6 +161,9 @@ cbmc_ktls_enable="--no-signed-overflow-check"
 cbmc_tcp="--no-signed-overflow-check"
 cbmc_read="--no-signed-overflow-check"
 cbmc_sbreserve="--unsigned-overflow-check"
+# pf_osfp_find() divides by fingerprint fields; its proof is about those
+# divisors never being zero, which CBMC checks only with this flag.
+cbmc_osfpfind="--div-by-zero-check"
 # sbcreatecontrol's bzero/memcpy are byte loops in the kern.h model; a size
 # near UINT_MAX would blow up their unwinding, so swap in touch models.
 replace_sbcreatecontrol="cbmc_memset:cbmc_sb_memset
@@ -2845,6 +2849,21 @@ if want pf; then
 	# The MAX(optlen, 1) paranoia has no mutant: optlen is already >= 2 for
 	# every non-NOP option (the optlen < 2 check) and 1 for a NOP, so
 	# flooring it to 1 versus 0 never changes the advance.
+
+	# pf_osfp_find(), sys/netpfil/pf/pf_osfp.c: matches a parsed fingerprint
+	# against the pfctl-loaded list.  Its match macros divide and take the
+	# remainder of fingerprint fields; prove no divisor is zero, each guarded
+	# by a zero test.  A nondet query against NFP nondet fingerprints; needs
+	# --div-by-zero-check (cbmc_osfpfind), which CBMC does not do by default.
+	hff="$here/pf/osfpfind.c"
+	upff="proof_osfp_find.2:3,pf_osfp_find.0:3"
+	proof pf_osfp_find "$hff" "$sf" proof_osfp_find "-DINET -DINET6" "$upff"
+	# Dropping the "modulus field is zero" guard divides by zero.
+	mutant pf_osfp_find_matchint "$hff" "$sf" proof_osfp_find "-DINET -DINET6" "$upff" \
+	    '/^pf_osfp_find/,/^}/s/if (f->_field == 0 || find->_field % f->_field)/if (find->_field % f->_field)/'
+	# Dropping the "window modulus is zero" guard divides by zero.
+	mutant pf_osfp_find_wsize "$hff" "$sf" proof_osfp_find "-DINET -DINET6" "$upff" \
+	    '/^pf_osfp_find/,/^}/s/if (f->fp_wsize == 0 || find->fp_wsize %/if (find->fp_wsize %/'
 fi
 
 if want reass; then
