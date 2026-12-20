@@ -106,6 +106,7 @@ replace_norm="pf_find_fragment:cbmc_pf_find_fragment
 	uma_zfree_arg:cbmc_uma_zfree_noop"
 replace_wscale="pf_pull_hdr:cbmc_pf_pull_hdr
 	pf_find_tcpopt:cbmc_pf_find_tcpopt"
+replace_walk6="pf_pull_hdr:cbmc_pf_pull_hdr"
 replace_ktls="ktls_buffer_alloc:cbmc_ktls_buffer_alloc
 	ktls_drop:cbmc_ktls_drop
 	ktls_destroy:cbmc_ktls_destroy"
@@ -2801,6 +2802,22 @@ if want pf; then
 	# advances opt past the buffer, an out-of-bounds pointer.
 	mutant pf_wscale_overrun "$hw" "$st" proof_get_wscale "-DINET -DINET6" "$upw" \
 	    '/^pf_get_wscale/,/^}/s#opt += MIN(opt\[1\], olen - (opt - opts));#opt += opt[1];#'
+
+	# pf_walk_option6(), sys/netpfil/pf/pf.c: walks the options inside an
+	# IPv6 Hop-by-Hop or Destination options header.  Prove every read is in
+	# bounds, the walk terminates (each option advances the cursor), and a
+	# jumbo-payload length it accepts is at least IPV6_MAXPACKET.  END, the
+	# option-area length, is a constant per job; pf_pull_hdr() is modelled.
+	ho="$here/pf/walk6.c"
+	upo="pf_walk_option6.11:17,cbmc_pf_pull_hdr.0:7,cbmc_memmove.0:5"
+	proof pf_walk_option6 "$ho" "$st" proof_walk_option6 "-DINET -DINET6 -DEND=16" "$upo"
+	# A PAD1 option that does not advance the cursor spins forever (the
+	# unwinding assertion fails).
+	mutant pf_walk_opt_pad1 "$ho" "$st" proof_walk_option6 "-DINET -DINET6 -DEND=16" "$upo" \
+	    '/^pf_walk_option6(/,/^}/s/off++;/off += 0;/'
+	# A too-short jumbo length must be dropped, not accepted.
+	mutant pf_walk_opt_jumbo "$ho" "$st" proof_walk_option6 "-DINET -DINET6 -DEND=16" "$upo" \
+	    '/^pf_walk_option6(/,/^}/s/if (pd->jumbolen < IPV6_MAXPACKET) {/if (0) {/'
 fi
 
 if want reass; then

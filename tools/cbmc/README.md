@@ -2211,6 +2211,28 @@ the match (`TCPOLEN_TIMESTAMP` = 10 covers `opt[6..9]`).  The bulk of
 on connection state, a correctness question for RFC 1323, not the
 memory-safety class proven here.
 
+### IPv6 option walk (in pf.c)
+
+Harness `pf/walk6.c`, for `pf_walk_option6()`: the walk of the options
+inside an IPv6 Hop-by-Hop or Destination options header.  Proven: every
+read is in bounds, the walk terminates (each option advances the cursor,
+the PAD1 byte or `sizeof(ip6_opt)` plus the length field), and a
+jumbo-payload length it accepts is at least `IPV6_MAXPACKET`.  Two mutants
+are caught: a PAD1 that does not advance spins forever (`pf_walk_opt_pad1`,
+the unwinding assertion), and dropping the short-jumbo check accepts a
+jumbo length below `IPV6_MAXPACKET` (`pf_walk_opt_jumbo`).  `END`, the
+option-area length, is a constant per job (16); `pf_pull_hdr()` is modelled
+as its bounds-checked copy.
+
+`pf_walk_header6()`, the extension-header chain walk around it, is not a
+CBMC target.  Every read goes through `pf_pull_hdr()`, so its memory safety
+is the model's, and its length and `PF_HDR_LIMIT` checks are correctness,
+not bounds: the walk is already bounded by the packet length (each header
+advances `pd->off` by at least its fixed size until the reads fall off the
+end), so widening or dropping those checks leaves a proof with no caught
+mutant.  The one memory-safety-relevant walk it drives, `pf_walk_option6()`,
+is proven above.
+
 `pf.c` includes `<sys/bus.h>`, whose generated `device_if.h`/`bus_if.h`
 kobj method wrappers the CBMC C frontend cannot parse ("member 'ops' not
 found in struct kobj_ops").  `run.sh` writes those two headers as empty
