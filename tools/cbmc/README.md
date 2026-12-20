@@ -2062,6 +2062,15 @@ the same invariant `pf_scan_sctp()` sets `pd->sctp_flags` for and the
 walk shared with `pf_normalize_ip/ip6()`, rule-matching correctness behind
 the rule infrastructure, not the memory-safety class proven here.
 
+`pf_normalize_tcp()` is the same: no option walk of its own (the option
+scrub lives in `pf_normalize_tcp_stateful()` and `pf_normalize_mss()`,
+covered above).  Its post-walk work is TCP-flag validation (which illegal
+flag combinations to drop, an RFC question) and two header rewrites to
+`pd->hdr.tcp`, a struct inside the descriptor, so in bounds; the one
+non-obvious access, `*(u_int16_t *)(&th->th_ack + 1)`, lands on the
+th_off/flags word within that struct.  The bulk is again the scrub-ruleset
+walk.
+
 ### Fragment-reassembly accounting
 
 For `pf_frent_index()` and `pf_frent_holes()`, same file: the bookkeeping
