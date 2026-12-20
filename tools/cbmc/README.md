@@ -2248,6 +2248,31 @@ end), so widening or dropping those checks leaves a proof with no caught
 mutant.  The one memory-safety-relevant walk it drives, `pf_walk_option6()`,
 is proven above.
 
+### OS-fingerprint option walk (in pf_osfp.c)
+
+Harness `pf/osfp.c`, for `pf_osfp_fingerprint_hdr()`,
+`sys/netpfil/pf/pf_osfp.c`: the OS-fingerprint parser pf runs on a TCP SYN.
+It has its own hand-rolled TCP option walk, older than and separate from the
+unified `pf_find_tcpopt()`, reading the MSS, window-scale and timestamp
+fields out of the option area.  Proven, on the real source: every option
+read stays inside the pulled header buffer -- the type byte, the length byte
+(guarded by `cnt >= 2`), and each recorded field (a `memcpy` of `optp[2..]`
+under `optlen <= cnt` and `optlen >=` the option's length), and the walk
+terminates.  Two mutants are caught: dropping the `cnt >= 2` check reads the
+length byte past the options (`pf_osfp_cnt2`), and dropping the
+`optlen > cnt` check advances the cursor off the end (`pf_osfp_optlen`).
+The `MAX(optlen, 1)` paranoia step has no mutant: `optlen` is already at
+least 2 for every non-NOP option and 1 for a NOP, so flooring it never
+changes the advance.
+
+`HLEN`, the option-area length, is a constant per job (16: every option type
+and several iterations fit).  The walk's cost grows fast with it (the
+symbolic `optp += optlen` advance over the iterations), so the full 40-byte
+area is not swept, as the SCTP chunk walk fixes its region length for the
+same reason.  `pf_osfp_find()` (a tree lookup) and the address printers are
+modelled away; they do not touch the option buffer.  `pf_osfp.c` includes
+cleanly, without the `<sys/bus.h>` wall below.
+
 `pf.c` includes `<sys/bus.h>`, whose generated `device_if.h`/`bus_if.h`
 kobj method wrappers the CBMC C frontend cannot parse ("member 'ops' not
 found in struct kobj_ops").  `run.sh` writes those two headers as empty

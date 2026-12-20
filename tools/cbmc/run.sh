@@ -107,6 +107,9 @@ replace_norm="pf_find_fragment:cbmc_pf_find_fragment
 replace_wscale="pf_pull_hdr:cbmc_pf_pull_hdr
 	pf_find_tcpopt:cbmc_pf_find_tcpopt"
 replace_walk6="pf_pull_hdr:cbmc_pf_pull_hdr"
+replace_osfp="pf_osfp_find:cbmc_pf_osfp_find
+	inet_ntoa_r:cbmc_inet_ntoa_r
+	ip6_sprintf:cbmc_ip6_sprintf"
 replace_ktls="ktls_buffer_alloc:cbmc_ktls_buffer_alloc
 	ktls_drop:cbmc_ktls_drop
 	ktls_destroy:cbmc_ktls_destroy"
@@ -2818,6 +2821,30 @@ if want pf; then
 	# A too-short jumbo length must be dropped, not accepted.
 	mutant pf_walk_opt_jumbo "$ho" "$st" proof_walk_option6 "-DINET -DINET6 -DEND=16" "$upo" \
 	    '/^pf_walk_option6(/,/^}/s/if (pd->jumbolen < IPV6_MAXPACKET) {/if (0) {/'
+
+	# pf_osfp_fingerprint_hdr(), sys/netpfil/pf/pf_osfp.c: the OS-fingerprint
+	# parser's own hand-rolled TCP option walk (older than pf_find_tcpopt()).
+	# Prove every option read stays inside the pulled header buffer: the type
+	# byte, the length byte (under cnt >= 2), and each recorded field (memcpy
+	# of optp[2..] under optlen <= cnt).  HLEN is the option-area length a job
+	# covers (16, every option type and several iterations); pf_osfp_find()
+	# and the address printers are modelled away.
+	hf="$here/pf/osfp.c"
+	sf="$top/sys/netpfil/pf/pf_osfp.c"
+	upf="proof_osfp_fingerprint.0:37 pf_osfp_fingerprint_hdr.0:17"
+	upf="$upf pf_osfp_fingerprint_hdr.1:41 cbmc_memmove.0:5"
+	upf=$(echo "$upf" | tr ' ' ',')
+	proof pf_osfp "$hf" "$sf" proof_osfp_fingerprint "-DINET -DINET6 -DHLEN=16" "$upf"
+	# Reading the length byte without checking two bytes remain reads past
+	# the options.
+	mutant pf_osfp_cnt2 "$hf" "$sf" proof_osfp_fingerprint "-DINET -DINET6 -DHLEN=16" "$upf" \
+	    '/^pf_osfp_fingerprint_hdr/,/^}/s/if (cnt < 2)/if (0)/'
+	# An option length past what is left advances the cursor off the end.
+	mutant pf_osfp_optlen "$hf" "$sf" proof_osfp_fingerprint "-DINET -DINET6 -DHLEN=16" "$upf" \
+	    '/^pf_osfp_fingerprint_hdr/,/^}/s/if (optlen > cnt || optlen < 2)/if (optlen < 2)/'
+	# The MAX(optlen, 1) paranoia has no mutant: optlen is already >= 2 for
+	# every non-NOP option (the optlen < 2 check) and 1 for a NOP, so
+	# flooring it to 1 versus 0 never changes the advance.
 fi
 
 if want reass; then
