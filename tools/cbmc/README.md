@@ -2161,9 +2161,15 @@ fragment and one past `IP_MAXPACKET` -- exactly the preconditions
 `pf_join_fragment()` is mbuf plumbing (`mtod`, `m_cat`, `m_tag_get`,
 `pf_cksum_fixup`): modelling it all to reach a dozen lines of arithmetic
 whose safety lives in the caller's guards, not in these functions, would
-assert on the models rather than the source.  The guard belongs to
-`pf_normalize_ip()`, whose scrub-ruleset walk drives mbuf writes through
-the full packet descriptor, so it is left unproven too.
+assert on the models rather than the source.  That guard belongs to
+`pf_normalize_ip()`, which is itself left unproven: its length checks
+(`hlen > ip_len`, the `IP_MAXPACKET` and 8-byte-alignment tests) are
+shallow integer comparisons, and `pf_reassemble()` re-derives every value
+it uses from the same packet header rather than trusting the caller's
+locals, so proving the chain would exercise the empty-ruleset model path,
+not a deep invariant.  The bulk of the function is the scrub-ruleset walk,
+rule-matching correctness behind the rule infrastructure, not a
+memory-safety property.
 
 `pf_reassemble6()`, the IPv6 twin, is the same shape and is left out for
 the same reason.  Its `fe_len = sizeof(struct ip6_hdr) + ntohs(ip6_plen) -
