@@ -2286,6 +2286,13 @@ modulus guard (`pf_osfp_find_matchint`) and the `f->fp_wsize == 0` guard
 (`pf_osfp_find_wsize`).  A nondet query is matched against NFP (2) nondet
 fingerprints; `pf_osfp_find()` runs for real here.
 
+`pf_osfp_match()`, the last osfp function, is not a target: it is pure
+comparison logic.  It unpacks a packed OS id with `PF_OSFP_UNPACK` (constant
+shifts of 20, 10 and 0 over a `u_int32_t`, no shift UB) and compares the
+class/version/subtype against a list by integer equality; no division, no
+array indexing, no buffer read.  A mutant would only change which entries
+match, a correctness change with no catchable safety violation.
+
 `pf.c` includes `<sys/bus.h>`, whose generated `device_if.h`/`bus_if.h`
 kobj method wrappers the CBMC C frontend cannot parse ("member 'ops' not
 found in struct kobj_ops").  `run.sh` writes those two headers as empty
