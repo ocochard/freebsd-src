@@ -2293,6 +2293,34 @@ class/version/subtype against a list by integer equality; no division, no
 array indexing, no buffer read.  A mutant would only change which entries
 match, a correctness change with no catchable safety violation.
 
+### Stateful TCP sequence-window check (in pf.c)
+
+Harness `pf/tcptrack.c`, for `pf_tcp_track_full()`: the stateful TCP
+sequence-window check (Guido van Rooij's algorithm) pf runs on every packet
+of a tracked connection.  It is 32-bit sequence/ack/window arithmetic over
+the connection state's two peers and the packet.  Proven, on the real
+source: every window-scale shift (`win << sws`, `dst->max_win << dws`,
+`MAXACKWINDOW << sws`) stays below the operand width, because `sws` and `dws`
+come from `wscale & PF_WSCALE_MASK` (0x0f), at most 15; and the function is
+memory-safe (it reads the packet header and the state peers through their
+structs and writes only through the modelled helpers).  Two mutants are
+caught: dropping the mask on the source scale (`pf_tcp_track_sws`) or the
+destination scale (`pf_tcp_track_dws`) lets the scale reach 32 or more, an
+undefined shift at those sites.
+
+The sequence math wraps on purpose (modular sequence space), so the job runs
+with `--no-signed-overflow-check`, as the kernel is built `-fwrapv`.  The six
+side-effect helpers are modelled: `pf_change_proto_a()` and
+`pf_set_protostate()` write the packet/state, `pf_send_tcp()` emits the RST
+on a handshake mismatch, `getmicrouptime()` reads the clock,
+`pf_normalize_tcp_init()`/`pf_normalize_tcp_stateful()` return pass or drop,
+`pf_modulate_sack()` and `pf_get_wscale()` are proven elsewhere.  The one
+excluded path is the deferred-modulator branch (`dst->seqdiff &&
+!src->seqdiff`), whose body is a retry loop picking a random nonzero
+`seqdiff` -- a liveness property of `arc4random()`, not arithmetic; the
+harness assumes that branch away, and every other seqdiff combination and
+all the sequence math after it are still exercised.
+
 `pf.c` includes `<sys/bus.h>`, whose generated `device_if.h`/`bus_if.h`
 kobj method wrappers the CBMC C frontend cannot parse ("member 'ops' not
 found in struct kobj_ops").  `run.sh` writes those two headers as empty

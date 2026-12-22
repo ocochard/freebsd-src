@@ -111,6 +111,15 @@ replace_osfp="pf_osfp_find:cbmc_pf_osfp_find
 	inet_ntoa_r:cbmc_inet_ntoa_r
 	ip6_sprintf:cbmc_ip6_sprintf"
 replace_osfpfind=""
+replace_tcptrack="pf_change_proto_a:cbmc_pf_change_proto_a
+	pf_set_protostate:cbmc_pf_set_protostate
+	pf_normalize_tcp_init:cbmc_pf_normalize_tcp_init
+	pf_normalize_tcp_stateful:cbmc_pf_normalize_tcp_stateful
+	pf_modulate_sack:cbmc_pf_modulate_sack
+	pf_get_wscale:cbmc_pf_get_wscale
+	arc4random:cbmc_arc4random
+	pf_send_tcp:cbmc_pf_send_tcp
+	getmicrouptime:cbmc_getmicrouptime"
 replace_ktls="ktls_buffer_alloc:cbmc_ktls_buffer_alloc
 	ktls_drop:cbmc_ktls_drop
 	ktls_destroy:cbmc_ktls_destroy"
@@ -164,6 +173,8 @@ cbmc_sbreserve="--unsigned-overflow-check"
 # pf_osfp_find() divides by fingerprint fields; its proof is about those
 # divisors never being zero, which CBMC checks only with this flag.
 cbmc_osfpfind="--div-by-zero-check"
+# The TCP sequence math wraps on purpose (the kernel is -fwrapv).
+cbmc_tcptrack="--no-signed-overflow-check"
 # sbcreatecontrol's bzero/memcpy are byte loops in the kern.h model; a size
 # near UINT_MAX would blow up their unwinding, so swap in touch models.
 replace_sbcreatecontrol="cbmc_memset:cbmc_sb_memset
@@ -2864,6 +2875,27 @@ if want pf; then
 	# Dropping the "window modulus is zero" guard divides by zero.
 	mutant pf_osfp_find_wsize "$hff" "$sf" proof_osfp_find "-DINET -DINET6" "$upff" \
 	    '/^pf_osfp_find/,/^}/s/if (f->fp_wsize == 0 || find->fp_wsize %/if (find->fp_wsize %/'
+
+	# pf_tcp_track_full(), sys/netpfil/pf/pf.c: the stateful TCP sequence-
+	# window check (Guido van Rooij).  Pure 32-bit seq/ack/window arithmetic;
+	# prove the window-scale shifts (win << sws, max_win << dws,
+	# MAXACKWINDOW << sws) stay below the operand width -- sws, dws come from
+	# wscale & PF_WSCALE_MASK (0x0f), at most 15 -- and the function is memory
+	# safe.  The seq math wraps on purpose (cbmc_tcptrack=-fwrapv), and the
+	# six side-effect helpers it calls are modelled.  The deferred-modulator
+	# retry loop (a random pick) is assumed away in the harness.
+	ht2="$here/pf/tcptrack.c"
+	upt2="pf_tcp_track_full.0:1 pf_tcp_track_full.1:1 pf_tcp_track_full.2:1"
+	upt2="$upt2 pf_tcp_track_full.3:1 cbmc_memmove.0:5"
+	upt2=$(echo "$upt2" | tr ' ' ',')
+	proof pf_tcp_track_full "$ht2" "$st" proof_tcp_track_full "-DINET -DINET6" "$upt2"
+	# Not masking the source window scale lets it reach 32+, so win << sws
+	# and MAXACKWINDOW << sws shift by at least the operand width.
+	mutant pf_tcp_track_sws "$ht2" "$st" proof_tcp_track_full "-DINET -DINET6" "$upt2" \
+	    '/if (src->wscale \&\& dst->wscale/,/sws = dws = 0;/s/sws = src->wscale & PF_WSCALE_MASK;/sws = src->wscale;/'
+	# ... likewise the destination scale for max_win << dws.
+	mutant pf_tcp_track_dws "$ht2" "$st" proof_tcp_track_full "-DINET -DINET6" "$upt2" \
+	    '/if (src->wscale \&\& dst->wscale/,/sws = dws = 0;/s/dws = dst->wscale & PF_WSCALE_MASK;/dws = dst->wscale;/'
 fi
 
 if want reass; then
