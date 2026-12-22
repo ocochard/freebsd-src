@@ -2321,6 +2321,15 @@ excluded path is the deferred-modulator branch (`dst->seqdiff &&
 harness assumes that branch away, and every other seqdiff combination and
 all the sequence math after it are still exercised.
 
+`pf_tcp_track_sloppy()`, its sloppy-mode sibling, is not a target: it is a
+pure flag-to-state transition table.  It reads the TCP flags, sets the
+connection and peer states through `pf_set_protostate()`, and picks a
+`state->timeout`; there is no shift, no sequence arithmetic, no division,
+and its one array access, `state->sns[PF_SN_LIMIT]`, is a constant in-bounds
+index (`PF_SN_LIMIT` is 0 of `sns[PF_SN_MAX]`).  A mutant would only change
+a state transition, a correctness change with no catchable safety
+violation.
+
 `pf.c` includes `<sys/bus.h>`, whose generated `device_if.h`/`bus_if.h`
 kobj method wrappers the CBMC C frontend cannot parse ("member 'ops' not
 found in struct kobj_ops").  `run.sh` writes those two headers as empty
